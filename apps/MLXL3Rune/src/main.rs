@@ -6900,10 +6900,10 @@ mod tests {
         assert!(s.sampling_min_p().is_none());
     }
 
-    fn nano_loading_with_mcp(name: String) -> State {
+    fn nano_loading_with_mcp(name: String, family: &str) -> State {
         let mut s = ready();
         s.models[0].name = name.clone();
-        s.models[0].model_type = "mistral_large5".into();
+        s.models[0].model_type = family.into();
         s.ws.model = Some(name.clone());
         s.engine = EngineState::Loading(name);
         s.prefs.mcp = true;
@@ -6915,7 +6915,7 @@ mod tests {
 
     #[test]
     fn nano_chat_keeps_mcp_for_other_models_only() {
-        let mut s = nano_loading_with_mcp("nano".into());
+        let mut s = nano_loading_with_mcp("nano".into(), "mistral_large5");
         let (file, _inbox) = recorder(&mut s);
         s.mcp.updating = true;
         s.mcp.update_id = Some("old".into());
@@ -6950,11 +6950,22 @@ mod tests {
     #[test]
     #[ignore = "requires an Apple GPU, MLXL3_TEST_DESKTOP_APP and a registered Nano MLXL3_TEST_CHECKPOINT"]
     fn packaged_nano_chat_with_mcp_preference() {
+        check_packaged_nano_chat("mistral_large5");
+    }
+
+    #[test]
+    #[ignore = "requires an Apple GPU, MLXL3_TEST_DESKTOP_APP and a registered turboderp Nano SC MLXL3_TEST_CHECKPOINT"]
+    fn packaged_nano_sc_chat_with_mcp_preference() {
+        check_packaged_nano_chat("nemochonk");
+    }
+
+    fn check_packaged_nano_chat(family: &str) {
         use std::time::{Duration, Instant};
         let name = std::env::var("MLXL3_TEST_CHECKPOINT").unwrap();
-        let mut s = nano_loading_with_mcp(name);
+        let mut s = nano_loading_with_mcp(name, family);
         s.sampling.temperature = 0.;
-        s.sampling.max_tokens = 96;
+        // High thinking shares the output budget with the final answer.
+        s.sampling.max_tokens = 512;
         let exe = std::path::PathBuf::from(std::env::var_os("MLXL3_TEST_DESKTOP_APP").unwrap())
             .join("Contents/Resources/runtime/mlxl3");
         let inbox = engine::Inbox::new(std::sync::Arc::new(|| {}));
@@ -6986,6 +6997,7 @@ mod tests {
             }
         ));
         assert_eq!(reply.role, "assistant");
+        assert!(!reply.thinking.trim().is_empty());
         assert!(!reply.content.trim().is_empty() && !reply.was_streaming);
         println!("{}", reply.content);
     }

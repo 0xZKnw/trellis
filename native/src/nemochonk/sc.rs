@@ -2,6 +2,10 @@
 use super::{EXPERTS, HIDDEN, INNER, LATENT, PATTERN, TEXT_CONTEXT, TOP};
 use serde_json::Value;
 
+#[cfg(any(test, kani, all(feature = "mlx", feature = "chat")))]
+#[path = "sc_geometry.rs"]
+pub(crate) mod geometry;
+
 pub(crate) fn supported(config: &Value) -> bool {
     let t = &config["text_config"];
     let q = &config["quantization_config"];

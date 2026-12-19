@@ -9,8 +9,12 @@ uint row = threadgroup_position_in_grid.y;
 uint base = block * 128u;
 threadgroup half buf[128];
 // Splits and padded rows are read at run time so one library serves every row count.
+#if NEMO_GATE_SPLITS
+uint splits = base < 16896u ? 1u : 2u;
+#else
 uint splits = uint(partials_shape[SPLIT_AXIS]);
 uint padded_rows = uint(partials_shape[1 - SPLIT_AXIS]);
+#endif
 for (short r = 0; r < 16; ++r) {
     uint column = base + uint(i * 16 + r);
     float value;

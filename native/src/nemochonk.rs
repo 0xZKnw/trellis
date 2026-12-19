@@ -20,6 +20,8 @@ mod grouped;
 #[cfg(any(test, kani, all(feature = "mlx", feature = "chat")))]
 mod pipeline;
 pub(crate) mod sc;
+#[cfg(any(test, kani, all(feature = "mlx", feature = "chat")))]
+mod sc_io;
 
 // A rejected proposal, EOS or the last available output slot ends a window.
 #[cfg(any(test, kani, all(feature = "mlx", feature = "chat")))]

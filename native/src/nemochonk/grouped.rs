@@ -282,6 +282,68 @@ fn packed(layer: &[Layout], ids: &[u32], split: bool) -> Result<(Vec<Pair>, usiz
     Ok((read.finish(layer, ids)?, records))
 }
 
+// On K2, each pair fits a single contiguous allocation. The halfword
+// packet reader only requires 2-byte alignment, including for W1 at +9732.
+fn sc_pairs(layer: &[Layout], ids: &[u32]) -> Result<(Vec<Pair>, usize)> {
+    use super::sc_io::BYTES;
+    if ids.is_empty() {
+        return Ok((Vec::new(), 0));
+    }
+    ensure!(ids.len() <= TOP, "invalid SC cohort");
+    let mut buffers = Vec::with_capacity(ids.len());
+    let mut sources = Vec::with_capacity(ids.len());
+    let mut destinations = Vec::with_capacity(ids.len());
+    for (slot, &id) in ids.iter().enumerate() {
+        let layout = layer.get(id as usize).context("invalid packed expert")?;
+        let span = &layout.words;
+        ensure!(
+            layout.scales.is_none() && layout.k == 2 && span.bytes == BYTES,
+            "invalid SC K2 record"
+        );
+        sources.push((span.file.as_ref(), span.offset));
+        destinations.push([(slot, 0, BYTES)]);
+        // SAFETY: the read covers all BYTES, including both
+        // markers. No view is made until all reads have succeeded and joined.
+        buffers.push(unsafe { Array::uninitialized(&[(BYTES / 4) as i32], Dtype::UInt32)? });
+    }
+    let ranges = destinations
+        .iter()
+        .map(|d| d.as_slice())
+        .collect::<Vec<_>>();
+    Array::read_records(&sources, &mut buffers, &ranges, 4)?;
+    Ok((sc_views(buffers)?, sources.len()))
+}
+
+fn sc_views(buffers: Vec<Array>) -> Result<Vec<Pair>> {
+    use super::sc_io::BYTES;
+    let mut loaded = Vec::with_capacity(buffers.len());
+    for words in buffers {
+        let scales = words.view(Dtype::Float16)?;
+        let matrix = |base: i32, width| -> Result<Matrix> {
+            let s = base / 2;
+            let w = (base + 9732) / 4;
+            Ok(Matrix {
+                cb: Codebook::Mul1,
+                fractional: false,
+                words: words.slice(0, w, w + 196608)?,
+                suh: scales.slice(0, s, s + width)?,
+                svh: scales.slice(0, s + width, s + 4864)?,
+                k: 2,
+            })
+        };
+        loaded.push([matrix(0, 768)?, matrix((BYTES / 2) as i32, 4096)?]);
+    }
+    Ok(loaded)
+}
+
+// Kept outside the cache. No scores, states or cache updates escape the
+// step before a successful finish. Dropping this joins on all error paths.
+pub(super) struct ScPending {
+    upload: array::ScUpload,
+    batch: Pending,
+    start: Option<Instant>,
+}
+
 // Keep the join guard before the private destinations, including on early
 // return, cancellation and unwinding. No view exists while writers run.
 struct PackedRead {
@@ -691,7 +753,7 @@ impl Cache {
         let outputs = if let Some(first) = first {
             [
                 first,
-                project_subset(&latent.slice(0, 1, 2)?, &rows, w.expert_rotations)?,
+                project_subset(&latent.slice(0, 1, 2)?, &rows, w.expert_rotations, false)?,
             ]
         } else {
             let pairs = std::array::from_fn::<_, { 2 * TOP }, _>(|i| {
@@ -800,6 +862,8 @@ impl Cache {
                             prediction.fetch(layouts, missing, w.reader.split)?;
                         self.useful += used;
                         (pairs, n)
+                    } else if w.checkpoint.bits == Some(2.12) && w.sc_decode().is_some() {
+                        sc_pairs(layouts, missing)?
                     } else {
                         packed(layouts, missing, w.reader.split)?
                     }
@@ -820,6 +884,101 @@ impl Cache {
             self.profile.cache_ns += (t.elapsed().as_nanos() as u64).saturating_sub(read_ns);
         }
         Ok(())
+    }
+
+    pub(super) fn enqueue_sc(
+        &mut self,
+        w: &super::generate::Weights,
+        p: &str,
+        latent: &Array,
+        ids: &[u32; TOP],
+    ) -> Result<Option<(Array, ScPending)>> {
+        use super::sc_io::{BYTES, cohort};
+        if w.sc_decode().is_none()
+            || w.checkpoint.bits != Some(2.12)
+            || w.pipeline != pipeline::Pipeline::Scheduled
+            || !w.expert_rotations
+        {
+            return Ok(None);
+        }
+        let Some(layer) = w.reader.layers.get(p) else {
+            return Ok(None);
+        };
+        ensure!(
+            w.layer_limit >= decode_budget::LARGE * TOP as u64,
+            "expert cache too small"
+        );
+        let hits = ids.map(|id| self.entries.iter().find(|e| e.0 == id).map(|e| &e.1));
+        let plan =
+            cohort(ids, std::array::from_fn(|i| hits[i].is_some())).context("invalid SC route")?;
+        if plan.count == 0 {
+            return Ok(None);
+        }
+        let start = w.profile.then(Instant::now);
+        let missing = plan.cold[..plan.count].to_vec();
+        let mut sources = Vec::with_capacity(plan.count);
+        let mut buffers = Vec::with_capacity(plan.count);
+        for &id in &missing {
+            let layout = layer.get(id as usize).context("invalid SC expert")?;
+            let span = &layout.words;
+            ensure!(
+                layout.k == 2 && layout.scales.is_none() && span.bytes == BYTES,
+                "invalid SC record"
+            );
+            sources.push((Arc::clone(&span.file), span.offset));
+            // SAFETY: fresh full allocation, read completely or cleared before
+            // consumption. No pointer is reused at a later step.
+            buffers.push(unsafe { Array::uninitialized(&[(BYTES / 4) as i32], Dtype::UInt32)? });
+        }
+        // SAFETY: only metadata views and lazy GPU operations below. Insert a
+        // wait on the same default stream before constructing the graph.
+        // The owner joins before publishing.
+        let upload = unsafe { array::ScUpload::begin(sources, &mut buffers, 0)? };
+        let loaded = sc_views(buffers)?;
+        let active = hits
+            .iter()
+            .zip(plan.origin)
+            .map(|(hit, slot)| {
+                hit.or_else(|| loaded.get(slot))
+                    .context("missing SC expert")
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let output = project_subset(latent, &active, true, true)?;
+        let batch = Pending {
+            ids: *ids,
+            missing,
+            loaded,
+        };
+        Ok(Some((
+            output,
+            ScPending {
+                upload,
+                batch,
+                start,
+            },
+        )))
+    }
+
+    pub(super) fn complete_sc(&mut self, item: ScPending, limit: u64) -> Result<()> {
+        item.upload.finish()?;
+        let batch = item.batch;
+        if let Some(begin) = item.start {
+            // This interval includes overlapping graph construction.
+            self.profile.read_ns += begin.elapsed().as_nanos() as u64;
+            self.profile.misses += batch.missing.len();
+            self.profile.records += batch.missing.len();
+        }
+        reserve(
+            &mut self.entries,
+            &batch.ids,
+            pipeline::MAX_SLOTS,
+            |missing| {
+                ensure!(missing == batch.missing, "SC resident set changed");
+                Ok(batch.loaded)
+            },
+        )?;
+        self.hits += TOP - batch.missing.len();
+        self.retain(true, limit)
     }
 
     pub(super) fn forward(
@@ -865,7 +1024,7 @@ impl Cache {
                 }
             }
             let cold: Vec<_> = rows[n..].iter().map(|&i| &active[i].1).collect();
-            let fetched = project_subset(latent, &cold, w.expert_rotations)?;
+            let fetched = project_subset(latent, &cold, w.expert_rotations, false)?;
             let mut restore = [0u32; TOP];
             for (row, &i) in rows.iter().enumerate() {
                 restore[i] = row as u32;
@@ -878,6 +1037,7 @@ impl Cache {
             latent,
             &std::array::from_fn::<_, TOP, _>(|i| &active[i].1),
             w.expert_rotations,
+            w.sc_decode().is_some(),
         )
     }
 
@@ -916,7 +1076,7 @@ impl Cache {
         if !pipeline::can_overlap(hot.len(), TOP - hot.len()) {
             return Ok(None);
         }
-        let output = project_subset(latent, &hot, rotations)?;
+        let output = project_subset(latent, &hot, rotations, false)?;
         Array::async_eval_all(&[&output])?;
         Ok(Some((ranks, output)))
     }
@@ -931,16 +1091,16 @@ fn project_joint(latent: &Array, rows: &[&Pair; 2 * TOP]) -> Result<Array> {
 
 // No reduction across experts: apply the same projections to each subset
 // and undo the K grouping before restoring the complete router order.
-fn project_subset(latent: &Array, rows: &[&Pair], rotations: bool) -> Result<Array> {
+fn project_subset(latent: &Array, rows: &[&Pair], rotations: bool, tune_sc: bool) -> Result<Array> {
     let len = rows.len();
     ensure!((1..=TOP).contains(&len), "invalid expert subset");
     // SC has a uniform down projection. Preserve router order directly.
     if rows[0][0].cb == Codebook::Mul1 {
         let up = std::array::from_fn::<_, TOP, _>(|i| &rows[i.min(len - 1)][0]);
         let down = std::array::from_fn::<_, TOP, _>(|i| &rows[i.min(len - 1)][1]);
-        let h = batch(latent, &up[..len], rotations)?;
+        let h = batch_plan(latent, &up[..len], rotations, tune_sc)?;
         let h = if rotations { h } else { relu2(&h, true)? };
-        return batch(&h, &down[..len], rotations);
+        return batch_plan(&h, &down[..len], rotations, tune_sc);
     }
     let mut indices = [0; TOP];
     let order = &mut indices[..len];
@@ -1043,6 +1203,10 @@ fn rotate(x: &Array, scales: &[&Array], width: i32, input: bool) -> Result<Array
 /// One independent scalar QMV per grid row. Only the weight pointer varies.
 /// The grid never launches a padded row; unused Metal bindings alias row 0.
 fn batch(x: &Array, matrices: &[&Matrix], rotations: bool) -> Result<Array> {
+    batch_plan(x, matrices, rotations, false)
+}
+
+fn batch_plan(x: &Array, matrices: &[&Matrix], rotations: bool, tune_sc: bool) -> Result<Array> {
     let joint = matrices.len() == 2 * TOP && rotations;
     ensure!(
         joint || (1..=TOP).contains(&matrices.len()),
@@ -1108,6 +1272,17 @@ fn batch(x: &Array, matrices: &[&Matrix], rotations: bool) -> Result<Array> {
     let cb = first.cb as u32;
     key[7] = cb.into();
     key[8] = fractional.into();
+    let columns = fractional && rotations && tune_sc && sg == 8;
+    key[9] = columns.into();
+    let packets = tune_sc
+        && rotations
+        && sg == 8
+        && !fractional
+        && first.cb == Codebook::Mul1
+        && k == 2
+        && n == TOP as i32
+        && matches!((input, output, splits), (768, 4096, 1) | (4096, 768, 8));
+    key[10] = packets.into();
     let kernel = array::prepared_kernel("nemo_expert_qmv", key, || {
         let lane = u8::from(rotations);
         let bits = if mixed {
@@ -1135,7 +1310,13 @@ fn batch(x: &Array, matrices: &[&Matrix], rotations: bool) -> Result<Array> {
             names.push("rates".to_owned());
             source.push_str("const int slot_bits = int(rates[threadgroup_position_in_grid.y]);\n");
         }
-        if fractional {
+        if packets {
+            header.push_str(include_str!("../../shaders/nemo_sc_index.h"));
+            source.push_str(include_str!("../../shaders/nemo_expert_k2.metal"));
+        } else if columns {
+            header.push_str(include_str!("../../shaders/nemo_sc_index.h"));
+            source.push_str(include_str!("../../shaders/nemo_expert_column.metal"));
+        } else if fractional {
             let inverse = crate::codec::permutation_inverse()
                 .map(|v| v.to_string())
                 .join(",");
@@ -1146,8 +1327,10 @@ fn batch(x: &Array, matrices: &[&Matrix], rotations: bool) -> Result<Array> {
         }
         array::PreparedKernel::new(
             &format!(
-                "nemo_expert_{cb}_{input}_{output}_{k}_{sg}_{splits}_{lane}_{bindings}_{}",
-                u8::from(fractional)
+                "nemo_expert_{cb}_{input}_{output}_{k}_{sg}_{splits}_{lane}_{bindings}_{}_{}_{}",
+                u8::from(fractional),
+                u8::from(columns),
+                u8::from(packets)
             ),
             &names.iter().map(String::as_str).collect::<Vec<_>>(),
             &["yhat"],
@@ -1165,7 +1348,8 @@ fn batch(x: &Array, matrices: &[&Matrix], rotations: bool) -> Result<Array> {
         inputs.push(&rates);
     }
     let (grid, group) = if fractional {
-        ([output * 32, n, 1], [32, 1, 1])
+        let width = if columns { 8 } else { 1 };
+        ([output / width * 32, n, 1], [32, 1, 1])
     } else {
         ([output / 64 * sg * 32, n, splits], [sg * 32, 1, 1])
     };
@@ -1199,8 +1383,112 @@ fn batch(x: &Array, matrices: &[&Matrix], rotations: bool) -> Result<Array> {
 }
 
 #[cfg(test)]
+pub(super) fn check_sc_upload(
+    w: &mut super::generate::Weights,
+    p: &str,
+    latent: &Array,
+    ids: [u32; TOP],
+    expected: &Array,
+) -> Result<()> {
+    let mut cache = Cache::default();
+    let bad = tempfile::tempdir()?;
+    let write_only = File::create(bad.path().join("denied"))?;
+    let target = ids[9] as usize;
+    let layout = &mut w.reader.layers.get_mut(p).unwrap()[target].words;
+    write_only.set_len(1_592_328)?;
+    let old = (Arc::clone(&layout.file), layout.offset);
+    layout.file = Arc::new(write_only);
+    layout.offset = 0;
+    let (failed, pending) = cache.enqueue_sc(w, p, latent, &ids)?.unwrap();
+    failed.async_eval()?;
+    let failure = cache.complete_sc(pending, w.layer_limit).unwrap_err();
+    assert!(failure.to_string().contains("preadv failed"), "{failure}");
+    assert_eq!((cache.entries.len(), cache.hits, cache.charged), (0, 0, 0));
+    drop(failed);
+    array::synchronize()?;
+    let layout = &mut w.reader.layers.get_mut(p).unwrap()[target].words;
+    (layout.file, layout.offset) = old;
+    let (actual, pending) = cache.enqueue_sc(w, p, latent, &ids)?.unwrap();
+    actual.async_eval()?;
+    assert!(cache.entries.is_empty());
+    cache.complete_sc(pending, w.layer_limit)?;
+    super::generate::identical(expected, &actual, &[10, 768])?;
+    assert!(cache.enqueue_sc(w, p, latent, &ids)?.is_none());
+    let mut mixed = ids;
+    mixed[1] = 499;
+    mixed[6] = 378;
+    mixed.swap(3, 8);
+    let (new, pending) = cache.enqueue_sc(w, p, latent, &mixed)?.unwrap();
+    new.async_eval()?;
+    let first = cache.entries.iter().map(|e| e.0).collect::<Vec<_>>();
+    assert_eq!(first, ids);
+    cache.complete_sc(pending, w.layer_limit)?;
+    assert_eq!(cache.hits, 8);
+    for (i, &id) in mixed.iter().enumerate() {
+        assert_eq!(cache.entries[i].0, id);
+        for (j, m) in cache.entries[i].1.iter().enumerate() {
+            for (name, a) in [("suh", &m.suh), ("svh", &m.svh), ("trellis", &m.words)] {
+                let key = format!("{p}.experts.{id}.w{}.{name}", j + 1);
+                let bytes = w.checkpoint.tensors[&key].read_bytes()?;
+                assert!(!bytes.is_empty() && bytes == a.to_bytes()?, "{key}");
+            }
+        }
+    }
+    super::generate::identical(&w.individual(p, latent, mixed)?, &new, &[10, 768])?;
+    assert!(cache.enqueue_sc(w, p, latent, &[0; TOP]).is_err());
+    assert!(cache.enqueue_sc(w, p, latent, &[u32::MAX; TOP]).is_err());
+    Ok(())
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "physical M5 required"]
+    fn sc_upload_waits_and_drains() -> Result<()> {
+        use std::io::Write;
+        const N: usize = 1_592_328 / 4;
+        let bytes = (0..N as u32)
+            .flat_map(|x| (x + 5).to_le_bytes())
+            .collect::<Vec<_>>();
+        let mut file = tempfile::tempfile()?;
+        file.write_all(&[255, 255])?;
+        file.write_all(&bytes)?;
+        let file = Arc::new(file);
+        let expected = Array::from_bytes(&bytes, &[N as i32], Dtype::UInt32)?;
+        let oracle = expected.add(&expected)?.to_bytes()?;
+        // Warm the actual GPU operation before injecting the delay.
+        for abandon in [false, true] {
+            let mut arrays = [Array::from_u32(&vec![0xdeadbeef; N], &[N as i32])?];
+            // SAFETY: private allocated input, only submitted to the fenced
+            // default stream; host reads take place solely after the join.
+            let job = unsafe {
+                array::ScUpload::begin(vec![(Arc::clone(&file), 2)], &mut arrays, 150_000)?
+            };
+            let first = arrays[0].add(&arrays[0])?;
+            first.async_eval()?;
+            let second = arrays[0].add(&arrays[0])?;
+            second.async_eval()?;
+            assert!(!first.is_available()? && !second.is_available()?);
+            if abandon {
+                drop(job);
+            } else {
+                job.finish()?;
+            }
+            assert_eq!(arrays[0].to_bytes()?, bytes);
+            assert_eq!(first.to_bytes()?, oracle);
+            assert_eq!(second.to_bytes()?, oracle);
+        }
+        let mut a = [Array::from_u32(&[3], &[1])?];
+        for at in [0, u64::MAX] {
+            assert!(
+                unsafe { array::ScUpload::begin(vec![(Arc::clone(&file), at)], &mut a, 0) }
+                    .is_err()
+            );
+        }
+        array::synchronize()
+    }
 
     #[test]
     #[ignore = "physical Apple GPU, MLX 0.32.2"]
@@ -1297,6 +1585,60 @@ mod tests {
         c.tensors.get_mut(&key).unwrap().shape[2] = width;
         c.tensors.get_mut(&key).unwrap().payload_offset += 1;
         assert!(Layout::new(&c, p).is_none());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "physical Apple M5, turboderp SC 2.12"]
+    fn sc_contiguous_pairs_match_the_shard() -> Result<()> {
+        let path = std::env::var("NEMO_TEST_SNAPSHOT")?;
+        let mut c = crate::checkpoint::inspect(std::path::Path::new(&path))?;
+        super::super::sc::adapt(&mut c)?;
+        assert_eq!(c.bits, Some(2.12));
+        let keys =
+            [511, 0, 78, 333, 2, 1, 45, 122, 399, 501].map(|id| format!("layers.5.experts.{id}"));
+        let mut layer = keys
+            .iter()
+            .map(|p| Layout::new(&c, p).unwrap())
+            .collect::<Vec<_>>();
+        let ids = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+        assert_eq!(sc_pairs(&layer, &[])?.1, 0);
+        for count in [1, 2, 3, 10] {
+            let (pairs, n) = sc_pairs(&layer, &ids[..count])?;
+            assert_eq!(n, count);
+            assert_eq!(pairs.len(), count);
+            let mut unique = std::collections::HashSet::new();
+            for (p, pair) in keys.iter().zip(pairs) {
+                let storage = pair[0].words.backing()?;
+                assert!(storage.0 != 0 && storage.1 >= 1_592_328 && unique.insert(storage.0));
+                for (i, m) in pair.iter().enumerate() {
+                    assert_eq!((m.cb, m.fractional, m.k), (Codebook::Mul1, false, 2));
+                    for (name, a) in [("suh", &m.suh), ("svh", &m.svh), ("trellis", &m.words)] {
+                        let key = format!("{p}.w{}.{name}", i + 1);
+                        assert_eq!(
+                            a.dtype(),
+                            if name == "trellis" {
+                                Dtype::UInt32
+                            } else {
+                                Dtype::Float16
+                            }
+                        );
+                        assert_eq!(a.backing()?, storage);
+                        let expected = c.tensors[&key].read_bytes()?;
+                        assert!(!expected.is_empty() && a.to_bytes()? == expected, "{key}");
+                    }
+                }
+            }
+        }
+        assert!(sc_pairs(&layer, &[10]).is_err());
+        assert!(sc_pairs(&layer, &[1; 11]).is_err());
+        layer[1].words.bytes -= 1;
+        assert!(sc_pairs(&layer, &[0, 1]).is_err());
+        layer[1].words.bytes += 1;
+        layer[1].words.offset = layer[1].words.file.metadata()?.len() - 1_592_327;
+        assert!(sc_pairs(&layer, &[0, 1]).is_err());
+        layer[1].words.offset = u64::MAX;
+        assert!(sc_pairs(&layer, &[0, 1]).is_err());
         Ok(())
     }
 

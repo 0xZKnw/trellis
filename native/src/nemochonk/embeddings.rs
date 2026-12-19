@@ -136,6 +136,7 @@ fn nano_host_weights(checkpoint: Checkpoint) -> Result<Weights> {
         checkpoint,
         projections: HashMap::new(),
         plans: HashMap::new(),
+        sc_decode: None,
         window: HashMap::new(),
         draft_plan: None,
         parallel_reads: false,

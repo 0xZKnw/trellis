@@ -12,6 +12,9 @@
     for (uint i = 0; i < 16; ++i) {
         uint row = base + (i / 4) * 32 + i % 4;
         values[i] = *reinterpret_cast<const device float4*>(state + (head * 128 + row) * 64 + col);
+#if NEMO_GDP_DECAY
+        values[i] *= decay[head];
+#endif
     }
     for (uint j = 0; j < 4; ++j) {
         const device float* vector = j == 3 ? q + head * 128 : k + (head * 3 + j) * 128;

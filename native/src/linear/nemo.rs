@@ -9,6 +9,10 @@ use crate::{
 use anyhow::{Result, ensure};
 use std::rc::Rc;
 
+#[path = "nemo_gdp.rs"]
+mod gdp;
+pub(crate) use gdp::GdpPlan;
+
 pub(crate) struct Plan {
     prepare: Rc<PreparedKernel>,
     product: Rc<PreparedKernel>,
@@ -25,12 +29,17 @@ pub(crate) struct Plan {
 }
 
 impl Plan {
-    pub(crate) fn new(p: &Exl3Linear) -> Result<Option<Self>> {
-        Self::build(p, 1, false, false)
+    pub(crate) fn new(p: &Exl3Linear, tune_sc: bool) -> Result<Option<Self>> {
+        let tile = if tune_sc && p.cb == Codebook::Mul1 {
+            crate::nemochonk::sc::geometry::tile(p.rows, p.cols, p.k)
+        } else {
+            nemo_tile(p.rows, p.cols, p.k, false)
+        };
+        Self::build(p, 1, p.cols, tile)
     }
 
     pub(crate) fn window(p: &Exl3Linear, tune_pair: bool) -> Result<Option<Self>> {
-        Self::build(p, 2, false, tune_pair)
+        Self::build(p, 2, p.cols, nemo_tile(p.rows, p.cols, p.k, tune_pair))
     }
 
     pub(crate) fn tile_width(&self) -> i32 {
@@ -42,17 +51,19 @@ impl Plan {
             (p.rows, p.cols, p.k) == (3072, 262144, 6),
             "invalid draft matrix"
         );
-        Self::build(p, 1, true, false)
+        let output = DRAFT_BLOCKS as i32 * 128;
+        Self::build(p, 1, output, nemo_tile(p.rows, output, p.k, false))
     }
 
-    fn build(p: &Exl3Linear, rows: i32, compact: bool, tune_pair: bool) -> Result<Option<Self>> {
+    fn build(
+        p: &Exl3Linear,
+        rows: i32,
+        output: i32,
+        tile: Option<(i32, i32)>,
+    ) -> Result<Option<Self>> {
         let (input, k) = (p.rows, p.k);
-        let output = if compact {
-            DRAFT_BLOCKS as i32 * 128
-        } else {
-            p.cols
-        };
-        let Some((nt, grid)) = nemo_tile(input, output, k, rows == 2 && tune_pair) else {
+        let compact = output != p.cols;
+        let Some((nt, grid)) = tile else {
             return Ok(None);
         };
         if !(p.cb == Codebook::Mcg || (p.cb == Codebook::Mul1 && rows == 1 && !compact))
@@ -73,19 +84,8 @@ impl Plan {
         words.eval()?;
         let splits = p.splits(input / 16, p.cols / 16);
         let scale = (1.0 / 128.0f32.sqrt()).to_bits();
+        let prepare = input_kernel(input, 1)?;
         let mut key = [0; 16];
-        key[0] = input.into();
-        let prepare = prepared_kernel("nemo_dense_in", key, || {
-            PreparedKernel::new(
-                &format!("nemo_dense_in_{input}"),
-                &["x", "suh"],
-                &["xhat"],
-                &format!(
-                    "{LANE_HADAMARD_HEADER}#define INPUT_DIMS {input}u\n#define SCALE_BITS {scale}u\n#define LANE_ORDER 1\n#define GROUPS 1u\n"
-                ),
-                include_str!("../../shaders/_lane_prologue.metal"),
-            )
-        })?;
         key[..5].copy_from_slice(&[
             input.into(),
             output.into(),
@@ -209,4 +209,21 @@ impl Plan {
             )?
             .remove(0))
     }
+}
+
+fn input_kernel(input: i32, groups: i32) -> Result<Rc<PreparedKernel>> {
+    let scale = (1.0 / 128.0f32.sqrt()).to_bits();
+    let mut key = [0; 16];
+    key[..2].copy_from_slice(&[input.into(), groups.into()]);
+    prepared_kernel("nemo_dense_in", key, || {
+        PreparedKernel::new(
+            &format!("nemo_dense_in_{input}_{groups}"),
+            &["x", "suh"],
+            &["xhat"],
+            &format!(
+                "{LANE_HADAMARD_HEADER}#define INPUT_DIMS {input}u\n#define SCALE_BITS {scale}u\n#define LANE_ORDER 1\n#define GROUPS {groups}u\n"
+            ),
+            include_str!("../../shaders/_lane_prologue.metal"),
+        )
+    })
 }

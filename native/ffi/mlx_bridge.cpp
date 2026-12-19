@@ -28,6 +28,7 @@
 #include "metal_os_capabilities.h"
 #include "disk_reader.h"
 #include "disk_read_batch.h"
+#include "nano_sc_reads.h"
 #include "process_memory.h"
 #include "mlx/array.h"
 #include "graph_replay.h"
@@ -43,6 +44,7 @@
 #include "mlx/version.h"
 #include "flash_prepare.h"
 #include "prepared_metal.h"
+#include "nano_reuse.h"
 
 namespace mx = mlx::core;
 static_assert(MLX_VERSION_MAJOR == 0 && MLX_VERSION_MINOR == 32 && MLX_VERSION_PATCH == 2,
@@ -145,9 +147,74 @@ struct PreparedDiskBatch {
   std::vector<mx::array> owners;
   std::unique_ptr<mlxl3::DiskReadBatch> batch;
 };
+struct ScUpload {
+  // Destroyed in reverse order: the I/O joins before releasing the storage
+  // or the worker's event. MLX retains any submitted inputs independently.
+  std::vector<mx::array> owners;
+  std::shared_ptr<MTL::SharedEvent> event;
+  std::unique_ptr<mlxl3::ScReads> reads;
+  static void ready(void* value) noexcept {
+    static_cast<MTL::SharedEvent*>(value)->setSignaledValue(1);
+  }
+};
 }
 
 extern "C" {
+
+unsigned char mlxl3_nano_mode(unsigned char next) noexcept {
+  const auto prev = mlxl3::sc_mode;
+  mlxl3::sc_mode = next;
+  return prev;
+}
+void mlxl3_nano_counts(uint64_t* out, bool reset) noexcept {
+  std::copy(mlxl3::sc_counts.begin(),mlxl3::sc_counts.end(),out);
+  if (reset) mlxl3::sc_counts.fill(0);
+}
+
+int mlxl3_nano_reads(const int* fds, const uint64_t* offsets, void* const* buffers,
+                     size_t count, unsigned delay, void** out) noexcept {
+  return protect([&] {
+    if (!fds || !offsets || !buffers || !out || !count || count > 10)
+      throw std::invalid_argument("invalid SC sources");
+    *out = nullptr;
+    auto op = std::make_unique<ScUpload>();
+    op->owners = arrays(buffers, count);
+    std::vector<mlxl3::DiskRead> reads;
+    for (size_t i = 0; i < count; ++i) {
+      auto& a = op->owners[i];
+      if (!a.is_available() || !a.flags().row_contiguous || a.offset() ||
+          a.ndim() != 1 || a.dtype() != mx::uint32 || a.nbytes() != 1592328)
+        throw std::invalid_argument("invalid SC allocation");
+      reads.push_back({fds[i], offsets[i], {{a.data<uint8_t>(), a.nbytes()}}});
+    }
+    if (mx::default_device() != mx::Device(mx::Device::gpu))
+      throw std::invalid_argument("expected the default GPU stream");
+    auto& device = mx::metal::device(mx::default_device());
+    auto* event = device.mtl_device()->newSharedEvent();
+    if (!event) throw std::runtime_error("cannot allocate SC shared event");
+    op->event.reset(event, [](MTL::SharedEvent* e) noexcept { e->release(); });
+    thread_local const auto schedule = mlxl3::disk_schedule(std::getenv("MLXL3_SSD_DYNAMIC_READERS"));
+    op->reads = std::make_unique<mlxl3::ScReads>(
+        std::move(reads), mlxl3::effective_disk_schedule(schedule, count, 4),
+        ScUpload::ready, op->event.get(), delay);
+    auto& encoder = mx::metal::get_command_encoder(mx::default_stream(mx::default_device()));
+    encoder.end_encoding();
+    auto* cb = encoder.get_command_buffer();
+    if (!cb) throw std::runtime_error("missing Metal command buffer");
+    // MLX uses unretained command buffers. Hold the event until execution
+    // finishes, even if an exception causes the caller to drop the guard.
+    cb->addCompletedHandler([keep = op->event](MTL::CommandBuffer*) { (void)keep; });
+    cb->encodeWait(op->event.get(), 1);
+    *out = op.release();
+  });
+}
+int mlxl3_nano_finish(void* opaque) noexcept {
+  return protect([&] {
+    if (!opaque) throw std::invalid_argument("null SC reader");
+    static_cast<ScUpload*>(opaque)->reads->finish();
+  });
+}
+void mlxl3_nano_free(void* opaque) noexcept { delete static_cast<ScUpload*>(opaque); }
 
 int mlxl3_replay_capture(void* const* inputs, size_t count, void* const* outputs,
                         size_t output_count, void** result) noexcept {
@@ -1025,9 +1092,9 @@ int mlxl3_metal_kernel_prepare(const char* name, const char* const* input_names,
   return protect([&] {
     if (!name || !header || !source || !out || ninputs == 0 || noutputs == 0)
       throw std::invalid_argument("invalid prepared kernel description");
-    *out = new mx::fast::CustomKernelFunction(mx::fast::metal_kernel(
+    *out = new mlxl3::ScFactory(mx::fast::metal_kernel(
       name, strings(input_names, ninputs), strings(output_names, noutputs), source, header, true, false,
-      mx::CompileOptions{}));
+      mx::CompileOptions{}), name);
   });
 }
 int mlxl3_metal_kernel_run(void* kernel, void* const* inputs, size_t ninputs, const int32_t* output_dims,
@@ -1040,8 +1107,8 @@ int mlxl3_metal_kernel_run(void* kernel, void* const* inputs, size_t ninputs, co
       shapes.push_back(shape(output_dims + offset, output_ranks[i])); offset += output_ranks[i];
       types.push_back(dtype(output_types[i])); byte_count(shapes.back(), types.back());
     }
-    auto result = (*static_cast<mx::fast::CustomKernelFunction*>(kernel))(arrays(inputs, ninputs), shapes, types,
-      {grid[0], grid[1], grid[2]}, {threadgroup[0], threadgroup[1], threadgroup[2]}, {}, std::nullopt, false, {});
+    auto result = static_cast<mlxl3::ScFactory*>(kernel)->run(
+      arrays(inputs, ninputs), std::move(shapes), types, grid, threadgroup);
     if (result.size() != noutputs) throw std::runtime_error("custom kernel output count mismatch");
     std::vector<std::unique_ptr<mx::array>> owned; owned.reserve(noutputs);
     for (auto& value : result) owned.push_back(std::make_unique<mx::array>(std::move(value)));
@@ -1049,7 +1116,7 @@ int mlxl3_metal_kernel_run(void* kernel, void* const* inputs, size_t ninputs, co
   });
 }
 void mlxl3_metal_kernel_free(void* kernel) noexcept {
-  delete static_cast<mx::fast::CustomKernelFunction*>(kernel);
+  delete static_cast<mlxl3::ScFactory*>(kernel);
 }
 int mlxl3_metal_kernel(const char* name, const char* const* input_names,
                       const char* const* output_names, const char* header, const char* source,

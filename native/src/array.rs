@@ -207,6 +207,16 @@ unsafe extern "C" {
     ) -> i32;
     fn mlxl3_disk_batch_finish(handle: *mut c_void) -> i32;
     fn mlxl3_disk_batch_free(handle: *mut c_void);
+    fn mlxl3_nano_reads(
+        fds: *const i32,
+        offsets: *const u64,
+        buffers: *const *mut c_void,
+        count: usize,
+        delay: u32,
+        out: *mut *mut c_void,
+    ) -> i32;
+    fn mlxl3_nano_finish(handle: *mut c_void) -> i32;
+    fn mlxl3_nano_free(handle: *mut c_void);
     #[cfg(test)]
     fn mlxl3_disk_batch_hold_job_for_test(job: usize);
     #[cfg(test)]
@@ -909,6 +919,72 @@ impl PreparedRead {
 impl Drop for PreparedRead {
     fn drop(&mut self) {
         unsafe { mlxl3_disk_read_free(self.handle.as_ptr()) };
+    }
+}
+pub(crate) struct ScUpload {
+    handle: NonNull<c_void>,
+    _files: Vec<std::sync::Arc<File>>,
+    _thread: PhantomData<Rc<()>>,
+}
+
+impl ScUpload {
+    /// # Safety
+    /// New exclusive buffers only. No CPU access or reuse until join. Build
+    /// only lazy GPU graphs before finish; submitting one is allowed on this
+    /// same default Metal queue, which first waits on the shared event.
+    /// Discard its result on error. Both the batch and MLX command buffers
+    /// retain their inputs.
+    pub(crate) unsafe fn begin(
+        sources: Vec<(std::sync::Arc<File>, u64)>,
+        buffers: &mut [Array],
+        delay: u32,
+    ) -> Result<Self> {
+        ensure!(
+            sources.len() == buffers.len() && (1..=10).contains(&buffers.len()),
+            "invalid SC uploads"
+        );
+        let mut files = Vec::with_capacity(buffers.len());
+        let mut fds = Vec::with_capacity(buffers.len());
+        let mut offsets = Vec::with_capacity(buffers.len());
+        let mut pointers = Vec::with_capacity(buffers.len());
+        for ((file, at), array) in sources.into_iter().zip(buffers.iter()) {
+            let size = file.metadata()?.len().min(i64::MAX as u64);
+            let bytes = u64::try_from(array.byte_len()?)?;
+            ensure!(
+                at.checked_add(bytes).is_some_and(|end| end <= size),
+                "invalid SC range"
+            );
+            fds.push(file.as_raw_fd());
+            files.push(file);
+            offsets.push(at);
+            pointers.push(array.handle.as_ptr());
+        }
+        let mut handle = std::ptr::null_mut();
+        checked(unsafe {
+            mlxl3_nano_reads(
+                fds.as_ptr(),
+                offsets.as_ptr(),
+                pointers.as_ptr(),
+                pointers.len(),
+                delay,
+                &mut handle,
+            )
+        })?;
+        Ok(Self {
+            handle: NonNull::new(handle).context("missing SC reader")?,
+            _files: files,
+            _thread: PhantomData,
+        })
+    }
+
+    pub(crate) fn finish(self) -> Result<()> {
+        checked(unsafe { mlxl3_nano_finish(self.handle.as_ptr()) })
+    }
+}
+
+impl Drop for ScUpload {
+    fn drop(&mut self) {
+        unsafe { mlxl3_nano_free(self.handle.as_ptr()) };
     }
 }
 impl Drop for Array {

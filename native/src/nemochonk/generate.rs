@@ -16,8 +16,11 @@ use std::{collections::HashMap, time::Instant};
 
 #[path = "mtp.rs"]
 mod mtp;
+#[path = "sc_decode.rs"]
+mod sc_decode;
 #[path = "window.rs"]
 mod window;
+use sc_decode::{Residual, ScDecode};
 
 include!("embeddings.rs");
 include!("prefill_shard.rs");
@@ -36,6 +39,7 @@ pub(super) struct Weights {
     pub(super) checkpoint: Checkpoint,
     projections: HashMap<String, Exl3Linear>,
     plans: HashMap<String, Plan>,
+    sc_decode: Option<ScDecode>,
     window: HashMap<String, Plan>,
     draft_plan: Option<Plan>,
     pub(super) parallel_reads: bool,
@@ -106,6 +110,15 @@ impl Weights {
                 );
             }
         }
+        let reader = grouped::Reader::new(&checkpoint, mode)?;
+        let tuned = automatic_decode(mode, &reader);
+        let fused_gdp = match std::env::var("MLXL3_NEMO_GDP").as_deref() {
+            Err(std::env::VarError::NotPresent) if tuned => gdp_compatible()?,
+            Ok("0") | Err(std::env::VarError::NotPresent) => false,
+            Ok("1") => matches!(mode, Mode::Grouped(_)) && array::is_m5_gpu()? && gdp_compatible()?,
+            _ => anyhow::bail!("MLXL3_NEMO_GDP expects 0 or 1"),
+        };
+        let tune_sc = sc && tuned && fused_gdp && !paired;
         for name in checkpoint.tensors.keys() {
             if name == NANO_EMBEDDINGS
                 || (sc && name.starts_with("embed_tokens."))
@@ -116,7 +129,12 @@ impl Weights {
             {
                 continue;
             }
-            let a = checkpoint_array(&checkpoint, name)?.astype(Float32)?;
+            let a = checkpoint_array(&checkpoint, name)?;
+            let a = if tune_sc && sc_decode::mixed_weight(name, &a) {
+                a
+            } else {
+                a.astype(Float32)?
+            };
             a.eval()?;
             if let Some(p) = name.strip_suffix(".router_biases") {
                 router_bias.insert(p.to_owned(), a.to_f32()?);
@@ -143,8 +161,6 @@ impl Weights {
                 );
             }
         }
-        let reader = grouped::Reader::new(&checkpoint, mode)?;
-        let tuned = automatic_decode(mode, &reader);
         let (prepare, constants) = match std::env::var("MLXL3_NEMO_DENSE").as_deref() {
             Err(std::env::VarError::NotPresent) => (tuned, tuned),
             Ok("off") => (false, false),
@@ -158,7 +174,7 @@ impl Weights {
         if matches!(mode, Mode::Grouped(_)) {
             if prepare && array::is_m5_gpu()? {
                 for (key, p) in &projections {
-                    if let Some(plan) = Plan::new(p)? {
+                    if let Some(plan) = Plan::new(p, tune_sc)? {
                         plans.insert(key.clone(), plan);
                     }
                 }
@@ -208,12 +224,9 @@ impl Weights {
             "NemoChonk prediction requires packed expert layouts"
         );
         let profile = std::env::var("MLXL3_NEMO_PROFILE").as_deref() == Ok("1");
-        let fused_gdp = match std::env::var("MLXL3_NEMO_GDP").as_deref() {
-            Err(std::env::VarError::NotPresent) if tuned => gdp_compatible()?,
-            Ok("0") | Err(std::env::VarError::NotPresent) => false,
-            Ok("1") => matches!(mode, Mode::Grouped(_)) && array::is_m5_gpu()? && gdp_compatible()?,
-            _ => anyhow::bail!("MLXL3_NEMO_GDP expects 0 or 1"),
-        };
+        let sc_decode = tune_sc
+            .then(|| ScDecode::new(&plans, &tensors, &coefficients))
+            .transpose()?;
         let mut window = HashMap::new();
         let tune_pair = match std::env::var("MLXL3_NEMO_MTP_TILES").as_deref() {
             Ok("0") | Err(std::env::VarError::NotPresent) => false,
@@ -274,6 +287,7 @@ impl Weights {
             checkpoint,
             projections,
             plans,
+            sc_decode,
             window,
             draft_plan: None,
             parallel_reads: false,
@@ -329,7 +343,14 @@ impl Weights {
     }
 
     fn dense(&self, key: &str, x: &Array) -> Result<Array> {
-        x.matmul(&self.tensor(key)?.transpose(&[1, 0])?)
+        let weight = self.tensor(key)?;
+        if weight.dtype() == Dtype::Float16 {
+            if self.sc_decode().is_some() && x.shape() == [1, 3072] && x.dtype() == Float32 {
+                return sc_decode::gemv(x, weight);
+            }
+            return x.matmul(&weight.astype(Float32)?.transpose(&[1, 0])?);
+        }
+        x.matmul(&weight.transpose(&[1, 0])?)
     }
 
     fn coefficient(&self, key: &str, build: impl FnOnce(&Array) -> Result<Array>) -> Result<Array> {
@@ -372,12 +393,15 @@ impl Weights {
 
     // Both branches use the layer input. Submit the shortcut before building
     // the attention graph so that CPU graph construction can overlap the GPU.
-    fn shortcut(&self, p: &str, streams: &Array) -> Result<(Array, Array)> {
-        let shortcut = self.read(
-            streams,
-            &format!("{p}.shortcut_moe_reader.read_logit"),
-            &format!("{p}.shortcut_moe_pre_norm.weight"),
-        )?;
+    fn shortcut(&self, p: &str, row: &mut Residual) -> Result<(Array, Array)> {
+        let shortcut = match row.shortcut.take() {
+            Some(x) => x,
+            None => self.read(
+                &row.streams,
+                &format!("{p}.shortcut_moe_reader.read_logit"),
+                &format!("{p}.shortcut_moe_pre_norm.weight"),
+            )?,
+        };
         let scores = self
             .dense(&format!("{p}.gate.weight"), &shortcut)?
             .sigmoid()?;
@@ -394,7 +418,7 @@ impl Weights {
         shared: &Array,
         cache: &mut Cache,
         prediction: Option<&Array>,
-    ) -> Result<Array> {
+    ) -> Result<(Array, Option<grouped::ScPending>)> {
         // Scores have their own MLX event. The attention/shared graph and
         // latent projection only need the layer input, never the chosen IDs.
         let submit = || -> Result<Array> {
@@ -433,9 +457,12 @@ impl Weights {
             Some(latent) => latent,
             None => submit()?,
         };
-        let outputs = match self.mode {
-            Mode::Grouped(capacity) => cache.forward(self, p, &latent, &ids, capacity)?,
-            _ => self.individual(p, &latent, ids)?,
+        let (outputs, upload) = match self.mode {
+            Mode::Grouped(capacity) => match cache.enqueue_sc(self, p, &latent, &ids)? {
+                Some((output, pending)) => (output, Some(pending)),
+                None => (cache.forward(self, p, &latent, &ids, capacity)?, None),
+            },
+            _ => (self.individual(p, &latent, ids)?, None),
         };
         let mixed = Array::from_f32(&weights, &[1, TOP as i32])?
             .matmul(&outputs)?
@@ -443,10 +470,13 @@ impl Weights {
                 self.tensor(&format!("{p}.routed_expert_norm.weight"))?,
                 1e-5,
             )?;
-        self.project(&format!("{p}.routed_expert_up_proj"), &mixed)
+        Ok((
+            self.project(&format!("{p}.routed_expert_up_proj"), &mixed)?,
+            upload,
+        ))
     }
 
-    fn individual(&self, p: &str, latent: &Array, ids: [u32; TOP]) -> Result<Array> {
+    pub(super) fn individual(&self, p: &str, latent: &Array, ids: [u32; TOP]) -> Result<Array> {
         let mut outputs = Vec::with_capacity(TOP);
         for id in ids {
             // The individual trellises select K independently, including mixed
@@ -534,29 +564,42 @@ fn fused_delta(
     k: &Array,
     v: &Array,
     beta: &Array,
+    decay: Option<&Array>,
 ) -> Result<(Array, Array)> {
     let grid = super::gdp_grid(state.shape()).context("invalid GDP state")?;
-    let inputs = [state, q, k, v, beta];
+    let inputs = [state, q, k, v, beta, decay.unwrap_or(beta)];
+    let count = 5 + usize::from(decay.is_some());
     ensure!(
         inputs.iter().all(|a| a.dtype() == Float32)
             && q.shape() == [24, 1, 128]
             && k.shape() == [24, 3, 128]
             && v.shape() == [24, 3, 64]
-            && beta.shape() == [24, 3, 1],
+            && beta.shape() == [24, 3, 1]
+            && decay.is_none_or(|d| d.shape() == [24, 1, 1]),
         "invalid GDP inputs"
     );
-    let kernel = array::prepared_kernel("nemo_gdp", [0; 16], || {
+    let mut key = [0; 16];
+    key[0] = i64::from(decay.is_some());
+    let kernel = array::prepared_kernel("nemo_gdp", key, || {
         array::PreparedKernel::new(
-            "nemo_gdp",
-            &["state", "q", "k", "v", "beta"],
+            if decay.is_some() {
+                "nemo_gdp_decay"
+            } else {
+                "nemo_gdp"
+            },
+            &["state", "q", "k", "v", "beta", "decay"][..count],
             &["updated", "y"],
-            &format!("#define SCALE_BITS {}u\n", (1. / 128f32.sqrt()).to_bits()),
+            &format!(
+                "#define SCALE_BITS {}u\n#define NEMO_GDP_DECAY {}\n",
+                (1. / 128f32.sqrt()).to_bits(),
+                key[0]
+            ),
             include_str!("../../shaders/nemo_gdp.metal"),
         )
     })?;
     let mut result = kernel
         .run(
-            &inputs,
+            &inputs[..count],
             &[state.shape(), &[24, 1, 64]],
             &[Float32, Float32],
             [grid, 1, 1],
@@ -580,18 +623,17 @@ struct GdpRow {
 impl Mixer {
     fn gdp(&mut self, w: &Weights, p: &str, x: &Array, defer: bool) -> Result<Array> {
         let project = |name| w.project(&format!("{p}.w{name}"), x);
-        let y = self.gdp_row(
-            w,
-            p,
-            x,
+        let projections = if let Some(plan) = w.sc_decode().and_then(|d| d.gdp.get(p)) {
+            plan.run(x)?
+        } else {
             [
                 project("q")?,
                 project("k")?,
                 project("v")?,
                 project("o_gate")?,
-            ],
-            !defer && w.mode == Mode::Reference,
-        )?;
+            ]
+        };
+        let y = self.gdp_row(w, p, x, projections, !defer && w.mode == Mode::Reference)?;
         w.project(&format!("{p}.wo"), &y)
     }
 
@@ -647,6 +689,9 @@ impl Mixer {
         [q, k, v, gate]: [Array; 4],
         eager: bool,
     ) -> Result<Array> {
+        if w.sc_decode().is_some() {
+            return self.sc_gdp_row(w, p, x, [&q, &k, &v], &gate);
+        }
         let GdpRow {
             q,
             k,
@@ -659,7 +704,7 @@ impl Mixer {
             None => Array::zeros_dtype(&[24, 128, 64], Float32)?,
         };
         let (state, y) = if w.fused_gdp && matches!(w.mode, Mode::Grouped(_)) {
-            fused_delta(&state, &q, &k, &v, &beta)?
+            fused_delta(&state, &q, &k, &v, &beta, None)?
         } else {
             delta(state, &q, &k, &v, &beta)?
         };
@@ -766,26 +811,22 @@ impl Mixer {
 // The final dense block has no persistent state. Keep its input so a retry
 // never advances the convolution history, GDP or KV a second time.
 fn step(w: &Weights, mixers: &mut [Mixer], token: usize) -> Result<Array> {
-    let mut streams = w.embedding(token)?.broadcast_to(&[3, 3072])?;
+    let _scope = w.kernel_scope();
+    let mut row = Residual::new(w.embedding(token)?.broadcast_to(&[3, 3072])?);
+    let mut previous: Option<(usize, grouped::ScPending)> = None;
     for (i, symbol) in PATTERN.bytes().take(PATTERN.len() - 1).enumerate() {
         if symbol == b'E' {
             continue;
         }
         let p = format!("layers.{i}");
-        let input = |part: &str, streams: &Array| {
-            w.read(
-                streams,
-                &format!("{p}.{part}_connection.reader.read_logit"),
-                &format!("{p}.{part}_norm.weight"),
-            )
-        };
         if symbol == b'-' {
-            let y = w.ffn(&format!("{p}.ffn.ffn"), &input("ffn", &streams)?)?;
-            streams = w.write(&streams, &format!("{p}.ffn"), &y)?;
+            let ffn = format!("{p}.ffn");
+            let y = w.ffn(&format!("{ffn}.ffn"), &row.input(w, &ffn)?)?;
+            row = row.write(w, &ffn, &y, None)?;
         } else {
             let shortcut = if PATTERN.as_bytes().get(i + 1) == Some(&b'E') {
                 let start = w.profile.then(Instant::now);
-                let pair = w.shortcut(&p, &streams)?;
+                let pair = w.shortcut(&p, &mut row)?;
                 if let Some(t) = start {
                     mixers[i].cache.profile.router_ns += t.elapsed().as_nanos() as u64;
                 }
@@ -793,23 +834,29 @@ fn step(w: &Weights, mixers: &mut [Mixer], token: usize) -> Result<Array> {
             } else {
                 None
             };
-            let x = input("attention", &streams)?;
+            // When fenced the next scores have just been submitted behind
+            // the wait. Check the read before using those scores on the CPU.
+            if let Some((j, upload)) = previous.take() {
+                mixers[j].cache.complete_sc(upload, w.layer_limit)?;
+            }
             let attn = format!("{p}.attention");
+            let x = row.input(w, &attn)?;
             let y = if symbol == b'M' {
                 mixers[i].gdp(w, &attn, &x, false)?
             } else {
                 mixers[i].mqa(w, &attn, &x)?
             };
-            let updated = w.write(&streams, &attn, &y)?;
-            streams = if let Some(shortcut) = shortcut {
-                let shared = w.ffn(&format!("{p}.shared_experts"), &input("ffn", &updated)?)?;
+            row = row.write(w, &attn, &y, None)?;
+            if let Some(shortcut) = shortcut {
+                let ffn = format!("{p}.ffn");
+                let shared = w.ffn(&format!("{p}.shared_experts"), &row.input(w, &ffn)?)?;
                 // Use the current attention output only as a guess. A future
                 // layer always recomputes its gate on the true residual.
                 let prediction = if w.pipeline.ahead() && matches!(w.mode, Mode::Grouped(_)) {
                     if let Some(j) = moe_layers().filter(|&j| j > i).nth(1) {
                         let future = format!("layers.{j}");
                         let x = w.read(
-                            &updated,
+                            &row.streams,
                             &format!("{future}.shortcut_moe_reader.read_logit"),
                             &format!("{future}.shortcut_moe_pre_norm.weight"),
                         )?;
@@ -821,31 +868,35 @@ fn step(w: &Weights, mixers: &mut [Mixer], token: usize) -> Result<Array> {
                 } else {
                     None
                 };
-                let combined = shared.add(&w.routed(
+                let (routed, upload) = w.routed(
                     &p,
                     shortcut,
                     &shared,
                     &mut mixers[i].cache,
                     prediction.as_ref().map(|p| &p.2),
-                )?)?;
+                )?;
                 if let Some((j, future, scores)) = prediction {
                     let bias = w.router_bias.get(&future).context("missing router bias")?;
                     if let Ok((guess, _)) = scores.to_f32().and_then(|row| route(&row, bias)) {
                         mixers[j].cache.predict(&w.reader, &future, &guess)?;
                     }
                 }
-                w.write(&updated, &format!("{p}.ffn"), &combined)?
-            } else {
-                updated
-            };
+                row = row.write(w, &ffn, &shared, Some(&routed))?;
+                if let Some(upload) = upload {
+                    previous = Some((i, upload));
+                }
+            }
         }
         if w.mode == Mode::Reference {
-            streams
+            row.streams
                 .eval()
                 .with_context(|| format!("evaluating layer {i}"))?;
         }
     }
-    Ok(streams)
+    if let Some((j, upload)) = previous {
+        mixers[j].cache.complete_sc(upload, w.layer_limit)?;
+    }
+    Ok(row.streams)
 }
 
 fn readout(w: &Weights, streams: &Array, retry: bool) -> Result<Array> {
@@ -868,6 +919,7 @@ fn readout(w: &Weights, streams: &Array, retry: bool) -> Result<Array> {
 }
 
 fn logits(w: &Weights, streams: &Array) -> Result<(Vec<f32>, bool, Array)> {
+    let _scope = w.kernel_scope();
     for retry in [false, true] {
         let hidden = readout(w, streams, retry)?;
         let values = w.project("output", &hidden)?.to_f32()?;
@@ -1796,10 +1848,11 @@ fn gdp_updates_match_mlx() -> Result<()> {
         let v = sample(&[24, 3, 64], step * 4 + 2)?;
         let beta = sample(&[24, 3, 1], step * 4 + 3)?.sigmoid()?;
         if step == 0 {
-            assert!(fused_delta(&s, &k, &q, &v, &beta).is_err());
-            assert!(fused_delta(&s, &q, &k, &v, &beta.astype(Dtype::Float16)?).is_err());
+            assert!(fused_delta(&s, &k, &q, &v, &beta, None).is_err());
+            assert!(fused_delta(&s, &q, &k, &v, &beta.astype(Dtype::Float16)?, None).is_err());
+            assert!(fused_delta(&s, &q, &k, &v, &beta, Some(&beta)).is_err());
         }
-        let (next, y) = fused_delta(&s, &q, &k, &v, &beta)?;
+        let (next, y) = fused_delta(&s, &q, &k, &v, &beta, None)?;
         let (expected, read) = delta(s, &q, &k, &v, &beta)?;
         identical(&expected, &next, &[24, 128, 64])?;
         identical(&read, &y, &[24, 1, 64])?;
@@ -1820,10 +1873,20 @@ fn sc_grouped_matches_individual() -> Result<()> {
     assert!(automatic_decode(w.mode, &w.reader));
     assert_eq!(w.pipeline, Pipeline::Scheduled);
     assert!(w.fused_gdp && w.expert_rotations);
-    let fractional = w.checkpoint.bits == Some(2.60);
-    assert_eq!(w.plans.len(), if fractional { 313 } else { 312 });
+    assert_eq!(w.plans.len(), 313);
     assert_eq!(w.projections.len(), 313);
-    assert_eq!(w.plans.contains_key("output"), fractional); // K4 vs K3
+    assert_eq!(
+        w.plans["output"].tile_width(),
+        if w.checkpoint.bits == Some(2.60) {
+            2
+        } else {
+            4
+        }
+    );
+    sc_decode::check_plans(w)?;
+    w.mode = Mode::Reference;
+    assert!(w.sc_decode().is_none());
+    w.mode = Mode::Grouped(32);
     for (name, plan) in &w.plans {
         let p = &w.projections[name];
         let x = Array::from_f32(
@@ -1843,6 +1906,9 @@ fn sc_grouped_matches_individual() -> Result<()> {
     let ids = [511, 2, 14, 0, 298, 77, 3, 425, 5, 21];
     let p = "layers.5";
     let expected = w.individual(p, &x, ids)?;
+    if w.checkpoint.bits == Some(2.12) {
+        grouped::check_sc_upload(w, p, &x, ids, &expected)?;
+    }
     for packed in [true, false] {
         if !packed {
             w.reader = grouped::Reader::default();
@@ -1962,6 +2028,7 @@ fn compare_decode<const N: usize>(model: &mut TextModel, modes: [Mode; N]) -> Re
         let mut reference: Option<(Vec<u32>, usize)> = None;
         for (index, mode) in modes.iter().enumerate() {
             w.mode = *mode;
+            sc_decode::counts(true);
             let (values, retry, hidden) =
                 if index == 1 && !w.window.is_empty() && pos < paired_prefix(prompt.len()) {
                     let streams = if let Some(row) = prefill_tail.take() {
@@ -2013,6 +2080,18 @@ fn compare_decode<const N: usize>(model: &mut TextModel, modes: [Mode; N]) -> Re
             }
             assert_eq!(values.len(), 262144);
             assert!(values.iter().all(|v| v.is_finite()));
+            let counts = sc_decode::counts(false);
+            assert!(
+                sc::geometry::reuse_valid(w.reuse_mode(), counts),
+                "counts {counts:?}"
+            );
+            if w.reuse_mode() == 2 {
+                assert!(counts[0] >= 1000);
+                assert!(counts[1] >= 900);
+                if pos == 0 || pos == 88 {
+                    eprintln!("reuse {} position {pos}: {counts:?}", w.reuse_mode());
+                }
+            }
             let bits: Vec<_> = values.iter().map(|v| v.to_bits()).collect();
             if index == 0 {
                 reference = Some((bits, greedy(&values)?));

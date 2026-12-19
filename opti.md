@@ -1,5 +1,7 @@
 ### NEMOCHONK-20261219-64 — livraison Desktop 3.0.6 et Engine 3.0.3
 
+- **64 suivi final** : sept workflows sur sept réussis sur le push `dce79a8dcfdbc8454f1f849dfe3e85eb4a692635` commun aux deux tags. [Rune](https://github.com/0xZKnw/trellis/actions/runs/50513084997) 2/2, [Kani](https://github.com/0xZKnw/trellis/actions/runs/50513084996) six groupes et agrégation, [Desktop](https://github.com/0xZKnw/trellis/actions/runs/50513085082) trois jobs dont app, préférences et SDK 27. Sur la mise à jour des notes Windows `9cbdd54cb`, attribution et régression réussies. Aucun changement de binaire ou de tag. Les limites de validation physique restent celles des notes de version.
+
 - **64 clôture de la publication** : 5/5 fichiers vérifiés (`build/ship64/final.sha`), deux textes GitHub identiques aux notes du dépôt, Latest `v3.0.6`. Aucun benchmark supplémentaire, aucun essai local en cours. Dernier état CI du SHA source : attribution, régression, conversion et Native Rust réussis, suivi distant des workflows Rune, Desktop et Kani en cours. Pas de validation globale revendiquée.
 
 - **64 Windows publié** : [50514787081](https://github.com/0xZKnw/trellis/actions/runs/50514787081) sur le SHA des deux tags, quatre jobs réussis, installeur x64 et somme joints au Desktop. Téléchargements `build/ship64/downloads` tailles et SHA-256 vérifiés contre l’API, `shasum -a 256 -c` OK. Pas d’inférence Windows. Le workflow du tag moteur a correctement ignoré le rattachement. Contrôles de régression et d’attribution sur `2c9831e24` réussis.

@@ -24,6 +24,29 @@ fn automatic_experts_require_a_supported_gpu_and_enough_ram() {
 }
 
 #[test]
+fn sc_records_cover_each_destination_once() {
+    use decode_budget::*;
+    for slot in 0..TOP {
+        let segments = sc_record(slot).unwrap();
+        let mut ends = [0; 2];
+        let mut ranges = segments;
+        ranges.sort_unstable();
+        for (index, start, len) in ranges {
+            let end = &mut ends[index - 2 * slot];
+            assert_eq!(start, *end);
+            *end += len;
+        }
+        assert_eq!(ends, [SC_WORD_BYTES, SC_SCALE_BYTES]);
+        assert_eq!(
+            segments.map(|(_, _, len)| len),
+            [9728, 4, 786432, 9728, 4, 786432]
+        );
+    }
+    assert_eq!(sc_record(TOP), None);
+    assert_eq!(sc_record(usize::MAX), None);
+}
+
+#[test]
 fn trellis_split_only_for_short_batches() {
     for misses in 0..=10 {
         for (size, half) in [(1_179_648, 589_824), (1_572_864, 786_432)] {

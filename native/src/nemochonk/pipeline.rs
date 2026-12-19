@@ -19,6 +19,8 @@ pub(super) enum Pipeline {
     // Scheduled submissions, but retain by the existing byte budget.
     ScheduledBudget,
     Concurrent,
+    // Same confirmed reads as Concurrent, seeded from this prompt's suffix.
+    Warm,
     Ahead,
     Overlap,
     All,
@@ -31,6 +33,7 @@ impl Pipeline {
             "adaptive" => Self::Adaptive,
             "scheduled" => Self::Scheduled,
             "concurrent" => Self::Concurrent,
+            "warm" => Self::Warm,
             "ahead" => Self::Ahead,
             "overlap" => Self::Overlap,
             "all" => Self::All,
@@ -40,7 +43,7 @@ impl Pipeline {
     pub(super) fn adaptive(self) -> bool {
         matches!(
             self,
-            Self::Adaptive | Self::Scheduled | Self::Concurrent | Self::All
+            Self::Adaptive | Self::Scheduled | Self::Concurrent | Self::Warm | Self::All
         )
     }
     pub(super) fn for_budget(self) -> Option<Self> {
@@ -54,14 +57,25 @@ impl Pipeline {
         grouped
             && matches!(
                 self,
-                Self::Scheduled | Self::ScheduledBudget | Self::Concurrent
+                Self::Scheduled | Self::ScheduledBudget | Self::Concurrent | Self::Warm
             )
     }
     pub(super) fn ahead(self) -> bool {
         matches!(self, Self::Ahead | Self::All)
     }
     pub(super) fn overlap(self) -> bool {
-        matches!(self, Self::Overlap | Self::Concurrent | Self::All)
+        matches!(
+            self,
+            Self::Overlap | Self::Concurrent | Self::Warm | Self::All
+        )
+    }
+
+    pub(super) fn suffix_slots(self, limit: u64) -> usize {
+        if self == Self::Warm {
+            (limit / super::decode_budget::LARGE).min(32) as usize
+        } else {
+            0
+        }
     }
 }
 
@@ -167,6 +181,13 @@ mod tests {
         assert!(large.submit_early(true) && !large.adaptive() && !large.overlap());
         assert_eq!(Pipeline::Off.for_budget(), Some(Pipeline::Off));
         assert!(Pipeline::Concurrent.for_budget().is_none());
+        let warm = Pipeline::parse("warm").unwrap();
+        assert!(warm.for_budget().is_none());
+        assert!(warm.adaptive() && warm.submit_early(true) && warm.overlap());
+        assert!(!warm.ahead() && !warm.submit_early(false));
+        assert_eq!(warm.suffix_slots(super::super::decode_budget::LARGE - 1), 0);
+        assert_eq!(warm.suffix_slots(u64::MAX), 32);
+        assert_eq!(Pipeline::Concurrent.suffix_slots(u64::MAX), 0);
         for (i, s) in [
             "off",
             "adaptive",

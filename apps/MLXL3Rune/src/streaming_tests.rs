@@ -97,6 +97,38 @@ fn boundaries_flush_before_tools_and_terminal_events() {
 }
 
 #[test]
+fn long_streams_keep_updating_without_a_continuous_fade() {
+    use crate::aurora_gpu::AuroraState;
+    for phase in ["thinking", "answer"] {
+        let (s, id) = live_reply();
+        assert!(!s.animated());
+        let mut ui = rune::Runtime::new(s, crate::view::view, (940., 660.), rune::Env::default());
+        ui.frame(0.);
+        for i in 1..=3 {
+            ui.update(|s, tx| {
+                s.clock = f64::from(i) / 10.;
+                s.pi_dispatch(piece(&id, phase, &format!("{} end{i}", "été ".repeat(24))));
+                assert!(s.poll_pi(tx));
+            });
+            ui.frame(1. / 60.);
+            let elements = ui.elements();
+            let line = elements
+                .iter()
+                .find(|e| {
+                    !e.exiting
+                        && e.text
+                            .as_deref()
+                            .is_some_and(|t| t.contains(&format!("end{i}")))
+                })
+                .unwrap();
+            assert!(!line.revealing);
+        }
+        ui.update(|s, _| s.pi_dispatch(json!({"type":"complete","request_id":id})));
+        assert!(ui.state.animated());
+    }
+}
+
+#[test]
 fn only_live_text_fades_and_settles_in_the_rune_workspace() {
     for phase in ["thinking", "answer"] {
         let (s, id) = live_reply();

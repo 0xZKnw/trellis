@@ -1249,7 +1249,9 @@ fn details(s: &State, detail: &models::HubDetails, p: &Palette) -> El {
         )
         .collect();
     let revision_title = |r: &str| {
-        if r.len() == 40 {
+        if detail.id == models::NEMO && r == models::NEMO_212 {
+            "SC 2.12 bpw · df4cf9ec".to_owned()
+        } else if r.len() == 40 {
             format!("{}{}", l("Révision ", "Revision "), &r[..8])
         } else {
             r.to_string()
@@ -1421,8 +1423,8 @@ fn details(s: &State, detail: &models::HubDetails, p: &Palette) -> El {
         }
         if nano {
             out = out.child(text(l(
-                "Aperçu expérimental · Chat texte uniquement, jusqu’à 131 072 tokens avec le moteur compatible, réponse comprise. Les experts sont lus à la demande sur SSD. Testé sur Mac M5 avec 24 Go de mémoire.",
-                "Experimental preview · Text chat only, up to 131,072 tokens with a compatible engine, including history and reply. Experts are read from SSD on demand. Tested on a Mac M5 with 24 GB of memory.",
+                "EXL3-SC expérimental · Texte uniquement. Choisissez sc_2.12bpw ou sc_2.60bpw dans Version. Le moteur lit les experts sur SSD à la demande. Les longs prompts sont traités token par token.",
+                "Experimental EXL3-SC · Text only. Choose sc_2.12bpw or sc_2.60bpw under Version. The engine reads experts from SSD on demand and processes long prompts one token at a time.",
             )).font(style(12.0, 400.0)).color(p.secondary()).wrap());
         } else if flash {
             out = out.child(text(l(

@@ -604,6 +604,15 @@ pub struct Exl3Linear {
 }
 
 impl Exl3Linear {
+    #[cfg(feature = "chat")]
+    pub(crate) fn into_nano_weights(self) -> Result<[Array; 3]> {
+        ensure!(
+            self.cb == Codebook::Mcg && self.bias.is_none(),
+            "invalid Nano expert"
+        );
+        Ok([self.trellis, self.suh, self.svh])
+    }
+
     pub(crate) fn weight_arrays(&self) -> impl Iterator<Item = &Array> {
         [&self.trellis, &self.suh, &self.svh]
             .into_iter()
@@ -1079,7 +1088,7 @@ impl Exl3Linear {
 
     #[cfg(feature = "chat")]
     pub(crate) fn nemo_expert_w1(&self, x: &Array) -> Result<Array> {
-        if self.cb == Codebook::Mcg
+        if matches!(self.cb, Codebook::Mcg | Codebook::Mul1)
             && self.k == 2
             && !self.fractional()
             && (self.rows, self.cols) == (768, 4096)
@@ -1097,7 +1106,7 @@ impl Exl3Linear {
     #[cfg(feature = "chat")]
     pub(crate) fn nemo_readout_retry(&self, x: &Array) -> Result<Array> {
         ensure!(
-            self.cb == Codebook::Mcg
+            matches!(self.cb, Codebook::Mcg | Codebook::Mul1)
                 && self.k == 4
                 && !self.fractional()
                 && (self.rows, self.cols) == (12288, 3072)

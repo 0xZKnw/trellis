@@ -352,7 +352,8 @@ fn model_preview(config: &Value) -> ModelPreview {
         && text["hidden_size"] == 3072
         && text["num_hidden_layers"] == 40
         && embedded_exl3(config);
-    let architecture_supported = nano || model_type_supported(model_type.as_deref());
+    let sc = crate::nemochonk::sc::supported(config);
+    let architecture_supported = nano || sc || model_type_supported(model_type.as_deref());
     let qwen_cache = || -> Option<(u64, u64)> {
         let kinds = text["layer_types"].as_array()?;
         if kinds.len() as u64 != text["num_hidden_layers"].as_u64()?
@@ -417,7 +418,9 @@ fn model_preview(config: &Value) -> ModelPreview {
     ModelPreview {
         model_type,
         architecture_supported,
-        maximum_context: if nano {
+        maximum_context: if sc {
+            Some(crate::nemochonk::TEXT_CONTEXT as u64)
+        } else if nano {
             Some(2048)
         } else {
             text["max_position_embeddings"]
@@ -1768,6 +1771,9 @@ fn preview_variants(
             if preview.model_type.as_deref() == Some("mistral_large5") {
                 preview.architecture_supported &= variant.files.contains_key("tekken.json")
                     && variant.files.contains_key("params.json");
+            } else if preview.model_type.as_deref() == Some("nemochonk") {
+                preview.architecture_supported &= variant.files.contains_key("tekken.json")
+                    && variant.files.contains_key("quantization_config.json");
             }
             variant.preview = Some(preview);
             return described || *packed;
@@ -2123,7 +2129,10 @@ fn run_download(
             .content_identity()?;
     }
     let tekken = selected.preview.as_ref().is_some_and(|p| {
-        p.model_type.as_deref() == Some("mistral_large5") && p.architecture_supported
+        matches!(
+            p.model_type.as_deref(),
+            Some("mistral_large5" | "nemochonk")
+        ) && p.architecture_supported
     });
     let companions = if tekken
         || selected.files.contains_key("tokenizer.json")

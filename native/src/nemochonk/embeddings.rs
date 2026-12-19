@@ -6,6 +6,7 @@ const NANO_EMBEDDINGS: &str = "tok_embeddings.weight";
 // Keep the inspected file pinned for the whole session. A stored 16-bit
 // table occupies 1.5 GiB, while a prompt block reads at most 768 KiB.
 enum NanoEmbeddings {
+    Trellis(Box<EmbeddingRows>),
     Stored {
         rows: Box<EmbeddingRows>,
         dtype: array::Dtype,
@@ -17,6 +18,20 @@ enum NanoEmbeddings {
 
 impl NanoEmbeddings {
     fn load(checkpoint: &Checkpoint) -> Result<Self> {
+        if checkpoint.model_type == "nemochonk" {
+            let tensor = |key: &str| {
+                checkpoint
+                    .tensors
+                    .get(key)
+                    .with_context(|| format!("missing {key}"))
+            };
+            return Ok(Self::Trellis(Box::new(EmbeddingRows::trellis(
+                tensor("embed_tokens.trellis")?,
+                tensor("embed_tokens.signs")?,
+                NANO_VOCAB,
+                HIDDEN,
+            )?)));
+        }
         let info = checkpoint
             .tensors
             .get(NANO_EMBEDDINGS)
@@ -56,6 +71,10 @@ impl NanoEmbeddings {
             .collect::<Result<Vec<_>>>()?;
         let count = tokens.len() as i32;
         match self {
+            Self::Trellis(rows) => {
+                Array::from_u16(&rows.read(&tokens, 4)?, &[count, HIDDEN as i32])?
+                    .view(array::Dtype::Float16)?
+            }
             Self::Stored {
                 rows,
                 dtype,

@@ -317,10 +317,15 @@ fn desktop_sparse_context_reuses_prefix_and_recovers() -> anyhow::Result<()> {
         "Red green blue orange purple. ".repeat(380)
     );
     let turn = |id: &str, text: &str| {
+        // The eight-token retrieval budget is for the answer alone.
         json!({"type":"generate","request_id":id,"max_tokens":8,"temperature":0.0,
-        "mtp":true,"mtp_depth":1,"repetition_penalty":1.0,
+        "mtp":true,"mtp_depth":1,"repetition_penalty":1.0,"reasoning_effort":"none",
         "messages":[{"role":"user","content":text}]})
     };
+    // Change a token inside the final full block, before the scalar suffix.
+    let mut branch = prompt.clone();
+    let start = branch.match_indices("purple").nth(354).unwrap().0;
+    branch.replace_range(start..start + 6, "yellow");
     let events = run_bridge(
         &path,
         "0",
@@ -328,6 +333,7 @@ fn desktop_sparse_context_reuses_prefix_and_recovers() -> anyhow::Result<()> {
             turn("overflow", &" red".repeat(131072)),
             turn("first", &prompt),
             turn("repeat", &prompt),
+            turn("branch", &branch),
             json!({"type":"ping","request_id":"memory"}),
             json!({"type":"shutdown"}),
         ],
@@ -336,7 +342,7 @@ fn desktop_sparse_context_reuses_prefix_and_recovers() -> anyhow::Result<()> {
     assert_eq!(events[1]["model_context_limit"], 131072);
     assert_eq!(events[2]["type"], "error");
     assert_eq!(events[2]["request_id"], "overflow");
-    for id in ["first", "repeat"] {
+    for id in ["first", "repeat", "branch"] {
         let find = |kind: &str| {
             events
                 .iter()
@@ -354,10 +360,13 @@ fn desktop_sparse_context_reuses_prefix_and_recovers() -> anyhow::Result<()> {
         assert!(n > 2048);
         assert!(s["dsa_fp8_tokens"].as_u64().unwrap() >= n);
         assert_eq!(s["ram_budget_bytes"], 12_000_000_000u64);
-        assert_eq!(
-            s["nano_reused_tokens"].as_u64().unwrap() >= 2048,
-            id == "repeat"
-        );
+        let expected = match id {
+            "first" => 0,
+            "repeat" => (n - 8) / 128 * 128,
+            _ => 2048,
+        };
+        assert_eq!(s["nano_reused_tokens"], expected);
+        assert_eq!(s["cached_prompt_tokens"], expected);
     }
     let peak = events.last().unwrap()["memory"]["process_lifetime_peak_bytes"]
         .as_u64()

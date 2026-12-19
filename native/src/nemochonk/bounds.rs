@@ -1,6 +1,20 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 const NANO_VOCAB: usize = 262_144;
 
+// EXL3-SC stores the Q/K/V depthwise filters consecutively, four BF16s per channel.
+fn nano_sc_conv([start, end]: [u64; 2], part: usize) -> Option<[u64; 2]> {
+    if end.checked_sub(start)? != 16_896 * 8 {
+        return None;
+    }
+    let (lo, hi) = match part {
+        0 => (0, 3072),
+        1 => (3072, 12288),
+        2 => (12288, 16896),
+        _ => return None,
+    };
+    Some([start + lo * 8, start + hi * 8])
+}
+
 fn nano_embedding_id(token: usize) -> Option<u32> {
     if token < NANO_VOCAB {
         Some(token as u32)
@@ -26,6 +40,22 @@ fn valid_nano_span(n: usize, ids: usize, scores: usize, elements: usize) -> bool
 #[cfg(kani)]
 #[kani::proof]
 fn nano_buffers_fit() {
+    let start: u64 = kani::any();
+    let end: u64 = kani::any();
+    let part: usize = kani::any();
+    let slice = nano_sc_conv([start, end], part);
+    assert_eq!(
+        slice.is_some(),
+        part < 3 && start.checked_add(135168) == Some(end)
+    );
+    if let Some([a, b]) = slice {
+        assert!(start <= a && a < b && b <= end);
+        assert_eq!(b - a, [24576, 73728, 36864][part]);
+        kani::cover!(part == 0 && a == 0);
+        kani::cover!(part == 1);
+        kani::cover!(part == 2 && b == u64::MAX);
+    }
+    kani::cover!(part == 3 && slice.is_none());
     let n: usize = kani::any();
     let token: usize = kani::any();
     let row = nano_embedding_id(token);
@@ -106,6 +136,12 @@ fn nano_checkpoint_end(prefix: usize, block: usize) -> usize {
     }
 }
 
+// Only the long-context path reaches the first 2048-row staging boundary.
+// When it is itself the latest checkpoint, one copy is sufficient.
+fn nano_save_anchor(long: bool, boundary: usize, at: usize) -> bool {
+    long && boundary > 2048 && at == 2048
+}
+
 #[cfg(kani)]
 #[kani::proof]
 fn nano_prefix_bounds() {
@@ -124,6 +160,13 @@ fn nano_prefix_bounds() {
     assert!(p < n);
     assert!(p + 1 <= n);
     let boundary = nano_checkpoint_end(p, block);
+    let at: usize = kani::any();
+    let long: bool = kani::any();
+    if nano_save_anchor(long, boundary, at) {
+        assert!(long && block == 128 && at == 16 * block && at < p && at < n);
+        kani::cover!(n == 2320 && boundary == 2304);
+    }
+    kani::cover!(boundary == 2048 && at == 2048 && !nano_save_anchor(long, boundary, at));
     assert!(boundary <= p && boundary % 128 == 0);
     assert!(block == 128 || boundary == 0);
     assert!(block != 128 || p - boundary < 128);

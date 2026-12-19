@@ -8431,7 +8431,10 @@ fn native_bridge(
     }
     let checkpoint = checkpoint::inspect(&path)?;
     emit_event(json!({"type":"loading", "model":name}))?;
-    if checkpoint.model_type == "mistral_large5" {
+    if matches!(
+        checkpoint.model_type.as_str(),
+        "mistral_large5" | "nemochonk"
+    ) {
         return nemo_bridge::run(checkpoint, name, requested);
     }
     let started = Instant::now();

@@ -19,6 +19,7 @@ mod generate;
 mod grouped;
 #[cfg(any(test, kani, all(feature = "mlx", feature = "chat")))]
 mod pipeline;
+pub(crate) mod sc;
 
 // A rejected proposal, EOS or the last available output slot ends a window.
 #[cfg(any(test, kani, all(feature = "mlx", feature = "chat")))]
@@ -339,6 +340,26 @@ mod decode_budget {
     pub(super) const LAYER_MAX: u64 = 192 << 20;
     pub(super) const SLOTS: usize = (LAYER_MAX / SMALL) as usize;
 
+    // SC K2 stores [suh, svh, marker, trellis] twice. Keep the two 4-byte
+    // markers in the tail of the scale buffer, outside all visible slices.
+    pub(super) const SC_WORD_BYTES: usize = 2 * 786_432;
+    pub(super) const SC_SCALE_BYTES: usize = 2 * (9728 + 4);
+    pub(super) fn sc_record(slot: usize) -> Option<[(usize, usize, usize); 6]> {
+        if slot >= TOP {
+            return None;
+        }
+        let w = 2 * slot;
+        let s = w + 1;
+        Some([
+            (s, 0, 9728),
+            (s, 19456, 4),
+            (w, 0, 786432),
+            (s, 9728, 9728),
+            (s, 19460, 4),
+            (w, 786432, 786432),
+        ])
+    }
+
     pub(super) fn layer_limit(resident: u64) -> Option<u64> {
         // Index and KV at 128k, one shared tail per layer, the short dense
         // prefix, and 1.5 GiB for GDP, MLX, scratch, reads and process overhead.
@@ -397,6 +418,27 @@ fn retain_experts(capacity: usize, old: usize, hits: usize) -> Option<usize> {
 #[kani::proof]
 fn nemo_expert_capacity() {
     use decode_budget::*;
+    let slot: usize = kani::any();
+    if let Some([a, b, c, d, e, f]) = sc_record(slot) {
+        assert!(slot < 10 && 2 * slot + 1 < 2 * TOP);
+        assert_eq!([a.0, b.0, d.0, e.0], [2 * slot + 1; 4]);
+        assert_eq!([c.0, f.0], [2 * slot; 2]);
+        assert_eq!(
+            [a.1, a.1 + a.2, d.1 + d.2, b.1 + b.2, e.1 + e.2],
+            [0, d.1, b.1, e.1, SC_SCALE_BYTES]
+        );
+        assert_eq!([c.1, c.1 + c.2, f.1 + f.2], [0, f.1, SC_WORD_BYTES]);
+        assert_eq!(
+            [a.2, b.2, c.2, d.2, e.2, f.2],
+            [9728, 4, 786432, 9728, 4, 786432]
+        );
+        assert!(((SC_WORD_BYTES + SC_SCALE_BYTES) as u64) <= LARGE);
+        kani::cover!(slot == 0);
+        kani::cover!(slot == 9);
+    } else {
+        assert!(slot >= TOP);
+        kani::cover!(slot == usize::MAX);
+    }
     let input: i32 = kani::any();
     let output: i32 = kani::any();
     let bits: i32 = kani::any();
@@ -429,6 +471,12 @@ fn nemo_expert_capacity() {
     }
     let plan: pipeline::Pipeline = kani::any();
     use pipeline::Pipeline;
+    let budget: u64 = kani::any();
+    let slots = plan.suffix_slots(budget);
+    assert!(slots <= 32 && slots as u64 * LARGE <= budget);
+    assert!(slots == 0 || plan == Pipeline::Warm);
+    kani::cover!(slots == 32);
+    kani::cover!(slots == 10);
     if let Some(selected) = plan.for_budget() {
         assert!(!selected.adaptive() && !selected.ahead() && !selected.overlap());
         assert_eq!(selected.submit_early(true), plan == Pipeline::Scheduled);
@@ -441,7 +489,11 @@ fn nemo_expert_capacity() {
     if plan.submit_early(grouped) {
         assert!(grouped && !plan.ahead());
         assert_eq!(plan.adaptive(), plan != Pipeline::ScheduledBudget);
-        assert_eq!(plan.overlap(), plan == pipeline::Pipeline::Concurrent);
+        assert_eq!(
+            plan.overlap(),
+            matches!(plan, Pipeline::Concurrent | Pipeline::Warm)
+        );
+        kani::cover!(plan == Pipeline::Warm);
         kani::cover!(plan == pipeline::Pipeline::Concurrent);
         kani::cover!(plan == pipeline::Pipeline::Scheduled);
     } else {
@@ -449,7 +501,10 @@ fn nemo_expert_capacity() {
             !grouped
                 || !matches!(
                     plan,
-                    Pipeline::Scheduled | Pipeline::ScheduledBudget | Pipeline::Concurrent
+                    Pipeline::Scheduled
+                        | Pipeline::ScheduledBudget
+                        | Pipeline::Concurrent
+                        | Pipeline::Warm
                 )
         );
         kani::cover!(plan == pipeline::Pipeline::Scheduled && !grouped);

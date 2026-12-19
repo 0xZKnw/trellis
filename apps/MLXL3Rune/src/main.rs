@@ -153,6 +153,8 @@ pub struct State {
     pub recovery: Option<recovery::Dialog>,
     pub save_incomplete: bool,
     pub dirty_at: Option<f64>,
+    /// Only the current reply has changed since the last durable save.
+    stream_only: bool,
     pub warning: Option<String>,
     /// None: the home screen.
     pub selected: Option<String>,
@@ -295,6 +297,7 @@ impl Default for State {
             recovery: None,
             save_incomplete: false,
             dirty_at: None,
+            stream_only: false,
             warning: None,
             selected: None,
             draft: TextEdit::new(""),
@@ -969,9 +972,15 @@ impl State {
     }
 
     pub fn touch(&mut self) {
+        self.mark_dirty(false);
+    }
+
+    fn mark_dirty(&mut self, stream: bool) {
         self.revision += 1;
-        if self.path.is_some() && self.dirty_at.is_none() {
-            self.dirty_at = Some(self.clock)
+        if self.path.is_some() {
+            self.stream_only =
+                streaming::stream_only(self.dirty_at.is_some(), self.stream_only, stream);
+            self.dirty_at.get_or_insert(self.clock);
         }
     }
 
@@ -2002,7 +2011,7 @@ impl State {
                     self.thought_for.entry(id).or_insert(clock - started);
                 }
                 // Coalesce deltas using the same bounded save timer as draft edits.
-                self.touch();
+                self.mark_dirty(true);
             }
             Event::Status {
                 request_id,
@@ -2296,6 +2305,19 @@ impl State {
         self.try_save_history();
     }
 
+    fn autosave(&mut self) {
+        if self.stream_only
+            && !self.save_incomplete
+            && let (Some(path), Some(written), Some(active)) =
+                (&self.path, &self.written, &self.active)
+            && store::stream::checkpoint(path, written, &self.ws, active)
+        {
+            self.dirty_at = None;
+            return;
+        }
+        self.save_now();
+    }
+
     /// True only when the entire workspace, including drafts, is safe to leave.
     pub fn try_save_history(&mut self) -> bool {
         if self.recovery.is_some() {
@@ -2303,6 +2325,7 @@ impl State {
         }
         self.sync_sampling();
         self.dirty_at = None;
+        self.stream_only = false;
         let Some(path) = self.path.clone() else {
             return true;
         };
@@ -2321,7 +2344,7 @@ impl State {
 
 impl Drop for State {
     fn drop(&mut self) {
-        if self.dirty_at.is_some() {
+        if self.dirty_at.is_some() || self.stream_only {
             self.save_now()
         }
         if let Some(b) = self.bridge.take() {
@@ -2354,9 +2377,9 @@ impl AuroraState for State {
             view::DARK.load(std::sync::atomic::Ordering::Relaxed),
         ))
     }
-    /// Both looks move; Graphite draws its texture only on the home screen (its effect slot).
+    /// Keep the background still while the model is using the GPU.
     fn animated(&self) -> bool {
-        true
+        self.active.is_none()
     }
     fn canvas(&self) -> [f32; 3] {
         view::components(view::graphite_canvas(self.dark))
@@ -2452,7 +2475,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         s.touch();
     }
     if s.recovery.is_none() && s.dirty_at.is_some_and(|t| now - t >= 1.0) {
-        s.save_now()
+        s.autosave()
     } else if s.dirty_at.is_some() {
         tx.wake_after(Duration::from_millis(1000))
     }
@@ -4269,9 +4292,9 @@ fn main() {
             ("inspector", scene_inspector),
             ("inspector-nano", |s| {
                 scene_inspector(s);
-                s.models[0].model_type = "mistral_large5".into();
+                s.models[0].model_type = "nemochonk".into();
                 s.models[0].name = "NemoChonk-Nano-95B-A7B-Preview".into();
-                s.models[0].bits = Some(2.045);
+                s.models[0].bits = Some(2.12);
                 s.ws.model = Some(s.models[0].name.clone());
                 if let EngineState::Ready { model, .. } = &mut s.engine {
                     model.clone_from(&s.models[0].name);
@@ -4406,12 +4429,10 @@ fn main() {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(30.0);
-    // Transparent: on the Graphite home the root has no fill and the native texture layer shows
-    // through (UI-RUNE-FIX F5); everywhere else the root is opaque as before.
     let mut app = App::new(spec)
         .compositor(Aurora::default())
         .ambient_fps(ambient)
-        .window_options(rune::WindowOptions::default().transparent(true))
+        .window_options(home_layer::window_options())
         .on_open_url(|s: &mut State, url: &str, _: &mut Tx| s.handle_open_url(url))
         .on_quit(|s: &mut State, _: &mut Tx| s.will_terminate());
     // Only the main window participates. Tooling must keep its requested viewport.

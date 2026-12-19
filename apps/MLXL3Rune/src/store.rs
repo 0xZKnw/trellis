@@ -12,6 +12,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+pub(crate) mod stream;
+
 pub const VERSION: u32 = 2;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -255,7 +257,10 @@ pub fn load(path: &Path) -> Result<Option<Workspace>, String> {
         Err(e) => return Err(e.to_string()),
     };
     decode(&data)
-        .map(Some)
+        .map(|mut ws| {
+            stream::restore(path, &data, &mut ws);
+            Some(ws)
+        })
         .map_err(|e| format!("{}: {e}", path.display()))
 }
 
@@ -324,10 +329,12 @@ pub fn save(path: &Path, w: &Workspace, written: &mut Option<Written>) -> Result
         .as_ref()
         .is_some_and(|f| identity(path, &f.digest).as_ref() == Some(f));
     if ours && written.as_ref().is_some_and(|f| f.digest == digest) {
+        stream::clear(path);
         return Ok(false);
     }
     replace(path, &data, ours)?;
     *written = identity(path, &digest);
+    stream::clear(path);
     Ok(true)
 }
 

@@ -383,7 +383,7 @@ pub fn thinking(s: &State, part: &Part, streaming: bool, p: &Palette) -> El {
                 .font(crate::decision_view::mono(11.5 * sc, 400.0).lh(11.5 * sc * 1.2 + 3.0 * sc))
                 .color(p.secondary())
         };
-        let body = if streaming {
+        let body = if crate::streaming::fade(streaming, part.text.len()) {
             body.reveal(crate::streaming::WORD_FADE)
         } else {
             body

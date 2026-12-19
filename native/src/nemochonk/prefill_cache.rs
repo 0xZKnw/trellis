@@ -1,7 +1,25 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// One request-local snapshot per bridge model, never shared across model
-// instances. Only full 128-row blocks have the same projection shapes on a
-// longer prompt. A partial block, the scalar suffix and decode are replayed.
+// Keep the last complete block and one fallback for branches sharing the
+// first staging span. Never share between models or replay partial blocks
+// with different projection shapes.
+struct NanoSnapshots {
+    latest: NanoPrefix,
+    anchor: Option<NanoPrefix>,
+}
+
+impl NanoSnapshots {
+    fn resume(self, complete: &[usize], long: bool) -> Option<(NanoPrefix, Option<NanoPrefix>)> {
+        let matches = |entry: &NanoPrefix| {
+            entry.matches(complete) && entry.mixers.iter().any(|m| m.dsa.is_some()) == long
+        };
+        if matches(&self.latest) {
+            Some((self.latest, self.anchor))
+        } else {
+            self.anchor.filter(matches).map(|entry| (entry, None))
+        }
+    }
+}
+
 struct NanoPrefix {
     ids: Vec<usize>,
     mixers: Vec<Mixer>,
@@ -71,6 +89,21 @@ fn nano_snapshot_requires_matching_complete_blocks() {
     assert!(!entry.matches(&ids));
     assert!(NanoPrefix::capture(&[], &[]).is_err());
     assert!(NanoPrefix::capture(&ids, &[]).is_err());
+
+    let snapshots = || {
+        let at = |n| NanoPrefix { ids: ids[..n].to_vec(), mixers: Vec::new() };
+        NanoSnapshots { latest: at(256), anchor: Some(at(128)) }
+    };
+    assert!(snapshots().resume(&ids, true).is_none());
+    assert!(snapshots().resume(&ids[..127], false).is_none());
+    for i in 0..=256 {
+        let mut branch = ids.clone();
+        if i < 256 {
+            branch[i] ^= 1;
+        }
+        let saved = snapshots().resume(&branch, false);
+        assert_eq!(saved.map_or(0, |(p, _)| p.ids.len()), i / 128 * 128);
+    }
 }
 
 #[test]
@@ -131,8 +164,8 @@ fn full_prefix_reuse_matches_cold_continuation() -> Result<()> {
     let (_, _, answer, _) = test(&ids)?;
     assert_eq!(answer, b"CEDAR-42");
     let saved = slot.take().context("missing prefix snapshot")?;
-    assert_eq!(saved.ids, ids[..128]);
-    assert!(saved.matches(&extended[..128]));
+    assert_eq!(saved.latest.ids, ids[..128]);
+    assert!(saved.latest.matches(&extended[..128]));
     slot.set(Some(saved));
     let warm = test(&extended)?;
     assert_eq!(warm.2, b"42");
@@ -151,7 +184,7 @@ fn full_prefix_reuse_matches_cold_continuation() -> Result<()> {
     let initial = test(&repeated)?;
     assert_eq!(initial.2, b"CEDAR-42");
     let checkpoint = slot.take().context("missing multi-block snapshot")?;
-    assert_eq!(checkpoint.ids, repeated[..384]);
+    assert_eq!(checkpoint.latest.ids, repeated[..384]);
     slot.set(Some(checkpoint));
     let reused = test(&repeated)?;
     assert_eq!((initial.1, initial.2), (reused.1, reused.2));
@@ -174,6 +207,38 @@ fn full_prefix_reuse_matches_cold_continuation() -> Result<()> {
     assert_eq!(cold.2, b"CEDAR-42");
     assert_eq!((warm.1, warm.2), (cold.1, cold.2));
     assert!(warm.0 == cold.0, "DSA snapshot changed first logits");
+
+    // A changed file in the next tool result invalidates the last checkpoint,
+    // but leaves the first 16 full blocks identical.
+    let mut branch = long.clone();
+    branch[2112] = long[2113];
+    assert_ne!(branch[2112], long[2112]);
+    let fork = test(&branch)?;
+    assert_eq!(fork.3, 2048);
+    let fork_state = slot.take().context("missing branch snapshot")?;
+    let fresh = test(&branch)?;
+    assert_eq!(fresh.3, 0);
+    assert_eq!((fork.1, fork.2), (fresh.1, fresh.2));
+    assert!(fork.0 == fresh.0, "branch changed first logits");
+    let fresh_state = slot.take().context("missing cold snapshot")?;
+    assert_eq!(fork_state.latest.ids, fresh_state.latest.ids);
+    assert_eq!(fork_state.anchor.unwrap().ids, branch[..2048]);
+    let mut checked = (0, 0);
+    for (a, b) in fork_state.latest.mixers.iter().zip(&fresh_state.latest.mixers) {
+        if let Some(state) = &a.state {
+            checked.0 += 1;
+            identical(state, b.state.as_ref().unwrap(), &[24, 128, 64])?;
+        }
+        if let Some(dsa) = &a.dsa {
+            checked.1 += 1;
+            assert_eq!(dsa.positions(), 2304);
+            let other = b.dsa.as_ref().unwrap();
+            assert_eq!(other.positions(), dsa.positions());
+            identical(&dsa.page(0)?, &other.page(0)?, &[2304, 640])?;
+        }
+    }
+    assert_eq!(checked, (32, 8));
+    slot.set(Some(fresh_state));
 
     // Discard the entry on cancellation and never publish an incomplete turn.
     assert!(

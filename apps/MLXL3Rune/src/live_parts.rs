@@ -107,8 +107,11 @@ pub fn append(m: &mut Message, text: &str, thinking: bool, now: f64, wall: &str)
     }
     let p = parts(m);
     let last = p.last_mut().unwrap();
-    let t = format!("{}{text}", last["text"].as_str().unwrap_or(""));
-    last["text"] = json!(t);
+    if let Value::String(buffer) = &mut last["text"] {
+        buffer.push_str(text);
+    } else {
+        last["text"] = json!(text);
+    }
     if thinking {
         m.thinking.push_str(text)
     } else {
@@ -261,6 +264,24 @@ mod tests {
             .into_iter()
             .map(|p| (p.kind, p.text))
             .collect()
+    }
+
+    #[test]
+    fn streaming_extends_the_buffer_without_recopying_the_previous_text() {
+        let mut m = Message::new("assistant", "");
+        append(&mut m, "東京", false, 1., "w");
+        let Value::String(text) = &mut parts(&mut m)[0]["text"] else {
+            panic!()
+        };
+        text.reserve(4096);
+        let ptr = text.as_ptr();
+        for i in 1..=128 {
+            append(&mut m, " été", false, f64::from(i), "w");
+        }
+        let saved = m.extra["parts"][0]["text"].as_str().unwrap();
+        assert_eq!(saved, format!("東京{}", " été".repeat(128)));
+        assert_eq!(saved, m.content);
+        assert_eq!(saved.as_ptr(), ptr);
     }
 
     #[test]

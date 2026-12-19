@@ -1,4 +1,4 @@
-//! One- and two-row MCG projections for the fixed, non-routed part of NemoChonk.
+//! Fixed Nano projections: MCG and single-row EXL3-SC MUL1.
 //! The three kernels keep the half rounding points of the original path.
 use super::{Exl3Linear, LANE_HADAMARD_HEADER, codebook_header};
 use crate::{
@@ -55,7 +55,7 @@ impl Plan {
         let Some((nt, grid)) = nemo_tile(input, output, k, rows == 2 && tune_pair) else {
             return Ok(None);
         };
-        if p.cb != Codebook::Mcg
+        if !(p.cb == Codebook::Mcg || (p.cb == Codebook::Mul1 && rows == 1 && !compact))
             || p.fractional()
             || p.bias.is_some()
             || p.reference_accumulation
@@ -95,11 +95,13 @@ impl Plan {
         ]);
         key[5] = rows.into();
         key[6] = compact.into();
+        let cb = p.cb as u32;
+        key[7] = cb.into();
         let product = prepared_kernel("nemo_dense_tile", key, || {
-            let mut header = codebook_header(Codebook::Mcg)
+            let mut header = codebook_header(p.cb)
                 + &format!(
                     "\n#define MLXL3_QMV_LANE_ORDER 1\n#define MLXL3_QMV_NT {nt}u\n#define MLXL3_QMV_MB {rows}u\n#define MLXL3_MATRIX_ROWS {rows}u\n#define MLXL3_QMV_SG 8u\n#define MLXL3_K_BITS {k}u\n#define MLXL3_FUSE_OUTPUT 0\n#define K {k}\n#define CB {}\n#define PACKED_U32 {}\n#define INPUT_DIMS {input}\n#define TILES_K {}\n#define TILES_N {}\n#define N_SPLITS {splits}\n#define OUTPUT_DIMS {output}\n",
-                    Codebook::Mcg as u32,
+                    cb,
                     k * 8,
                     input / 16,
                     p.cols / 16
@@ -113,7 +115,7 @@ impl Plan {
                 ""
             };
             PreparedKernel::new(
-                &format!("nemo_dense_tile_{input}_{output}_{k}_{nt}_{splits}_{rows}{suffix}"),
+                &format!("nemo_dense_tile_{input}_{output}_{k}_{nt}_{splits}_{rows}_{cb}{suffix}"),
                 &names,
                 &["yhat"],
                 &header,

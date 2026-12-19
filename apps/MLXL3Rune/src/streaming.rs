@@ -4,6 +4,39 @@ use std::time::Duration;
 pub const FRAME: Duration = Duration::from_millis(33);
 pub const WORD_FADE: f32 = 0.12;
 
+/// Keep the initial reveal, then let new text alone drive frames.
+pub fn fade(live: bool, bytes: usize) -> bool {
+    live && bytes <= 128
+}
+
+/// A pending workspace edit must never be downgraded by a later delta.
+pub fn stream_only(dirty: bool, previous_stream: bool, delta: bool) -> bool {
+    delta && (!dirty || previous_stream)
+}
+
+#[cfg(kani)]
+#[kani::proof]
+fn autosave_and_reveal() {
+    let dirty = kani::any();
+    let previous = kani::any();
+    let delta = kani::any();
+    let partial = stream_only(dirty, previous, delta);
+    if dirty && !previous || !delta {
+        assert!(!partial);
+    } else {
+        assert!(partial);
+    }
+    assert!(!stream_only(true, partial, false));
+    assert_eq!(stream_only(true, partial, true), partial);
+    let bytes = kani::any();
+    let live = kani::any();
+    assert_eq!(fade(live, bytes), live && bytes < 129);
+    kani::cover!(dirty && !previous && delta && !partial);
+    kani::cover!(dirty && previous && partial);
+    kani::cover!(live && bytes == 128 && fade(live, bytes));
+    kani::cover!(live && bytes == 129 && !fade(live, bytes));
+}
+
 #[derive(Debug, PartialEq)]
 pub enum Step {
     Idle,

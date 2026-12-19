@@ -1,5 +1,5 @@
 pub fn is_nano(model_type: &str) -> bool {
-    model_type == "mistral_large5"
+    matches!(model_type, "mistral_large5" | "nemochonk")
 }
 
 /// Nano's text bridge rejects MCP even if no servers are configured.
@@ -98,13 +98,19 @@ fn agent_model_controls() {
     kani::cover!(action == ComposerAction::Send);
     let (reported, agent, supported) = (kani::any(), kani::any(), kani::any::<Option<bool>>());
     let nano = kani::any::<bool>();
-    let family = if nano { "mistral_large5" } else { "qwen4_moe" };
+    let family = match (nano, kani::any::<bool>()) {
+        (true, true) => "nemochonk",
+        (true, false) => "mistral_large5",
+        _ => "qwen4_moe",
+    };
     assert_eq!(is_nano(family), nano);
     assert_eq!(mcp_available(family), !nano);
     assert!(mcp_available(""));
     kani::cover!(mcp_available(family));
     kani::cover!(!mcp_available(family));
     assert!(!mtp_available("mistral_large5", supported));
+    assert!(!mtp_available("nemochonk", supported));
+    kani::cover!(family == "nemochonk" && !mcp_available(family));
     assert_eq!(
         mtp_available("qwen4_moe", supported),
         supported != Some(false)

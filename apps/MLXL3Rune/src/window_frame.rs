@@ -9,6 +9,25 @@ pub const MIN_SIZE: (f32, f32) = (820., 600.);
 #[cfg(not(kani))]
 const KEY: &str = "trellisMainWindowFrameV1";
 
+/// Only the optional Graphite underlay requires a transparent main window.
+pub fn native_home(value: Option<&[u8]>) -> bool {
+    matches!(value, Some(b"1"))
+}
+
+#[cfg(kani)]
+#[kani::proof]
+fn native_home_opt_in() {
+    let bytes: [u8; 8] = kani::any();
+    let len: usize = kani::any();
+    kani::assume(len <= bytes.len());
+    let enabled = native_home(Some(&bytes[..len]));
+    assert!(!native_home(None));
+    assert_eq!(enabled, len == 1 && bytes[0] == 49);
+    kani::cover!(enabled);
+    kani::cover!(!enabled && len > 1 && bytes[0] == 49);
+    kani::cover!(!enabled && len == 0);
+}
+
 #[cfg_attr(not(kani), derive(serde::Serialize, serde::Deserialize))]
 struct Frame {
     position: (i32, i32),
@@ -157,6 +176,15 @@ fn window_frame_bounds() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn opaque_unless_the_native_home_is_explicitly_requested() {
+        assert!(native_home(Some(b"1")));
+        assert!(!native_home(None));
+        for value in ["", "0", "true", "1 ", "01", "10", "１"] {
+            assert!(!native_home(Some(value.as_bytes())));
+        }
+    }
+
     #[test]
     fn screen_changes_preserve_visible_frames_and_keep_the_dock_clear() {
         assert_eq!(fit_axis(-1350, 980, -1440, 1440, 820), (-1350, 980));

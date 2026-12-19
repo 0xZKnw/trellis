@@ -231,6 +231,10 @@ fn prefill_suffix(
                     .with_context(|| format!("routing suffix row {row} at {p}"))?;
                 *s = w.write(s, &ffn, &shared[row].add(&y)?)?;
             }
+            let slots = w.pipeline.suffix_slots(w.layer_limit);
+            if slots > 0 {
+                mixer.cache.seed_suffix(selected, cache, slots)?;
+            }
         }
         // The last history slices are siblings of the convolution outputs.
         // Materialize them explicitly and bound the lazy graph to one layer.

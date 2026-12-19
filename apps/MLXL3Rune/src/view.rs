@@ -3157,7 +3157,7 @@ fn markdown(
         .streaming(live)
         .style(md.clone())
         .selectable(true);
-    let document = if live {
+    let document = if crate::streaming::fade(live, source.len()) {
         document.reveal(crate::streaming::WORD_FADE)
     } else {
         document

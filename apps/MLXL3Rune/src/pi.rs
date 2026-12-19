@@ -195,10 +195,7 @@ pub struct DeltaBuffer {
 
 impl DeltaBuffer {
     pub fn add(&mut self, event: Value) -> Vec<Value> {
-        let text = event
-            .get("text")
-            .and_then(Value::as_str)
-            .map(str::to_string);
+        let text = event.get("text").and_then(Value::as_str);
         let (true, Some(text)) = (
             event.get("type").and_then(Value::as_str) == Some("delta"),
             text,
@@ -214,13 +211,11 @@ impl DeltaBuffer {
             && held.get("phase").and_then(Value::as_str)
                 == event.get("phase").and_then(Value::as_str)
         {
-            let joined = held
-                .get("text")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string()
-                + &text;
-            held["text"] = json!(joined);
+            if let Value::String(buffer) = &mut held["text"] {
+                buffer.push_str(text);
+            } else {
+                held["text"] = json!(text);
+            }
             return vec![];
         }
         let released = self.flush();

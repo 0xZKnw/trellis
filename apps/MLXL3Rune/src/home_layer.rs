@@ -25,13 +25,33 @@ use rune::wgpu;
 use crate::aurora::{self, Look, Playback};
 use crate::aurora_gpu::{Engine, step};
 
-/// Off with `MLXL3_RUNE_NATIVE_HOME=0` (A/B runs), and after a failure to make the layer.
+/// A failed native layer falls back to drawing the texture in Rune.
 static AVAILABLE: AtomicBool = AtomicBool::new(true);
 
-pub fn available() -> bool {
+// Transparency is a window-lifetime choice. Even an opaque root in a conversation
+// still pays for desktop compositing if the surface was created with alpha.
+fn requested() -> bool {
     static ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENV.get_or_init(|| std::env::var_os("MLXL3_RUNE_NATIVE_HOME").is_none_or(|v| v != "0"))
-        && AVAILABLE.load(Ordering::Relaxed)
+    *ENV.get_or_init(|| {
+        let value = std::env::var_os("MLXL3_RUNE_NATIVE_HOME");
+        crate::window_frame::native_home(value.as_ref().map(|v| v.as_encoded_bytes()))
+    })
+}
+
+pub fn window_options() -> rune::WindowOptions {
+    rune::WindowOptions::default().transparent(requested())
+}
+
+#[test]
+fn window_only_composites_the_desktop_for_an_explicit_native_layer() {
+    let requested = std::env::var("MLXL3_RUNE_NATIVE_HOME").as_deref() == Ok("1");
+    let options = window_options();
+    assert_eq!(options.transparent, requested);
+    assert!(!available() || options.transparent);
+}
+
+pub fn available() -> bool {
+    requested() && AVAILABLE.load(Ordering::Relaxed)
 }
 
 #[repr(C)]

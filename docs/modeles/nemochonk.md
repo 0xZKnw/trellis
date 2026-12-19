@@ -1,5 +1,40 @@
 # NemoChonk Nano 95B-A7B Preview — génération texte expérimentale
 
+## Mistral 5 Nano dans Trellis Desktop 3.0.5 : EXL3-SC de turboderp
+
+Dans **Modèles → Hugging Face → Recommandés → Mistral → Mistral 5 Nano**, la fiche ouvre le **2,12 bpw**. Le menu **Version** propose aussi `sc_2.60bpw`. Les deux versions nécessitent au minimum le moteur 3.0.2, inclus dans Desktop 3.0.5 pour Mac. Le changement de recommandation conserve les installations Henk0o existantes. Pour passer à turboderp, télécharger puis sélectionner le nouveau modèle.
+
+| Révision | Poids sur disque | Divergence KL moyenne publiée par turboderp |
+|---|---:|---:|
+| [SC 2,12 bpw](https://huggingface.co/turboderp/NemoChonk-Nano-95B-A7B-Preview-exl3/tree/df4cf9ec9e3922fc3b4ec87c92054971679649f3) | 28,28 Go | 0,0768 |
+| [SC 2,60 bpw](https://huggingface.co/turboderp/NemoChonk-Nano-95B-A7B-Preview-exl3/tree/e92fe3db7ecb052d952d619c8f533dbe530f6a40) | 34,02 Go | 0,0376 |
+
+La [mesure de l’auteur](https://huggingface.co/turboderp/NemoChonk-Nano-95B-A7B-Preview-exl3) compare les probabilités à celles du modèle en pleine précision sur une trace de 50 924 tokens de sortie. Une valeur plus faible indique une meilleure fidélité sur cette trace. Les tailles cumulent les fichiers safetensors, y compris les poids vision et MTP. Le moteur lit les experts à la demande.
+
+```sh
+cargo build --locked --release --features mlx,chat --bin trellis
+model=$(hf download turboderp/NemoChonk-Nano-95B-A7B-Preview-exl3 \
+  --revision df4cf9ec9e3922fc3b4ec87c92054971679649f3 --quiet)
+target/release/trellis nemo "$model" -p 'Quelle est la capitale de la France ?' -n 32
+```
+
+Le chemin SC se limite au texte. Les deux versions traitent le prompt token par token, sans reprise par blocs. Laisser `TRELLIS_NANO_BLOCK` et `MLXL3_NEMO_MTP_HEAD` non définies. Les mesures et réglages MCG plus bas concernent Henk0o.
+
+### Décodage SC 2,12 sur M5
+
+Sur M5 avec au moins 24 Gio, le moteur local active automatiquement le calcul groupé du 2,12. Il charge chaque paire de matrices manquante et ses échelles en une lecture vectorisée, conserve les experts récemment utilisés et calcule les dix experts sélectionnés dans l’ordre du routeur. Le profil automatique requiert les 28 couches dans la disposition publiée et les réglages de décodage par défaut. `MLXL3_NEMO_DECODE=reference` rétablit les projections individuelles. Le 2,60 utilise toujours les projections individuelles pour ses experts à 2,5 bits.
+
+[Essai 58a](../../opti.md#nemochonk-20261219-58--décodage-groupé-sc-212-sur-m5) : M5 24 Gio sur batterie, MLX 0.32.2, CLI `trellis nemo`, même révision 2,12. Une chauffe par moteur puis trois séquences ABBA, avec un processus par passage. Question sur l’arc-en-ciel, 26 tokens d’entrée et 64 tokens générés sans réflexion. Médianes sur six passages par moteur, sauf les pics mémoire.
+
+| Mesure | Projections individuelles | Calcul groupé |
+|---|---:|---:|
+| Génération, 63 intervalles | 6,78 tok/s | 20,55 tok/s |
+| Premier token hors chargement | 4,83 s | 1,73 s |
+| Chargement | 2,63 s | 2,66 s |
+| Pic mémoire du processus | 3,15 Go | 6,42 Go |
+
+Les douze passages ont produit les mêmes identifiants et le même texte. Le contrôle numérique séparé a retrouvé les mêmes 262 144 scores finis, bit à bit, aux 89 positions de cette séquence. Le gain mesuré concerne ce prompt court ; le préremplissage de longues conversations reste à évaluer.
+
 ## Utiliser le checkpoint EXL3 MCG
 
 Sur Mac Apple Silicon, avec MLX 0.32.2 et `MLXL3_MLX_ROOT` configuré, depuis la racine du dépôt :
@@ -13,7 +48,7 @@ target/release/trellis nemo "$model" -p 'Quelle est la capitale de la France ?' 
 
 La commande `nemo` traite une instruction à la fois, en décodage glouton. Par défaut, elle encadre le texte avec `[INST]` et `[/INST]`, puis préremplit un bloc `[THINK][/THINK]` vide. `--think` laisse le modèle produire ce bloc. `--raw` préfixe uniquement le texte avec le BOS. La sortie standard contient le texte ; les statistiques JSON sur stderr donnent les durées en secondes. `decode_tok_s` compte les intervalles entre le premier et le dernier token émis, hors EOS, et vaut `null` si moins de deux tokens sont émis.
 
-Le moteur 2.0.68 intégré à Trellis Desktop 3.0.2 accepte **131 072 tokens au total** en texte, historique, balises et réponse compris. Dans Trellis Desktop pour Mac, sélectionner le modèle installé dans Agent. Pour le télécharger, ouvrir **Modèles → Hugging Face → Recommandés → Mistral → Mistral 5 Nano**. Le contexte automatique demande le maximum annoncé par le moteur. Une limite plus petite enregistrée dans les réglages reste prioritaire. Le moteur publié 2.0.67 livré avec Desktop 3.0.1 est limité à 2 048 positions.
+Le moteur 2.0.68 intégré à Trellis Desktop 3.0.2 accepte **131 072 tokens au total** en texte, historique, balises et réponse compris. Dans Trellis Desktop pour Mac, sélectionner le modèle installé dans Agent. Pour retrouver cette ancienne quantification, rechercher le dépôt Henk0o ci-dessus dans Hugging Face. Le contexte automatique demande le maximum annoncé par le moteur. Une limite plus petite enregistrée dans les réglages reste prioritaire. Le moteur publié 2.0.67 livré avec Desktop 3.0.1 est limité à 2 048 positions.
 
 ## Mode Agent avec Desktop 3.0.4 et le moteur 3.0.0
 

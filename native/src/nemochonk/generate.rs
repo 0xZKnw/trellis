@@ -66,8 +66,9 @@ fn automatic_decode(mode: Mode, reader: &grouped::Reader) -> bool {
 
 impl Weights {
     fn load(checkpoint: Checkpoint, paired: bool) -> Result<Self> {
+        let sc = checkpoint.model_type == "nemochonk";
         ensure!(
-            checkpoint.model_type == "mistral_large5",
+            sc || checkpoint.model_type == "mistral_large5",
             "expected Mistral Large 5"
         );
         let embeddings = NanoEmbeddings::load(&checkpoint)?;
@@ -75,17 +76,28 @@ impl Weights {
         let mut tensors = HashMap::new();
         let mut router_bias = HashMap::new();
         let mut mode = Mode::configured()?;
+        // Fractional K2.5 uses the individual decoder, never integer K2.
+        if sc && checkpoint.bits != Some(2.12) && matches!(mode, Mode::Grouped(_)) {
+            mode = Mode::Reference;
+        }
+        let (tag, other, multiplier) = if sc {
+            ("mul1", "mcg", 0x83dcd12du32)
+        } else {
+            ("mcg", "mul1", 0xcbac1fedu32)
+        };
         for prefix in &checkpoint.modules {
             let marker = checkpoint
                 .tensors
-                .get(&format!("{prefix}.mcg"))
-                .with_context(|| format!("missing MCG marker for {prefix}"))?;
+                .get(&format!("{prefix}.{tag}"))
+                .with_context(|| format!("missing {tag} marker for {prefix}"))?;
             ensure!(
                 marker.dtype == "I32"
                     && marker.shape.is_empty()
-                    && marker.read_bytes()? == 0xcbac1fedu32.to_le_bytes()
-                    && !checkpoint.tensors.contains_key(&format!("{prefix}.mul1")),
-                "expected EXL3 MCG at {prefix}"
+                    && marker.read_bytes()? == multiplier.to_le_bytes()
+                    && !checkpoint
+                        .tensors
+                        .contains_key(&format!("{prefix}.{other}")),
+                "expected EXL3 {tag} at {prefix}"
             );
             if prefix.contains(".experts.") {
                 if matches!(mode, Mode::Grouped(_)) && !grouped::supported(&checkpoint, prefix) {
@@ -100,8 +112,9 @@ impl Weights {
         }
         for name in checkpoint.tensors.keys() {
             if name == NANO_EMBEDDINGS
+                || (sc && name.starts_with("embed_tokens."))
                 || name.contains(".experts.")
-                || [".trellis", ".suh", ".svh", ".mcg"]
+                || [".trellis", ".suh", ".svh", ".mcg", ".mul1"]
                     .iter()
                     .any(|s| name.ends_with(s))
             {
@@ -180,7 +193,7 @@ impl Weights {
         }
         let pipeline = match std::env::var("MLXL3_NEMO_PIPELINE") {
             Ok(s) => Pipeline::parse(&s).context(
-                "MLXL3_NEMO_PIPELINE expects off, adaptive, scheduled, concurrent, ahead, overlap or all",
+                "MLXL3_NEMO_PIPELINE expects off, adaptive, scheduled, concurrent, warm, ahead, overlap or all",
             )?,
             Err(std::env::VarError::NotPresent) if tuned => Pipeline::Scheduled,
             Err(std::env::VarError::NotPresent) => Pipeline::Off,
@@ -912,7 +925,7 @@ enum Prompt<'a> {
 }
 
 pub struct TextModel {
-    prefix: Option<std::cell::Cell<Option<NanoPrefix>>>,
+    prefix: Option<std::cell::Cell<Option<NanoSnapshots>>>,
     block: usize,
     tokenizer: Tekken,
     weights: Weights,
@@ -921,13 +934,21 @@ pub struct TextModel {
 }
 
 impl TextModel {
-    pub fn load(checkpoint: Checkpoint) -> Result<Self> {
+    pub fn load(mut checkpoint: Checkpoint) -> Result<Self> {
         let block = match std::env::var("TRELLIS_NANO_BLOCK") {
             Ok(s) => s.parse::<usize>().context("invalid TRELLIS_NANO_BLOCK")?,
             Err(std::env::VarError::NotPresent) => 0,
             Err(e) => return Err(e.into()),
         };
         let head = std::env::var_os("MLXL3_NEMO_MTP_HEAD");
+        let sc = checkpoint.model_type == "nemochonk";
+        if sc {
+            ensure!(
+                block == 0 && head.is_none(),
+                "Nano EXL3-SC requires sequential prefill and no MTP head"
+            );
+            sc::adapt(&mut checkpoint)?;
+        }
         ensure!(
             nano_block_allowed(block, head.is_some()),
             "TRELLIS_NANO_BLOCK must be in 0..=128 and must be 0 with MLXL3_NEMO_MTP_HEAD"
@@ -938,22 +959,27 @@ impl TextModel {
             0
         };
         let path = &checkpoint.path;
-        let params: Value = serde_json::from_slice(&fs::read(path.join("params.json"))?)?;
-        check_params(&params)?;
-        ensure!(
-            params["dsa"]["topk"] == 2048
-                && params["dsa"]["n_heads"] == 4
-                && params["dsa"]["norm_eps"].as_f64() == Some(1e-6)
-                && params["dsa"]["rope_head_dim"] == 0
-                && params["dsa"]["ssmax_scaling"] == false
-                && params["max_position_embeddings"]
-                    .as_u64()
-                    .unwrap_or_default()
-                    >= TEXT_CONTEXT as u64
-                && params["gdp"]["num_householder"] == 3
-                && params["n_heads"] == 16,
-            "unsupported attention configuration"
-        );
+        let params = if sc {
+            Value::Null
+        } else {
+            let params: Value = serde_json::from_slice(&fs::read(path.join("params.json"))?)?;
+            check_params(&params)?;
+            ensure!(
+                params["dsa"]["topk"] == 2048
+                    && params["dsa"]["n_heads"] == 4
+                    && params["dsa"]["norm_eps"].as_f64() == Some(1e-6)
+                    && params["dsa"]["rope_head_dim"] == 0
+                    && params["dsa"]["ssmax_scaling"] == false
+                    && params["max_position_embeddings"]
+                        .as_u64()
+                        .unwrap_or_default()
+                        >= TEXT_CONTEXT as u64
+                    && params["gdp"]["num_householder"] == 3
+                    && params["n_heads"] == 16,
+                "unsupported attention configuration"
+            );
+            params
+        };
         let tokenizer = Tekken::load(path)?;
         array::set_default_cache_limit(512 << 20)?;
         // Charge the resident draft weights before computing the target's
@@ -1109,6 +1135,7 @@ impl TextModel {
         let long = ids.len() + max_tokens > MTP_CONTEXT;
         let (size, head) = match prompt {
             _ if long
+                && w.checkpoint.model_type == "mistral_large5"
                 && ids.len() > MTP_CONTEXT
                 && self.block == 0
                 && std::env::var_os("TRELLIS_NANO_BLOCK").is_none()
@@ -1130,12 +1157,9 @@ impl TextModel {
             .prefix
             .as_ref()
             .and_then(std::cell::Cell::take)
-            .filter(|entry| {
-                entry.matches(&ids[..boundary])
-                    && entry.mixers.iter().any(|m| m.dsa.is_some()) == long
-            });
-        let (offset, mut mixers) = match saved {
-            Some(entry) => (entry.ids.len(), entry.mixers),
+            .and_then(|saved| saved.resume(&ids[..boundary], long));
+        let (offset, mut mixers, mut anchor) = match saved {
+            Some((entry, anchor)) => (entry.ids.len(), entry.mixers, anchor),
             None => (
                 0,
                 PATTERN
@@ -1145,6 +1169,7 @@ impl TextModel {
                         ..Mixer::default()
                     })
                     .collect(),
+                None,
             ),
         };
         let mut pending = None;
@@ -1166,6 +1191,9 @@ impl TextModel {
                     // Capture only the span containing the last full block.
                     let mut at = offset;
                     for span in fresh.chunks(2048) {
+                        if nano_save_anchor(long, boundary, at) {
+                            anchor = Some(NanoPrefix::capture(&ids[..at], &mixers)?);
+                        }
                         let end = at + span.len();
                         let snapshot = if at < boundary && boundary <= end {
                             pending.as_mut()
@@ -1338,6 +1366,7 @@ impl TextModel {
         "mtp_joint_batches":mixers.iter().map(|m|m.cache.joint_batches).sum::<usize>(),
         "early_submissions":mixers.iter().map(|m|m.cache.early_submissions).sum::<usize>(),
         "expert_cached":mixers.iter().map(|m|m.cache.len()).sum::<usize>(),
+        "expert_seeded":mixers.iter().map(|m|m.cache.seeded).sum::<usize>(),
         "expert_charged_bytes":mixers.iter().map(|m|m.cache.charged).sum::<u64>(),
         "packed_layers":w.reader.packed_layers(),"decode_profile":profile,
         "expert_layer_limit_bytes":w.layer_limit,"kv_bytes":kv_bytes,"ram_budget_bytes":decode_budget::PROCESS_LIMIT,
@@ -1346,7 +1375,7 @@ impl TextModel {
         "decode_tok_s":rate,"ids":output,"eos":token==2});
         if let Some(slot) = &self.prefix {
             check()?;
-            slot.set(pending);
+            slot.set(pending.map(|latest| NanoSnapshots { latest, anchor }));
         }
         Ok(stats)
     }
@@ -1422,6 +1451,16 @@ fn automatic_decode_preserves_sparse_logits() -> Result<()> {
     assert_eq!(split["expert_hits"], fast["expert_hits"]);
     assert!(actual == concurrent);
     drop(concurrent);
+    model.weights.pipeline = Pipeline::Warm;
+    let (warm, seeded) = run(&model)?;
+    assert_eq!(warm["early_submissions"], 28 * 63);
+    assert_eq!(warm["ids"], fast["ids"]);
+    assert_eq!(split["expert_seeded"], 0);
+    assert!((280..=896).contains(&warm["expert_seeded"].as_u64().unwrap()));
+    assert!(warm["expert_hits"].as_u64().unwrap() > fast["expert_hits"].as_u64().unwrap());
+    assert!(warm["expert_overlaps"].as_u64().unwrap() > 0);
+    assert!(actual == seeded);
+    drop(seeded);
     model.weights.mode = Mode::Grouped(decode_budget::SLOTS);
     model.weights.pipeline = Pipeline::ScheduledBudget;
     let (large, resident) = run(&model)?;
@@ -1737,6 +1776,63 @@ fn gdp_updates_match_mlx() -> Result<()> {
 }
 
 #[test]
+#[ignore = "physical Apple M5, 24 GiB and turboderp SC 2.12"]
+fn sc_grouped_matches_individual() -> Result<()> {
+    let path = std::env::var("NEMO_TEST_SNAPSHOT")?;
+    let mut model = TextModel::load(checkpoint::inspect(Path::new(&path))?)?;
+    let w = &mut model.weights;
+    assert_eq!(w.checkpoint.bits, Some(2.12));
+    assert!(matches!(w.embeddings, NanoEmbeddings::Trellis(_)));
+    assert_eq!(w.mode, Mode::Grouped(32));
+    assert!(automatic_decode(w.mode, &w.reader));
+    assert_eq!(w.pipeline, Pipeline::Scheduled);
+    assert!(w.fused_gdp && w.expert_rotations);
+    assert_eq!(w.plans.len(), 312);
+    assert_eq!(w.projections.len(), 313);
+    assert!(!w.plans.contains_key("output")); // K3
+    for (name, plan) in &w.plans {
+        let p = &w.projections[name];
+        let x = Array::from_f32(
+            &(0..p.input_dims())
+                .map(|i| (i as f32 * 0.173).cos() * 0.125)
+                .collect::<Vec<_>>(),
+            &[1, p.input_dims()],
+        )?;
+        identical(&project(p, &x)?, &plan.forward(&x)?, &[1, p.output_dims()])?;
+    }
+    let x = Array::from_f32(
+        &(0..LATENT)
+            .map(|i| (i as f32 * 0.125).sin())
+            .collect::<Vec<_>>(),
+        &[1, LATENT as i32],
+    )?;
+    let ids = [511, 2, 14, 0, 298, 77, 3, 425, 5, 21];
+    let p = "layers.5";
+    let expected = w.individual(p, &x, ids)?;
+    for packed in [true, false] {
+        if !packed {
+            w.reader = grouped::Reader::default();
+        }
+        let mut cache = Cache::default();
+        w.profile = true;
+        for rotations in [false, true] {
+            w.expert_rotations = rotations;
+            identical(
+                &expected,
+                &cache.forward(w, p, &x, &ids, 32)?,
+                &[TOP as i32, LATENT as i32],
+            )?;
+        }
+        assert_eq!(cache.hits, TOP);
+        assert_eq!(cache.profile.records, if packed { TOP } else { TOP * 6 });
+    }
+    w.profile = false;
+    w.reader = grouped::Reader::new(&w.checkpoint, w.mode)?;
+    assert_eq!(w.reader.packed_layers(), 28);
+    compare_decode(&mut model, [Mode::Reference, Mode::Grouped(32)])
+}
+
+#[test]
 #[ignore = "physical Apple GPU and pinned Henk0o MCG checkpoint"]
 fn pipeline_decode_matches_scalar_and_exercises_schedule() -> Result<()> {
     let path = std::env::var("NEMO_TEST_SNAPSHOT")?;
@@ -1870,7 +1966,9 @@ fn compare_decode<const N: usize>(model: &mut TextModel, modes: [Mode; N]) -> Re
                     }
                     logits(w, &streams)?
                 };
-            if pos <= 48 {
+            if w.checkpoint.model_type == "nemochonk" {
+                assert!(!retry, "unexpected SC retry at {pos} with {mode:?}");
+            } else if pos <= 48 {
                 assert_eq!(retry, pos == 48, "unexpected retry at {pos} with {mode:?}");
             }
             assert_eq!(values.len(), 262144);

@@ -183,7 +183,8 @@ const fn ch(id: &'static str, label: &'static str, revision: &'static str) -> Ch
     }
 }
 
-pub const NEMO: &str = "Henk0o/NemoChonk-Nano-95B-A7B-Preview-EXL3-2.045bpw";
+pub const NEMO: &str = "turboderp/NemoChonk-Nano-95B-A7B-Preview-exl3";
+pub const NEMO_212: &str = "df4cf9ec9e3922fc3b4ec87c92054971679649f3";
 
 /// `ModelLibrary.recommendedFamilies`, in the app's order and with its pinned revisions.
 pub static FAMILIES: &[(&str, &[Recommended])] = &[
@@ -192,9 +193,9 @@ pub static FAMILIES: &[(&str, &[Recommended])] = &[
         &[rec(
             NEMO,
             "Mistral 5 Nano",
-            ("95B · A7B · Preview", "2.045 bpw · 128K"),
+            ("95B · A7B · Preview", "SC 2.12 · 2.60 bpw · 128K"),
             "square.stack.3d.up",
-            "9ae5d759dc913e1477eb2f6b006c8bad473cc962",
+            NEMO_212,
             Some(""),
             &[],
         )],
@@ -1932,7 +1933,8 @@ mod tests {
         );
         let nano = all.iter().find(|m| m.id == NEMO).unwrap();
         assert_eq!(nano.title, "Mistral 5 Nano");
-        assert_eq!(nano.revision, "9ae5d759dc913e1477eb2f6b006c8bad473cc962");
+        assert_eq!(nano.id, "turboderp/NemoChonk-Nano-95B-A7B-Preview-exl3");
+        assert_eq!(nano.revision, "df4cf9ec9e3922fc3b4ec87c92054971679649f3");
         assert_eq!(nano.preferred_variant, Some(""));
         for m in &all {
             assert_eq!(m.revision.len(), 40, "{}", m.id);

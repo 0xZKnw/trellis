@@ -51,6 +51,124 @@ fn with(mut w: Workspace, key: &str, v: Value) -> Workspace {
 }
 
 #[test]
+fn streaming_keeps_the_base_file_and_recovers_only_the_matching_reply() {
+    let dir = Temp::new();
+    let path = dir.file();
+    let mut s = crate::State::default();
+    crate::scene_home(&mut s);
+    s.path = Some(path.clone());
+    s.engine = crate::EngineState::Loading("demo".into());
+    s.draft = rune::TextEdit::new("Question");
+    s.send(&mut rune::Tx::default());
+    let active = s.active.clone().unwrap();
+    let original = std::fs::read(&path).unwrap();
+    let append = |s: &mut crate::State, text: &str| {
+        s.apply(crate::engine::Event::Delta {
+            request_id: active.request_id.clone(),
+            phase: crate::engine::Phase::Answer,
+            text: text.into(),
+        });
+        crate::poll(s, s.clock + 1.1, &mut rune::Tx::default());
+    };
+    append(&mut s, "Été ");
+    append(&mut s, "東京");
+    assert!(
+        std::fs::read(&path).unwrap() == original,
+        "rewrote all conversations"
+    );
+    let reopened = crate::open_session(path.clone(), false, None);
+    let reply = reopened.conversation().unwrap().messages.last().unwrap();
+    assert_eq!(reply.content, "Été 東京");
+    assert_eq!(reply.extra["interrupted"], true);
+    assert!(!reopened.generating());
+    let mut foreign = decode(&original).unwrap();
+    foreign.conversations[0].title = "edited elsewhere".into();
+    atomic_write(&path, &serde_json::to_vec(&foreign).unwrap()).unwrap();
+    assert_eq!(load(&path).unwrap(), Some(foreign));
+    atomic_write(&path, &original).unwrap();
+    s.ws.conversations[0].title = "local title".into();
+    s.touch();
+    append(&mut s, "!");
+    let saved = decode(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(saved.conversations[0].title, "local title");
+    assert_eq!(
+        saved.conversations[0].messages.last().unwrap().content,
+        "Été 東京!"
+    );
+    append(&mut s, " end");
+    s.stop();
+    s.save_now();
+    let finished = load(&path).unwrap().unwrap();
+    let reply = finished.conversations[0].messages.last().unwrap();
+    assert_eq!(reply.content, "Été 東京! end");
+    assert!(!reply.was_streaming);
+}
+
+#[test]
+fn streaming_refuses_a_bad_checkpoint_and_falls_back_to_full_saves() {
+    let dir = Temp::new();
+    let path = dir.file();
+    let side = dir.0.join(".conversations.json.trellis-stream");
+    let mut s = crate::State::default();
+    crate::scene_home(&mut s);
+    s.path = Some(path.clone());
+    s.engine = crate::EngineState::Loading("demo".into());
+    s.draft = rune::TextEdit::new("Question");
+    s.send(&mut rune::Tx::default());
+    let request_id = s.active.as_ref().unwrap().request_id.clone();
+    let delta = |s: &mut crate::State, text: &str| {
+        s.apply(crate::engine::Event::Delta {
+            request_id: request_id.clone(),
+            phase: crate::engine::Phase::Answer,
+            text: text.into(),
+        });
+    };
+    let base = load(&path).unwrap().unwrap();
+    delta(&mut s, "A");
+    crate::poll(&mut s, 1.1, &mut rune::Tx::default());
+    assert_eq!(std::fs::metadata(&side).unwrap().mode() & 0o777, 0o600);
+    let bytes = std::fs::read(&side).unwrap();
+    for (field, bad) in [
+        ("id", json!("other")),
+        ("role", json!("user")),
+        ("wasStreaming", json!(false)),
+    ] {
+        let mut v: Value = serde_json::from_slice(&bytes).unwrap();
+        v["reply"][field] = bad;
+        atomic_write(&side, &serde_json::to_vec(&v).unwrap()).unwrap();
+        assert_eq!(load(&path).unwrap().unwrap(), base);
+    }
+    atomic_write(&side, &bytes[..bytes.len() / 2]).unwrap();
+    assert_eq!(load(&path).unwrap().unwrap(), base);
+    std::fs::remove_file(&side).unwrap();
+    std::fs::create_dir(&side).unwrap();
+    delta(&mut s, "B");
+    crate::poll(&mut s, 2.2, &mut rune::Tx::default());
+    assert_eq!(decode(&std::fs::read(&path).unwrap()).unwrap(), s.ws);
+    std::fs::remove_dir(&side).unwrap();
+
+    delta(&mut s, "C");
+    s.draft = rune::TextEdit::new("next question");
+    s.touch();
+    delta(&mut s, "D");
+    crate::poll(&mut s, 3.3, &mut rune::Tx::default());
+    assert!(!side.exists());
+    let ws = decode(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(drafts(&ws).unwrap()[0].text, "next question");
+    assert_eq!(ws.conversations[0].messages.last().unwrap().content, "ABCD");
+
+    delta(&mut s, "E");
+    crate::poll(&mut s, 4.4, &mut rune::Tx::default());
+    assert!(side.exists());
+    atomic_write(&path, b"unreadable").unwrap();
+    delta(&mut s, "F");
+    crate::poll(&mut s, 5.5, &mut rune::Tx::default());
+    assert!(s.save_incomplete && s.warning.is_some());
+    assert_eq!(std::fs::read(path).unwrap(), b"unreadable");
+    assert!(side.exists());
+}
+
+#[test]
 fn the_packaged_app_uses_the_apps_history_and_builds_their_own() {
     assert!(is_app_executable(Path::new(
         "/Applications/MLXL3 Desktop.app/Contents/MacOS/MLXL3Studio"

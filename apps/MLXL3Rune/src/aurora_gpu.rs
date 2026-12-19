@@ -525,7 +525,9 @@ impl<S: AuroraState + 'static> Compositor<S> for Aurora {
             points[0] as f32 / aurora::CELL_W,
             points[1] as f32 / aurora::CELL_H,
         ];
-        let time = if self.animate {
+        // Pausing the display link during a reply must not reset the light.
+        // Only a slot explicitly requesting a still image uses the origin.
+        let time = if slot.data[0] == 0. {
             self.playback.phase(self.elapsed) as f32
         } else {
             0.

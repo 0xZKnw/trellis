@@ -1,4 +1,4 @@
-//! MCG decode. Keep independent immutable weight arrays so a queued MLX
+//! MCG and MUL1 K2 decode. Keep independent immutable weight arrays so a queued MLX
 //! operation can outlive eviction without a slot overwrite or a GPU fence.
 use super::pipeline::{self, Reuse};
 use super::{EXPERTS, INNER, LATENT, TOP, decode_budget, experts::relu2, retain_experts};
@@ -54,16 +54,20 @@ pub(super) fn supported(c: &Checkpoint, prefix: &str) -> bool {
     } else {
         return false;
     };
-    get("trellis").is_some_and(|t| {
-        matches!(t.dtype.as_str(), "I16" | "U16")
-            && matches!(t.shape.as_slice(), [i,o,k] if *i==input/16 && *o==output/16
-                && (*k==32 || (*k==16 && input==INNER)))
-    }) && get("suh").is_some_and(|t| t.dtype == "F16" && t.shape == [input])
+    let sc = c.model_type == "nemochonk";
+    get(if sc { "mul1" } else { "mcg" }).is_some()
+        && get("trellis").is_some_and(|t| {
+            matches!(t.dtype.as_str(), "I16" | "U16")
+                && matches!(t.shape.as_slice(), [i,o,k] if *i==input/16 && *o==output/16
+                && (*k==32 || (!sc && *k==16 && input==INNER)))
+        })
+        && get("suh").is_some_and(|t| t.dtype == "F16" && t.shape == [input])
         && get("svh").is_some_and(|t| t.dtype == "F16" && t.shape == [output])
         && get("bias").is_none()
 }
 
 struct Matrix {
+    cb: Codebook,
     words: Array,
     suh: Array,
     svh: Array,
@@ -71,7 +75,12 @@ struct Matrix {
 }
 
 impl Matrix {
-    fn read(arrays: &mut impl Iterator<Item = Array>, input: i32, output: i32) -> Result<Self> {
+    fn read(
+        arrays: &mut impl Iterator<Item = Array>,
+        input: i32,
+        output: i32,
+        cb: Codebook,
+    ) -> Result<Self> {
         let t = arrays.next().context("missing expert weights")?;
         let suh = arrays.next().context("missing expert input scales")?;
         let svh = arrays.next().context("missing expert output scales")?;
@@ -82,9 +91,10 @@ impl Matrix {
                 && svh.shape() == [output]
                 && suh.dtype() == Dtype::Float16
                 && svh.dtype() == Dtype::Float16,
-            "invalid MCG expert shape or scale type"
+            "invalid expert shape or scale type"
         );
         Ok(Self {
+            cb,
             k: t.shape()[2] / 16,
             words: t.reshape(&[-1])?.view(Dtype::UInt32)?,
             suh,
@@ -133,8 +143,9 @@ fn span(c: &Checkpoint, prefix: &str, parts: &[(&str, usize)]) -> Option<Span> {
 }
 
 struct Layout {
+    // MCG: two independent spans. SC: one interleaved record in `words`.
     words: Span,
-    scales: Span,
+    scales: Option<Span>,
     k: i32,
 }
 
@@ -142,9 +153,29 @@ impl Layout {
     fn new(c: &Checkpoint, prefix: &str) -> Option<Self> {
         for w in ["w1", "w2"] {
             let key = format!("{prefix}.{w}");
-            if !supported(c, &key) || !c.tensors.contains_key(&format!("{key}.mcg")) {
+            if !supported(c, &key) {
                 return None;
             }
+        }
+        if c.model_type == "nemochonk" {
+            return Some(Self {
+                words: span(
+                    c,
+                    prefix,
+                    &[
+                        ("w1.suh", 1536),
+                        ("w1.svh", 8192),
+                        ("w1.mul1", 4),
+                        ("w1.trellis", 786432),
+                        ("w2.suh", 8192),
+                        ("w2.svh", 1536),
+                        ("w2.mul1", 4),
+                        ("w2.trellis", 786432),
+                    ],
+                )?,
+                scales: None,
+                k: 2,
+            });
         }
         let k = c.tensors.get(&format!("{prefix}.w2.trellis"))?.shape[2] / 16;
         Some(Self {
@@ -153,7 +184,7 @@ impl Layout {
                 prefix,
                 &[("w1.trellis", 786432), ("w2.trellis", 393216 * k)],
             )?,
-            scales: span(
+            scales: Some(span(
                 c,
                 prefix,
                 &[
@@ -162,7 +193,7 @@ impl Layout {
                     ("w2.suh", 8192),
                     ("w2.svh", 1536),
                 ],
-            )?,
+            )?),
             k: k as i32,
         })
     }
@@ -232,12 +263,32 @@ impl PackedRead {
         let count = ids.len() * if split && ids.len() <= 2 { 3 } else { 2 };
         let mut sources = Vec::with_capacity(count);
         let mut ranges = Vec::with_capacity(count);
-        for &id in ids {
+        let mut interleaved = Vec::new();
+        for (slot, &id) in ids.iter().enumerate() {
             let layout = layer.get(id as usize).context("invalid packed expert")?;
-            for (s, dtype) in [
-                (&layout.words, Dtype::UInt32),
-                (&layout.scales, Dtype::Float16),
-            ] {
+            let Some(scales) = &layout.scales else {
+                use decode_budget::{SC_SCALE_BYTES, SC_WORD_BYTES, sc_record};
+                ensure!(
+                    layout.words.bytes == SC_WORD_BYTES + SC_SCALE_BYTES,
+                    "invalid SC pair"
+                );
+                sources.push((layout.words.file.as_ref(), layout.words.offset));
+                interleaved.push(sc_record(slot).context("invalid SC slot")?);
+                // SAFETY: sc_record fills both private arrays, including the
+                // two marker words. No views are made before the batch joins.
+                unsafe {
+                    buffers.push(Array::uninitialized(
+                        &[(SC_WORD_BYTES / 4) as i32],
+                        Dtype::UInt32,
+                    )?);
+                    buffers.push(Array::uninitialized(
+                        &[(SC_SCALE_BYTES / 2) as i32],
+                        Dtype::Float16,
+                    )?);
+                }
+                continue;
+            };
+            for (s, dtype) in [(&layout.words, Dtype::UInt32), (scales, Dtype::Float16)] {
                 if split && let Some(mid) = decode_budget::split_at(ids.len(), s.bytes) {
                     let second = s
                         .offset
@@ -258,7 +309,12 @@ impl PackedRead {
                 buffers.push(unsafe { Array::uninitialized(&[n], dtype)? });
             }
         }
-        let views: Vec<_> = ranges.iter().map(|r| r.as_slice()).collect();
+        let views: Vec<_> = if interleaved.is_empty() {
+            ranges.iter().map(|r| r.as_slice()).collect()
+        } else {
+            ensure!(ranges.is_empty(), "mixed expert layouts");
+            interleaved.iter().map(|r| r.as_slice()).collect()
+        };
         let batch = if let Some(workers) = async_workers {
             // SAFETY: no aliases or prior users. Each range covers a disjoint
             // part of a new buffer. ReadBatch owns the files and joins on drop.
@@ -288,18 +344,26 @@ impl PackedRead {
             .iter()
             .zip(pairs)
             .map(|(&id, [words, scales])| {
+                let layout = layer.get(id as usize).context("invalid packed expert")?;
+                let cb = if layout.scales.is_some() {
+                    Codebook::Mcg
+                } else {
+                    Codebook::Mul1
+                };
                 Ok([
                     Matrix {
+                        cb,
                         words: words.slice(0, 0, 196608)?,
                         suh: scales.slice(0, 0, 768)?,
                         svh: scales.slice(0, 768, 4864)?,
                         k: 2,
                     },
                     Matrix {
+                        cb,
                         words: words.slice(0, 196608, words.shape()[0])?,
                         suh: scales.slice(0, 4864, 8960)?,
                         svh: scales.slice(0, 8960, 9728)?,
-                        k: layer[id as usize].k,
+                        k: layout.k,
                     },
                 ])
             })
@@ -367,21 +431,23 @@ fn load(c: &Checkpoint, p: &str, ids: &[u32]) -> Result<Vec<Pair>> {
     for id in ids {
         for w in 1..=2 {
             let prefix = format!("{p}.experts.{id}.w{w}");
-            ensure!(
-                c.tensors.contains_key(&format!("{prefix}.mcg")) && supported(c, &prefix),
-                "unsupported expert {prefix}"
-            );
+            ensure!(supported(c, &prefix), "unsupported expert {prefix}");
             for suffix in ["trellis", "suh", "svh"] {
                 names.push(format!("{prefix}.{suffix}"));
             }
         }
     }
     let mut arrays = linear::checkpoint_arrays(c, &names, 4)?.into_iter();
+    let cb = if c.model_type == "nemochonk" {
+        Codebook::Mul1
+    } else {
+        Codebook::Mcg
+    };
     ids.iter()
         .map(|_| {
             Ok([
-                Matrix::read(&mut arrays, LATENT as i32, INNER as i32)?,
-                Matrix::read(&mut arrays, INNER as i32, LATENT as i32)?,
+                Matrix::read(&mut arrays, LATENT as i32, INNER as i32, cb)?,
+                Matrix::read(&mut arrays, INNER as i32, LATENT as i32, cb)?,
             ])
         })
         .collect()
@@ -434,6 +500,7 @@ pub(super) struct Cache {
     pub(super) overlaps: usize,
     pub(super) early_submissions: usize,
     pub(super) hits: usize,
+    pub(super) seeded: usize,
     pub(super) charged: u64,
     pub(super) profile: Profile,
 }
@@ -456,6 +523,39 @@ pub(super) struct Profile {
 }
 
 impl Cache {
+    // Transfer handles, never copy the payload. Walk backward by row so a
+    // repeatedly selected expert occupies just one slot, at its latest use.
+    pub(super) fn seed_suffix(
+        &mut self,
+        rows: &[[u32; TOP]],
+        mut loaded: HashMap<u32, (linear::Exl3Linear, linear::Exl3Linear)>,
+        slots: usize,
+    ) -> Result<()> {
+        ensure!(
+            self.entries.is_empty() && slots <= 32,
+            "invalid suffix cache"
+        );
+        for &id in rows.iter().rev().flatten() {
+            if self.entries.len() == slots {
+                break;
+            }
+            if let Some((up, down)) = loaded.remove(&id) {
+                let mut arrays = up
+                    .into_nano_weights()?
+                    .into_iter()
+                    .chain(down.into_nano_weights()?);
+                let pair = [
+                    Matrix::read(&mut arrays, LATENT as i32, INNER as i32, Codebook::Mcg)?,
+                    Matrix::read(&mut arrays, INNER as i32, LATENT as i32, Codebook::Mcg)?,
+                ];
+                self.charged += Self::charge(&pair);
+                self.entries.push((id, pair));
+            }
+        }
+        self.seeded = self.entries.len();
+        Ok(())
+    }
+
     pub(super) fn read_second(
         &mut self,
         reader: &Reader,
@@ -690,8 +790,10 @@ impl Cache {
         // Start only confirmed misses. Keep the private buffers guarded until
         // reserve joins the read, even when launching the resident GPU work fails.
         let mut demand = None;
-        if w.pipeline == pipeline::Pipeline::Concurrent
-            && let Some(layer) = w.reader.layers.get(p)
+        if matches!(
+            w.pipeline,
+            pipeline::Pipeline::Concurrent | pipeline::Pipeline::Warm
+        ) && let Some(layer) = w.reader.layers.get(p)
         {
             let cold: Vec<_> = ids
                 .iter()
@@ -788,6 +890,14 @@ fn project_joint(latent: &Array, rows: &[&Pair; 2 * TOP]) -> Result<Array> {
 fn project_subset(latent: &Array, rows: &[&Pair], rotations: bool) -> Result<Array> {
     let len = rows.len();
     ensure!((1..=TOP).contains(&len), "invalid expert subset");
+    // SC has a uniform K2 down projection. Preserve router order directly.
+    if rows[0][0].cb == Codebook::Mul1 {
+        let up = std::array::from_fn::<_, TOP, _>(|i| &rows[i.min(len - 1)][0]);
+        let down = std::array::from_fn::<_, TOP, _>(|i| &rows[i.min(len - 1)][1]);
+        let h = batch(latent, &up[..len], rotations)?;
+        let h = if rotations { h } else { relu2(&h, true)? };
+        return batch(&h, &down[..len], rotations);
+    }
     let mut indices = [0; TOP];
     let order = &mut indices[..len];
     for (i, slot) in order.iter_mut().enumerate() {
@@ -902,13 +1012,14 @@ fn batch(x: &Array, matrices: &[&Matrix], rotations: bool) -> Result<Array> {
     let rows = if joint && !mixed { 2 } else { n };
     ensure!(
         (x.shape() == [rows, input] || (!joint && x.shape() == [1, input]))
-            && matrices.iter().all(|m| (mixed || m.k == k)
+            && matrices.iter().all(|m| m.cb == first.cb
+                && (mixed || m.k == k)
                 && m.suh.shape() == [input]
                 && m.svh.shape() == [output]
                 && super::expert_words(input, output, m.k)
                     .is_some_and(|len| m.words.shape() == [len])
                 && m.words.dtype() == Dtype::UInt32),
-        "invalid grouped MCG projection"
+        "invalid grouped expert projection"
     );
     let join = |arrays: &[&Array], width| Array::concatenate(arrays, 0)?.reshape(&[n, width]);
     let suh = matrices.iter().map(|m| &m.suh).collect::<Vec<_>>();
@@ -936,17 +1047,19 @@ fn batch(x: &Array, matrices: &[&Matrix], rotations: bool) -> Result<Array> {
     key[..5].copy_from_slice(&[input, output, k, sg, splits].map(i64::from));
     key[5] = i64::from(rotations);
     key[6] = bindings as i64;
-    let kernel = array::prepared_kernel("nemo_mcg_qmv", key, || {
+    let cb = first.cb as u32;
+    key[7] = cb.into();
+    let kernel = array::prepared_kernel("nemo_expert_qmv", key, || {
         let lane = u8::from(rotations);
         let bits = if mixed {
             "slot_bits".to_owned()
         } else {
             k.to_string()
         };
-        let header = linear::codebook_header(Codebook::Mcg)
+        let header = linear::codebook_header(first.cb)
             + &format!(
                 "\n#define MLXL3_QMV_LANE_ORDER {lane}\n#define MLXL3_QMV_NT 4u\n#define MLXL3_QMV_MB 1u\n#define MLXL3_MATRIX_ROWS {bindings}u\n#define MLXL3_QMV_SG {sg}u\n#define MLXL3_K_BITS uint({bits})\n#define MLXL3_FUSE_OUTPUT 0\n#define K {bits}\n#define CB {}\n#define PACKED_U32 (8 * K)\n#define INPUT_DIMS {input}\n#define TILES_K {}\n#define TILES_N {}\n#define N_SPLITS {splits}\n#define OUTPUT_DIMS {output}\n",
-                Codebook::Mcg as u32,
+                cb,
                 input / 16,
                 output / 16
             );
@@ -965,7 +1078,7 @@ fn batch(x: &Array, matrices: &[&Matrix], rotations: bool) -> Result<Array> {
         }
         source.push_str(include_str!("../../shaders/_qmv_tile_kernel.metal"));
         array::PreparedKernel::new(
-            &format!("nemo_mcg_{input}_{output}_{k}_{sg}_{splits}_{lane}_{bindings}"),
+            &format!("nemo_expert_{cb}_{input}_{output}_{k}_{sg}_{splits}_{lane}_{bindings}"),
             &names.iter().map(String::as_str).collect::<Vec<_>>(),
             &["yhat"],
             &header,
@@ -1073,6 +1186,35 @@ mod tests {
                 assert!(rotate(&raw, &[&raw], width, false).is_err());
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "physical Apple GPU and turboderp SC 2.12"]
+    fn sc_packed_pair_matches_shard_and_checks_boundaries() -> Result<()> {
+        let path = std::env::var("NEMO_TEST_SNAPSHOT")?;
+        let mut c = crate::checkpoint::inspect(std::path::Path::new(&path))?;
+        super::super::sc::adapt(&mut c)?;
+        let p = "layers.5.experts.511";
+        let layer = [Layout::new(&c, p).unwrap()];
+        assert!(layer[0].scales.is_none());
+        let (pairs, n) = packed(&layer, &[0], false)?;
+        assert_eq!((n, pairs.len()), (1, 1));
+        for (i, m) in pairs[0].iter().enumerate() {
+            assert_eq!(m.cb, Codebook::Mul1);
+            for (name, array) in [("suh", &m.suh), ("svh", &m.svh), ("trellis", &m.words)] {
+                let key = format!("{p}.w{}.{name}", i + 1);
+                let bytes = c.tensors[&key].read_bytes()?;
+                assert!(!bytes.is_empty() && array.to_bytes()? == bytes);
+            }
+        }
+        let key = format!("{p}.w2.trellis");
+        c.tensors.get_mut(&key).unwrap().shape[2] = 40;
+        assert!(!supported(&c, &format!("{p}.w2")));
+        assert!(Layout::new(&c, p).is_none());
+        c.tensors.get_mut(&key).unwrap().shape[2] = 32;
+        c.tensors.get_mut(&key).unwrap().payload_offset += 1;
+        assert!(Layout::new(&c, p).is_none());
         Ok(())
     }
 

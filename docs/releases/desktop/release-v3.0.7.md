@@ -18,7 +18,7 @@ These are CLI results on AC power with macOS 27.2 and MLX 0.32.2. After one warm
 
 ## Installation and compatibility
 
-Use **Settings → Updates → Search** or [download the Apple Silicon DMG](https://github.com/0xZKnw/trellis/releases/download/v3.0.7/MLXL3-Desktop-v3.0.7-b143-Apple-Silicon.dmg). The app requires macOS 26.2 or newer. It is ad-hoc signed and has not been notarized. Windows uses a separate runtime. The Nano changes apply to Mac.
+Use **Settings → Updates → Search** or [download the Apple Silicon DMG](https://github.com/0xZKnw/trellis/releases/download/v3.0.7/MLXL3-Desktop-v3.0.7-b143-Apple-Silicon.dmg). The Mac app requires macOS 26.2 or newer. It is ad-hoc signed and has not been notarized. The [Windows x64 installer](https://github.com/0xZKnw/trellis/releases/download/v3.0.7/MLXL3-Desktop-v3.0.7-Windows-x64-setup.exe) uses a separate runtime. The Nano changes apply to Mac.
 
 Under **Models → Hugging Face → Recommended → Mistral → Mistral 5 Nano**, 2.12 bpw remains the default. Choose `sc_2.60bpw` under **Version** for the higher-precision export. Existing Henk0o downloads remain usable. SC is experimental and text only, with speculative decoding disabled.
 
@@ -30,12 +30,16 @@ The local Rune suite passed 383 tests, with 35 ignored by default. The three pac
 
 The disk image passed verification. The mounted app passed strict code signature checks, and its runtime matched the standalone Engine 3.0.4 archive byte for byte.
 
+All four [Windows packaging jobs](https://github.com/0xZKnw/trellis/actions/runs/50553262187) passed. The downloaded installer matched both the checksum file and GitHub’s SHA-256 digest.
+
 ## Artifacts
 
 - Source [`c97b2ccbc153038042053cbf282de0e82acf2cb0`](https://github.com/0xZKnw/trellis/commit/c97b2ccbc153038042053cbf282de0e82acf2cb0), tag `v3.0.7`.
 - `MLXL3-Desktop-v3.0.7-b143-Apple-Silicon.dmg` (165,627,316 bytes), SHA-256 `ffcd59eb76d69c62bbbe6a547c346a299b20f1d72bb358b1be1854226e5beec3`.
 - `MLXL3-Desktop-v3.0.7-b143-Apple-Silicon.dmg.sha256` (110 bytes), SHA-256 `adffe4a39256cd8a60d391fe372fa2d471964953095761849b533f4b1feafa2b`.
 - Bundled `mlxl3` (18,413,024 bytes), SHA-256 `0d0a1a45a41fc7c633bdf3b6190755fae7d86bfe882f77067867e38406c08237`.
+- `MLXL3-Desktop-v3.0.7-Windows-x64-setup.exe` (26,015,453 bytes), SHA-256 `adf169c6b29a9bb83e29141fbdecf034cbfdd8978f1932f8d6ed2ace1d45889a`.
+- `MLXL3-Desktop-v3.0.7-Windows-x64-setup.exe.sha256` (108 bytes), SHA-256 `e35317d5973b9333a484e5ed32b1251ea06e192bf63405d9e06534f079521f80`.
 
 ## Acknowledgements
 

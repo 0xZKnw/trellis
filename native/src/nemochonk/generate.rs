@@ -76,10 +76,6 @@ impl Weights {
         let mut tensors = HashMap::new();
         let mut router_bias = HashMap::new();
         let mut mode = Mode::configured()?;
-        // Fractional K2.5 uses the individual decoder, never integer K2.
-        if sc && checkpoint.bits != Some(2.12) && matches!(mode, Mode::Grouped(_)) {
-            mode = Mode::Reference;
-        }
         let (tag, other, multiplier) = if sc {
             ("mul1", "mcg", 0x83dcd12du32)
         } else {
@@ -259,6 +255,12 @@ impl Weights {
         let reserve = if paired { 512 << 20 } else { 0 };
         let layer_limit = decode_budget::layer_limit(resident.saturating_add(reserve))
             .context("NemoChonk weights leave insufficient space under 12 GB")?;
+        if sc && checkpoint.bits == Some(2.60) && matches!(mode, Mode::Grouped(_)) {
+            ensure!(
+                layer_limit >= TOP as u64 * decode_budget::FRACTIONAL,
+                "insufficient space for K2.5 experts"
+            );
+        }
         Ok(Self {
             embeddings,
             nano_shards: (0..PATTERN.len())
@@ -944,8 +946,8 @@ impl TextModel {
         let sc = checkpoint.model_type == "nemochonk";
         if sc {
             ensure!(
-                block == 0 && head.is_none(),
-                "Nano EXL3-SC requires sequential prefill and no MTP head"
+                matches!(block, 0 | 128) && head.is_none(),
+                "Nano EXL3-SC requires TRELLIS_NANO_BLOCK=0 or 128 and no MTP head"
             );
             sc::adapt(&mut checkpoint)?;
         }
@@ -1134,12 +1136,12 @@ impl TextModel {
         let loaded = Instant::now();
         let long = ids.len() + max_tokens > MTP_CONTEXT;
         let (size, head) = match prompt {
-            _ if long
-                && w.checkpoint.model_type == "mistral_large5"
-                && ids.len() > MTP_CONTEXT
-                && self.block == 0
-                && std::env::var_os("TRELLIS_NANO_BLOCK").is_none()
-                && array::supports_exl3_tensor_ops()? =>
+            _ if nano_auto_block(
+                ids.len(),
+                self.block,
+                std::env::var_os("TRELLIS_NANO_BLOCK").is_some(),
+            ) && array::supports_exl3_tensor_ops()?
+                && w.supports_auto_prefill() =>
             {
                 (128, None)
             }
@@ -1148,16 +1150,19 @@ impl TextModel {
             Prompt::Mtp(head) => (0, Some(head)),
         };
         let batched = nano_prefix(ids.len(), size, if ids.len() < 32 { 4 } else { 8 });
-        let boundary = if self.prefix.is_some() {
-            nano_checkpoint_end(batched, size)
-        } else {
+        let serial = size == 0 && head.is_none() && w.checkpoint.model_type == "nemochonk";
+        let boundary = if self.prefix.is_none() {
             0
+        } else if serial {
+            nano_serial_boundary(ids.len())
+        } else {
+            nano_checkpoint_end(batched, size)
         };
         let saved = self
             .prefix
             .as_ref()
             .and_then(std::cell::Cell::take)
-            .and_then(|saved| saved.resume(&ids[..boundary], long));
+            .and_then(|saved| saved.resume(&ids[..boundary], long, serial));
         let (offset, mut mixers, mut anchor) = match saved {
             Some((entry, anchor)) => (entry.ids.len(), entry.mixers, anchor),
             None => (
@@ -1177,7 +1182,7 @@ impl TextModel {
         if batched > 0 {
             let guard = || {
                 check()?;
-                check_memory()
+                check_memory(w)
             };
             guard()?;
             if boundary > 0 {
@@ -1211,7 +1216,24 @@ impl TextModel {
             }
             prompt_output = Some(prefill_suffix(w, &mut mixers, &ids[batched..], &guard)?);
         }
-        let mut token = ids[0];
+        // SC uses the same one-token step on both sides of the snapshot.
+        // Re-capture also when the previous entry already ends at boundary.
+        let start = if serial && boundary > 0 {
+            for (i, &id) in ids[offset..boundary].iter().enumerate() {
+                check()?;
+                check_memory(w)?;
+                let at = offset + i;
+                if nano_save_anchor(long, boundary, at) {
+                    anchor = Some(NanoPrefix::capture(&ids[..at], &mixers)?);
+                }
+                step(w, &mut mixers, id)?.eval()?;
+            }
+            pending = Some(NanoPrefix::capture(&ids[..boundary], &mixers)?);
+            boundary
+        } else {
+            0
+        };
+        let mut token = ids[start];
         let mut state = mtp::State::default();
         let mut proposal = None;
         let mut bonus = None;
@@ -1226,7 +1248,7 @@ impl TextModel {
             paired = paired_prefix(ids.len());
             for &[next, after] in ids[1..=paired].as_chunks::<2>().0 {
                 check()?;
-                check_memory()?;
+                check_memory(w)?;
                 let [a, b] = window::prefill(w, &mut mixers, [token, next])?;
                 state.prime(head, w, &a, next)?;
                 check()?;
@@ -1234,10 +1256,14 @@ impl TextModel {
                 token = after;
             }
         }
-        let consumed = if batched > 0 { ids.len() } else { paired + 1 };
+        let consumed = if batched > 0 {
+            ids.len()
+        } else {
+            start + paired + 1
+        };
         for &next in &ids[consumed..] {
             check()?;
-            check_memory()?;
+            check_memory(w)?;
             let streams = step(w, &mut mixers, token)?;
             if let Some(head) = head {
                 state.prime(head, w, &streams, next)?;
@@ -1253,7 +1279,7 @@ impl TextModel {
         let mut profile = None;
         for pos in 0..max_tokens {
             check()?;
-            check_memory()?;
+            check_memory(w)?;
             let mut verified_id = None;
             let (values, retry, hidden) = if let Some(row) = bonus.take() {
                 bonuses += 1;
@@ -1329,7 +1355,7 @@ impl TextModel {
         let rate = decode
             .filter(|&s| s > 0. && output.len() > 1)
             .map(|s| (output.len() - 1) as f64 / s);
-        check_memory()?;
+        check_memory(w)?;
         let kv_bytes: usize = mixers
             .iter()
             .filter_map(|m| m.kv.as_ref())
@@ -1375,7 +1401,11 @@ impl TextModel {
         "decode_tok_s":rate,"ids":output,"eos":token==2});
         if let Some(slot) = &self.prefix {
             check()?;
-            slot.set(pending.map(|latest| NanoSnapshots { latest, anchor }));
+            slot.set(pending.map(|latest| NanoSnapshots {
+                serial,
+                latest,
+                anchor,
+            }));
         }
         Ok(stats)
     }
@@ -1384,7 +1414,7 @@ impl TextModel {
 // Check at token boundaries, before admitting up to 28 cold top-10s. The
 // per-layer admission limit is the primary guard; this catches external
 // allocations and allocator overhead beyond the initial estimate.
-fn check_memory() -> Result<()> {
+fn check_memory(w: &Weights) -> Result<()> {
     let memory = array::memory_stats(false)?;
     let current = memory
         .process_footprint_bytes
@@ -1394,8 +1424,11 @@ fn check_memory() -> Result<()> {
                 .mlx_active_bytes
                 .saturating_add(memory.mlx_cache_bytes),
         );
+    let fractional = w.checkpoint.model_type == "nemochonk"
+        && w.checkpoint.bits == Some(2.60)
+        && matches!(w.mode, Mode::Grouped(_));
     ensure!(
-        current <= decode_budget::PROCESS_LIMIT - (512 << 20)
+        decode_budget::token_fits(current, fractional)
             && memory
                 .process_lifetime_peak_bytes
                 .is_some_and(|peak| peak <= decode_budget::PROCESS_LIMIT),
@@ -1555,7 +1588,7 @@ fn full_expert_cache_and_native_kv_fit_together() -> Result<()> {
         }
         assert!(cache.charged + decode_budget::LARGE > w.layer_limit);
         assert!(cache.len() >= (w.layer_limit / decode_budget::LARGE) as usize);
-        check_memory()?;
+        check_memory(w)?;
     }
     // Fill each history with exactly representable, nonconstant half values.
     // Append a real projected token and compare full-length FP32 attention.
@@ -1587,7 +1620,7 @@ fn full_expert_cache_and_native_kv_fit_together() -> Result<()> {
         }
     }
     assert_eq!(kv_bytes, 16 << 20);
-    check_memory()?;
+    check_memory(w)?;
     let counts: Vec<_> = moe_layers().map(|i| mixers[i].cache.len()).collect();
     let charged: u64 = mixers.iter().map(|m| m.cache.charged).sum();
     let gdp: usize = mixers.iter().filter(|m| m.state.is_some()).count();
@@ -1672,7 +1705,7 @@ fn joint_experts_match_individual_in_router_order() -> Result<()> {
                 identical(&hot[1], &same[1], &[TOP as i32, LATENT as i32])?;
                 assert_ne!(same[0].to_bytes()?, same[1].to_bytes()?);
             }
-            check_memory()?;
+            check_memory(w)?;
         }
         eprintln!("21 mixed-width layouts, hot/cold and shared experts at {p}");
         return Ok(());
@@ -1776,20 +1809,21 @@ fn gdp_updates_match_mlx() -> Result<()> {
 }
 
 #[test]
-#[ignore = "physical Apple M5, 24 GiB and turboderp SC 2.12"]
+#[ignore = "physical Apple M5, 24 GiB and turboderp SC 2.12 or 2.60"]
 fn sc_grouped_matches_individual() -> Result<()> {
     let path = std::env::var("NEMO_TEST_SNAPSHOT")?;
     let mut model = TextModel::load(checkpoint::inspect(Path::new(&path))?)?;
     let w = &mut model.weights;
-    assert_eq!(w.checkpoint.bits, Some(2.12));
+    assert!(matches!(w.checkpoint.bits, Some(2.12 | 2.60)));
     assert!(matches!(w.embeddings, NanoEmbeddings::Trellis(_)));
     assert_eq!(w.mode, Mode::Grouped(32));
     assert!(automatic_decode(w.mode, &w.reader));
     assert_eq!(w.pipeline, Pipeline::Scheduled);
     assert!(w.fused_gdp && w.expert_rotations);
-    assert_eq!(w.plans.len(), 312);
+    let fractional = w.checkpoint.bits == Some(2.60);
+    assert_eq!(w.plans.len(), if fractional { 313 } else { 312 });
     assert_eq!(w.projections.len(), 313);
-    assert!(!w.plans.contains_key("output")); // K3
+    assert_eq!(w.plans.contains_key("output"), fractional); // K4 vs K3
     for (name, plan) in &w.plans {
         let p = &w.projections[name];
         let x = Array::from_f32(
@@ -1967,7 +2001,13 @@ fn compare_decode<const N: usize>(model: &mut TextModel, modes: [Mode; N]) -> Re
                     logits(w, &streams)?
                 };
             if w.checkpoint.model_type == "nemochonk" {
-                assert!(!retry, "unexpected SC retry at {pos} with {mode:?}");
+                // The pinned 2.60 export needs one FP32 readout at position
+                // 49 even with individual experts. The 2.12 export needs none.
+                assert_eq!(
+                    retry,
+                    w.checkpoint.bits == Some(2.60) && pos == 48,
+                    "unexpected SC readout at {pos} with {mode:?}"
+                );
             } else if pos <= 48 {
                 assert_eq!(retry, pos == 48, "unexpected retry at {pos} with {mode:?}");
             }

@@ -4,6 +4,29 @@
 
 struct Expert { uint32_t up, down, in1, out1, in2, out2, k, pad; };
 
+// SC contains two complete [scales, MUL1 marker, words] projections.
+// File offsets may be unaligned and >4 GiB. Each staged slot starts at
+// an 8-byte boundary; the second scale vector is only 4-byte aligned.
+inline uint32_t nanoScStride(uint32_t width) {
+    return width == 32 || width == 40 ? 2 * (9732 + width * 24576) : 0;
+}
+
+inline bool nanoScExpert(uint32_t width, uint32_t id, uint64_t src, uint64_t bytes, Expert& e) {
+    uint32_t stride = nanoScStride(width);
+    if (!stride || id >= 512 || src < 16 || src > bytes || bytes > INT64_MAX || stride > bytes-src)
+        return false;
+    uint32_t first = id * stride, second = first + stride/2;
+    e.up = first+9732;
+    e.down = second+9732;
+    e.in1 = first;
+    e.out1 = first+1536;
+    e.in2 = second;
+    e.out2 = second+8192;
+    e.k = 2;
+    e.pad = 0;
+    return true;
+}
+
 inline bool nanoSpanFits(uint32_t bytes, uint32_t off, uint32_t len) {
     return off % 8 == 0 && off >= 16 && off <= bytes && len <= bytes - off;
 }

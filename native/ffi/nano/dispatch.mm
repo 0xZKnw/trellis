@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <array>
 #include <cerrno>
+#include <memory>
 #include <dispatch/dispatch.h>
 
 namespace {
@@ -34,15 +35,21 @@ extern "C" uint64_t nano_release_staging() noexcept {
 // checked read per selected expert per layer, including across 128-row
 // blocks. The GPU still uses a separate route plan for each original block.
 extern "C" int nano_batch(const char* shader, int fd, int layer, uint32_t rows,
-                         uint32_t bytes, const uint32_t* records,
+                         uint64_t bytes, const uint32_t* records, uint32_t width, const uint64_t* sources,
                          const uint16_t* x, const uint32_t* ids, const float* scores, float* out) noexcept {
     @autoreleasepool {
         try {
             if (!rows || rows>2048 || !shader || fd<0 || !x || !ids || !scores || !out) return -1;
-            static thread_local Runner run([NSString stringWithUTF8String:shader]);
-            nano::Layer bank(run.device,fd,bytes,records,staging.weights);
-            // The checked spans of distinct experts do not overlap. Preserve
-            // file offsets in one reusable device buffer across all layers.
+            if (width && !nanoScStride(width)) return -1;
+            static thread_local std::unique_ptr<Runner> runner;
+            static thread_local uint32_t activeWidth;
+            if (!runner || activeWidth != width) {
+                runner = std::make_unique<Runner>([NSString stringWithFormat:@"#define SC_WIDTH %u\n%s",width,shader]);
+                activeWidth = width;
+            }
+            auto& run = *runner;
+            nano::Layer bank(run.device,fd,bytes,records,width,sources,staging.weights);
+            // MCG preserves file offsets. SC stages one contiguous record per slot.
             {
                 bool errors[4]={};
                 auto failures=errors;
@@ -61,14 +68,20 @@ extern "C" int nano_batch(const char* shader, int fd, int layer, uint32_t rows,
                     for (size_t t=j*used/4;t<(j+1)*used/4;++t) {
                         auto e=table[work[t]];
                         auto copy=[&](uint32_t off, uint32_t len) {
+                            uint64_t src=width ? sources[work[t]] : off;
                             while (len) {
-                                auto count=pread(fd,dst+off,len,off);
+                                auto count=pread(fd,dst+off,len,off_t(src));
                                 if (count<0 && errno==EINTR) continue;
                                 if (count<=0) { failures[j]=true; return; }
                                 off+=uint32_t(count);
+                                src+=uint32_t(count);
                                 len-=uint32_t(count);
                             }
                         };
+                        if (width) {
+                            copy(e.in1,nanoScStride(width));
+                            continue;
+                        }
                         // Merge only contiguous checked spans of this expert. Never
                         // read across another expert, even on a reordered export.
                         if (uint64_t(e.up) + 786432 == e.down) {

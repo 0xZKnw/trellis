@@ -1,4 +1,4 @@
-//! MCG and MUL1 K2 decode. Keep independent immutable weight arrays so a queued MLX
+//! MCG and MUL1 K2/K2.5 decode. Keep independent immutable weight arrays so a queued MLX
 //! operation can outlive eviction without a slot overwrite or a GPU fence.
 use super::pipeline::{self, Reuse};
 use super::{EXPERTS, INNER, LATENT, TOP, decode_budget, experts::relu2, retain_experts};
@@ -46,6 +46,18 @@ impl Mode {
 }
 
 pub(super) fn supported(c: &Checkpoint, prefix: &str) -> bool {
+    supported_width(c, prefix, expert_width(c))
+}
+
+fn expert_width(c: &Checkpoint) -> usize {
+    if c.model_type == "nemochonk" && c.bits == Some(2.60) {
+        40
+    } else {
+        32
+    }
+}
+
+fn supported_width(c: &Checkpoint, prefix: &str, width: usize) -> bool {
     let get = |suffix: &str| c.tensors.get(&format!("{prefix}.{suffix}"));
     let (input, output) = if prefix.ends_with(".w1") {
         (LATENT, INNER)
@@ -59,7 +71,7 @@ pub(super) fn supported(c: &Checkpoint, prefix: &str) -> bool {
         && get("trellis").is_some_and(|t| {
             matches!(t.dtype.as_str(), "I16" | "U16")
                 && matches!(t.shape.as_slice(), [i,o,k] if *i==input/16 && *o==output/16
-                && (*k==32 || (!sc && *k==16 && input==INNER)))
+                && (*k==width || (!sc && *k==16 && input==INNER)))
         })
         && get("suh").is_some_and(|t| t.dtype == "F16" && t.shape == [input])
         && get("svh").is_some_and(|t| t.dtype == "F16" && t.shape == [output])
@@ -72,6 +84,7 @@ struct Matrix {
     suh: Array,
     svh: Array,
     k: i32,
+    fractional: bool,
 }
 
 impl Matrix {
@@ -86,7 +99,8 @@ impl Matrix {
         let svh = arrays.next().context("missing expert output scales")?;
         ensure!(
             matches!(t.dtype(), Dtype::Int16 | Dtype::UInt16)
-                && matches!(t.shape(), [i,o,16|32] if *i==input/16 && *o==output/16)
+                && matches!(t.shape(), [i,o,width] if *i==input/16 && *o==output/16
+                    && (matches!(width, 16 | 32) || (cb == Codebook::Mul1 && *width == 40)))
                 && suh.shape() == [input]
                 && svh.shape() == [output]
                 && suh.dtype() == Dtype::Float16
@@ -96,6 +110,7 @@ impl Matrix {
         Ok(Self {
             cb,
             k: t.shape()[2] / 16,
+            fractional: t.shape()[2] == 40,
             words: t.reshape(&[-1])?.view(Dtype::UInt32)?,
             suh,
             svh,
@@ -149,33 +164,57 @@ struct Layout {
     k: i32,
 }
 
+// SC exporters interleave scales, multiplier and words for each projection.
+// Both the block and the single-token reader require the same checked span.
+pub(super) fn sc_span(c: &Checkpoint, prefix: &str, width: usize) -> Option<(Arc<File>, u64)> {
+    let words = match width {
+        32 => 786432,
+        40 => 983040,
+        _ => return None,
+    };
+    for w in ["w1", "w2"] {
+        if !supported_width(c, &format!("{prefix}.{w}"), width) {
+            return None;
+        }
+    }
+    let record = span(
+        c,
+        prefix,
+        &[
+            ("w1.suh", 1536),
+            ("w1.svh", 8192),
+            ("w1.mul1", 4),
+            ("w1.trellis", words),
+            ("w2.suh", 8192),
+            ("w2.svh", 1536),
+            ("w2.mul1", 4),
+            ("w2.trellis", words),
+        ],
+    )?;
+    Some((record.file, record.offset))
+}
+
 impl Layout {
     fn new(c: &Checkpoint, prefix: &str) -> Option<Self> {
+        if c.model_type == "nemochonk" {
+            let width = expert_width(c);
+            let (file, offset) = sc_span(c, prefix, width)?;
+            return Some(Self {
+                words: Span {
+                    file,
+                    offset,
+                    bytes: decode_budget::sc_word_bytes(width == 40)
+                        + decode_budget::SC_SCALE_BYTES,
+                },
+                scales: None,
+                k: 2,
+            });
+        }
         for w in ["w1", "w2"] {
             let key = format!("{prefix}.{w}");
             if !supported(c, &key) {
                 return None;
             }
-        }
-        if c.model_type == "nemochonk" {
-            return Some(Self {
-                words: span(
-                    c,
-                    prefix,
-                    &[
-                        ("w1.suh", 1536),
-                        ("w1.svh", 8192),
-                        ("w1.mul1", 4),
-                        ("w1.trellis", 786432),
-                        ("w2.suh", 8192),
-                        ("w2.svh", 1536),
-                        ("w2.mul1", 4),
-                        ("w2.trellis", 786432),
-                    ],
-                )?,
-                scales: None,
-                k: 2,
-            });
         }
         let k = c.tensors.get(&format!("{prefix}.w2.trellis"))?.shape[2] / 16;
         Some(Self {
@@ -267,20 +306,19 @@ impl PackedRead {
         for (slot, &id) in ids.iter().enumerate() {
             let layout = layer.get(id as usize).context("invalid packed expert")?;
             let Some(scales) = &layout.scales else {
-                use decode_budget::{SC_SCALE_BYTES, SC_WORD_BYTES, sc_record};
+                use decode_budget::{SC_SCALE_BYTES, sc_record, sc_word_bytes};
+                let fractional = layout.words.bytes == sc_word_bytes(true) + SC_SCALE_BYTES;
+                let bytes = sc_word_bytes(fractional);
                 ensure!(
-                    layout.words.bytes == SC_WORD_BYTES + SC_SCALE_BYTES,
+                    layout.words.bytes == bytes + SC_SCALE_BYTES,
                     "invalid SC pair"
                 );
                 sources.push((layout.words.file.as_ref(), layout.words.offset));
-                interleaved.push(sc_record(slot).context("invalid SC slot")?);
+                interleaved.push(sc_record(slot, fractional).context("invalid SC slot")?);
                 // SAFETY: sc_record fills both private arrays, including the
                 // two marker words. No views are made before the batch joins.
                 unsafe {
-                    buffers.push(Array::uninitialized(
-                        &[(SC_WORD_BYTES / 4) as i32],
-                        Dtype::UInt32,
-                    )?);
+                    buffers.push(Array::uninitialized(&[(bytes / 4) as i32], Dtype::UInt32)?);
                     buffers.push(Array::uninitialized(
                         &[(SC_SCALE_BYTES / 2) as i32],
                         Dtype::Float16,
@@ -350,17 +388,21 @@ impl PackedRead {
                 } else {
                     Codebook::Mul1
                 };
+                let fractional = cb == Codebook::Mul1 && words.shape()[0] == 2 * 245760;
+                let split = if fractional { 245760 } else { 196608 };
                 Ok([
                     Matrix {
                         cb,
-                        words: words.slice(0, 0, 196608)?,
+                        fractional,
+                        words: words.slice(0, 0, split)?,
                         suh: scales.slice(0, 0, 768)?,
                         svh: scales.slice(0, 768, 4864)?,
                         k: 2,
                     },
                     Matrix {
                         cb,
-                        words: words.slice(0, 196608, words.shape()[0])?,
+                        fractional,
+                        words: words.slice(0, split, words.shape()[0])?,
                         suh: scales.slice(0, 4864, 8960)?,
                         svh: scales.slice(0, 8960, 9728)?,
                         k: layout.k,
@@ -713,7 +755,9 @@ impl Cache {
     }
 
     fn charge(pair: &Pair) -> u64 {
-        if pair[1].k == 1 {
+        if pair[1].fractional {
+            decode_budget::FRACTIONAL
+        } else if pair[1].k == 1 {
             decode_budget::SMALL
         } else {
             decode_budget::LARGE
@@ -890,7 +934,7 @@ fn project_joint(latent: &Array, rows: &[&Pair; 2 * TOP]) -> Result<Array> {
 fn project_subset(latent: &Array, rows: &[&Pair], rotations: bool) -> Result<Array> {
     let len = rows.len();
     ensure!((1..=TOP).contains(&len), "invalid expert subset");
-    // SC has a uniform K2 down projection. Preserve router order directly.
+    // SC has a uniform down projection. Preserve router order directly.
     if rows[0][0].cb == Codebook::Mul1 {
         let up = std::array::from_fn::<_, TOP, _>(|i| &rows[i.min(len - 1)][0]);
         let down = std::array::from_fn::<_, TOP, _>(|i| &rows[i.min(len - 1)][1]);
@@ -1008,6 +1052,7 @@ fn batch(x: &Array, matrices: &[&Matrix], rotations: bool) -> Result<Array> {
     let n = matrices.len() as i32;
     let first = matrices[0];
     let (input, output, k) = (first.suh.shape()[0], first.svh.shape()[0], first.k);
+    let fractional = first.fractional;
     let mixed = joint && input == INNER as i32;
     let rows = if joint && !mixed { 2 } else { n };
     ensure!(
@@ -1016,8 +1061,17 @@ fn batch(x: &Array, matrices: &[&Matrix], rotations: bool) -> Result<Array> {
                 && (mixed || m.k == k)
                 && m.suh.shape() == [input]
                 && m.svh.shape() == [output]
-                && super::expert_words(input, output, m.k)
-                    .is_some_and(|len| m.words.shape() == [len])
+                && m.fractional == fractional
+                && if fractional {
+                    !joint
+                        && m.cb == Codebook::Mul1
+                        && m.k == 2
+                        && matches!((input, output), (768, 4096) | (4096, 768))
+                        && m.words.shape() == [245760]
+                } else {
+                    super::expert_words(input, output, m.k)
+                        .is_some_and(|len| m.words.shape() == [len])
+                }
                 && m.words.dtype() == Dtype::UInt32),
         "invalid grouped expert projection"
     );
@@ -1040,8 +1094,12 @@ fn batch(x: &Array, matrices: &[&Matrix], rotations: bool) -> Result<Array> {
             .reshape(&[-1])?
     };
     let sg = if array::is_m5_gpu()? { 8 } else { 4 };
-    let splits = contracts::exl3_projection_splits(input as u32, output as u32)
-        .context("invalid split")? as i32;
+    let splits = if fractional {
+        1 // Match the single SIMD reduction of packed::raw.
+    } else {
+        contracts::exl3_projection_splits(input as u32, output as u32).context("invalid split")?
+            as i32
+    };
     let mut key = [0i64; 16];
     let k = if mixed { 0 } else { k };
     key[..5].copy_from_slice(&[input, output, k, sg, splits].map(i64::from));
@@ -1049,6 +1107,7 @@ fn batch(x: &Array, matrices: &[&Matrix], rotations: bool) -> Result<Array> {
     key[6] = bindings as i64;
     let cb = first.cb as u32;
     key[7] = cb.into();
+    key[8] = fractional.into();
     let kernel = array::prepared_kernel("nemo_expert_qmv", key, || {
         let lane = u8::from(rotations);
         let bits = if mixed {
@@ -1056,7 +1115,7 @@ fn batch(x: &Array, matrices: &[&Matrix], rotations: bool) -> Result<Array> {
         } else {
             k.to_string()
         };
-        let header = linear::codebook_header(first.cb)
+        let mut header = linear::codebook_header(first.cb)
             + &format!(
                 "\n#define MLXL3_QMV_LANE_ORDER {lane}\n#define MLXL3_QMV_NT 4u\n#define MLXL3_QMV_MB 1u\n#define MLXL3_MATRIX_ROWS {bindings}u\n#define MLXL3_QMV_SG {sg}u\n#define MLXL3_K_BITS uint({bits})\n#define MLXL3_FUSE_OUTPUT 0\n#define K {bits}\n#define CB {}\n#define PACKED_U32 (8 * K)\n#define INPUT_DIMS {input}\n#define TILES_K {}\n#define TILES_N {}\n#define N_SPLITS {splits}\n#define OUTPUT_DIMS {output}\n",
                 cb,
@@ -1076,9 +1135,20 @@ fn batch(x: &Array, matrices: &[&Matrix], rotations: bool) -> Result<Array> {
             names.push("rates".to_owned());
             source.push_str("const int slot_bits = int(rates[threadgroup_position_in_grid.y]);\n");
         }
-        source.push_str(include_str!("../../shaders/_qmv_tile_kernel.metal"));
+        if fractional {
+            let inverse = crate::codec::permutation_inverse()
+                .map(|v| v.to_string())
+                .join(",");
+            header.push_str(&format!("constant ushort exl3_inv[256]={{{inverse}}};\n"));
+            source.push_str(include_str!("../../shaders/nemo_expert_fractional.metal"));
+        } else {
+            source.push_str(include_str!("../../shaders/_qmv_tile_kernel.metal"));
+        }
         array::PreparedKernel::new(
-            &format!("nemo_expert_{cb}_{input}_{output}_{k}_{sg}_{splits}_{lane}_{bindings}"),
+            &format!(
+                "nemo_expert_{cb}_{input}_{output}_{k}_{sg}_{splits}_{lane}_{bindings}_{}",
+                u8::from(fractional)
+            ),
             &names.iter().map(String::as_str).collect::<Vec<_>>(),
             &["yhat"],
             &header,
@@ -1094,13 +1164,18 @@ fn batch(x: &Array, matrices: &[&Matrix], rotations: bool) -> Result<Array> {
         rates = Array::from_u32(&bits, &[n])?;
         inputs.push(&rates);
     }
+    let (grid, group) = if fractional {
+        ([output * 32, n, 1], [32, 1, 1])
+    } else {
+        ([output / 64 * sg * 32, n, splits], [sg * 32, 1, 1])
+    };
     let partials = kernel
         .run(
             &inputs,
             &[&[n, splits, output]],
             &[Dtype::Float32],
-            [output / 64 * sg * 32, n, splits],
-            [sg * 32, 1, 1],
+            grid,
+            group,
         )?
         .remove(0);
     let sum = if splits == 1 {
@@ -1190,7 +1265,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "physical Apple GPU and turboderp SC 2.12"]
+    #[ignore = "physical Apple GPU and turboderp SC 2.12 or 2.60"]
     fn sc_packed_pair_matches_shard_and_checks_boundaries() -> Result<()> {
         let path = std::env::var("NEMO_TEST_SNAPSHOT")?;
         let mut c = crate::checkpoint::inspect(std::path::Path::new(&path))?;
@@ -1200,8 +1275,14 @@ mod tests {
         assert!(layer[0].scales.is_none());
         let (pairs, n) = packed(&layer, &[0], false)?;
         assert_eq!((n, pairs.len()), (1, 1));
+        let fractional = c.bits == Some(2.60);
+        assert_eq!(
+            Cache::charge(&pairs[0]),
+            if fractional { 2031616 } else { 1638400 }
+        );
         for (i, m) in pairs[0].iter().enumerate() {
             assert_eq!(m.cb, Codebook::Mul1);
+            assert_eq!(m.fractional, fractional);
             for (name, array) in [("suh", &m.suh), ("svh", &m.svh), ("trellis", &m.words)] {
                 let key = format!("{p}.w{}.{name}", i + 1);
                 let bytes = c.tensors[&key].read_bytes()?;
@@ -1209,10 +1290,11 @@ mod tests {
             }
         }
         let key = format!("{p}.w2.trellis");
-        c.tensors.get_mut(&key).unwrap().shape[2] = 40;
+        let width = c.tensors[&key].shape[2];
+        c.tensors.get_mut(&key).unwrap().shape[2] = if fractional { 32 } else { 40 };
         assert!(!supported(&c, &format!("{p}.w2")));
         assert!(Layout::new(&c, p).is_none());
-        c.tensors.get_mut(&key).unwrap().shape[2] = 32;
+        c.tensors.get_mut(&key).unwrap().shape[2] = width;
         c.tensors.get_mut(&key).unwrap().payload_offset += 1;
         assert!(Layout::new(&c, p).is_none());
         Ok(())

@@ -20,17 +20,29 @@ inline Buffer allocate(id<MTLDevice> d, size_t bytes) {
 }
 struct Layer {
     Buffer table, weights;
-    Layer(id<MTLDevice> device, int fd, uint32_t length, const uint32_t* records,
+    Layer(id<MTLDevice> device, int fd, uint64_t bytes, const uint32_t* records,
+          uint32_t width, const uint64_t* sources,
           __strong Buffer& active) {
         struct stat st {};
-        if (!records || fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size != length)
+        if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size < 0 || uint64_t(st.st_size) != bytes)
             throw std::runtime_error("Invalid Nano expert shard");
         table = allocate(device,512*sizeof(Expert));
-        std::memcpy(table.contents, records, 512 * sizeof(Expert));
-        auto experts = static_cast<const Expert*>(table.contents);
-        for (size_t i = 0; i < 512; ++i)
-            if (!validExpert(experts[i], length))
-                throw std::runtime_error("Invalid Nano expert span");
+        auto experts = static_cast<Expert*>(table.contents);
+        uint32_t length;
+        if (width) {
+            if (!sources || records) throw std::runtime_error("Invalid Nano SC table");
+            for (uint32_t i = 0; i < 512; ++i)
+                if (!nanoScExpert(width, i, sources[i], bytes, experts[i]))
+                    throw std::runtime_error("Invalid Nano SC span");
+            length = nanoScStride(width)*512;
+        } else {
+            if (!records || sources || bytes > UINT32_MAX) throw std::runtime_error("Invalid Nano MCG table");
+            length = uint32_t(bytes);
+            std::memcpy(experts, records, 512 * sizeof(Expert));
+            for (size_t i = 0; i < 512; ++i)
+                if (!validExpert(experts[i], length))
+                    throw std::runtime_error("Invalid Nano expert span");
+        }
         if (!active || active.length<length) {
             active=nil;
             active=allocate(device,length);

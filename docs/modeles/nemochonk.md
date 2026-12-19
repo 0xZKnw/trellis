@@ -18,11 +18,27 @@ model=$(hf download turboderp/NemoChonk-Nano-95B-A7B-Preview-exl3 \
 target/release/trellis nemo "$model" -p 'Quelle est la capitale de la France ?' -n 32
 ```
 
-Le chemin SC se limite au texte. Les deux versions traitent le prompt token par token, sans reprise par blocs. Laisser `TRELLIS_NANO_BLOCK` et `MLXL3_NEMO_MTP_HEAD` non définies. Les mesures et réglages MCG plus bas concernent Henk0o.
+Le chemin SC se limite au texte. Dans Desktop 3.0.5 avec le moteur 3.0.2, chaque retour d’outil relit le prompt entier. [Engine 3.0.3, inclus dans Desktop 3.0.6](../performance/general/nano-sc-prefill-20261219.md), réutilise le préfixe commun dans le même bridge. Sur M5 compatible, les deux exports ci-dessus utilisent automatiquement des blocs de 128 au-delà de 2 048 tokens d’entrée. Le calcul par blocs peut modifier la réponse. `TRELLIS_NANO_BLOCK=0` rétablit le calcul séquentiel avec cache de préfixe. Laisser `MLXL3_NEMO_MTP_HEAD` non définie. Les mesures et réglages MCG plus bas concernent Henk0o.
 
-### Décodage SC 2,12 sur M5
+### Décodage SC sur M5
 
-Sur M5 avec au moins 24 Gio, le moteur local active automatiquement le calcul groupé du 2,12. Il charge chaque paire de matrices manquante et ses échelles en une lecture vectorisée, conserve les experts récemment utilisés et calcule les dix experts sélectionnés dans l’ordre du routeur. Le profil automatique requiert les 28 couches dans la disposition publiée et les réglages de décodage par défaut. `MLXL3_NEMO_DECODE=reference` rétablit les projections individuelles. Le 2,60 utilise toujours les projections individuelles pour ses experts à 2,5 bits.
+Sur M5 avec au moins 24 Gio, Engine 3.0.3 active automatiquement le calcul groupé du 2,12 et du 2,60. Il charge chaque paire de matrices manquante et ses échelles en une lecture vectorisée, conserve les experts récemment utilisés et calcule les dix experts sélectionnés dans l’ordre du routeur. Le profil automatique requiert les 28 couches dans la disposition publiée et les réglages de décodage par défaut. `MLXL3_NEMO_DECODE=reference` rétablit les projections individuelles. Le moteur 3.0.2 ne groupe que le 2,12.
+
+#### 2,60 bpw : experts à 2,5 bits
+
+[Essai 63a2](../../opti.md#nemochonk-20261219-63--décodage-sc-260-et-préremplissage-intermédiaire) : M5 24 Gio sur secteur, MLX 0.32.2, CLI `trellis nemo`, même révision 2,60, sans réflexion ni MTP. Question sur l’arc-en-ciel, 26 tokens d’entrée et 64 tokens générés. Une chauffe par moteur puis trois séquences ABBA, avec un processus par passage. Médianes sur six passages par moteur, sauf les pics mémoire.
+
+| Mesure | Projections individuelles (62f) | Calcul groupé (63a2) |
+|---|---:|---:|
+| Génération, 63 intervalles | 4,50 tok/s | 13,52 tok/s |
+| Premier token hors chargement | 6,99 s | 2,49 s |
+| Chargement | 2,87 s | 2,97 s |
+| Pic mémoire du processus | 3,25 Go | 7,30 Go |
+| Pic MLX | 2,99 Go | 7,01 Go |
+
+Les douze passages ont donné le même texte et les mêmes identifiants. Le contrôle numérique a comparé bit à bit les 262 144 scores à chacune des 89 positions et les états à cinq positions. Les deux modes ont eu besoin de la même reprise en FP32 à la position 49. Le gain concerne le moteur sur cette question courte. Les temps précèdent le renforcement de la garde mémoire entre tokens.
+
+#### 2,12 bpw : experts à 2 bits
 
 [Essai 58a](../../opti.md#nemochonk-20261219-58--décodage-groupé-sc-212-sur-m5) : M5 24 Gio sur batterie, MLX 0.32.2, CLI `trellis nemo`, même révision 2,12. Une chauffe par moteur puis trois séquences ABBA, avec un processus par passage. Question sur l’arc-en-ciel, 26 tokens d’entrée et 64 tokens générés sans réflexion. Médianes sur six passages par moteur, sauf les pics mémoire.
 
@@ -33,7 +49,7 @@ Sur M5 avec au moins 24 Gio, le moteur local active automatiquement le calcul gr
 | Chargement | 2,63 s | 2,66 s |
 | Pic mémoire du processus | 3,15 Go | 6,42 Go |
 
-Les douze passages ont produit les mêmes identifiants et le même texte. Le contrôle numérique séparé a retrouvé les mêmes 262 144 scores finis, bit à bit, aux 89 positions de cette séquence. Le gain mesuré concerne ce prompt court ; le préremplissage de longues conversations reste à évaluer.
+Les douze passages ont produit les mêmes identifiants et le même texte. Le contrôle numérique séparé a retrouvé les mêmes 262 144 scores finis, bit à bit, aux 89 positions de cette séquence. Le gain mesuré concerne ce prompt court. Les [mesures de préremplissage long](../performance/general/nano-sc-prefill-20261219.md) utilisent un autre protocole.
 
 ## Utiliser le checkpoint EXL3 MCG
 
@@ -72,9 +88,9 @@ Les champs `dsa_fp8_tokens`, `kv_bytes` et `nano_reused_tokens` indiquent le nom
 
 Sur M5 24 Gio, le profil automatique a traité **131 006 tokens d’entrée sans reprise**, puis généré **64 tokens à 19,77 tok/s** sur le pont de Trellis. Le premier token a demandé 692,42 s et le moteur a culminé à 6,80 Go. Ce passage unique utilise un remplissage répétitif suivi de la question sur l’arc-en-ciel. Il mesure le coût du contexte et le décodage sur cette réponse.
 
-Lors de l’intégration initiale du cache, le modèle a retrouvé une clé placée au début de 131 064 tokens avec 32 768 tokens réutilisés. Le compteur `prefill_tps` inclut les tokens repris. Pour mesurer le travail restant, diviser `prompt_tokens - nano_reused_tokens` par `ttft_seconds`.
+Lors de l’intégration initiale du cache, le modèle a retrouvé une clé placée au début de 131 064 tokens avec 32 768 tokens réutilisés. Le compteur `prefill_tps` incluait alors les tokens repris. Le bridge corrigé calcule ce débit en divisant `evaluated_prompt_tokens` (`prompt_tokens - nano_reused_tokens`) par `ttft_seconds`.
 
-## Préremplissage par blocs sur M5
+## Préremplissage MCG par blocs sur M5
 
 Sur M5 compatible, les prompts de plus de 2 048 tokens utilisent automatiquement des blocs de 128, par groupes de 2 048 tokens au maximum. Les prompts plus courts gardent le calcul séquentiel par défaut. Pour régler la lecture
 groupée des experts EXL3 MCG de l’export ci-dessus sur un M5 compatible,

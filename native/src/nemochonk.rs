@@ -340,23 +340,33 @@ mod decode_budget {
     pub(super) const LAYER_MAX: u64 = 192 << 20;
     pub(super) const SLOTS: usize = (LAYER_MAX / SMALL) as usize;
 
-    // SC K2 stores [suh, svh, marker, trellis] twice. Keep the two 4-byte
+    // SC stores [suh, svh, marker, trellis] twice. Keep the two 4-byte
     // markers in the tail of the scale buffer, outside all visible slices.
-    pub(super) const SC_WORD_BYTES: usize = 2 * 786_432;
+    pub(super) const FRACTIONAL: u64 = 2 * 983_040 + 4 * 16_384;
+    pub(super) fn token_fits(current: u64, fractional: bool) -> bool {
+        let pair = if fractional { FRACTIONAL } else { LARGE };
+        let reserve = (28 * TOP as u64 * pair).max(512 << 20);
+        current <= PROCESS_LIMIT - reserve
+    }
+
+    pub(super) fn sc_word_bytes(fractional: bool) -> usize {
+        if fractional { 2 * 983_040 } else { 2 * 786_432 }
+    }
     pub(super) const SC_SCALE_BYTES: usize = 2 * (9728 + 4);
-    pub(super) fn sc_record(slot: usize) -> Option<[(usize, usize, usize); 6]> {
+    pub(super) fn sc_record(slot: usize, fractional: bool) -> Option<[(usize, usize, usize); 6]> {
         if slot >= TOP {
             return None;
         }
         let w = 2 * slot;
         let s = w + 1;
+        let half = sc_word_bytes(fractional) / 2;
         Some([
             (s, 0, 9728),
             (s, 19456, 4),
-            (w, 0, 786432),
+            (w, 0, half),
             (s, 9728, 9728),
             (s, 19460, 4),
-            (w, 786432, 786432),
+            (w, half, half),
         ])
     }
 
@@ -419,7 +429,16 @@ fn retain_experts(capacity: usize, old: usize, hits: usize) -> Option<usize> {
 fn nemo_expert_capacity() {
     use decode_budget::*;
     let slot: usize = kani::any();
-    if let Some([a, b, c, d, e, f]) = sc_record(slot) {
+    let fractional = kani::any();
+    let current: u64 = kani::any();
+    let margin = if fractional { 568_852_480 } else { 536_870_912 };
+    assert_eq!(
+        token_fits(current, fractional),
+        u128::from(current) + margin <= 12_000_000_000
+    );
+    kani::cover!(fractional && current == 11_431_147_520 && token_fits(current, true));
+    kani::cover!(fractional && token_fits(current, false) && !token_fits(current, true));
+    if let Some([a, b, c, d, e, f]) = sc_record(slot, fractional) {
         assert!(slot < 10 && 2 * slot + 1 < 2 * TOP);
         assert_eq!([a.0, b.0, d.0, e.0], [2 * slot + 1; 4]);
         assert_eq!([c.0, f.0], [2 * slot; 2]);
@@ -427,12 +446,21 @@ fn nemo_expert_capacity() {
             [a.1, a.1 + a.2, d.1 + d.2, b.1 + b.2, e.1 + e.2],
             [0, d.1, b.1, e.1, SC_SCALE_BYTES]
         );
-        assert_eq!([c.1, c.1 + c.2, f.1 + f.2], [0, f.1, SC_WORD_BYTES]);
+        let half = if fractional { 983040 } else { 786432 };
+        assert_eq!(
+            [c.1, c.1 + c.2, f.1 + f.2],
+            [0, f.1, sc_word_bytes(fractional)]
+        );
         assert_eq!(
             [a.2, b.2, c.2, d.2, e.2, f.2],
-            [9728, 4, 786432, 9728, 4, 786432]
+            [9728, 4, half, 9728, 4, half]
         );
-        assert!(((SC_WORD_BYTES + SC_SCALE_BYTES) as u64) <= LARGE);
+        assert!(
+            ((sc_word_bytes(fractional) + SC_SCALE_BYTES) as u64)
+                <= if fractional { FRACTIONAL } else { LARGE }
+        );
+        kani::cover!(fractional && slot == 9);
+        kani::cover!(!fractional && slot == 9);
         kani::cover!(slot == 0);
         kani::cover!(slot == 9);
     } else {
@@ -549,6 +577,7 @@ fn nemo_expert_capacity() {
     assert!((24..=96).contains(&adaptive));
     assert!(adaptive >= TOP && adaptive <= SLOTS);
     assert!(adaptive as u64 * LARGE * 28 <= 4_404_019_200);
+    assert!(adaptive as u64 * FRACTIONAL <= LAYER_MAX);
     kani::cover!(adaptive == 24);
     kani::cover!(adaptive == 96);
     let hot: usize = kani::any();

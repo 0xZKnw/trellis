@@ -9,8 +9,10 @@ unsafe extern "C" {
         fd: i32,
         layer: i32,
         rows: u32,
-        bytes: u32,
+        bytes: u64,
         experts: *const u32,
+        sc_width: u32,
+        sc_offsets: *const u64,
         x: *const u16,
         ids: *const u32,
         scores: *const f32,
@@ -47,10 +49,15 @@ fn nano_experts(
         "invalid expert metadata"
     );
     let shard = w.nano_shard(layer)?;
-    ensure!(
-        shard.experts.len() == EXPERTS,
-        "incomplete Nano expert table"
-    );
+    let (records, width, sources) = match &shard.records {
+        NanoRecords::Mcg(table) if table.len() == EXPERTS => {
+            (table.as_ptr().cast(), 0, std::ptr::null())
+        }
+        NanoRecords::Sc { width, offsets } if offsets.len() == EXPERTS => {
+            (std::ptr::null(), *width, offsets.as_ptr())
+        }
+        _ => anyhow::bail!("incomplete Nano expert table"),
+    };
     const MSL: &str = concat!(include_str!("nano.metal"), "\0");
     ensure!(
         x.iter().all(|v| v & 0x7c00 != 0x7c00),
@@ -59,7 +66,7 @@ fn nano_experts(
     let mut y = vec![f32::NAN; n * 768];
     // SAFETY: n is bounded above, all slices have checked lengths and remain
     // alive until the synchronous call returns. The source string is terminated.
-    // The inspected file stays open. Its 512 records of eight u32 values
+    // The inspected file stays open. Its 512 MCG records or SC offsets
     // are contiguous and reference fully validated disjoint byte ranges.
     let ok = unsafe {
         nano_batch(
@@ -68,7 +75,9 @@ fn nano_experts(
             i32::try_from(layer)?,
             n as u32,
             shard.bytes,
-            shard.experts.as_ptr().cast(),
+            records,
+            width,
+            sources,
             x.as_ptr(),
             ids.as_ptr(),
             scores.as_ptr(),
@@ -216,6 +225,34 @@ fn prefill_span(
 #[test]
 #[ignore = "physical M5 GPU and local Henk0o 2.045 bpw snapshot required"]
 fn blocked_first_logits_match_sequential_decode() -> Result<()> {
+    check_blocked_logits(
+        &[
+            "Quelle est la capitale de la France ?",
+            "What is 17 plus 25? Reply with the number only.",
+            "Mémorise le code CEDAR-42. Le code est confidentiel. Répète ce code, sans autre texte.",
+            concat!(
+                "Je rédige un guide sur les capitales européennes. L'Italie a pour capitale Rome, ",
+                "l'Allemagne a pour capitale Berlin et l'Espagne a pour capitale Madrid. ",
+                "Un lecteur qui vient de France veut compléter le tableau. ",
+                "Quelle est la capitale de la France ? Réponds uniquement par le nom de la ville."
+            ),
+        ],
+        None,
+    )
+}
+
+#[test]
+#[ignore = "physical M5 GPU and local Nano SC snapshot, TRELLIS_NANO_BLOCK=128"]
+fn long_sc_blocks_preserve_key_retrieval() -> Result<()> {
+    let prompt = format!(
+        "Remember the key CEDAR-42. Here is a list of colors. {}What was the key at the beginning? Reply with only the key.",
+        "Red green blue orange purple. ".repeat(381)
+    );
+    check_blocked_logits(&[&prompt], Some(b"CEDAR-42"))
+}
+
+#[cfg(test)]
+fn check_blocked_logits(prompts: &[&str], expected: Option<&[u8]>) -> Result<()> {
     use std::sync::atomic::AtomicBool;
     ensure!(
         array::supports_exl3_tensor_ops()?,
@@ -224,20 +261,13 @@ fn blocked_first_logits_match_sequential_decode() -> Result<()> {
     let path = std::env::var_os("NEMO_TEST_SNAPSHOT").context("set NEMO_TEST_SNAPSHOT")?;
     let model = TextModel::load(checkpoint::inspect(Path::new(&path))?)?;
     let cancelled = AtomicBool::new(false);
-    for prompt in [
-        "Quelle est la capitale de la France ?",
-        "What is 17 plus 25? Reply with the number only.",
-        "Mémorise le code CEDAR-42. Le code est confidentiel. Répète ce code, sans autre texte.",
-        concat!(
-            "Je rédige un guide sur les capitales européennes. L'Italie a pour capitale Rome, ",
-            "l'Allemagne a pour capitale Berlin et l'Espagne a pour capitale Madrid. ",
-            "Un lecteur qui vient de France veut compléter le tableau. ",
-            "Quelle est la capitale de la France ? Réponds uniquement par le nom de la ville."
-        ),
-    ] {
+    let mut matched = true;
+    assert!(!prompts.is_empty());
+    for prompt in prompts {
         let ids = model.conversation(&[json!({"role":"user","content":prompt})])?;
         let evaluate = |block| -> Result<_> {
             let mut first = None;
+            let mut answer = Vec::new();
             let stats = model.decode_with_block(
                 &ids,
                 12,
@@ -248,16 +278,25 @@ fn blocked_first_logits_match_sequential_decode() -> Result<()> {
                     first.get_or_insert(values);
                     Ok(top)
                 },
-                |_| Ok(()),
+                |bytes| {
+                    answer.extend_from_slice(bytes);
+                    Ok(())
+                },
             )?;
+            if let Some(expected) = expected {
+                assert_eq!(ids.len(), 2320);
+                assert_eq!(answer, expected);
+            }
             Ok((first.context("missing first logits")?, stats))
         };
         let (reference, seq) = evaluate(0)?;
         let (candidate, fast) = evaluate(128)?;
         assert_eq!(reference.len(), 262144);
         assert_eq!(candidate.len(), reference.len());
+        assert!(reference.iter().chain(&candidate).all(|x| x.is_finite()));
+        assert_eq!(seq["nano_prefill_tokens"], 0);
+        assert!(fast["nano_prefill_tokens"].as_u64().unwrap() > 0);
         assert!(!seq["ids"].as_array().unwrap().is_empty());
-        assert_eq!(seq["ids"], fast["ids"]);
         let error = reference
             .iter()
             .zip(&candidate)
@@ -266,11 +305,64 @@ fn blocked_first_logits_match_sequential_decode() -> Result<()> {
         let norm = reference.iter().map(|&x| f64::from(x).powi(2)).sum::<f64>();
         let rel = (error / norm).sqrt();
         eprintln!(
-            "prompt_tokens={} relative_l2={rel:.6} ids={}",
+            "prompt_tokens={} relative_l2={rel:.6} seq={} ids={}",
             ids.len(),
+            seq["ids"],
             fast["ids"]
         );
-        assert!(rel <= 0.02);
+        // The short MCG oracle has a numerical bound. The SC retrieval
+        // oracle checks the expected answer and its IDs, and reports drift.
+        matched &= rel.is_finite() && seq["ids"] == fast["ids"];
+        if expected.is_none() {
+            matched &= rel <= 0.02;
+        }
+    }
+    assert!(matched, "blocked prefill failed the model-specific oracle");
+    Ok(())
+}
+
+#[test]
+#[ignore = "physical M5 GPU and local Nano SC or MCG snapshot required"]
+fn blocked_products_match_individual_experts() -> Result<()> {
+    let path = std::env::var_os("NEMO_TEST_SNAPSHOT").context("set NEMO_TEST_SNAPSHOT")?;
+    let model = TextModel::load(checkpoint::inspect(Path::new(&path))?)?;
+    let w = &model.weights;
+    let _staging = NanoStaging;
+    let ids = [511, 1, 25, 30, 45, 70, 83, 180, 400, 0];
+    let x = (0..LATENT)
+        .map(|i| half::f16::from_f32(((i * 73 % 191) as f32 - 95.) / 128.).to_bits())
+        .collect::<Vec<_>>();
+    let latent = Array::from_f16_bits(&x, &[1, LATENT as i32])?;
+    let scores = [
+        0.125, 0.25, 0.125, 0.0625, 0.125, 0.25, 0.125, 0.5, 0.25, 0.0625,
+    ];
+    let reference = Array::from_f32(&scores, &[1, TOP as i32])?
+        .matmul(&w.individual("layers.5", &latent, ids)?)?
+        .to_f32()?;
+    assert_eq!(reference.len(), LATENT);
+    assert!(reference.iter().all(|v| v.is_finite()));
+    let norm = reference.iter().map(|&x| f64::from(x).powi(2)).sum::<f64>();
+    assert!(norm > 0.);
+    for rows in [1, 4, 64, 128] {
+        let out = nano_experts(
+            w,
+            5,
+            &x.repeat(rows),
+            &ids.repeat(rows),
+            &scores.repeat(rows),
+        )?;
+        assert_eq!(out.shape(), &[rows as i32, LATENT as i32]);
+        let values = out.to_f32()?;
+        assert_eq!(values.len(), rows * LATENT);
+        for row in values.as_chunks::<LATENT>().0 {
+            let err = row
+                .iter()
+                .zip(&reference)
+                .map(|(&a, &b)| (f64::from(a) - f64::from(b)).powi(2))
+                .sum::<f64>();
+            let rel = (err / norm).sqrt();
+            assert!(rel <= 0.02, "{rows} rows: relative L2 {rel}");
+        }
     }
     Ok(())
 }
@@ -285,7 +377,7 @@ fn short_expert_groups_preserve_individual_products() -> Result<()> {
     let mut experts = Vec::new();
     for rate in [1, 2] {
         let id = shard
-            .experts
+            .mcg()
             .iter()
             .position(|e| e[6] == rate)
             .context("missing W2 rate")?;
@@ -377,7 +469,7 @@ fn short_expert_groups_preserve_individual_products() -> Result<()> {
         }
     }
     // SAFETY: no pending batch on this thread. Test idempotence and Drop.
-    assert!(unsafe { nano_release_staging() } >= u64::from(shard.bytes));
+    assert!(unsafe { nano_release_staging() } >= shard.bytes);
     let interrupted = || -> Result<()> {
         let _staging = NanoStaging;
         run(&x[..LATENT], &ids[..TOP], &scores[..TOP])?;

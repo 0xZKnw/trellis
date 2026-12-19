@@ -1,5 +1,5 @@
-//! Desktop and Agent bridge. With 128-row prefill, a loaded model can reuse
-//! matching complete prompt blocks from the previous successful turn.
+//! Desktop and Agent bridge. SC and 128-row MCG prefill can reuse matching
+//! prompt prefixes from the previous successful turn on the same model.
 use super::{BridgeRequest, bridge_emit_delta, emit_event, emit_generation_mode};
 use anyhow::{Result, ensure};
 use mlxl3_native::{
@@ -184,6 +184,11 @@ fn turn(
     let used = ids.len() + count;
     let elapsed = started.elapsed().as_secs_f64();
     let first = result["first_token_s"].as_f64().unwrap_or(elapsed);
+    let cached = result["nano_reused_tokens"]
+        .as_u64()
+        .filter(|&n| n <= ids.len() as u64)
+        .ok_or_else(|| anyhow::anyhow!("invalid Nano cache count"))?;
+    let evaluated = ids.len() as u64 - cached;
     let eos = result["eos"] == true;
     let calls = output.finish(eos, &tools)?;
     let reason = if calls.is_empty() {
@@ -195,7 +200,8 @@ fn turn(
         json!({"type":"complete","request_id":id,"assistant_context":answer,
         "stop_reason":reason,"tool_calls":calls,
         "context_full":used>=limit,"stats":{"prompt_tokens":ids.len(),"generated_tokens":count,
-        "cached_prompt_tokens":result["nano_reused_tokens"],
+        "cached_prompt_tokens":cached,"evaluated_prompt_tokens":evaluated,
+        "nano_prefill_tokens":result["nano_prefill_tokens"],
         "prefill_seconds":first,"decode_seconds":result["decode_s"],
         "dsa_fp8_tokens":result["dsa_fp8_tokens"], "nano_reused_tokens":result["nano_reused_tokens"],
         "ram_budget_bytes":result["ram_budget_bytes"],"kv_bytes":result["kv_bytes"],
@@ -205,6 +211,6 @@ fn turn(
         "mtp_draft_vocab":result["mtp_draft_vocab"],
         "mtp_stopped":result["mtp_stopped"],
         "context_used":used,"context_limit":limit,"ttft_seconds":first,"elapsed_seconds":elapsed,
-        "decode_tps":result["decode_tok_s"],"prefill_tps":ids.len() as f64/first.max(1e-9)}}),
+        "decode_tps":result["decode_tok_s"],"prefill_tps":evaluated as f64/first.max(1e-9)}}),
     )
 }

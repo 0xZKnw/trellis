@@ -77,7 +77,12 @@ inline float4 h128(float4 x, uint lane) {
     return x * 0.08838834764831844f;
 }
 inline float4 scales(device const uchar* raw, uint offset, uint c) {
+#if SC_WIDTH
+    device const half2* p = (device const half2*)(raw + offset);
+    return float4(half4(p[2*c], p[2*c+1]));
+#else
     return float4(((device const half4*)(raw + offset))[c]);
+#endif
 }
 
 #define NANO_INPUTS device const uchar* raw [[buffer(0)]], \
@@ -127,31 +132,59 @@ kernel void nano_reduce(NANO_INPUTS) {
     y[pos.y*192+c] = sum;
 }
 
-inline half mcg(uint state) {
+inline half codeword(uint state) {
+#if SC_WIDTH
+    uint x = (state & 65535u) * 0x83dcd12du;
+    uint pairs = (x & 0x00ff00ffu) + ((x >> 8u) & 0x00ff00ffu);
+    uint sum = 0x6400u + (pairs & 65535u) + (pairs >> 16);
+    return fma(as_type<half>(ushort(sum)), as_type<half>(ushort(0x1eee)),
+               as_type<half>(ushort(0xc931)));
+#else
     half2 v = as_type<half2>(0x3b603b60u ^ (((state & 65535u) * 0xcbac1fedu) & 0x8fff8fffu));
     return v.x + v.y;
+#endif
 }
 
-// A lane's eight consecutive codewords need at most 30 bits. The final bit
-// of each group is byte-aligned for K1/K2, so two 32-bit loads suffice.
+// Fractional tiles contain 20 words, with alternating 2- and 3-bit steps.
+// Four consecutive states fit in 24 bits; eight would exceed a uint.
+#if SC_WIDTH == 40
+inline uint fractional_window(device const uint* tile, uint end) {
+    uint i = end >> 5, shift = 31 - (end & 31);
+    uint prev = tile[i ? i-1 : 19];
+    return (tile[i] >> shift) | ((prev << 1) << (31-shift));
+}
+inline half4 fractional_four(device const uint* tile, uint end) {
+    uint v = fractional_window(tile,end);
+    return half4(codeword(v>>8),codeword(v>>5),codeword(v>>3),codeword(v));
+}
+#endif
+
+template<uint K>
+constexpr uint tile_words() { return SC_WIDTH == 40 ? 20 : 8*K; }
+
 template<uint K>
 inline half4 weights(device const uint* tile, uint l, thread half4& second) {
+#if SC_WIDTH == 40
+    second = fractional_four(tile, l*20+19);
+    return fractional_four(tile, l*20+9);
+#else
     uint end = (l+1)*8*K-1;
     uint i = end >> 5, shift = 31 - (end & 31);
     uint prev = tile[(i-1) & (8*K-1)];
     uint v = (tile[i] >> shift) | ((prev << 1) << (31-shift));
-    second = half4(mcg(v>>(3*K)),mcg(v>>(2*K)),mcg(v>>K),mcg(v));
-    return half4(mcg(v>>(7*K)),mcg(v>>(6*K)),mcg(v>>(5*K)),mcg(v>>(4*K)));
+    second = half4(codeword(v>>(3*K)),codeword(v>>(2*K)),codeword(v>>K),codeword(v));
+    return half4(codeword(v>>(7*K)),codeword(v>>(6*K)),codeword(v>>(5*K)),codeword(v>>(4*K)));
+#endif
 }
 
-// Keep a separate direct reduction for each row, sharing only MCG decoding.
+// Keep a separate direct reduction for each row, sharing weight decoding.
 template<uint K, uint D, uint N, uint Rows = 1>
 inline void direct(device const uint* w, device const half* x, device half* y,
                    uint ob, uint lane) {
     float2 s[Rows] = {};
     for (uint depth=0; depth<D/16; ++depth) {
         half4 b;
-        half4 a = weights<K>(w+(depth*(N/16)+ob)*8*K,lane,b);
+        half4 a = weights<K>(w+(depth*(N/16)+ob)*tile_words<K>(),lane,b);
         #pragma unroll
         for (uint r = 0; r < Rows; ++r) {
             uint q = r*D + depth*16 + 2*(lane&3);
@@ -188,7 +221,7 @@ inline void grouped(device const uint* w, device const half* x, device half* y,
     }
     for (uint depth=0;depth<D/16;++depth) {
         half4 b;
-        half4 a = weights<K>(w+(depth*(N/16)+ob)*8*K,l,b);
+        half4 a = weights<K>(w+(depth*(N/16)+ob)*tile_words<K>(),l,b);
         simdgroup_half8x8 w00, w01, w10, w11;
         w00.thread_elements()[0]=a.x; w00.thread_elements()[1]=a.y;
         w01.thread_elements()[0]=a.z; w01.thread_elements()[1]=a.w;
@@ -287,11 +320,15 @@ inline void tensor_product(device const uchar* raw, uint offset, device half4* i
             auto coord=b.get_multidimensional_index(a);
             uint i=coord[1], j=coord[0];
             uint src = (j&7)*32 + (i&6)*4 + ((j&8)>>1) + ((i&8)>>2) + (i&1);
+            device const uint* tile = w+((depth/16)*(N/16)+ob*2+(j>>4))*tile_words<K>();
+#if SC_WIDTH == 40
+            uint v = fractional_window(tile, (src+1)*5/2-1);
+#else
             uint end = (src+1)*K-1;
             uint idx = end>>5, shift = 31-(end&31);
-            device const uint* tile = w+((depth/16)*(N/16)+ob*2+(j>>4))*8*K;
             uint v = (tile[idx] >> shift) | ((tile[(idx-1)&(8*K-1)]<<1) << (31-shift));
-            b[a]=mcg(v);
+#endif
+            b[a]=codeword(v);
         }
         auto left=tensor(x+depth,dextents<int,2>{16,int(M)},array<int,2>{1,int(D)});
         op.run(left,b,acc);

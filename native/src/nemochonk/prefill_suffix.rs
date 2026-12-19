@@ -120,8 +120,6 @@ fn suffix_experts(
     w.project(&format!("{p}.routed_expert_up_proj"), &mixed)
 }
 
-// Run the last prompt positions one layer at a time. Every projection keeps
-// its single-token shape and every mixer visits the tokens chronologically.
 fn prefill_suffix(
     w: &Weights,
     mixers: &mut [Mixer],
@@ -135,6 +133,32 @@ fn prefill_suffix(
         "invalid NemoChonk suffix"
     );
     check()?;
+    // SC has no MCG suffix loader. Reuse scheduled decode's packed reads
+    // and keep its last experts hot for the first generated tokens.
+    if w.checkpoint.model_type == "nemochonk"
+        && w.pipeline == Pipeline::Scheduled
+        && matches!(w.mode, Mode::Grouped(32))
+        && w.reader.packed_layers() == 28
+    {
+        let (&last, rest) = ids.split_last().context("missing suffix")?;
+        for &id in rest {
+            check()?;
+            step(w, mixers, id)?.eval()?;
+        }
+        check()?;
+        return step(w, mixers, last);
+    }
+    layer_suffix(w, mixers, ids, check)
+}
+
+// Run the last prompt positions one layer at a time. Every projection keeps
+// its single-token shape and every mixer visits the tokens chronologically.
+fn layer_suffix(
+    w: &Weights,
+    mixers: &mut [Mixer],
+    ids: &[usize],
+    check: &impl Fn() -> Result<()>,
+) -> Result<Array> {
     let embeddings = w.embeddings.rows(ids)?;
     let mut streams = (0..ids.len() as i32)
         .map(|row| embeddings.slice(0, row, row + 1)?.broadcast_to(&[3, 3072]))
@@ -232,7 +256,8 @@ fn prefill_suffix(
                 *s = w.write(s, &ffn, &shared[row].add(&y)?)?;
             }
             let slots = w.pipeline.suffix_slots(w.layer_limit);
-            if slots > 0 {
+            // seed_suffix imports integer MCG matrices only.
+            if slots > 0 && w.checkpoint.model_type == "mistral_large5" {
                 mixer.cache.seed_suffix(selected, cache, slots)?;
             }
         }
@@ -244,6 +269,55 @@ fn prefill_suffix(
         Array::eval_many(&pending).with_context(|| format!("evaluating suffix layer {i}"))?;
     }
     streams.pop().context("missing suffix output")
+}
+
+#[test]
+#[ignore = "physical Apple M5, 24 GiB and turboderp SC 2.12 or 2.60"]
+fn sc_scheduled_suffix_preserves_states() -> Result<()> {
+    let path = std::env::var("NEMO_TEST_SNAPSHOT")?;
+    let model = TextModel::load(checkpoint::inspect(Path::new(&path))?)?;
+    let w = &model.weights;
+    let ids = model.conversation(&[
+        json!({"role":"user","content":"Quelle est la capitale de la France ?"}),
+    ])?;
+    for len in [8, 11] {
+        let tail = &ids[ids.len() - len..];
+        let mut reference: Vec<_> = PATTERN
+            .bytes()
+            .map(|symbol| Mixer {
+                dsa: (symbol == b'*').then(DsaCache::long),
+                ..Mixer::default()
+            })
+            .collect();
+        let mut actual = reference
+            .iter()
+            .map(Mixer::snapshot)
+            .collect::<Result<Vec<_>>>()?;
+        let expected = layer_suffix(w, &mut reference, tail, &|| Ok(()))?;
+        let result = prefill_suffix(w, &mut actual, tail, &|| Ok(()))?;
+        identical(&expected, &result, &[3, 3072])?;
+        let mut checked = (0, 0, 0);
+        for (a, b) in actual.iter().zip(&reference) {
+            if a.cache.len() > 0 {
+                checked.0 += 1;
+                assert!(a.cache.len() >= TOP && a.cache.charged <= w.layer_limit);
+            }
+            if let Some(state) = &b.state {
+                checked.1 += 1;
+                identical(a.state.as_ref().unwrap(), state, &[24, 128, 64])?;
+            }
+            if let Some(dsa) = &b.dsa {
+                checked.2 += 1;
+                identical(
+                    &a.dsa.as_ref().unwrap().page(0)?,
+                    &dsa.page(0)?,
+                    &[len as i32, 640],
+                )?;
+            }
+        }
+        assert_eq!(checked, (28, 32, 8));
+    }
+    Ok(())
 }
 
 #[test]

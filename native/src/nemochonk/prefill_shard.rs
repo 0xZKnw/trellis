@@ -3,26 +3,46 @@
 // same open handle used by checkpoint::read_shard, even after a path rename.
 struct NanoShard {
     file: std::sync::Arc<fs::File>,
-    bytes: u32,
+    bytes: u64,
     modified: std::time::SystemTime,
+    records: NanoRecords,
+}
+
+enum NanoRecords {
     // Absolute byte offsets in the order of the native Expert structure,
     // followed by the W2 tile rate and a reserved word.
-    experts: Box<[[u32; 8]]>,
+    Mcg(Box<[[u32; 8]]>),
+    // SC files can exceed 4 GiB. Metal offsets are generated per staging slot.
+    Sc { width: u32, offsets: Box<[u64]> },
 }
 
 impl Weights {
+    // SC also accepts checkpoints repacked across files for serial decode.
+    // Decide before advancing any mixer. A later change to a pinned file
+    // must still fail nano_shard's integrity check, never trigger a retry.
+    fn supports_auto_prefill(&self) -> bool {
+        self.checkpoint.model_type == "mistral_large5"
+            || (self.checkpoint.model_type == "nemochonk"
+                && moe_layers()
+                    .all(|i| self.nano_shards[i].get().is_some() || self.nano_shard(i).is_ok()))
+    }
+
     fn nano_shard(&self, layer: usize) -> Result<&NanoShard> {
         let slot = self.nano_shards.get(layer).context("invalid Nano layer")?;
         let shard = match slot.get() {
             Some(shard) => shard,
             None => {
-                let table = NanoShard::inspect(&self.checkpoint.tensors, layer)?;
+                let table = if self.checkpoint.model_type == "nemochonk" {
+                    NanoShard::inspect_sc(&self.checkpoint, layer)?
+                } else {
+                    NanoShard::inspect(&self.checkpoint.tensors, layer)?
+                };
                 slot.get_or_init(|| table)
             }
         };
         let now = shard.file.metadata()?;
         ensure!(
-            now.len() == u64::from(shard.bytes) && now.modified()? == shard.modified,
+            now.len() == shard.bytes && now.modified()? == shard.modified,
             "Nano expert shard changed at layer {layer}"
         );
         Ok(shard)
@@ -30,6 +50,53 @@ impl Weights {
 }
 
 impl NanoShard {
+    #[cfg(test)]
+    fn mcg(&self) -> &[[u32; 8]] {
+        let NanoRecords::Mcg(records) = &self.records else {
+            panic!("expected MCG")
+        };
+        records
+    }
+
+    fn inspect_sc(cp: &Checkpoint, layer: usize) -> Result<Self> {
+        let width = match cp.bits {
+            Some(2.12) => 32,
+            Some(2.60) => 40,
+            _ => anyhow::bail!("unsupported Nano SC rate"),
+        };
+        let get = |id| {
+            grouped::sc_span(cp, &format!("layers.{layer}.experts.{id}"), width)
+                .context("expected contiguous SC expert record")
+        };
+        let (file, first) = get(0)?;
+        let metadata = file.metadata()?;
+        let bytes = metadata.len();
+        ensure!(metadata.is_file(), "invalid SC file");
+        let mut offsets = Vec::with_capacity(EXPERTS);
+        offsets.push(first);
+        for id in 1..EXPERTS {
+            let (handle, start) = get(id)?;
+            ensure!(std::sync::Arc::ptr_eq(&file, &handle), "split SC layer");
+            offsets.push(start);
+        }
+        let mut sorted = offsets.clone();
+        sorted.sort_unstable();
+        let mut end = 16;
+        for start in sorted {
+            ensure!(start >= end, "overlapping SC records");
+            end = nano_sc_end(start, width, bytes).context("invalid SC record")?;
+        }
+        Ok(Self {
+            file,
+            bytes,
+            modified: metadata.modified()?,
+            records: NanoRecords::Sc {
+                width: width as u32,
+                offsets: offsets.into_boxed_slice(),
+            },
+        })
+    }
+
     fn inspect(tensors: &BTreeMap<String, TensorInfo>, layer: usize) -> Result<Self> {
         use crate::contracts::{absolute_data_range, tensor_bytes, valid_data_range};
         use std::{os::unix::fs::FileExt, sync::Arc};
@@ -149,9 +216,9 @@ impl NanoShard {
         }
         Ok(Self {
             file: Arc::clone(file),
-            bytes,
+            bytes: u64::from(bytes),
             modified: metadata.modified()?,
-            experts: experts.into_boxed_slice(),
+            records: NanoRecords::Mcg(experts.into_boxed_slice()),
         })
     }
 }
@@ -160,6 +227,74 @@ impl NanoShard {
 mod nano_shard_tests {
     use super::*;
     use std::{io::Write, os::unix::fs::FileExt};
+
+    #[test]
+    fn sc_auto_prefill_requires_every_routed_layer() -> Result<()> {
+        let (cp, _file) = sparse_nano_checkpoint("BF16")?;
+        let mut w = nano_host_weights(cp)?;
+        assert!(w.supports_auto_prefill());
+        w.checkpoint.model_type = "nemochonk".into();
+        for bits in [2.12, 2.60] {
+            w.checkpoint.bits = Some(bits);
+            assert!(!w.supports_auto_prefill());
+        }
+        assert!(w.nano_shards.iter().all(|slot| slot.get().is_none()));
+        Ok(())
+    }
+
+    #[test]
+    fn sc_layers_check_both_rates_large_offsets_and_corruption() -> Result<()> {
+        for (bits, width, size) in [(2.12, 32, 786432), (2.60, 40, 983040)] {
+            let (mut cp, file) = sparse_nano_checkpoint("BF16")?;
+            cp.bits = Some(bits);
+            cp.model_type = "nemochonk".into();
+            let original = cp.tensors[NANO_EMBEDDINGS].clone();
+            let mut end = (1_u64 << 32) + 1;
+            let first = end + original.payload_offset;
+            for id in (0..EXPERTS).rev() {
+                for (j, i, o) in [(1, LATENT, INNER), (2, INNER, LATENT)] {
+                    for (suffix, dtype, shape, bytes) in [
+                        ("suh", "F16", vec![i], 2 * i as u64),
+                        ("svh", "F16", vec![o], 2 * o as u64),
+                        ("mul1", "I32", vec![], 4),
+                        ("trellis", "I16", vec![i / 16, o / 16, width], size),
+                    ] {
+                        let name = format!("layers.5.experts.{id}.w{j}.{suffix}");
+                        let mut t = original.clone();
+                        t.dtype = dtype.into();
+                        t.shape = shape;
+                        t.data_offsets = [end, end + bytes];
+                        end += bytes;
+                        cp.tensors.insert(name, t);
+                    }
+                }
+            }
+            let len = original.payload_offset + end;
+            file.as_file().set_len(len)?;
+            let shard = NanoShard::inspect_sc(&cp, 5)?;
+            let NanoRecords::Sc {
+                width: rate,
+                offsets,
+            } = shard.records
+            else {
+                panic!("expected SC");
+            };
+            assert_eq!(rate as usize, width);
+            assert_eq!(offsets.len(), EXPERTS);
+            assert_eq!(offsets[511], first);
+            assert_eq!(offsets[0], len - 2 * (size + 9732));
+            file.as_file().set_len(len - 1)?;
+            assert!(NanoShard::inspect_sc(&cp, 5).is_err());
+            file.as_file().set_len(len)?;
+            let last = cp
+                .tensors
+                .get_mut("layers.5.experts.511.w2.trellis")
+                .unwrap();
+            last.data_offsets[0] += 1;
+            assert!(NanoShard::inspect_sc(&cp, 5).is_err());
+        }
+        Ok(())
+    }
 
     // Sparse file. Materialize only the header and MCG words. Put scales in
     // reverse order and alternate K1/K2, independently of native table order.
@@ -214,9 +349,9 @@ mod nano_shard_tests {
         let base = w.checkpoint.tensors["layers.5.experts.0.w1.mcg"].payload_offset as u32;
         let shard = w.nano_shard(5)?;
         let s = base + 4096;
-        assert_eq!(shard.experts.len(), 512);
+        assert_eq!(shard.mcg().len(), 512);
         assert_eq!(
-            shard.experts[0],
+            shard.mcg()[0],
             [
                 s + 19456,
                 s + 805888,
@@ -228,8 +363,8 @@ mod nano_shard_tests {
                 0
             ]
         );
-        assert_eq!(shard.experts[511][6], 2);
-        assert_eq!(shard.experts[511][1] + 786432, shard.bytes);
+        assert_eq!(shard.mcg()[511][6], 2);
+        assert_eq!(u64::from(shard.mcg()[511][1]) + 786432, shard.bytes);
         let old = dir.path().join("old");
         fs::rename(&path, &old)?;
         fs::write(&path, b"replacement")?;

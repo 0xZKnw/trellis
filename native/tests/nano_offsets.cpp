@@ -2,6 +2,20 @@
 #include "nano/shard.hpp"
 #include <assert.h>
 
+static void checkSc(uint32_t width, uint32_t id, uint64_t start, uint64_t bytes) {
+    Expert e;
+    bool ok = nanoScExpert(width, id, start, bytes, e);
+    uint64_t len = width == 32 ? 1592328 : 1985544;
+    assert(ok == ((width == 32 || width == 40) && id < 512 && start >= 16 &&
+                  bytes <= INT64_MAX && bytes >= len && start <= bytes-len));
+    if (ok) {
+        assert(e.in1 == id*len && e.out1 == e.in1+1536 && e.up == e.out1+8196);
+        assert(e.in2 == e.up+len/2-9732 && e.out2 == e.in2+8192 && e.down == e.out2+1540);
+        assert(e.down+len/2-9732 == (id+1)*len && 512*len < UINT32_MAX);
+        assert(!(e.up%4 || e.down%4 || e.in2%4 || e.out2%4 || e.in1%8 || e.out1%8));
+    }
+}
+
 static void checkBlock(uint32_t start, uint32_t count) {
     NanoOffsets block;
     bool ok = nanoOffsets(start, count, block);
@@ -19,11 +33,21 @@ static void checkBlock(uint32_t start, uint32_t count) {
 
 #ifdef NANO_CBMC
 extern unsigned nondet_uint();
+extern uint64_t nondet_u64();
 int main() {
+    checkSc(nondet_uint(), nondet_uint(), nondet_u64(), nondet_u64());
     checkBlock(nondet_uint(), nondet_uint());
 }
 #else
 int main() {
+    for (unsigned w=31; w<=41; ++w) {
+        for (unsigned id=0; id<=512; ++id) {
+            uint64_t src = (uint64_t(1)<<32)+1;
+            checkSc(w,id,src,src+nanoScStride(w));
+            checkSc(w,id,src,src+nanoScStride(w)-1);
+            checkSc(w,id,UINT64_MAX,UINT64_MAX);
+        }
+    }
     for (uint32_t start = 0; start <= 2048; ++start) {
         for (uint32_t count = 0; count <= 129; ++count) checkBlock(start, count);
         checkBlock(start, UINT32_MAX);

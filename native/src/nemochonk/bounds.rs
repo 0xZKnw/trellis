@@ -1,6 +1,45 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 const NANO_VOCAB: usize = 262_144;
 
+fn nano_sc_end(start: u64, width: usize, bytes: u64) -> Option<u64> {
+    let matrix = match width {
+        32 => 786432,
+        40 => 983040,
+        _ => return None,
+    };
+    let end = start.checked_add(2 * (9728 + 4 + matrix))?;
+    (start >= 16 && end <= bytes && bytes <= i64::MAX as u64).then_some(end)
+}
+
+#[test]
+fn nano_sc_records_check_file_boundaries() {
+    for (width, len) in [(32, 1592328), (40, 1985544)] {
+        let start = (1_u64 << 32) + 1;
+        assert_eq!(nano_sc_end(start, width, start + len), Some(start + len));
+        assert_eq!(nano_sc_end(start, width, start + len - 1), None);
+        assert_eq!(nano_sc_end(u64::MAX, width, u64::MAX), None);
+        assert_eq!(nano_sc_end(15, width, start), None);
+    }
+    assert_eq!(nano_sc_end(16, 36, 1 << 33), None);
+}
+
+#[cfg(kani)]
+#[kani::proof]
+fn nano_sc_record_bounds() {
+    let start: u64 = kani::any();
+    let width: usize = kani::any();
+    let bytes: u64 = kani::any();
+    let end = nano_sc_end(start, width, bytes);
+    if let Some(end) = end {
+        assert!(matches!(width, 32 | 40));
+        assert!(start >= 16 && end <= bytes && end <= i64::MAX as u64);
+        assert_eq!(end - start, 19464 + 2 * 48 * 256 * width as u64 * 2);
+        kani::cover!(start > u32::MAX as u64 && width == 32 && end == bytes);
+        kani::cover!(width == 40 && end < bytes);
+    }
+    kani::cover!(start == u64::MAX && width == 32 && end.is_none());
+}
+
 // EXL3-SC stores the Q/K/V depthwise filters consecutively, four BF16s per channel.
 fn nano_sc_conv([start, end]: [u64; 2], part: usize) -> Option<[u64; 2]> {
     if end.checked_sub(start)? != 16_896 * 8 {
@@ -119,6 +158,40 @@ fn nano_block_allowed(block: usize, mtp: bool) -> bool {
     block <= 128 && (!mtp || block == 0)
 }
 
+// Never override an explicit size, including zero. The output budget alone
+// can require paged attention, but must not switch short prompts to blocks.
+fn nano_auto_block(tokens: usize, block: usize, configured: bool) -> bool {
+    tokens > MTP_CONTEXT && block == 0 && !configured
+}
+
+#[test]
+fn nano_auto_block_respects_prompt_boundary_and_opt_out() {
+    for (tokens, auto) in [(2047, false), (2048, false), (2049, true), (131071, true)] {
+        assert_eq!(nano_auto_block(tokens, 0, false), auto);
+        assert!(!nano_auto_block(tokens, 0, true));
+        assert!(!nano_auto_block(tokens, 128, false));
+    }
+}
+
+#[cfg(kani)]
+#[kani::proof]
+fn nano_auto_block_policy() {
+    let tokens: usize = kani::any();
+    let block: usize = kani::any();
+    let configured: bool = kani::any();
+    let auto = nano_auto_block(tokens, block, configured);
+    if configured || block != 0 || tokens <= 2048 {
+        assert!(!auto);
+    } else {
+        assert!(auto);
+        let boundary = nano_checkpoint_end(nano_prefix(tokens, 128, 8), 128);
+        assert!(boundary >= 1920 && boundary <= tokens - 8);
+        kani::cover!(tokens == 2049 && boundary == 1920);
+        kani::cover!(tokens == 4271 && boundary == 4224);
+    }
+    kani::cover!(configured && block == 0 && tokens > 2048 && !auto);
+}
+
 #[test]
 fn nano_blocks_and_mtp_are_exclusive() {
     for n in (0..=129).chain([usize::MAX]) {
@@ -134,6 +207,45 @@ fn nano_checkpoint_end(prefix: usize, block: usize) -> usize {
     } else {
         0
     }
+}
+
+// The final prompt token must still run through step() to produce logits.
+fn nano_serial_boundary(tokens: usize) -> usize {
+    nano_checkpoint_end(tokens.saturating_sub(1), 128)
+}
+
+#[test]
+fn nano_serial_cache_keeps_the_last_token() {
+    for (n, expected) in [
+        (0, 0),
+        (1, 0),
+        (128, 0),
+        (129, 128),
+        (256, 128),
+        (4271, 4224),
+    ] {
+        assert_eq!(nano_serial_boundary(n), expected);
+    }
+}
+
+#[cfg(kani)]
+#[kani::proof]
+fn nano_serial_cache_bounds() {
+    let tokens: usize = kani::any();
+    let boundary = nano_serial_boundary(tokens);
+    assert_eq!(boundary % 128, 0);
+    if tokens > 0 {
+        assert!(boundary < tokens && tokens - boundary <= 128);
+        let reused: usize = kani::any();
+        if reused <= boundary {
+            assert!(reused + 1 <= tokens);
+            kani::cover!(tokens == 4271 && reused == 4096);
+            kani::cover!(tokens == 129 && reused == 128);
+        }
+    } else {
+        assert_eq!(boundary, 0);
+    }
+    kani::cover!(tokens == 128 && boundary == 0);
 }
 
 // Only the long-context path reaches the first 2048-row staging boundary.

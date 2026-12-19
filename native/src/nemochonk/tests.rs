@@ -24,26 +24,37 @@ fn automatic_experts_require_a_supported_gpu_and_enough_ram() {
 }
 
 #[test]
+fn cold_expert_cohort_fits_before_admission() {
+    for (fractional, last) in [(false, 11_463_129_088), (true, 11_431_147_520)] {
+        assert!(decode_budget::token_fits(last, fractional));
+        assert!(!decode_budget::token_fits(last + 1, fractional));
+        assert!(!decode_budget::token_fits(u64::MAX, fractional));
+    }
+}
+
+#[test]
 fn sc_records_cover_each_destination_once() {
     use decode_budget::*;
-    for slot in 0..TOP {
-        let segments = sc_record(slot).unwrap();
-        let mut ends = [0; 2];
-        let mut ranges = segments;
-        ranges.sort_unstable();
-        for (index, start, len) in ranges {
-            let end = &mut ends[index - 2 * slot];
-            assert_eq!(start, *end);
-            *end += len;
+    for (fractional, bytes) in [(false, 786432), (true, 983040)] {
+        for slot in 0..TOP {
+            let segments = sc_record(slot, fractional).unwrap();
+            let mut ends = [0; 2];
+            let mut ranges = segments;
+            ranges.sort_unstable();
+            for (index, start, len) in ranges {
+                let end = &mut ends[index - 2 * slot];
+                assert_eq!(start, *end);
+                *end += len;
+            }
+            assert_eq!(ends, [bytes * 2, SC_SCALE_BYTES]);
+            assert_eq!(
+                segments.map(|(_, _, len)| len),
+                [9728, 4, bytes, 9728, 4, bytes]
+            );
         }
-        assert_eq!(ends, [SC_WORD_BYTES, SC_SCALE_BYTES]);
-        assert_eq!(
-            segments.map(|(_, _, len)| len),
-            [9728, 4, 786432, 9728, 4, 786432]
-        );
+        assert_eq!(sc_record(TOP, fractional), None);
+        assert_eq!(sc_record(usize::MAX, fractional), None);
     }
-    assert_eq!(sc_record(TOP), None);
-    assert_eq!(sc_record(usize::MAX), None);
 }
 
 #[test]

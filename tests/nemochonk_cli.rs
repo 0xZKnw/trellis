@@ -308,7 +308,7 @@ fn run_bridge(
 
 #[cfg(all(feature = "mlx", feature = "chat"))]
 #[test]
-#[ignore = "physical Apple M5 and Henk0o 2.045 bpw snapshot required"]
+#[ignore = "physical Apple M5 and local Nano SC or MCG snapshot required"]
 fn desktop_sparse_context_reuses_prefix_and_recovers() -> anyhow::Result<()> {
     use serde_json::json;
     let path = std::env::var("NEMO_TEST_SNAPSHOT")?;
@@ -372,5 +372,96 @@ fn desktop_sparse_context_reuses_prefix_and_recovers() -> anyhow::Result<()> {
         .as_u64()
         .unwrap();
     assert!((1..=12_000_000_000).contains(&peak));
+    Ok(())
+}
+
+#[cfg(all(feature = "mlx", feature = "chat"))]
+#[test]
+#[ignore = "physical Apple M5 and local Nano SC snapshot required, default block policy"]
+fn desktop_reuses_long_prompt_after_tool_result() -> anyhow::Result<()> {
+    sc_tool_turn(true)
+}
+
+#[cfg(all(feature = "mlx", feature = "chat"))]
+#[test]
+#[ignore = "physical Apple GPU and local Nano SC snapshot required"]
+fn desktop_reuses_short_prompt_after_tool_result() -> anyhow::Result<()> {
+    sc_tool_turn(false)
+}
+
+#[cfg(all(feature = "mlx", feature = "chat"))]
+fn sc_tool_turn(long: bool) -> anyhow::Result<()> {
+    use serde_json::json;
+    let path = std::env::var("NEMO_TEST_SNAPSHOT")?;
+    let mut messages = if long {
+        let files = (0..592)
+            .map(|n| format!("src/example_{n:04}.rs\n"))
+            .collect::<String>();
+        vec![
+            json!({"role":"system","content":format!(
+                "You are a coding agent. Use read for file contents. Project files:\n{files}key.txt")}),
+            json!({"role":"user","content":"Call read with path key.txt. Then reply with only the exact file contents."}),
+        ]
+    } else {
+        vec![json!({"role":"user","content":format!(
+            "Here are sample colors: {} Read key.txt with read and reply with only its contents.",
+            "Red green blue orange purple. ".repeat(25))})]
+    };
+    let tool = json!({"type":"function","function":{"name":"read","description":"Read a file",
+        "parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}});
+    let turn = |id: &str, messages: &[serde_json::Value]| {
+        json!({"type":"generate","request_id":id,"max_tokens":48,"temperature":0.0,
+            "repetition_penalty":1.0,"reasoning_effort":"none","client_tools":[tool],
+            "messages":messages})
+    };
+    let before = turn("before", &messages);
+    messages.push(
+        json!({"role":"assistant","content":"","tool_calls":[{"id":"abc123xyz","type":"function",
+        "function":{"name":"read","arguments":{"path":"key.txt"}}}]}),
+    );
+    messages.push(json!({"role":"tool","tool_call_id":"abc123xyz","content":"CEDAR-42"}));
+    let events = run_bridge(
+        &path,
+        "0",
+        &[before, turn("after", &messages), json!({"type":"shutdown"})],
+    )?;
+    let blocks = long && std::env::var("TRELLIS_NANO_BLOCK").as_deref() != Ok("0");
+    let mut cached = 0;
+    for id in ["before", "after"] {
+        let done = events
+            .iter()
+            .find(|e| e["request_id"] == id && e["type"] == "complete")
+            .unwrap_or_else(|| panic!("missing completion: {events:?}"));
+        eprintln!("{id}: {done}");
+        let stats = &done["stats"];
+        let n = stats["prompt_tokens"].as_u64().unwrap();
+        assert!(n > 128 && n > cached);
+        assert_eq!(n > 4096, long);
+        let blocked = stats["nano_prefill_tokens"].as_u64().unwrap();
+        if blocks {
+            assert!((n - 11..=n - 8).contains(&blocked));
+        } else {
+            assert_eq!(blocked, 0);
+        }
+        assert_eq!(stats["cached_prompt_tokens"], cached);
+        assert_eq!(stats["nano_reused_tokens"], cached);
+        assert_eq!(stats["evaluated_prompt_tokens"], n - cached);
+        let seconds = stats["prefill_seconds"].as_f64().unwrap();
+        let rate = stats["prefill_tps"].as_f64().unwrap();
+        assert!(seconds > 0. && ((n - cached) as f64 - seconds * rate).abs() < 1e-6);
+        if id == "before" {
+            assert_eq!(
+                done["tool_calls"],
+                json!([{"name":"read","arguments":{"path":"key.txt"}}])
+            );
+            let tail = if blocks { 8 } else { 1 };
+            cached = (n - tail) / 128 * 128;
+        } else {
+            assert_eq!(
+                done["assistant_context"].as_str().unwrap().trim(),
+                "CEDAR-42"
+            );
+        }
+    }
     Ok(())
 }

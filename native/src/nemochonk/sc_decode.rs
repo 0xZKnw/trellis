@@ -10,11 +10,7 @@ pub(in crate::nemochonk) struct ScDecode {
     links: HashMap<String, Connection>,
 }
 
-unsafe extern "C" {
-    fn mlxl3_nano_mode(mode: u8) -> u8;
-    #[cfg(test)]
-    fn mlxl3_nano_counts(out: *mut u64, reset: bool);
-}
+use array::mlxl3_nano_mode;
 
 pub(super) struct Scope(u8, std::marker::PhantomData<Rc<()>>);
 impl Drop for Scope {
@@ -30,7 +26,7 @@ pub(super) fn counts(reset: bool) -> [u64; 4] {
     let mut result = [0; 4];
     // SAFETY: the C side copies exactly four thread-local counters.
     unsafe {
-        mlxl3_nano_counts(result.as_mut_ptr(), reset);
+        array::mlxl3_nano_counts(result.as_mut_ptr(), reset);
     }
     result
 }

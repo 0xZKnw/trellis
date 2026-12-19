@@ -217,6 +217,10 @@ unsafe extern "C" {
     ) -> i32;
     fn mlxl3_nano_finish(handle: *mut c_void) -> i32;
     fn mlxl3_nano_free(handle: *mut c_void);
+    #[cfg(feature = "chat")]
+    pub(crate) fn mlxl3_nano_mode(mode: u8) -> u8;
+    #[cfg(all(feature = "chat", test))]
+    pub(crate) fn mlxl3_nano_counts(out: *mut u64, reset: bool);
     #[cfg(test)]
     fn mlxl3_disk_batch_hold_job_for_test(job: usize);
     #[cfg(test)]

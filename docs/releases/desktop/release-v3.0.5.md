@@ -30,12 +30,16 @@ The local Rune suite passed 383 tests with 35 ignored by default. Three of those
 
 Thinking and the final reply share the output budget. In our SC 2.12 greeting test, High thinking used the entire 96-token allowance before an answer appeared. With a 512-token allowance, the reply finished in 113 tokens. If this happens, increase the output limit or choose **No thinking**.
 
+The [Windows packaging workflow](https://github.com/0xZKnw/trellis/actions/runs/50502963303) passed on retry after a network timing test exceeded its one-second limit. The downloaded installer matched its published SHA-256.
+
 ## Artifacts
 
 - Source [`3cab5e5aa11d4d021cb09d6d09177464c24b89ab`](https://github.com/0xZKnw/trellis/commit/3cab5e5aa11d4d021cb09d6d09177464c24b89ab), tag `v3.0.5`.
 - `mlxl3` (18,284,256 bytes), SHA-256 `846ccfb39582211469c55a6286e255b59dcfe9961e8c2d1f4bc30805277d7781`.
 - `MLXL3-Desktop-v3.0.5-b141-Apple-Silicon.dmg` (165,539,019 bytes), SHA-256 `c555d204536b59c9dd84c6b9a5b51c87db75e9bebfff90acfb1275203a90549a`.
 - `MLXL3-Desktop-v3.0.5-b141-Apple-Silicon.dmg.sha256` (110 bytes), SHA-256 `179d697c828b5d6d762c49a41b37a15f6a587956abb284b2a3067c7bc0074915`.
+- `MLXL3-Desktop-v3.0.5-Windows-x64-setup.exe` (26,016,898 bytes), SHA-256 `663c4f9be80c3f726390d75d4c867872aac0a8e211441ed99e7bf04e7e92602d`.
+- `MLXL3-Desktop-v3.0.5-Windows-x64-setup.exe.sha256` (108 bytes), SHA-256 `52938c247a7283f2bef530296a2584ab88f6831acd4e07a60d8c419745512f36`.
 
 ## Acknowledgements
 

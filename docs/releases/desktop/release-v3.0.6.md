@@ -23,7 +23,7 @@ These development tests cover two specific prompts. They do not measure the Desk
 
 ## Installation and compatibility
 
-Use **Settings → Updates → Search** or [download the Apple Silicon DMG](https://github.com/0xZKnw/trellis/releases/download/v3.0.6/MLXL3-Desktop-v3.0.6-b142-Apple-Silicon.dmg). The Mac app requires macOS 26.2 or newer. It is ad-hoc signed and not notarized. Windows uses a separate runtime. These Nano changes apply to Mac.
+Use **Settings → Updates → Search** or [download the Apple Silicon DMG](https://github.com/0xZKnw/trellis/releases/download/v3.0.6/MLXL3-Desktop-v3.0.6-b142-Apple-Silicon.dmg). The Mac app requires macOS 26.2 or newer. It is ad-hoc signed and not notarized. The [Windows x64 installer](https://github.com/0xZKnw/trellis/releases/download/v3.0.6/MLXL3-Desktop-v3.0.6-Windows-x64-setup.exe) uses a separate runtime. These Nano changes apply to Mac.
 
 Under **Models → Hugging Face → Recommended → Mistral → Mistral 5 Nano**, 2.12 bpw remains the default. Choose `sc_2.60bpw` under **Version** for the higher-precision export. Existing Henk0o models stay available. SC is experimental and supports text only, without images or MTP.
 
@@ -35,12 +35,16 @@ Three integration tests ran separately on an M5 Mac. Chat produced thinking and 
 
 The long-prompt test used a synthetic project file list. The full 131,072-token context was not tested. If a reply stops during thinking, raise the output limit or choose **No thinking**.
 
+The [Windows packaging workflow](https://github.com/0xZKnw/trellis/actions/runs/50514787081) passed all four jobs. The downloaded installer matched both the checksum file and GitHub’s SHA-256 digest.
+
 ## Artifacts
 
 - Source [`dce79a8dcfdbc8454f1f849dfe3e85eb4a692635`](https://github.com/0xZKnw/trellis/commit/dce79a8dcfdbc8454f1f849dfe3e85eb4a692635), tag `v3.0.6`.
 - `mlxl3` (18,299,632 bytes), SHA-256 `0c3ef9decdd512f56f771dc6f424f8cd86347b84b982c79a12ed3046dd4d19af`.
 - `MLXL3-Desktop-v3.0.6-b142-Apple-Silicon.dmg` (165,525,494 bytes), SHA-256 `1ad3393f9eef7d00209543951735672b8d9dde90da4024dc39df47894045829b`.
 - `MLXL3-Desktop-v3.0.6-b142-Apple-Silicon.dmg.sha256` (110 bytes), SHA-256 `80a66dabf561616e2fd3a7f090e182de2b9f5fc19a7e970b25e820670f756178`.
+- `MLXL3-Desktop-v3.0.6-Windows-x64-setup.exe` (26,014,063 bytes), SHA-256 `a561fc8ef4589148097444fb3c92c857e44e8b51b03b4adbdfe16857edef7a56`.
+- `MLXL3-Desktop-v3.0.6-Windows-x64-setup.exe.sha256` (108 bytes), SHA-256 `0330dce4bec6c1191b0063e15f2d10df079ea597dca8a4152900f5e715378fc0`.
 
 ## Acknowledgements
 

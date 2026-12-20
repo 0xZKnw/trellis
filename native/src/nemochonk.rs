@@ -873,6 +873,7 @@ const WORKSPACE: u64 = 512 << 20;
 const ALLOCATOR: u64 = 512 << 20;
 const GDP_STATES: u64 = 64 << 20;
 const MAX_CONTEXT: u32 = 1 << 20;
+#[cfg(any(feature = "mlx", test, kani))]
 const PAGE: u32 = 4096;
 const DSA_WIDTH: u32 = 256 + 256 + 128; // K, V, index key
 // One E4M3FN byte per element plus one FP32 scale per 128 elements.

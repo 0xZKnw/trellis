@@ -18,7 +18,7 @@
 - Correctness oracle and real CLI/bridge checks:
 - Measurements, repetitions, noise and regressions:
 - Proof command, properties, bounds and unresolved obligations:
-- Relevant `opti.md` entry / report:
+- Research note (`docs/research/YYYY-MM-DD/topic.md`) and evidence:
 
 <!-- Distinguish CPU/hosted checks from physical GPU checks. A timeout, ignored test or empty selection is not a pass. Leave unmeasured gains unclaimed. Remove this section if it does not apply. -->
 

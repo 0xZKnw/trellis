@@ -150,9 +150,11 @@ still contain such a line; amend or rebase the branch to fix the messages.
 
 ## Engine, numerical and performance changes
 
-Read [opti.md](opti.md) and its relevant historical reports before proposing or
-benchmarking an optimization. Follow the journal's preregistration and recording
-rules. Preserve failed and inconclusive attempts.
+Search the [research journal](docs/research/README.md) and read the relevant
+reports before proposing or benchmarking an optimization. Preregister the
+experiment in `docs/research/YYYY-MM-DD/topic.md` using the
+[template](docs/research/modele.md). Link the note from the monthly index
+and record results in the same file, including failed and inconclusive attempts.
 
 Check correctness before measuring speed. For numerical or cache changes,
 exercise the real CLI/bridge and the relevant logits or state against an

@@ -11,6 +11,7 @@ import subprocess
 import sys
 import time
 from collections import defaultdict
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -775,7 +776,14 @@ def cumulative_preflight(record, baseline, limit):
     guard["status"] = "passed"
 
 
-def run_sampler(plan, baseline=None):
+def profile_journal() -> Path:
+    day = datetime.now().astimezone().date().isoformat()
+    return ROOT / "docs/research" / day / "flash-profilage.md"
+
+
+def run_sampler(plan, baseline=None, *, journal=None):
+    if journal is None:
+        journal = profile_journal()
     sampler_path = (
         ROOT / "docs/measurements/flash-next-ssd-impl/opt-49-variance-diagnostic/sample-system.txt"
     )
@@ -793,7 +801,7 @@ def run_sampler(plan, baseline=None):
             or "MLXL3_FLASH_MODEL" in item.get("env", {})
             for item in items
         ), "model memory admission requires an explicit cumulative VM baseline"
-        return runpy.run_path(str(sampler_path))["main"](plan)
+        return runpy.run_path(str(sampler_path))["main"](plan, journal=journal)
     # Isolated namespaces keep historical scripts and the global runpy module intact.
     supervisor_path = (
         ROOT / "docs/measurements/flash-next-ssd-impl/opt-45-audit-prerequisites/run-supervisor.txt"
@@ -818,13 +826,14 @@ def run_sampler(plan, baseline=None):
             namespace["main"].__globals__["runpy"] = SimpleNamespace(run_path=load)
         return namespace
 
-    return load(sampler_path)["main"](plan)
+    return load(sampler_path)["main"](plan, journal=journal)
 
 
 def main(plan, baseline=None):
     data = json.loads(plan.read_text())
     result_path = plan.parent / "dataset-result.json"
     assert not result_path.exists()
+    journal = profile_journal()
     result = {
         "status": "incomplete",
         "parity": False,
@@ -834,7 +843,7 @@ def main(plan, baseline=None):
         assert data and any(item.get("profile_directory") for item in data), (
             "no profile cases selected"
         )
-        run_sampler(plan, baseline)
+        run_sampler(plan, baseline, journal=journal)
         for item in data:
             if not item.get("profile_directory"):
                 continue
@@ -856,7 +865,8 @@ def main(plan, baseline=None):
         raise
     finally:
         result_path.write_text(json.dumps(result, indent=2) + "\n")
-        with (ROOT / "opti.md").open("a") as stream:
+        journal.parent.mkdir(parents=True, exist_ok=True)
+        with journal.open("a", encoding="utf-8") as stream:
             stream.write(
                 f"\n- **53 dataset {plan.parent.name} : {result['status']}**, parité={result['parity']} ; {result_path}.\n"
             )

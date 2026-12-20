@@ -1,0 +1,41 @@
+# Procédure et préparation cloud — 2026-10-30
+
+[Journal du mois](../2026-10.md) · [Recherches](../README.md)
+
+### PROC-2026-10-30-FAST — révision documentaire, aucun essai GPU
+
+- Hypothèse : écarter les pistes invalides avant la qualification/matrice complète
+  et réutiliser les preuves non affectées réduit le nombre d'étapes par édition.
+  Baseline : guide CLOUD59 et historique, source `f0818640` ; pas de durée mesurée.
+- Changement : procédure en trois étapes, réutilisation conditionnelle et pilotes
+  bornés ; obligations d'AGENTS.md, preuves anciennes, code, permissions et
+  protections système inchangés. Révision autorisée par Justin ; publication dans
+  la PR draft [61](https://github.com/0xZKnw/mlxl3/pull/61), sans merge/activation.
+- Vérification prévue : contrôler commandes, sélecteurs, comptes de tests/bras,
+  liens et conservation du journal ; tests CPU des harnais existants, aucun modèle.
+- Résultat : **81 tests CPU** des harnais benchmark/supervision passent ; aide CLI,
+  syntaxe shell, sélecteurs existants, liens et comptes 25/24/96/2/4 contrôlés.
+  Ancien journal conservé octet pour octet hors deux champs ajoutés au format des
+  nouvelles entrées ; seuls `opti.md` et le renvoi du guide M5 changent. Preuves
+  locales de ce contrôle sous `/workspace/scratch/mlxl3-opti-procedure-*` ; aucune
+  source exécutable ni AGENTS.md modifiés, aucun benchmark/Metal/Mac lancé.
+- Intégration : publication autorisée en commit documentaire séparé dans PR61 ; les
+  checks moteur cloud précédents restent des preuves de leurs sources identiques,
+  pas de nouvelle mesure. Aucun gain de durée garanti, aucune validation native
+  ni promotion acquise. La CI automatique reste inchangée et doit être inspectée
+  sur la nouvelle tête après publication.
+
+### CLOUD59-2026-10-30 — préparation cloud terminée ; prototypes OFF, qualification M5 non exécutée
+
+- Autorisation : préparer les optimisations moteur pour validation ultérieure sur M5 24 Gio ; aucun travail Desktop, lancement sur le Mac, push, PR ou installation. Baseline cloud propre `f3f2c1d5e564cacf1b2bf2675bf972c8fc4f3ea6` (branche locale `work`). Issues 59/60 relues le 30 octobre, révision des priorités du 29 octobre ; les modifications locales non publiées `7978fce…` et les rapports post-profile cités ne sont pas dans ce checkout. Leur validation n'est pas attribuée à cet arbre.
+- Prérequis : `AGENTS.md` lu ; `.agents/skills` absent. Skill utilisateur retrouvé via `docs/modeles/qwen/qwen27-m5-round2.md`, cloné sous `/tmp/mlxl3-formal-proof-skill`, révision `5f00bb443c9d0d14f705a3098381850166a83e5c`, SKILL et références Rust/C++/Python lus. Linux cloud sans Metal/M5/modèle ; Rust initialement absent, installation isolée sous `/workspace/.tooling` prévue. Aucune inférence ni vitesse ici.
+- **T17** : conserver récurrence, H128 et norme native par ligne. Compiler exclusivement cast F32 + sigmoid F32 + produit F32 + cast F16 ; B1 puis une chaîne commune B2/B4/B8 après concaténation des normes par ligne. Option indépendante OFF par défaut ; référence conservée. Différence avec HENK0O09/Rapid/Flash25 : ni SiLU (facteur z interdit), ni fusion norme/récurrence/préparation. Qualifier l'entrée out bit à bit avant toute vitesse ; la compilation peut modifier la transcendantale, aucun contrat numérique présumé validé.
+- **T04** : seulement Cold sans regroupement ni masque Hot, frontière SwiGLU compilé → produit down.suh F16. Conserver l'arrondi SwiGLU F16 puis produit F16, H128 natif, splits/réductions et points de soumission. Option indépendante OFF ; ne pas répéter POSTPROFILE05-C (gather/scales). Si le compilateur ne préserve pas les bits ou ne supprime pas de dispatch utile, ne pas promouvoir.
+- **T01/T07/T09/T10/T12** : inspection/filtre uniquement tant que projection, coût après hit, répétitions B2 naturelles et spills ne sont pas attribués. Cache factories C++128 déjà présent ; aucun replay GPU déduit. **T18a** après ces filtres : file atomique dynamique, quatre lecteurs maximum inchangés, même validation/erreurs/drain/leases/destinations ; référence statique et option OFF. T18b publication Cold progressive explicitement différée, aucune somme ni publication partielle changée. T19 différé : dépend d'un vrai prefill chunké, pas un gain decode.
+- Protocole prévu : tests déterministes CPU sur options/contrats et ordonnanceur (sanitizers), tentative Kani/CBMC source réels ; fmt, Clippy strict, build/tests CPU pertinents ; tentative build `mlx,chat` avec diagnostic de plateforme conservé. Tests physiques ajoutés mais non exécutés ici : B1/B2/B4/B8, layouts/dtypes, formes/erreurs/finitude/octets, GDN états et chaque préfixe accepté/rollback, MoE Hot/Cold/référence. Ensuite bridge AR/MTP/DFlash et A/B release MAIN/HOLD alterné, même checkpoint/draft/3 Gio/4 lecteurs, warm128/mesure128, processus indépendants, swap/thermique/alimentation et source/binaire hashés. Aucun pourcentage promis ; T05 reste mixte/non robuste, ARC et cache statique 47/55 restent rejetés.
+- Résultats, commandes et décision finale à consigner dans `docs/measurements/cloud59-20261030/README.md` avant clôture. État : préenregistré avant prototype, aucune optimisation validée ni publiée.
+- **Clôture cloud** : T17 et T04 implémentés avec graphes compilés MLX et références indépendantes OFF, T18a avec file atomique et mode statique conservé. Les tests physiques ajoutés exigent les bits de l'entrée out, formes/finitude, gates F16, H128, B1/B2/B4/B8, états/tapes et commits/continuation du modèle ; non exécutés ici. Inspection finale a trouvé le validateur de profil encore lié aux bandes statiques : ajout du mode réel du lot depuis la FFI et validation dynamique stricte avec compatibilité des anciennes traces. Pas de travail Desktop.
+- Checks finaux : Rust CPU/chat **245 passés/6 ignorés** (lib159/bin35/contracts16/autre harnais35), runtime_gpu0 sur Linux ; fmt, Clippy strict et build CPU passent. **312 tests Python** pertinents passent, Ruff/format/py_compile et YAML/diff passent. Ordonnanceur C++ : **4084 cas** dans chacune des exécutions ASan+UBSan et TSan, mutation job+1 détectée ; cache factory128 existant repasse son oracle, aucun gain inféré. Typecheck puis Clippy strict Rust MLX/chat tous targets passent pour Apple dans un manifest temporaire explicitement non livré (build.rs OFF, tokenizers fancy-regex pour éviter C cross), sans liaison FFI ; ce n'est pas un buildMLX de production.
+- Limites conservées : vrai buildMLX refuse Linux, crosscheck initial chat sans compilateur C Apple et variante sanschat avec imports tokenizer préexistants échouent ; logs archivés. Kani/CBMC/CrossHair tentés mais absents, harnais réels conservés, aucune preuve revendiquée. I/O GCD macOS, compilationFFI/GPU, égalité réelle, oracles modèle/bridge et vitesse **non exécutés**. Aucun pourcentage ni dispatch supprimé mesuré. Diff, matrices et commandes M5/MAIN/HOLD/AR/MTP/DFlash dans [le rapport](../../../docs/measurements/cloud59-20261030/README.md) ; les archives négatives des issues restent intactes.
+- Décision : conserver prototypes uniquement dans la branche/session avec options0 ; T01 filtré sans nouveau cache/replay, T07/T09/T10/T12 différés faute d'attribution/routes/spills ; T18b différé avec leases/sommes à qualifier séparément ; T19 différé faute de chunks prefill. Tous essais cloud clos, aucun essai GPU/débit lancé ou laissé actif ; aucun push/PR/merge/release/app installée modifiée.
+- Contre-exemple statique trouvé à la revue finale T04, avant tout essai physique : `expert_mapped_layout` restitue le dtype de son entrée ; GU peut donc être F32 en production. Le premier garde T04 n'acceptait que F16 et le wrapper aurait retourné F16 au lieu de F32. Correction préenregistrée ici : garder le dtype GU pour le SwiGLU, caster son résultat F16 exactement à l'ancienne frontière, produit suh F16/H128 inchangés, puis restaurer le dtype GU à la sortie down. Étendre l'oracle aux deux dtypes et recontrôler types/Clippy affectés ; aucun résultat GPU antérieur à invalider puisque rien n'a été exécuté. Les checks CPU précédents ne prouvaient pas cette propriété. Correction effectuée, cinquième test physique sanscheckpoint ajouté sur le vrai helper EXL3 (dtype/forme/bits), fmt et Clippy strict isolé repassent ; cet oracle reste non exécuté sans Metal.

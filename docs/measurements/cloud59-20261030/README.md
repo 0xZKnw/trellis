@@ -4,7 +4,7 @@
 aucune app modifiée, aucun push/PR/merge/release, aucune commande sur le Mac.
 Baseline propre : `f3f2c1d5e564cacf1b2bf2675bf972c8fc4f3ea6`.
 
-Révision de procédure du 30 octobre : la [procédure courante d'opti.md](../../../opti.md#procédure-courante--exploration-courte-qualification-proportionnée--30-octobre-2026)
+La [procédure du 30 octobre](../../research/2026-10-30/procedure-initiale-de-qualification.md)
 sépare le premier oracle, la qualification du candidat et la validation avant
 promotion. Les 25 tests et la matrice complète décrits plus bas restent le
 protocole complet enregistré ; ils ne sont pas à rejouer en entier à chaque

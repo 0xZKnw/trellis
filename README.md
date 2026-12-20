@@ -111,7 +111,7 @@ trellis://models/download?repo=turboderp/Qwen3.8-27B-exl3
 | [Prompt processing](docs/releases/engine/release-engine-v2.0.36.md#performance) | About 1,135 tokens, fresh CLI process per run | 269–294 tokens/s · first token in 3.9–4.2 s |
 | [Generation](docs/releases/engine/release-engine-v2.0.32.md#performance) | Coding prompt through the bridge, temperature 1, 1,200 tokens, four passes per setting | Mean 37.6 tokens/s with DFlash2 (32.9–40.2), 28.4 with prompt lookup alone (28.3–28.5) |
 
-[Measurement journal](opti.md) · [Engine release notes](docs/releases/engine/README.md)
+[Research journal](docs/research/README.md) · [Engine release notes](docs/releases/engine/README.md)
 
 </details>
 

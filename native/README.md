@@ -237,7 +237,7 @@ add overlapping test counts, or treat Kani CPU properties as proof of Metal,
 MLX, allocation or concurrency. Quantized-vs-BF16 quality and native-vs-reference
 runtime parity are separate comparisons.
 
-Read [opti.md](../opti.md) before optimization work. It preserves rejected
+Read the [research journal](../docs/research/README.md) before optimization work. It preserves rejected
 experiments, exact protocols, source identities and actual integration status.
 For release validation use the matching `docs/release-*.md` and linked manifests,
 not the historical counts in the archived README. This documentation update does

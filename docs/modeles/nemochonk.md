@@ -51,7 +51,7 @@ Sur M5 avec au moins 24 Gio, Engine 3.0.3 active automatiquement le calcul group
 
 #### 2,60 bpw : experts à 2,5 bits
 
-[Essai 63a2](../../opti.md#nemochonk-20261219-63--décodage-sc-260-et-préremplissage-intermédiaire) : M5 24 Gio sur secteur, MLX 0.32.2, CLI `trellis nemo`, même révision 2,60, sans réflexion ni MTP. Question sur l’arc-en-ciel, 26 tokens d’entrée et 64 tokens générés. Une chauffe par moteur puis trois séquences ABBA, avec un processus par passage. Médianes sur six passages par moteur, sauf les pics mémoire.
+[Essai 63a2](../research/2026-12-19/nano-prefill-sc-et-agent.md#nemochonk-20261219-63--décodage-sc-260-et-préremplissage-intermédiaire) : M5 24 Gio sur secteur, MLX 0.32.2, CLI `trellis nemo`, même révision 2,60, sans réflexion ni MTP. Question sur l’arc-en-ciel, 26 tokens d’entrée et 64 tokens générés. Une chauffe par moteur puis trois séquences ABBA, avec un processus par passage. Médianes sur six passages par moteur, sauf les pics mémoire.
 
 | Mesure | Projections individuelles (62f) | Calcul groupé (63a2) |
 |---|---:|---:|
@@ -65,7 +65,7 @@ Les douze passages ont donné le même texte et les mêmes identifiants. Le cont
 
 #### 2,12 bpw : experts à 2 bits
 
-[Essai 58a](../../opti.md#nemochonk-20261219-58--décodage-groupé-sc-212-sur-m5) : M5 24 Gio sur batterie, MLX 0.32.2, CLI `trellis nemo`, même révision 2,12. Une chauffe par moteur puis trois séquences ABBA, avec un processus par passage. Question sur l’arc-en-ciel, 26 tokens d’entrée et 64 tokens générés sans réflexion. Médianes sur six passages par moteur, sauf les pics mémoire.
+[Essai 58a](../research/2026-12-19/nano-decodage-et-revisions-sc.md#nemochonk-20261219-58--décodage-groupé-sc-212-sur-m5) : M5 24 Gio sur batterie, MLX 0.32.2, CLI `trellis nemo`, même révision 2,12. Une chauffe par moteur puis trois séquences ABBA, avec un processus par passage. Question sur l’arc-en-ciel, 26 tokens d’entrée et 64 tokens générés sans réflexion. Médianes sur six passages par moteur, sauf les pics mémoire.
 
 | Mesure | Projections individuelles | Calcul groupé |
 |---|---:|---:|
@@ -179,7 +179,7 @@ Sur un M5 avec au moins 24 Gio de mémoire physique, le moteur démarre à 32 pa
 
 Les autres machines gardent `reference`. Les réglages explicites de décodage, pipeline, lecteur, projections, rotations, GDP ou tête MTP désactivent la sélection automatique de cet ensemble. Pour reproduire le cache fixe de 32 paires et l’ancien décodage, définir uniquement `MLXL3_NEMO_DECODE=32` avant le démarrage de la CLI ou du bridge.
 
-Sur M5 24 Gio, le bridge de Trellis a produit les mêmes textes en 64 tokens avec les deux versions. Le [journal de l’essai 48](../../opti.md#nemochonk-20261218-48--retrouver-le-décodage-m5-dans-le-chat-fp8) donne le protocole et les résultats détaillés. Voici les médianes de quatre réponses après chauffe, sans MTP, sur la question française de l’arc-en-ciel.
+Sur M5 24 Gio, le bridge de Trellis a produit les mêmes textes en 64 tokens avec les deux versions. Le [journal de l’essai 48](../research/2026-12-18/nano-contexte-et-cache-fp8.md#nemochonk-20261218-48--retrouver-le-décodage-m5-dans-le-chat-fp8) donne le protocole et les résultats détaillés. Voici les médianes de quatre réponses après chauffe, sans MTP, sur la question française de l’arc-en-ciel.
 
 | Entrée | Décodage précédent | Profil automatique | Temps total précédent | Temps total automatique |
 |---|---:|---:|---:|---:|

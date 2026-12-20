@@ -180,4 +180,4 @@ Le débit de décodage couvre les intervalles entre la première et la dernière
 
 Une paire manquante désigne les deux matrices d’un expert et leurs échelles. Les paires demandées par une deuxième position refusée ne sont pas admises dans le cache. Leur volume logique se calcule à raison de 1 592 320 octets par paire. Le cache de fichiers et le recouvrement des lectures avec les calculs empêchent d’en déduire un trafic SSD ou un coût temporel. Les compteurs de décompression concernent le processus. Les durées de la sonde sont prises sur l’hôte ; le temps d’attente d’un lecteur peut recouvrir du travail GPU.
 
-Commandes, empreintes et échecs : [journal 68](../../../opti.md#nemochonk-20261220-68--diagnostic-de-mtp1-et-du-cache-sur-la-prose). L’inventaire et les pilotes sont dans `build/nano67/`, les réponses et leurs statistiques dans `build/nano65/qad68*/`.
+Commandes, empreintes et échecs : [journal 68](../../research/2026-12-20/nano-mtp1-qad-et-cache.md#nemochonk-20261220-68--diagnostic-de-mtp1-et-du-cache-sur-la-prose). L’inventaire et les pilotes sont dans `build/nano67/`, les réponses et leurs statistiques dans `build/nano65/qad68*/`.

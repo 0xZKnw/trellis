@@ -1,6 +1,6 @@
 # Measurements and campaigns
 
-[Documentation](../README.md) · [Optimization journal](../../opti.md)
+[Documentation](../README.md) · [Research journal](../research/README.md)
 
 Each directory contains evidence from a campaign or a group of historical
 files. Search the journal and reports by identifier, model, or date before
@@ -15,7 +15,7 @@ working tree to keep clones and the GitHub view light; `docs/` went from
 1,010 MiB / 25,915 files to about 100 MiB / 5,912 files. Reports (`.md`),
 scripts and drivers (`.py`, `.txt`, `.rs`, `.sh`, patches) and every file read
 by code, tests, `scripts/check-python-tools.sh` or CI stay here. Nothing was
-deleted from history, so a link from a report or from `opti.md` that now 404s
+deleted from history, so a link to archived evidence from a report or the journal
 still resolves in one of two ways:
 
 - **From git** (exact bytes): the tag `measurements-archive-2026-12-04` points

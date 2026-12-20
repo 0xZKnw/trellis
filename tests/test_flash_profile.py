@@ -3,7 +3,9 @@
 import gzip
 import json
 import runpy
+from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -420,10 +422,15 @@ def test_runner_failure_never_claims_parity_and_is_saved(tmp_path, monkeypatch, 
     api = runpy.run_path(str(ROOT / "scripts/profile_flash.py"))
     namespace = api["main"].__globals__
     namespace["ROOT"] = tmp_path
-    (tmp_path / "opti.md").write_text("")
+    namespace["datetime"] = SimpleNamespace(now=lambda: datetime(2028, 2, 29).astimezone())
+    (tmp_path / "opti.md").write_text("# Index\n")
+    journal = tmp_path / "docs/research/2028-02-29/flash-profilage.md"
+    journal.parent.mkdir(parents=True)
+    journal.write_text("# Protocole\n")
 
     def run_path(path):
-        def failed(plan):
+        def failed(plan, *, journal):
+            assert journal == tmp_path / "docs/research/2028-02-29/flash-profilage.md"
             raise error
 
         return {"main": failed}
@@ -433,9 +440,12 @@ def test_runner_failure_never_claims_parity_and_is_saved(tmp_path, monkeypatch, 
         api["main"](plan)
     result = json.loads((tmp_path / "dataset-result.json").read_text())
     assert result["status"] == "failed_or_interrupted" and result["parity"] is False
-    assert "failed_or_interrupted" in (tmp_path / "opti.md").read_text()
+    assert (tmp_path / "opti.md").read_text() == "# Index\n"
+    assert journal.read_text().startswith("# Protocole\n")
+    assert "failed_or_interrupted" in journal.read_text()
     with pytest.raises(AssertionError):
         api["main"](plan)
+    assert journal.read_text().count("failed_or_interrupted") == 1
 
 
 def test_vm_events_are_not_mislabeled_as_compressed_bytes():
@@ -734,7 +744,7 @@ def test_loader_intercepts_actual_monitor_without_mutating_global_runpy(tmp_path
     for p in [sample, supervisor, monitor]:
         p.parent.mkdir(parents=True, exist_ok=True)
     sample.write_text(
-        f"import runpy\ndef main(plan):return runpy.run_path({str(supervisor)!r})['main'](plan)\n"
+        f"import runpy\ndef main(plan, *, journal):return runpy.run_path({str(supervisor)!r})['main'](plan)\n"
     )
     supervisor.write_text(
         f"import runpy\ndef main(plan):return runpy.run_path({str(monitor)!r})['monitor'](None,plan,None)\n"
@@ -766,7 +776,6 @@ def test_real_sampler_rejects_exhausted_budget_before_starting_child(
     import subprocess
     import sys
     import threading
-    from types import SimpleNamespace
 
     api = runpy.run_path(str(ROOT / "scripts/profile_flash.py"))
     base = Path("docs/measurements/flash-next-ssd-impl")
@@ -805,6 +814,9 @@ def test_real_sampler_rejects_exhausted_budget_before_starting_child(
             glob = namespace["main"].__globals__
             glob["snapshot"] = lambda: {"errors": [], "test_fixture": True}
             glob["threading"] = SimpleNamespace(Event=FastEvent, Thread=threading.Thread)
+        if selected == (tmp_path / paths["supervisor"]).resolve():
+            tomorrow = SimpleNamespace(now=lambda: datetime(2028, 3, 1).astimezone())
+            namespace["main"].__globals__["datetime"] = tomorrow
         if selected == (tmp_path / paths["monitor"]).resolve():
             namespace["snapshot"] = lambda _: {
                 "vm_bytes": current.copy(),
@@ -827,6 +839,10 @@ def test_real_sampler_rejects_exhausted_budget_before_starting_child(
 
     glob = api["run_sampler"].__globals__
     monkeypatch.setitem(glob, "ROOT", tmp_path)
+    # The sampler starts the supervisor later. Even across midnight the whole
+    # run must stay in the note selected at launch.
+    clock = SimpleNamespace(now=lambda: datetime(2028, 2, 29, 23, 59, 59).astimezone())
+    monkeypatch.setitem(glob, "datetime", clock)
     monkeypatch.setitem(glob, "runpy", SimpleNamespace(run_path=load))
     monkeypatch.chdir(tmp_path)
     marker = tmp_path / "child-started"
@@ -860,6 +876,10 @@ def test_real_sampler_rejects_exhausted_budget_before_starting_child(
             api["run_sampler"](plan, baseline)
     result = json.loads(plan.with_name("run-result.json").read_text())
     record = result["commands"][0]
+    assert not (tmp_path / "opti.md").exists()
+    (journal,) = (tmp_path / "docs/research").glob("????-??-??/flash-profilage.md")
+    assert journal.parent.name == "2028-02-29"
+    assert record["status"] in journal.read_text()
     assert record["reaped"] and marker.exists() == (allowed or delta == "live")
     assert ("pid" in record) == (allowed or delta == "live")
     assert record["status"] == (

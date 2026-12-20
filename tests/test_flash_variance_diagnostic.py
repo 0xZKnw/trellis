@@ -63,7 +63,8 @@ def test_observer_always_saves_status_and_joins(tmp_path, monkeypatch, failure):
         def is_alive(self):
             return failure == "join"
 
-    def supervised(plan):
+    def supervised(plan, *, journal):
+        assert journal == tmp_path / "flash-profilage.md"
         events.append("supervise")
         if failure == "supervisor":
             raise RuntimeError("interrupted")
@@ -71,11 +72,12 @@ def test_observer_always_saves_status_and_joins(tmp_path, monkeypatch, failure):
     monkeypatch.setattr(namespace["threading"], "Event", Event)
     monkeypatch.setattr(namespace["threading"], "Thread", Thread)
     monkeypatch.setattr(namespace["runpy"], "run_path", lambda _: {"main": supervised})
+    note = tmp_path / "flash-profilage.md"
     if failure:
         with pytest.raises((RuntimeError, AssertionError)):
-            API["main"](tmp_path / "plan.json")
+            API["main"](tmp_path / "plan.json", journal=note)
     else:
-        API["main"](tmp_path / "plan.json")
+        API["main"](tmp_path / "plan.json", journal=note)
     report = json.loads((tmp_path / "system-samples.json").read_text())
     assert (
         report["status"]

@@ -8,7 +8,7 @@
 - `kani_ci.py` and `kani_obligations.json`: CI proof orchestration and inventory.
 - `git/agent-attribution.sh`: removes or detects coding-agent attribution in commit messages (used by `.githooks/commit-msg` and the `Commit attribution` workflow); `git/test-agent-attribution.sh` is its self-test.
 
-Check each script's arguments and effects before running it: some build artifacts, download models, or run GPU workloads. Optimization protocols are in [opti.md](../opti.md).
+Check each script's arguments and effects before running it: some build artifacts, download models, or run GPU workloads. Optimization protocols are in the [research journal](../docs/research/README.md).
 
 From the repository root, run the same Rust tools as the builders:
 

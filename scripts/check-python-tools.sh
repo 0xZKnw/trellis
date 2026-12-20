@@ -174,6 +174,7 @@ formatted=(
     tests/test_physical_model_ops.py
     tests/test_physical_qwen_bridge.py
     tests/test_qmm_tiles.py
+    tests/test_research_journal.py
     tests/test_smallm_benchmark.py
     tests/test_smallm_profile.py
     tests/test_smallm_reuse.py

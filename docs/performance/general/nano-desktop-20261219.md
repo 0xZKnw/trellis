@@ -20,7 +20,7 @@ Apple M5, 24 Gio, batterie, MLX 0.32.2, pi 1.8.0, moteur publié 3.0.1, checkpoi
 
 Le contrôle sans fenêtre H traite les événements et les échéances de pi sans la boucle `poll` de Desktop. A lance la fenêtre avant correctif, B après correctif. La mesure « prêt » va de l’envoi à l’événement `Ready`. Le premier token est chronométré à partir du démarrage de la requête ; les compteurs moteur et client ont des origines distinctes. Les durées de sauvegarde mesurent le blocage sur le fil de la fenêtre, hors envoi et sauvegarde finale. Les intervalles `frames` du banc décrivent les appels à `poll`, sans mesure de présentation des pixels à l’écran.
 
-La qualification H0/A0/B0 a donné le même texte et la même réflexion (empreintes SHA-256), 4 096 tokens initiaux, 4 389 évalués sur les deux appels, 3 968 réutilisés et 384 générés. Les trois passages de qualification sont exclus des répétitions. Sur B0, les 21 sauvegardes pendant le flux étaient partielles. Les traces locales, empreintes et limites sont répertoriées dans [le journal, essai 59](../../../opti.md#rune-20261219-59--écart-fenêtremesure-nano).
+La qualification H0/A0/B0 a donné le même texte et la même réflexion (empreintes SHA-256), 4 096 tokens initiaux, 4 389 évalués sur les deux appels, 3 968 réutilisés et 384 générés. Les trois passages de qualification sont exclus des répétitions. Sur B0, les 21 sauvegardes pendant le flux étaient partielles. Les traces locales, empreintes et limites sont répertoriées dans [le journal, essai 59](../../research/2026-12-19/rune-mesures-nano-sur-macos.md#rune-20261219-59--écart-fenêtremesure-nano).
 
 | Qualification | Prêt (s) | Premier token moteur / client (s) | Décodage (tok/s) | Sauvegarde médiane (ms) | Temps cumulé en sauvegarde (ms) |
 |---|---:|---:|---:|---:|---:|
@@ -83,7 +83,7 @@ Le tour opaque gagne environ 7,6 secondes face aux deux témoins. Le nombre de r
 
 Médianes sur secteur, dans l’ordre H, T, O, T, O, T, O, T, O, T, O, T, O, T, H. Les six passages opaques (19,42 à 20,18 tok/s) sont chacun plus rapides que leurs deux témoins transparents voisins (15,88 à 16,40 tok/s). Le débit médian gagne 23,3 %. Les deux contrôles sans fenêtre situent l’ordre de grandeur. La comparaison ne permet pas de conclure que la fenêtre accélère le moteur. Ces résultats portent sur le M5 24 Gio, macOS 27.2 et l’écran Retina intégré. Les conversations longues avec plusieurs outils demandent des mesures distinctes.
 
-Le [journal de l’essai 60](../../../opti.md#rune-20261219-60--isoler-le-ralentissement-du-moteur-lancé-sous-macos) indique les commandes, les contrôles d’identité, les essais interrompus et les chemins des traces locales.
+Le [journal de l’essai 60](../../research/2026-12-19/rune-mesures-nano-sur-macos.md#rune-20261219-60--isoler-le-ralentissement-du-moteur-lancé-sous-macos) indique les commandes, les contrôles d’identité, les essais interrompus et les chemins des traces locales.
 
 ## Utiliser le chat direct
 

@@ -11,14 +11,19 @@ Ces consignes s'appliquent à tout le dépôt : moteur, kernels Metal, inférenc
 quantification, CLI, GUI, mémoire, cache et téléchargements.
 
 1. **Avant toute recherche, modification ou benchmark d'optimisation, lire
-   `opti.md` à la racine**, puis les rapports historiques pertinents qu'il
-   référence. Chercher aussi dans le code si la piste existe déjà.
+   [le journal de recherche](docs/research/README.md)**. Chercher le modèle,
+   l'identifiant et le mécanisme dans `docs/research/`, puis lire les fiches
+   et les rapports pertinents. Vérifier aussi le code existant.
 2. Ne pas refaire un essai déjà documenté sans raison nouvelle et explicite
    (nouveau kernel, forme, modèle, matériel, version ou protocole corrigé).
    Une répétition de validation reste permise : noter l'essai précédent et
    ce que cette répétition doit vérifier avant de la lancer.
-3. **Avant chaque nouvel essai, ajouter une entrée dans `opti.md`**, avec un
-   identifiant, l'hypothèse, le changement, la baseline et le protocole prévu.
+3. **Avant chaque nouvel essai, le préenregistrer dans
+   `docs/research/AAAA-MM-JJ/sujet.md`** : identifiant, hypothèse, changement,
+   baseline et protocole prévu. Utiliser le [modèle](docs/research/modele.md)
+   et lier toute nouvelle fiche dans le sommaire `docs/research/AAAA-MM.md`.
+   Garder le suivi de l'essai dans sa fiche d'origine. Le fichier `opti.md`
+   à la racine reste un point d'entrée.
    Pour une série paramétrée, une entrée peut référencer une matrice détaillée
    conservant chaque variante et son résultat.
    Ce préenregistrement est une condition de démarrage : ne pas lancer le
@@ -70,10 +75,11 @@ quantification, CLI, GUI, mémoire, cache et téléchargements.
     fidélité au mécanisme amont. Distinguer une idée inefficace d'une
     implémentation incomplète ou trop coûteuse. Si un défaut concret est trouvé,
     le corriger et préenregistrer les seuls contrôles et mesures affectés avant
-    de conclure. Consigner cet audit et ses limites dans `opti.md` ; une
+    de conclure. Consigner cet audit et ses limites dans la fiche ; une
     régression ne justifie pas à elle seule un retrait immédiat sans cet examen.
-12. **Évaluer aussi les petits gains en composition**, selon la procédure
-    courante d'`opti.md` : conserver les candidats prometteurs et compatibles,
+12. **Évaluer aussi les petits gains en composition**, selon la
+    [procédure de qualification](docs/research/2026-11-01/procedure-de-qualification.md) :
+    conserver les candidats prometteurs et compatibles,
     puis comparer un petit ensemble à une référence fixe. Ne pas exiger une
     campagne modèle complète par micro-optimisation. Qualifier la correction
     du composant avant son microbenchmark ; qualifier les chemins réels et la
@@ -84,8 +90,8 @@ quantification, CLI, GUI, mémoire, cache et téléchargements.
     un réglage par mode, pas l'abandon automatique des autres candidats.
 
 Les rapports détaillés peuvent rester dans `docs/` et les mesures brutes dans
-leurs fichiers habituels, mais `opti.md` doit toujours contenir un résumé et
-leurs liens. Si les logs temporaires ont disparu, le signaler : leur absence
+leurs fichiers habituels. Chaque fiche doit contenir un résumé et les liens
+vers les preuves. Si les logs temporaires ont disparu, le signaler : leur absence
 n'autorise pas à refaire silencieusement un essai. Ne pas lancer d'optimisation
 uniquement pour remplir le journal, ni publier sans demande de l'utilisateur.
 
@@ -171,7 +177,7 @@ uniquement pour remplir le journal, ni publier sans demande de l'utilisateur.
   SHA base/tête, vérifier que le checkout testé correspond et distinguer les
   régressions introduites des problèmes antérieurs. Fonder les constats sur un
   scénario concret, leur impact et les lignes concernées.
-- **Avant de rendre la main, actualiser `opti.md` pour chaque essai lancé** et
+- **Avant de rendre la main, actualiser la fiche de chaque essai lancé** et
   fermer ou qualifier explicitement les essais encore en cours. Conserver les
   commandes/options, résultats bruts et liens vers le rapport ; signaler toute
   preuve temporaire manquante. Ne pas effacer un échec après une relance réussie.

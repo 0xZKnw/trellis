@@ -8,10 +8,10 @@ organized by subject; their date, revision, and status matter more than their lo
 ## Start here
 
 1. Read the [repository instructions](../AGENTS.md) and the [main README](../README.md).
-2. Before optimization, read the [optimization journal `opti.md`](../opti.md),
+2. Before optimization, search the [research journal](research/README.md),
    then the associated reports and evidence before proposing a new experiment.
 3. Choose a section below or search for a model, issue, version, or date with
-   `rg -n 'term' docs/ opti.md`.
+   `rg -n 'term' docs/research/`.
 4. Check each experiment's conditions, failures, limitations, and actual status:
    a prototype or historical result does not necessarily describe the product.
 
@@ -26,6 +26,8 @@ organized by subject; their date, revision, and status matter more than their lo
 - [Desktop and interface](desktop/README.md)
 - Models: [Qwen](modeles/qwen/README.md), [LFM](modeles/lfm/README.md),
   [Ling](modeles/ling/README.md), [Gemma](modeles/gemma/README.md)
+- [Research journal](research/README.md): daily notes grouped by subject,
+  monthly indexes and an [experiment template](research/modele.md)
 - Performance: [cross-cutting audits and kernels](performance/general/README.md),
   [Flash, DFlash, and SSD](performance/flash-dflash/README.md)
 - Issues and reviews: [issues 163–164](issues/163-164/README.md),
@@ -48,4 +50,4 @@ link preserves a path used by tests.
 
 Place the report in its primary subject directory and add it to that index.
 Preserve campaign names, negative results, and limitations; update the
-optimization journal and links when relevant.
+corresponding research note and links when relevant.

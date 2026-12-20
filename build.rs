@@ -1,10 +1,5 @@
 use std::{env, path::PathBuf, process::Command};
 
-fn run(command: &mut Command) {
-    let status = command.status().expect("could not run native compiler");
-    assert!(status.success(), "native compiler failed: {command:?}");
-}
-
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(mlxl3_hybrid_payload)");
     let helpers = ["MLXL3_MLX_HELPER", "MLXL3_METAL_HELPER"];
@@ -94,37 +89,15 @@ fn main() {
         env::var("PROFILE").unwrap_or_else(|_| "unknown".to_owned())
     );
     println!("cargo:rerun-if-env-changed=MLXL3_MLX_ROOT");
-    println!("cargo:rerun-if-changed=native/ffi/mlx_bridge.cpp");
-    println!("cargo:rerun-if-changed=native/ffi/nano_reuse.h");
-    println!("cargo:rerun-if-changed=native/ffi/nano_sc_reads.h");
-    println!("cargo:rerun-if-changed=native/ffi/flash_prepare.h");
-    println!("cargo:rerun-if-changed=native/ffi/graph_replay.h");
+    if let Some(archives) = env::var_os("DEP_MLXL3_BRIDGE_ARCHIVES") {
+        println!(
+            "cargo:rustc-link-search=native={}",
+            PathBuf::from(archives).display()
+        );
+    }
     if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos")
         && env::var_os("CARGO_FEATURE_DIRECT_METAL").is_some()
     {
-        let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
-        let object = out.join("process_stats.o");
-        let arch = if env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("aarch64") {
-            "arm64"
-        } else {
-            "x86_64"
-        };
-        run(Command::new("/usr/bin/clang++")
-            .args([
-                "-std=c++17",
-                "-arch",
-                arch,
-                "-O2",
-                "-c",
-                "native/ffi/process_stats.cpp",
-                "-o",
-            ])
-            .arg(&object));
-        run(Command::new("/usr/bin/ar")
-            .arg("crs")
-            .arg(out.join("libmlxl3_process_stats.a"))
-            .arg(&object));
-        println!("cargo:rustc-link-search=native={}", out.display());
         println!("cargo:rustc-link-lib=static=mlxl3_process_stats");
     }
     if env::var_os("CARGO_FEATURE_MLX").is_none() {
@@ -176,44 +149,6 @@ fn main() {
         part("MLX_VERSION_MINOR"),
         part("MLX_VERSION_PATCH")
     );
-    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
-    let object = out.join("mlx_bridge.o");
-    let archive = out.join("libmlxl3_mlx_bridge.a");
-    run(Command::new("/usr/bin/clang++")
-        .args([
-            "-std=c++20",
-            "-O2",
-            "-fPIC",
-            "-fvisibility=hidden",
-            "-c",
-            "native/ffi/mlx_bridge.cpp",
-            "-o",
-        ])
-        .arg(&object)
-        .arg("-I")
-        .arg(root.join("include"))
-        .arg("-I")
-        .arg(root.join("include/metal_cpp")));
-    let mut ar = Command::new("/usr/bin/ar");
-    ar.arg("crs").arg(&archive).arg(&object);
-    if env::var_os("CARGO_FEATURE_CHAT").is_some() {
-        println!("cargo:rerun-if-changed=native/ffi/nano");
-        let nano = out.join("nano.o");
-        run(Command::new("/usr/bin/clang++")
-            .args([
-                "-std=c++17",
-                "-O3",
-                "-fobjc-arc",
-                "-fblocks",
-                "-c",
-                "native/ffi/nano/dispatch.mm",
-                "-o",
-            ])
-            .arg(&nano));
-        ar.arg(nano);
-    }
-    run(&mut ar);
-    println!("cargo:rustc-link-search=native={}", out.display());
     println!(
         "cargo:rustc-link-search=native={}",
         root.join("lib").display()

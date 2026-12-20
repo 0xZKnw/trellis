@@ -75,27 +75,5 @@ done
 [[ -f "${package}/_internal/calibration/wikitext2.txt" && -f "${package}/_internal/calibration/NOTICE" ]]
 [[ -f "${package}/_internal/PonyExl3Notices/Apache-2.0.txt" && -f "${package}/_internal/PonyExl3Notices/PonyExl3-NOTICE.txt" ]]
 
-"${python_bin}" - "${converter}" <<'PY'
-import hashlib, json, subprocess, sys
-from pathlib import Path
-root = Path.cwd()
-converter = Path(sys.argv[1])
-paths = [
-    root / "scripts/quantization_studio.py",
-    root / "scripts/native_json_process.py",
-    root / "benchmarks/eval_lfm25_quality.py",
-    root / "native/calibration/wikitext2.txt",
-]
-metadata = {
-    "source": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
-    "converter": {
-        "features": "mlx,direct-metal,chat",
-        "sha256": hashlib.sha256(converter.read_bytes()).hexdigest(),
-        "runtime": json.loads((root / "build/quantizer/converter-runtime.json").read_text()),
-    },
-    "files": {str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest() for p in paths},
-}
-(root / "build/quantizer/mlxl3-quantize/build-info.json").write_text(
-    json.dumps(metadata, indent=2) + "\n"
-)
-PY
+"${cargo_bin}" run --quiet --locked --manifest-path scripts/packaging/Cargo.toml -- \
+    quantizer "${converter}" build/quantizer/converter-runtime.json

@@ -61,7 +61,7 @@ ditto "${repo_dir}/build/pi/pi" "${app_dir}/Contents/Resources/pi"
 ditto "${repo_dir}/build/quantizer/mlxl3-quantize" "${app_dir}/Contents/Resources/quantizer"
 [[ -f "${app_dir}/Contents/Resources/quantizer/mlx.metallib" ]]
 "${app_dir}/Contents/Resources/quantizer/mlxl3-convert" runtime-info >/dev/null
-"${python_bin}" "${script_dir}/build_manifest.py" "${app_dir}/Contents/Resources/build-info.json"
+cargo run --quiet --locked --manifest-path "${script_dir}/packaging/Cargo.toml" -- desktop "${app_dir}/Contents/Resources/build-info.json"
 "${script_dir}/build-app-icon.sh" "${swift_resources}/AppDockIcon.png" "${app_dir}/Contents/Resources/MLXL3DockV2.icns"
 
 codesign --force --deep --sign - --no-strict "${app_dir}"
@@ -76,6 +76,6 @@ codesign --verify --deep --strict "${app_dir}"
 # pi's `screenshot` tool runs the app itself: a bad call answers one JSON line, no window.
 reply="$("${app_dir}/Contents/MacOS/MLXL3Studio" --agent-screenshot /nonexistent index.html '[{"x":1}]' '' /nonexistent)"
 # JSONSerialization orders a Swift dictionary's keys per process: compare the decoded object.
-"${python_bin}" -c 'import json, sys; sys.exit(json.loads(sys.argv[1]) != {"ok": False, "error": "step 1 must have exactly one of wait, press, hold, click, type or snapshot"})' "${reply}"
+cargo run --quiet --locked --manifest-path "${script_dir}/packaging/Cargo.toml" -- check-reply "${reply}"
 
 print "Application Rune créée : ${app_dir}"

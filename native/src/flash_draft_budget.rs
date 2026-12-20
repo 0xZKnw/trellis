@@ -502,12 +502,37 @@ mod verification {
     fn circular_writes_are_bounded_disjoint_and_cannot_wrap() {
         let start: i32 = kani::any();
         let rows: i32 = kani::any();
-        if let Some(parts) = ring_writes(start, rows) {
+        let plan = ring_writes(start, rows);
+        let end = i64::from(start) + i64::from(rows);
+        assert_eq!(
+            plan.is_some(),
+            start >= 0 && rows > 0 && end <= i64::from(i32::MAX)
+        );
+        kani::cover!(start >= 0 && rows > 0 && plan.is_none());
+        kani::cover!(rows <= 0 && plan.is_none());
+        kani::cover!(start < 0 && plan.is_none());
+        if let Some(parts) = plan {
             let [(source, slot, first), (second, zero, last)] = parts;
             assert!(start >= 0 && rows > 0 && start.checked_add(rows).is_some());
-            assert!(source >= 0 && first > 0 && first + last == rows.min(2048));
+            assert!(source >= 0 && first > 0 && last >= 0 && first + last == rows.min(2048));
             assert!(slot >= 0 && slot + first <= 2048 && zero == 0 && last <= slot);
             assert!(second == source + first && second + last == rows);
+            // For an arbitrary physical cell, find its latest logical position
+            // before `end`, independently of the split chosen by ring_writes.
+            let cell = i32::from(kani::any::<u16>() % 2048);
+            let latest = end - 1 - ((end - 1 - i64::from(cell)) & 2047);
+            let in_first = cell >= slot && cell < slot + first;
+            let in_last = cell < last;
+            assert_eq!(in_first || in_last, latest >= i64::from(start));
+            if in_first {
+                assert_eq!(i64::from(start + source + (cell - slot)), latest);
+            }
+            if in_last {
+                assert_eq!(i64::from(start + second + cell), latest);
+            }
+            kani::cover!(!in_first && !in_last);
+            kani::cover!(in_first && end == i64::from(i32::MAX));
+            kani::cover!(in_last && rows > 2048);
             kani::cover!(last > 0);
             kani::cover!(rows > 2048);
         }

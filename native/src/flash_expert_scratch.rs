@@ -29,17 +29,11 @@ fn routed_scratch_scope_and_prefix_boundaries() {
     assert_eq!(select(false, EXTENTS, None), Ok(false));
     assert_eq!(select(true, EXTENTS, Some(false)), Ok(false));
     assert_eq!(select(true, EXTENTS, Some(true)), Ok(true));
-    for stage in 0..3 {
-        for dimension in 0..3 {
-            for value in [0, 1, 128, 640, 1280, 2560, 5120, u32::MAX] {
-                let mut extents = EXTENTS;
-                extents[stage][dimension] = value;
-                if extents != EXTENTS {
-                    assert_eq!(select(true, extents, None), Ok(false));
-                }
-            }
-        }
-    }
+    // The Kani selection harness checks every shape. Keep a concrete fallback
+    // and the production capacity checks here for ordinary cargo test runs.
+    let mut mismatched = EXTENTS;
+    mismatched[2][0] = 0;
+    assert_eq!(select(true, mismatched, None), Ok(false));
     for extents in EXTENTS {
         assert!(fits(extents, CAPACITIES));
         let need = [u64::from(extents[0]) * 2, u64::from(extents[1]) * 4];

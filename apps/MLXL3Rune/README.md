@@ -53,10 +53,14 @@ Scenes: `home`, `chat`, `streaming`, `long`, `light`, `light-home`, `aurora-asci
 
 - `fake-engine.py`: deterministic engine, no model. Speaks `bridge` (the prototype) and `serve`
   (the OpenAI-compatible server the 2.5.20 app drives through its pi agent), same tokens, same rate.
-- `seed.py`: one history for both apps (home, a 6-message conversation, a 200-message one).
+- `rune-bench seed OUT.json home|empty|chat|long`: one history for both apps.
 - `uibench.swift`: one run: launch → first window, then idle / stream / after phases with
   `proc_pid_rusage` (CPU, `ri_energy_nj`, footprint), AGX GPU time from `ioreg`, the app's helper
   processes, WindowServer against an 8 s baseline. Fails a run rather than click into another app.
-- `campaign.sh`: warmup, then alternated repetitions; `summarize.py`: medians with ranges.
+- `campaign.sh`: warmup, then alternated repetitions. Run `bench/target/debug/rune-bench summarize DIR [OUT.json]` for medians and ranges.
+- The campaign scripts build `rune-bench` before starting. To use it separately,
+  run `cargo build --locked --manifest-path bench/Cargo.toml --target-dir bench/target`.
+  On macOS, `bench/target/debug/rune-bench trace SECONDS OUT.json -- EXE [ARGS...]`
+  samples physical footprint and stops the launched process.
 
 Protocol, results and limits: `opti.md`, entry `UI-RUNE-20261209`.

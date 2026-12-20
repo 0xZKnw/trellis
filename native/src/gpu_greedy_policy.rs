@@ -22,6 +22,9 @@ pub(crate) fn valid_result(index: u32, words: usize) -> bool {
 fn device_selection_requires_plain_greedy_and_exact_nonempty_readback() {
     assert!(eligible(true, 0., 0, 1., false));
     assert!(eligible(true, 0.7, 1, 1., false));
+    assert!(eligible(true, -0.0, usize::MAX, 1., false));
+    assert!(eligible(true, f32::from_bits(1), 1, 1., false));
+    assert!(!eligible(true, f32::from_bits(1), 0, 1., false));
     for (enabled, temperature, k, penalty, speculative) in [
         (false, 0., 1, 1., false),
         (true, 0., 1, 1., true),
@@ -55,12 +58,23 @@ fn device_greedy_admission_and_readback_preserve_actual_bounds() {
     let p: f32 = kani::any();
     let k: usize = kani::any();
     let admitted = eligible(e, t, k, p, s);
-    assert!(!admitted || (e && !s && t.is_finite() && t >= 0. && p == 1. && (t == 0. || k == 1)));
+    // Independent IEEE-754 oracle: both signed zeros are greedy; positive
+    // finite temperatures require top-1. Exclude every NaN payload.
+    let bits = t.to_bits();
+    let zero = bits & 0x7fff_ffff == 0;
+    let positive_finite = bits > 0 && bits < 0x7f80_0000;
+    assert_eq!(
+        admitted,
+        e && !s && p.to_bits() == 0x3f80_0000 && (zero || (positive_finite && k == 1))
+    );
     let i: u32 = kani::any();
     let n: usize = kani::any();
     assert_eq!(valid_result(i, n), n == 248_320 && i < 248_320);
     kani::cover!(admitted && t == 0. && k != 1);
     kani::cover!(admitted && t > 0. && k == 1);
+    kani::cover!(admitted && bits == 0x8000_0000 && k == 0);
+    kani::cover!(admitted && bits == 1);
+    kani::cover!(!admitted && e && !s && p == 1. && k == 1 && t.is_nan());
     kani::cover!(!admitted && s);
     kani::cover!(valid_result(i, n) && i == 248_319);
     kani::cover!(!valid_result(i, n) && i == u32::MAX && n == 248_320);

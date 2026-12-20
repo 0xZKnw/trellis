@@ -51,7 +51,7 @@ ditto "${repo_dir}/build/quantizer/mlxl3-quantize" "${app_dir}/Contents/Resource
 # The converter loads libmlx.dylib and mlx.metallib from this runtime (see build-quantizer.sh).
 [[ -f "${app_dir}/Contents/Resources/quantizer/mlx.metallib" ]]
 "${app_dir}/Contents/Resources/quantizer/mlxl3-convert" runtime-info >/dev/null
-"${python_bin}" "${script_dir}/build_manifest.py" "${app_dir}/Contents/Resources/build-info.json"
+"${MLXL3_CARGO:-cargo}" run --quiet --locked --manifest-path "${script_dir}/packaging/Cargo.toml" -- desktop "${app_dir}/Contents/Resources/build-info.json"
 
 "${script_dir}/build-app-icon.sh" "${package_dir}/Resources/AppDockIcon.png" "${app_dir}/Contents/Resources/MLXL3DockV2.icns"
 

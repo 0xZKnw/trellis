@@ -27,11 +27,16 @@ fn mia_prefill_expert_admission() {
     let codec: bool = kani::any();
     let rows: i32 = kani::any();
     let selected = bank(dims, rates, codec);
-    if selected {
-        assert!(codec && rates[0] == 2 && rates[1] == 2);
-        assert!(dims[0] == 2048 && dims[1] == 512 && dims[2] == dims[1]);
-        assert!(dims[3] == 256 && dims[4] == 8);
-    }
+    let [input, hidden, logical_hidden, experts, active] = dims;
+    let compatible = codec
+        && rates[0] == 2
+        && rates[1] == 2
+        && input == 2048
+        && hidden == 512
+        && logical_hidden == hidden
+        && experts == 256
+        && active == 8;
+    assert_eq!(selected, compatible);
     assert_eq!(
         compact_rows(rows, selected),
         selected && rows >= 32 && rows <= 63
@@ -40,4 +45,5 @@ fn mia_prefill_expert_admission() {
     kani::cover!(selected && rows == 63);
     kani::cover!(!selected && rows == 48);
     kani::cover!(selected && rows == 64);
+    kani::cover!(!selected && codec && rates[0] == 2 && rates[1] == 3);
 }

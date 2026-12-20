@@ -279,9 +279,14 @@ mod tests {
         assert_eq!(plan.peak_bytes(0), Some(110));
         assert_eq!(plan.peak_bytes(1), Some(440));
         assert_eq!(plan.peak_bytes(3), Some(560));
-        for limit in 0..=600 {
-            let expected = [110, 440, 500, 560].iter().rposition(|&n| n <= limit);
-            assert_eq!(plan.admitted_depth(usize::MAX, 4, 4, limit), expected);
+        for requested in [0, 1, 2, 3, 4, usize::MAX] {
+            for limit in 0..=600 {
+                let expected = [110, 440, 500, 560]
+                    .iter()
+                    .enumerate()
+                    .rposition(|(depth, &cost)| depth <= requested && cost <= limit);
+                assert_eq!(plan.admitted_depth(requested, 4, 4, limit), expected);
+            }
         }
         assert_eq!(plan.admitted_depth(3, 1, 4, 600), Some(0));
         assert_eq!(plan.admitted_depth(3, 4, 1, 600), Some(0));
@@ -299,6 +304,23 @@ mod tests {
             ..plan
         };
         assert_eq!(prefix_overflow.admitted_depth(3, 4, 4, u64::MAX), Some(0));
+        // Three rows fit exactly, but the fourth overflows before comparison.
+        let exact = MemoryPlan {
+            prefix_state_bytes_per_row: u64::MAX / 3,
+            ..MemoryPlan::default()
+        };
+        assert_eq!(exact.admitted_depth(3, 4, 4, u64::MAX), Some(2));
+        assert_eq!(exact.admitted_depth(3, 4, 4, u64::MAX - 1), Some(1));
+    }
+
+    #[test]
+    fn statistics_accept_exact_capacity_and_reject_the_next_cycle() {
+        let mut stats = DepthStats::default();
+        assert!(stats.record(3, u64::MAX - 1, 4));
+        assert!(!stats.record(2, 1, 3));
+        assert!(stats.record(3, 1, 1));
+        assert!(!stats.record(3, 1, 1));
+        assert_eq!(stats.totals(), (2, u64::MAX, 5));
     }
 
     #[test]
@@ -452,12 +474,38 @@ mod proofs {
         let output: usize = kani::any();
         let limit: u64 = kani::any();
         let result = plan.admitted_depth(requested, context, output, limit);
+        // Ascending exhaustive oracle. Even four prefix rows and all fixed
+        // costs together fit in u128, including when a u64 would overflow.
+        let base = u128::from(plan.base_bytes) + u128::from(plan.reserve_bytes);
+        let fixed = base
+            + u128::from(plan.draft_weights_bytes)
+            + u128::from(plan.draft_kv_bytes)
+            + u128::from(plan.draft_scratch_bytes)
+            + u128::from(plan.verify_scratch_bytes)
+            + u128::from(plan.retained_expert_generations_bytes);
+        let mut best = None;
+        for d in 0..=MAX_DEPTH {
+            let cost = if d == 0 {
+                base
+            } else {
+                fixed + (d as u128 + 1) * u128::from(plan.prefix_state_bytes_per_row)
+            };
+            assert_eq!(plan.peak_bytes(d), u64::try_from(cost).ok());
+            if d <= requested && d < context && d < output && cost <= u128::from(limit) {
+                best = Some(d);
+            }
+        }
+        assert_eq!(result, best);
         if let Some(depth) = result {
             assert!(depth <= MAX_DEPTH && depth <= requested);
             assert!(depth < context && depth < output);
             assert!(plan.peak_bytes(depth).unwrap() <= limit);
         }
         kani::cover!(result == Some(0) && requested == 3);
+        kani::cover!(result == Some(1) && requested == 3 && context >= 4 && output >= 4);
+        kani::cover!(result == Some(2) && requested == 3 && context >= 4 && output >= 4);
+        kani::cover!(result.is_none() && base > u128::from(u64::MAX));
+        kani::cover!(result.is_none() && context == 0 && output > 0);
         kani::cover!(result == Some(3));
         kani::cover!(result.is_none() && context > 0 && output > 0);
     }
@@ -475,7 +523,18 @@ mod proofs {
         let ns: u64 = kani::any();
         let emitted: usize = kani::any();
         let recorded = stats.record(depth, ns, emitted);
+        let max = u128::from(u64::MAX);
+        let valid = depth <= MAX_DEPTH
+            && before.depth.is_none_or(|old| old == depth)
+            && ns != 0
+            && emitted != 0
+            && emitted - 1 <= depth
+            && before.cycles < u64::MAX
+            && u128::from(before.wall_ns) + u128::from(ns) <= max
+            && u128::from(before.emitted) + emitted as u128 <= max;
+        assert_eq!(recorded, valid);
         if recorded {
+            assert_eq!(stats.depth, Some(depth));
             assert!(depth <= MAX_DEPTH && emitted > 0 && emitted <= depth + 1 && ns > 0);
             assert_eq!(stats.cycles, before.cycles + 1);
             assert_eq!(stats.wall_ns, before.wall_ns + ns);
@@ -484,6 +543,9 @@ mod proofs {
             assert_eq!(stats, before);
         }
         kani::cover!(recorded);
+        kani::cover!(recorded && before.depth.is_none() && stats.wall_ns == u64::MAX);
+        kani::cover!(recorded && before.depth == Some(3) && emitted == 4);
+        kani::cover!(!recorded && before.depth == Some(1) && depth == 2 && ns == 1 && emitted == 1);
         kani::cover!(!recorded && before.cycles == u64::MAX);
     }
 }

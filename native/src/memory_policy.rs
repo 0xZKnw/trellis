@@ -356,10 +356,10 @@ mod verification {
         let components: [usize; 6] = kani::any();
         let budget: usize = kani::any();
         let fits = cache_fits(components, budget);
-        if fits {
-            let total: u128 = components.into_iter().map(|x| x as u128).sum();
-            assert!(total <= budget as u128);
-        }
+        let total: u128 = components.into_iter().map(|x| x as u128).sum();
+        assert_eq!(fits, total <= budget as u128);
+        kani::cover!(fits && total == usize::MAX as u128);
+        kani::cover!(fits && budget == 0);
         kani::cover!(fits && budget > 0 && components[3] > 0);
         kani::cover!(!fits && components[0] == usize::MAX && components[1] > 0);
     }
@@ -371,7 +371,9 @@ mod verification {
         let dwell: usize = kani::any();
         let probe: bool = kani::any();
         match adaptive_depth(current, costs, dwell, probe) {
-            None => assert!(current > 3),
+            None => {
+                assert!(current > 3);
+            }
             Some(next) => {
                 assert!(next <= 3);
                 if dwell < 8 {

@@ -4,6 +4,8 @@ import json
 import os
 import shutil
 import subprocess
+import sys
+import tarfile
 import tomllib
 from pathlib import Path
 
@@ -17,7 +19,6 @@ pytestmark = pytest.mark.skipif(shutil.which("zsh") is None, reason="zsh build e
 def project(tmp_path):
     for name in [
         "scripts/build-engine.sh",
-        "scripts/package_engine.py",
         "Cargo.toml",
         "LICENSE",
         "LICENSES/MTPLX-NOTICE.txt",
@@ -49,6 +50,10 @@ def project(tmp_path):
         "name=Path(sys.argv[0]).name\n"
         "if name=='uname': print('arm64')\n"
         "elif name=='cargo':\n"
+        " if sys.argv[1]=='run':\n"
+        "  assert Path(sys.argv[sys.argv.index('--manifest-path')+1]).parts[-3:]==('scripts','packaging','Cargo.toml')\n"
+        "  exe=os.environ['FIXTURE_PACKAGER']\n"
+        "  os.execv(exe,[exe,*sys.argv[sys.argv.index('--')+1:]])\n"
         " Path(os.environ['FIXTURE_CARGO_LOG']).write_text(json.dumps(sys.argv[1:]))\n"
         " if 'hybrid-dispatch' in sys.argv:\n"
         "  assert all(Path(os.environ[k]).is_file() for k in ('MLXL3_MLX_HELPER','MLXL3_METAL_HELPER'))\n"
@@ -157,19 +162,69 @@ def test_unknown_backend_fails_before_build_or_runtime_replacement(project):
     assert not (root / "build").exists()
 
 
+@pytest.fixture(scope="session")
+def packager():
+    cargo = shutil.which("cargo") or str(Path.home() / ".cargo/bin/cargo")
+    crate = ROOT / "scripts/packaging"
+    subprocess.run([cargo, "build", "--locked"], cwd=crate, check=True, timeout=180)
+    target = Path(os.environ.get("CARGO_TARGET_DIR", "target"))
+    return str(crate / target / "debug/mlxl3-package")
+
+
+@pytest.mark.parametrize("backend", ["mlx", "metal"])
+def test_rust_archive_and_desktop_identity_match_reference(tmp_path, backend, packager):
+    runtime = tmp_path / "runtime"
+    runtime.mkdir()
+    files = ["mlxl3"]
+    if backend == "mlx":
+        files.extend(["libmlx.dylib", "libjaccl.dylib", "mlx.metallib"])
+    for name in files:
+        (runtime / name).write_bytes(name.encode())
+    args = [str(runtime), str(tmp_path), "--backend", backend, "--version", "1.4.0"]
+    args.extend(["--release-tag", "engine-v1.4.0-beta.3"])
+    env = dict(os.environ, MLXL3_MACOS_SDK=str(tmp_path))
+
+    def run(*cmd):
+        return subprocess.check_output(cmd, env=env, text=True, timeout=15).strip()
+
+    def snapshot(archive):
+        with tarfile.open(archive) as tar:
+            assert tar.getnames() == ["engine.json", *files]
+            for name in files:
+                assert tar.extractfile(name).read() == name.encode()
+            return json.load(tar.extractfile("engine.json"))
+
+    reference = snapshot(run(sys.executable, ROOT / "scripts/package_engine.py", *args))
+    run(sys.executable, ROOT / "scripts/build_manifest.py", tmp_path / "reference.json")
+    (runtime / "engine.json").unlink()
+    assert snapshot(run(packager, "engine", *args)) == reference
+    run(packager, "desktop", tmp_path / "rust.json")
+    assert json.loads((tmp_path / "rust.json").read_text()) == json.loads(
+        (tmp_path / "reference.json").read_text()
+    )
+
+
 @pytest.mark.parametrize("backend", ["", "mlx"])
-def test_mlx_builder_preserves_the_bundle_and_disables_native_features(project, backend):
+def test_mlx_builder_preserves_the_bundle_and_disables_native_features(project, backend, packager):
     root, _ = project
     mlx = root / "reference/lib"
     mlx.mkdir(parents=True)
     for name in ["libmlx.dylib", "libjaccl.dylib", "mlx.metallib"]:
         (mlx / name).write_bytes(name.encode())
-    result = run(project, MLXL3_ENGINE_BACKEND=backend, MLXL3_MLX_ROOT=str(mlx.parent))
+    result = run(
+        project,
+        MLXL3_ENGINE_BACKEND=backend,
+        MLXL3_MLX_ROOT=str(mlx.parent),
+        FIXTURE_PACKAGER=packager,
+    )
     assert result.returncode == 0, result.stderr
     args = json.loads((root / "cargo.json").read_text())
     assert "--no-default-features" in args
     assert args[args.index("--features") + 1] == "mlx,chat"
     data = json.loads((root / "build/rust-runtime/engine.json").read_text())
+    version = tomllib.loads((root / "Cargo.toml").read_text())["package"]["version"]
+    assert data["version"] == version
+    assert (root / f"dist/MLXL3-Engine-v{version}-arm64.tar.gz").is_file()
     assert data["schema"] == 1 and "backend" not in data
     assert set(data["files"]) == {"mlxl3", "libmlx.dylib", "libjaccl.dylib", "mlx.metallib"}
 

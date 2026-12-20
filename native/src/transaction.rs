@@ -55,26 +55,67 @@ fn export_failure_rolls_back_and_retry_consumes_exactly_once() {
     }
 }
 
+#[test]
+fn failed_restore_reports_the_unrecovered_state() {
+    let mut state = 3;
+    let result = with_rollback(
+        &mut state,
+        &3,
+        |s| {
+            *s = 9;
+            Err::<(), _>("export")
+        },
+        |s, before| {
+            assert_eq!((*s, *before), (9, 3));
+            Err("restore")
+        },
+    );
+    assert_eq!(result, Err("restore"));
+    assert_eq!(state, 9);
+}
+
 #[cfg(kani)]
 #[kani::proof]
 fn failed_export_restores_snapshot() {
+    #[derive(Debug, PartialEq)]
+    enum Failure {
+        Operation,
+        Restore,
+    }
     let before: u32 = kani::any();
     let changed: u32 = kani::any();
     let failure: bool = kani::any();
+    let restore_failure: bool = kani::any();
+    let mut restored = false;
     let mut state = before;
     let result = with_rollback(
         &mut state,
         &before,
         |s| {
             *s = changed;
-            if failure { Err(()) } else { Ok(()) }
+            if failure {
+                Err(Failure::Operation)
+            } else {
+                Ok(changed)
+            }
         },
         |s, before| {
+            restored = true;
+            if restore_failure {
+                return Err(Failure::Restore);
+            }
             *s = *before;
             Ok(())
         },
     );
-    assert_eq!(result.is_err(), failure);
-    assert_eq!(state, if failure { before } else { changed });
-    kani::cover!(failure && before != changed);
+    assert_eq!(restored, failure);
+    match (failure, restore_failure) {
+        (false, _) => assert_eq!((result, state), (Ok(changed), changed)),
+        (true, false) => assert_eq!((result, state), (Err(Failure::Operation), before)),
+        // This callback fails before writing; rollback itself is fallible.
+        (true, true) => assert_eq!((result, state), (Err(Failure::Restore), changed)),
+    }
+    kani::cover!(!failure && before != changed);
+    kani::cover!(failure && !restore_failure && before != changed);
+    kani::cover!(failure && restore_failure && before != changed);
 }

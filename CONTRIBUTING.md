@@ -66,6 +66,32 @@ Check the workflow for installer tests and release attachment conditions.
 
 ## Run the checks relevant to your change
 
+For quick iterations on the CPU modules listed in `fast-contracts/lib.rs`,
+run their tests directly from the production sources, without building the
+engine, its dependencies or the MLX bridge:
+
+```sh
+cargo test --locked --offline --manifest-path fast-contracts/Cargo.toml
+cargo kani --manifest-path fast-contracts/Cargo.toml --lib --harness circular_writes_are
+cargo kani --manifest-path fast-contracts/Cargo.toml --lib --harness speculation_plan::proofs
+cargo run --locked --manifest-path scripts/rust-tools/Cargo.toml --bin kani-mutations
+```
+
+The Kani commands require version 0.68.0. They check the circular KV write
+plan for every signed 32-bit start and row count, then check speculative
+depth selection and accounting. To run just the memory policy tests, append
+`memory_policy::` to the `cargo test` command.
+The mutation check verifies four unmodified modules and requires a specific
+failed assertion on each faulty copy. It works in temporary directories and
+requires `timeout` and Kani on Linux or macOS.
+
+The macOS builders use `scripts/packaging` to create the engine archive and
+verify the packaged runtime before writing `build-info.json`. Run its checks
+with `cargo test --locked --manifest-path scripts/packaging/Cargo.toml`.
+
+The standalone crate has no engine features. Run the engine checks below
+before submitting changes to catch integration and feature-specific issues.
+
 Portable Rust checks do not require an Apple GPU or an MLX installation:
 
 ```sh
@@ -81,6 +107,12 @@ export MLXL3_MLX_ROOT="$(.venv/bin/python -c 'import importlib.util; print(next(
 cargo test --locked --no-default-features --features mlx,chat --lib -- --test-threads=1
 MLXL3_TEST_PYTHON="$PWD/.venv/bin/python" scripts/check-e2e.sh
 ```
+
+`native/bridge-build` compiles the native archives. Cargo reuses them across
+Rust edits while the engine refreshes its Git revision. FFI edits, MLX header
+changes, feature changes and changes to the SDK environment may rebuild them.
+Keep `SDKROOT` and `MLXL3_MLX_ROOT` consistent between invocations. Use
+`cargo build -v` to see why Cargo considers `mlxl3-bridge` dirty.
 
 The E2E script runs Python and the native Desktop/protocol checks. For a focused
 Desktop preferences change, `scripts/check-desktop.sh --preferences-only` is also

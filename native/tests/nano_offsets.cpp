@@ -56,6 +56,12 @@ int main() {
 }
 #else
 int main() {
+    // Both files contain the full record, but only one fits a signed file offset.
+    for (uint64_t bytes = INT64_MAX; bytes <= uint64_t(INT64_MAX) + 1; ++bytes) {
+        checkSc(32, 511, bytes - 1592328, bytes);
+        checkSc(40, 511, bytes - 1985544, bytes);
+        checkQad(32, 511, bytes - 1572864, bytes - 1592320, bytes);
+    }
     for (unsigned w=31; w<=41; ++w) {
         for (unsigned id=0; id<=512; ++id) {
             uint64_t src = (uint64_t(1)<<32)+1;

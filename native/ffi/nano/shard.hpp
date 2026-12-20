@@ -13,8 +13,9 @@ inline uint32_t nanoScStride(uint32_t width) {
 
 inline bool nanoScExpert(uint32_t width, uint32_t id, uint64_t src, uint64_t bytes, Expert& e) {
     uint32_t stride = nanoScStride(width);
-    if (!stride || id >= 512 || src < 16 || src > bytes || bytes > INT64_MAX || stride > bytes-src)
-        return false;
+    // Keep INT64_MAX apart from src < 16: CBMC 6.11 misparses the glibc expansion.
+    if (!stride || id >= 512 || bytes > INT64_MAX) return false;
+    if (src < 16 || src > bytes || stride > bytes-src) return false;
     uint32_t first = id * stride, second = first + stride/2;
     e.up = first+9732;
     e.down = second+9732;

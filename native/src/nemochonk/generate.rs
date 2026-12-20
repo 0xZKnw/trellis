@@ -950,7 +950,8 @@ pub fn generate(
     let start = Instant::now();
     ensure!(
         (1..TEXT_CONTEXT).contains(&max_tokens),
-        "invalid token budget: use 1..131071"
+        "invalid token budget: use 1..={}",
+        TEXT_CONTEXT - 1
     );
     let model = TextModel::load(checkpoint::inspect(path)?)?;
     let mut ids = model.tokenizer.encode(prompt, raw)?;
@@ -1182,7 +1183,7 @@ impl TextModel {
         };
         ensure!(
             text_context(ids.len(), max_tokens) && ids.iter().all(|&id| id < 262144),
-            "prompt plus output must fit 131072 tokens"
+            "prompt plus output must fit {TEXT_CONTEXT} tokens"
         );
         let w = &self.weights;
         let loaded = Instant::now();
@@ -1424,7 +1425,8 @@ impl TextModel {
         let layer_slots: Vec<_> = moe_layers().map(|i| mixers[i].cache.slots(slots)).collect();
         let tile_counts =
             [1, 2, 4].map(|nt| w.window.values().filter(|p| p.tile_width() == nt).count());
-        let stats = json!({"prompt_tokens":ids.len(),"tokens":output.len(),
+        let (prefill_mode, new_rows) = nano_prefill_stats(batched, offset, paired);
+        let mut stats = json!({"prompt_tokens":ids.len(),"tokens":output.len(),
         "dsa_fp8_tokens":dsa_tokens, "nano_prefill_tokens":batched,"nano_reused_tokens":offset,
         "mtp_active":head.is_some(),"mtp_proposed":verified,"mtp_accepted":accepted,
         "mtp_windows":windows,"mtp_bonus":bonuses,
@@ -1451,6 +1453,8 @@ impl TextModel {
         "memory":array::memory_stats(false)?,
         "first_token_s":first.map(|t|(t-loaded).as_secs_f64()),"decode_s":decode,
         "decode_tok_s":rate,"ids":output,"eos":token==2});
+        stats["prefill_mode"] = json!(prefill_mode);
+        stats["nano_new_block_tokens"] = json!(new_rows);
         if let Some(slot) = &self.prefix {
             check()?;
             slot.set(pending.map(|latest| NanoSnapshots {

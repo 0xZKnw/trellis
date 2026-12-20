@@ -1251,6 +1251,8 @@ fn details(s: &State, detail: &models::HubDetails, p: &Palette) -> El {
     let revision_title = |r: &str| {
         if detail.id == models::NEMO && r == models::NEMO_212 {
             "SC 2.12 bpw · df4cf9ec".to_owned()
+        } else if detail.id == models::NEMO_QAD && r == models::NEMO_QAD_212 {
+            "QAD 2.12 bpw · 40f86571".to_owned()
         } else if r.len() == 40 {
             format!("{}{}", l("Révision ", "Revision "), &r[..8])
         } else {
@@ -1390,7 +1392,7 @@ fn details(s: &State, detail: &models::HubDetails, p: &Palette) -> El {
         }
         let plan = models::advice(v.size_bytes, v.preview.as_ref(), lib.advice_context);
         let flash = v.preview.as_ref().and_then(|p| p.model_type.as_deref()) == Some("qwen4_exp");
-        let nano = detail.id == models::NEMO;
+        let nano = matches!(detail.id.as_str(), models::NEMO | models::NEMO_QAD);
         let mut checks = vec![];
         if let Some(free) = lib.free_disk {
             let bytes = models::byte_count(free.min(i64::MAX as u64) as i64);
@@ -1423,8 +1425,8 @@ fn details(s: &State, detail: &models::HubDetails, p: &Palette) -> El {
         }
         if nano {
             out = out.child(text(l(
-                "EXL3-SC expérimental · Texte uniquement. Choisissez sc_2.12bpw ou sc_2.60bpw dans Version. Le moteur lit les experts sur SSD à la demande. Les longs prompts sont traités token par token.",
-                "Experimental EXL3-SC · Text only. Choose sc_2.12bpw or sc_2.60bpw under Version. The engine reads experts from SSD on demand and processes long prompts one token at a time.",
+                "EXL3-SC expérimental · Texte uniquement. Le moteur lit les experts sur SSD à la demande et conserve le contexte long en FP8. Sur M5 compatible, il traite les longs prompts par blocs.",
+                "Experimental EXL3-SC · Text only. The engine reads experts from SSD on demand and stores long context in FP8. Supported M5 devices process long prompts in blocks.",
             )).font(style(12.0, 400.0)).color(p.secondary()).wrap());
         } else if flash {
             out = out.child(text(l(

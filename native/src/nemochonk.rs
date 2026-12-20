@@ -267,7 +267,11 @@ pub(crate) fn nemo_tile(
 #[cfg(all(feature = "mlx", feature = "chat"))]
 pub use generate::{TextModel, generate};
 
-pub const TEXT_CONTEXT: usize = 131_072;
+// The attention kernel binds exactly sixteen KV buffers. It reads the stride
+// from the first buffer's shape, including for a partially filled last page.
+const DSA_PAGES: usize = 16;
+const DSA_STRIDE: u32 = 20_480;
+pub const TEXT_CONTEXT: usize = DSA_PAGES * DSA_STRIDE as usize;
 pub const MTP_CONTEXT: usize = 2048;
 
 /// Desktop uses -1 for the remaining context, and permits a shorter reply
@@ -299,6 +303,7 @@ fn nemo_bridge_budget() {
         assert!(text_context(prompt, n) && prompt + n <= limit);
         assert!(requested == -1 || n as i64 <= requested);
         kani::cover!(requested == -1 && prompt + n == TEXT_CONTEXT);
+        kani::cover!(prompt == 300000 && n == 27680);
         kani::cover!(requested > n as i64 && prompt + n == limit);
     }
 }
@@ -373,9 +378,9 @@ mod decode_budget {
     }
 
     pub(super) fn layer_limit(resident: u64) -> Option<u64> {
-        // Index and KV at 128k, one shared tail per layer, the short dense
-        // prefix, and 1.5 GiB for GDP, MLX, scratch, reads and process overhead.
-        let history = (super::TEXT_CONTEXT as u64 + 8192) * super::ATTENTION_PER_TOKEN;
+        // FP8 history including snapshots, the short dense prefix, and
+        // 1.5 GiB for GDP, MLX, scratch, reads and process overhead.
+        let history = super::attention_bytes(super::TEXT_CONTEXT as u32);
         let spare = PROCESS_LIMIT
             .checked_sub(resident.max(3 << 30))?
             .checked_sub(history + (1536 << 20) + (32 << 20))?;
@@ -590,7 +595,7 @@ fn nemo_expert_capacity() {
         kani::cover!(cold == 8);
     }
     let resident: u64 = kani::any();
-    let reserved = u128::from(resident).max(3_221_225_472) + 2379481088;
+    let reserved = u128::from(resident).max(3_221_225_472) + (1568 << 20) + 18 * 20480 * 5280;
     let limit = layer_limit(resident);
     assert_eq!(
         limit.is_some(),
@@ -599,7 +604,7 @@ fn nemo_expert_capacity() {
     if let Some(b) = limit {
         assert!(reserved + 28 * u128::from(b) <= 12_000_000_000);
         assert!(b >= 10 * LARGE && b <= LAYER_MAX);
-        kani::cover!(b == LAYER_MAX);
+        kani::cover!(b == 185_292_434);
         kani::cover!(b == 10 * LARGE);
     }
     kani::cover!(resident == u64::MAX && limit.is_none());
@@ -874,9 +879,10 @@ const DSA_WIDTH: u32 = 256 + 256 + 128; // K, V, index key
 const DSA_ROW_BYTES: u32 = DSA_WIDTH + 4 * (DSA_WIDTH / 128);
 const ATTENTION_PER_TOKEN: u64 = 8 * DSA_ROW_BYTES as u64;
 
-// Eight FP8 caches plus one copy-on-write page each. Sealed pages never grow.
+// The bridge can pin two different writable tails: the 2048-token anchor
+// and the latest complete prompt block. All other sealed pages are shared.
 fn attention_bytes(context: u32) -> u64 {
-    (u64::from(context) + u64::from(context.min(PAGE))) * ATTENTION_PER_TOKEN
+    (u64::from(context.div_ceil(DSA_STRIDE)) + 2) * u64::from(DSA_STRIDE) * ATTENTION_PER_TOKEN
 }
 
 #[cfg(any(feature = "mlx", test, kani))]
@@ -1018,7 +1024,7 @@ pub fn plan(
         "allocator_reserve_bytes": ALLOCATOR, "gdp_reserve_bytes": GDP_STATES,
         "context": context, "attention_reserve_bytes": attention,
         "attention_format": "e4m3fn_128_pow2_f32", "attention_bytes_per_token": ATTENTION_PER_TOKEN,
-        "attention_page_tokens": PAGE, "attention_payload_bytes": u64::from(context) * ATTENTION_PER_TOKEN,
+        "attention_page_tokens": DSA_STRIDE, "attention_payload_bytes": u64::from(context) * ATTENTION_PER_TOKEN,
         "source_index_checked": indexed,
         "layout": if exl3.is_some() { "exl3_headers" } else { "assumed_exl3_mul1_k2" },
         "moe_layers": layers.len(), "experts_per_layer": EXPERTS, "top_k": TOP,
@@ -1096,7 +1102,7 @@ fn nemochonk_total_ram_bound() {
     let available = bank_budget(weights, positions, cap);
     let reserved = u128::from(weights).max(4_294_967_296)
         + 1_140_850_688
-        + 5_280 * (u128::from(positions) + u128::from(positions.min(4096)));
+        + 5_280 * 20_480 * (2 + (u128::from(positions) + 20_479) / 20_480);
     assert_eq!(
         available.is_some(),
         positions != 0 && positions <= 1_048_576 && reserved <= 12_000_000_000
@@ -1105,7 +1111,7 @@ fn nemochonk_total_ram_bound() {
         let total = reserved + u128::from(bytes);
         assert!(bytes <= cap && total <= 12_000_000_000);
         assert!(bytes == cap || total == 12_000_000_000);
-        kani::cover!(positions == 131072 && bytes == 5_850_494_976);
+        kani::cover!(positions == 327680 && bytes == 4_617_762_816);
         kani::cover!(bytes == cap && total < 12_000_000_000 && weights > RESIDENT_FLOOR);
     }
     kani::cover!(weights == u64::MAX && available.is_none());
@@ -1127,6 +1133,14 @@ fn nemochonk_page_bounds() {
         assert_eq!(u64::from(end), sum);
         assert!((end - 1) / PAGE <= used / PAGE + 1);
         assert!(used % PAGE + rows.min(PAGE - used % PAGE) <= PAGE);
+        if context == TEXT_CONTEXT as u32 {
+            let last = end - 1;
+            assert!(last / DSA_STRIDE < 16);
+            assert!(last / DSA_STRIDE <= used / DSA_STRIDE + 1);
+            assert!((last % DSA_STRIDE) * 132 + 131 < 20_480 * 132);
+            kani::cover!(end == 300000 && last / DSA_STRIDE == 14);
+            kani::cover!(end == 327680 && last % DSA_STRIDE == 20479);
+        }
         kani::cover!(used == 4095 && rows == 2);
         kani::cover!(end == 131072);
     }

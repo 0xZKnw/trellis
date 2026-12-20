@@ -229,7 +229,8 @@ fn full_prefix_reuse_matches_cold_continuation() -> Result<()> {
     ])?;
     assert_eq!((ids.len(), extended.len()), (184, 199));
     let test = |input: &[usize]| -> Result<_> {
-        let mut logits = None;
+        // Compare every prediction including EOS, as in HENK0O's #324.
+        let mut logits = Vec::new();
         let mut reply = Vec::new();
         let stats = model.decode_with_block(
             input,
@@ -237,8 +238,10 @@ fn full_prefix_reuse_matches_cold_continuation() -> Result<()> {
             &AtomicBool::new(false),
             128,
             |values| {
+                assert_eq!(values.len(), 262144);
+                assert!(values.iter().all(|v| v.is_finite()));
                 let id = greedy(&values)?;
-                logits.get_or_insert(values);
+                logits.push(values.into_iter().map(f32::to_bits).collect::<Vec<_>>());
                 Ok(id)
             },
             |bytes| {
@@ -246,19 +249,25 @@ fn full_prefix_reuse_matches_cold_continuation() -> Result<()> {
                 Ok(())
             },
         )?;
-        let first = logits.context("missing first logits")?;
+        assert!(stats["ids"].as_array().is_some_and(|ids| !ids.is_empty()));
+        assert_eq!(stats["eos"], true);
+        assert_eq!(logits.len(), stats["ids"].as_array().unwrap().len() + 1);
+        assert_eq!(stats["prefill_mode"], "blocked");
         assert_eq!(stats["nano_prefill_tokens"], input.len() - 8);
         assert_eq!(stats["mtp_active"], false);
-        assert_eq!(first.len(), 262144);
-        assert!(first.iter().all(|v| v.is_finite()));
-        Ok((
-            first.into_iter().map(f32::to_bits).collect::<Vec<_>>(),
-            stats["ids"].clone(),
-            reply,
-            stats["nano_reused_tokens"]
-                .as_u64()
-                .context("missing reuse count")?,
-        ))
+        let reused = stats["nano_reused_tokens"]
+            .as_u64()
+            .context("missing reuse count")?;
+        assert_eq!(
+            stats["nano_new_block_tokens"],
+            input.len() as u64 - 8 - reused
+        );
+        eprintln!(
+            "prompt={} reused={reused} vectors={}",
+            input.len(),
+            logits.len()
+        );
+        Ok((logits, stats["ids"].clone(), reply, reused))
     };
     let slot = model.prefix.as_ref().unwrap();
     let (_, _, answer, _) = test(&ids)?;
@@ -272,7 +281,7 @@ fn full_prefix_reuse_matches_cold_continuation() -> Result<()> {
     assert!(slot.take().is_some());
     let cold = test(&extended)?;
     assert_eq!((warm.1, warm.2), (cold.1, cold.2));
-    assert!(warm.0 == cold.0, "cached continuation changed first logits");
+    assert!(warm.0 == cold.0, "cached continuation changed logits");
     // Three complete blocks followed by a partial block and the scalar suffix.
     // The warm request starts at the saved boundary and must replay that partial.
     let longer = format!(
@@ -288,10 +297,7 @@ fn full_prefix_reuse_matches_cold_continuation() -> Result<()> {
     slot.set(Some(checkpoint));
     let reused = test(&repeated)?;
     assert_eq!((initial.1, initial.2), (reused.1, reused.2));
-    assert!(
-        initial.0 == reused.0,
-        "multi-block snapshot changed first logits"
-    );
+    assert!(initial.0 == reused.0, "multi-block snapshot changed logits");
 
     // The snapshot includes two sparse blocks after the dense prefix.
     // Replay the eight-row partial block and the scalar suffix from that state.
@@ -306,7 +312,7 @@ fn full_prefix_reuse_matches_cold_continuation() -> Result<()> {
     assert_eq!((cold.3, warm.3), (0, 2304));
     assert_eq!(cold.2, b"CEDAR-42");
     assert_eq!((warm.1, warm.2), (cold.1, cold.2));
-    assert!(warm.0 == cold.0, "DSA snapshot changed first logits");
+    assert!(warm.0 == cold.0, "DSA snapshot changed logits");
 
     // A changed file in the next tool result invalidates the last checkpoint,
     // but leaves the first 16 full blocks identical.
@@ -316,10 +322,11 @@ fn full_prefix_reuse_matches_cold_continuation() -> Result<()> {
     let fork = test(&branch)?;
     assert_eq!(fork.3, 2048);
     let fork_state = slot.take().context("missing branch snapshot")?;
-    let fresh = test(&branch)?;
+    // Independent cold continuation uses the original one-query index kernel.
+    let fresh = DsaCache::with_scalar_index(|| test(&branch))?;
     assert_eq!(fresh.3, 0);
     assert_eq!((fork.1, fork.2), (fresh.1, fresh.2));
-    assert!(fork.0 == fresh.0, "branch changed first logits");
+    assert!(fork.0 == fresh.0, "branch changed logits");
     let fresh_state = slot.take().context("missing cold snapshot")?;
     assert_eq!(fork_state.latest.ids, fresh_state.latest.ids);
     assert_eq!(fork_state.anchor.unwrap().ids, branch[..2048]);

@@ -167,17 +167,17 @@ apps set on purpose: `MLXL3_NATIVE_QWEN_PROFILE`, `MLXL3_OWNER_PID`, `MLXL3_HOME
 | `MLXL3_METALLIB_PATH` | `native/src/array.rs:426`, `native/src/hybrid_main.rs:107` |
 | `MLXL3_METAL_CAPTURE_PATH` | `native/src/array.rs:575` |
 | `MLXL3_METAL_CAPTURE_REQUEST` | `native/src/array.rs:576` |
-| `MLXL3_METAL_HELPER` | `build.rs:10`, `native/src/hybrid_main.rs:23` |
+| `MLXL3_METAL_HELPER` | `build.rs:5`, `native/src/hybrid_main.rs:23` |
 | `MLXL3_METAL_HELPER_SHA256` | `native/src/hybrid_main.rs:24` |
 | `MLXL3_MIA_DECODE` | `native/src/linear.rs:497` |
 | `MLXL3_MIA_V2_HC` | `native/src/lfm2/hc12.rs:39`, `native/src/qwen4_moe/tests.rs:1731`, `native/src/qwen4_moe.rs:400` |
 | `MLXL3_MINICPM5_PROMPT_CACHE` | `native/src/main.rs:4716` |
 | `MLXL3_MLX_BUILD_ROOT` | `native/src/array.rs:433` |
-| `MLXL3_MLX_HELPER` | `build.rs:10`, `native/src/hybrid_main.rs:19` |
+| `MLXL3_MLX_HELPER` | `build.rs:5`, `native/src/hybrid_main.rs:19` |
 | `MLXL3_MLX_HELPER_SHA256` | `native/src/hybrid_main.rs:20` |
-| `MLXL3_MLX_ROOT` | `build.rs:144`, `native/src/array.rs:422` |
+| `MLXL3_MLX_ROOT` | `build.rs:117`, `native/src/array.rs:422` |
 | `MLXL3_MLX_VERSION` | `native/src/main.rs:8332`, `native/src/main.rs:8515`, `native/src/mtp_tune.rs:105`, `native/src/nemo_bridge.rs:43` (+2) |
-| `MLXL3_MODELS_DIR` (set by the apps) | `native/src/hub.rs:734` |
+| `MLXL3_MODELS_DIR` (set by the apps) | `native/src/hub.rs:732` |
 | `MLXL3_MOE_CHECKPOINT` | `native/src/ssd_moe/row_oracle.rs:19` |
 | `MLXL3_MOE_FIXTURES` | `native/src/ssd_moe/row_oracle.rs:17` |
 | `MLXL3_MTP_ADAPTIVE` | `native/src/main.rs:6867`, `native/src/mtp_tune.rs:107` |
@@ -275,13 +275,13 @@ apps set on purpose: `MLXL3_NATIVE_QWEN_PROFILE`, `MLXL3_OWNER_PID`, `MLXL3_HOME
 | `MLXL3_NATIVE_SSD_EXTRA_WAVE` | `native/src/ar10_defaults.rs:88`, `native/src/gpu/moe.rs:161` |
 | `MLXL3_NATIVE_TRELLIS_READER8` | `native/src/gpu.rs:572` |
 | `MLXL3_NEMO_DECODE` | `native/src/nemochonk/generate.rs:58`, `native/src/nemochonk/grouped.rs:23` |
-| `MLXL3_NEMO_DENSE` | `native/src/nemochonk/generate.rs:60`, `native/src/nemochonk/generate.rs:164`, `native/src/nemochonk/generate.rs:1950` |
-| `MLXL3_NEMO_EXPERT_ROTATIONS` | `native/src/nemochonk/generate.rs:62`, `native/src/nemochonk/generate.rs:253`, `native/src/nemochonk/generate.rs:1777` |
-| `MLXL3_NEMO_GDP` | `native/src/nemochonk/generate.rs:61`, `native/src/nemochonk/generate.rs:115`, `native/src/nemochonk/generate.rs:1948` |
-| `MLXL3_NEMO_MTP_HEAD` | `native/src/nemochonk/generate.rs:64`, `native/src/nemochonk/generate.rs:997` |
-| `MLXL3_NEMO_MTP_JOINT` | `native/src/nemochonk/generate.rs:1054` |
+| `MLXL3_NEMO_DENSE` | `native/src/nemochonk/generate.rs:60`, `native/src/nemochonk/generate.rs:164`, `native/src/nemochonk/generate.rs:1954` |
+| `MLXL3_NEMO_EXPERT_ROTATIONS` | `native/src/nemochonk/generate.rs:62`, `native/src/nemochonk/generate.rs:253`, `native/src/nemochonk/generate.rs:1781` |
+| `MLXL3_NEMO_GDP` | `native/src/nemochonk/generate.rs:61`, `native/src/nemochonk/generate.rs:115`, `native/src/nemochonk/generate.rs:1952` |
+| `MLXL3_NEMO_MTP_HEAD` | `native/src/nemochonk/generate.rs:64`, `native/src/nemochonk/generate.rs:998` |
+| `MLXL3_NEMO_MTP_JOINT` | `native/src/nemochonk/generate.rs:1055` |
 | `MLXL3_NEMO_MTP_TILES` | `native/src/nemochonk/generate.rs:231` |
-| `MLXL3_NEMO_MTP_WINDOW` | `native/src/nemochonk/generate.rs:1044` |
+| `MLXL3_NEMO_MTP_WINDOW` | `native/src/nemochonk/generate.rs:1045` |
 | `MLXL3_NEMO_PIPELINE` | `native/src/nemochonk/generate.rs:59`, `native/src/nemochonk/generate.rs:206` |
 | `MLXL3_NEMO_PROFILE` | `native/src/nemochonk/generate.rs:226` |
 | `MLXL3_NEMO_READER` | `native/src/nemochonk/generate.rs:63`, `native/src/nemochonk/grouped.rs:250` |
@@ -514,7 +514,7 @@ apps set on purpose: `MLXL3_NATIVE_QWEN_PROFILE`, `MLXL3_OWNER_PID`, `MLXL3_HOME
 | `MLXL3_SHARED_MICRO_OUTPUT` | `native/src/ssd_moe/shared_tests.rs:227` |
 | `MLXL3_SMALLM_REPORT` | `native/src/qwen35.rs:5567` |
 | `MLXL3_TEMPLATE_DIRS` | `native/src/tokenizer.rs:1244`, `native/src/tokenizer.rs:1244` |
-| `MLXL3_TEST_CHECKPOINT` | `native/src/nemochonk/tekken.rs:375` |
+| `MLXL3_TEST_CHECKPOINT` | `native/src/nemochonk/tekken.rs:399` |
 | `MLXL3_TEST_PYTHON` | `native/src/openai.rs:3797`, `native/src/openai.rs:3882`, `native/src/openai.rs:3968`, `native/src/tokenizer.rs:1043` (+1) |
 | `MLXL3_TOKENIZER_MODEL` | `native/src/openai.rs:3781`, `native/src/openai.rs:3860`, `native/src/openai.rs:3936`, `native/src/tokenizer.rs:1030` (+1) |
 | `MLXL3_TRANSACTION_TEST_BOUNDARY` | `native/src/hub/install_transaction_tests.rs:78`, `native/src/hub/install_transaction_tests.rs:120`, `native/src/hub/install_transaction_tests.rs:275` |

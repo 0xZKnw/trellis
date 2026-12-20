@@ -20,6 +20,16 @@ target/release/trellis nemo "$model" -p 'Quelle est la capitale de la France ?' 
 
 Le chemin SC se limite au texte. Dans Desktop 3.0.5 avec le moteur 3.0.2, chaque retour d’outil relit le prompt entier. [Engine 3.0.3, inclus dans Desktop 3.0.6](../performance/general/nano-sc-prefill-20261219.md), réutilise le préfixe commun dans le même bridge. Sur M5 compatible, les deux exports ci-dessus utilisent automatiquement des blocs de 128 au-delà de 2 048 tokens d’entrée. Le calcul par blocs peut modifier la réponse. `TRELLIS_NANO_BLOCK=0` rétablit le calcul séquentiel avec cache de préfixe. Laisser `MLXL3_NEMO_MTP_HEAD` non définie. Les mesures et réglages MCG plus bas concernent Henk0o.
 
+### WynnD QAD 2,12 bpw (expérimental, moteur local)
+
+La fiche **Mistral 5 Nano** de la version locale de Trellis propose aussi **WynnD · QAD 2.12 bpw**. Ce choix ouvre la [révision `40f86571`](https://huggingface.co/WynnD/NemoChonk-Nano-95B-A7B-Preview-exl3-2.12bpw-QAD/tree/40f865717ce39936684c4bd5489d67441ef16908). Si le modèle est déjà installé, sélectionnez-le directement dans la bibliothèque. Les quatre fichiers de poids diffèrent de ceux de turboderp. Les mesures de débit et de qualité publiées pour turboderp concernent uniquement ses propres poids.
+
+Sur M5 compatible, le moteur local peut traiter ce QAD par blocs de 128 au-delà de 2 048 tokens d’entrée. Pour chaque expert demandé, il lit les deux matrices et les quatre vecteurs d’échelles dans deux zones du fichier d’origine. Aucune conversion sur disque n’est nécessaire. `TRELLIS_NANO_BLOCK=0` force le traitement séquentiel. Les deux modes peuvent produire des réponses différentes.
+
+La CLI et le bridge indiquent le chemin utilisé dans `prefill_mode` : `blocked` pour les blocs avec suffixe, `sequential` pour le calcul token par token et `paired` pour les paires MTP. En mode `blocked`, `nano_prefill_tokens` compte le préfixe traité par blocs, y compris les tokens repris. `nano_new_block_tokens` compte uniquement les nouvelles lignes traitées par blocs. `nano_reused_tokens` indique la longueur du préfixe repris dans tous les modes. Par exemple, pour une entrée de 2 320 tokens dont 2 304 repris, le moteur traite huit nouvelles lignes par blocs et les huit derniers tokens en suffixe.
+
+Sur WynnD QAD, le test d’appel d’outil sur M5 a traité 4 243 des 4 251 tokens d’entrée par blocs. Après la lecture du fichier, le moteur a repris 4 224 tokens et restitué la clé attendue. Sur quatre comparaisons entre reprise et calcul à froid par blocs, les 17 vecteurs de logits vérifiés jusqu’au token de fin étaient identiques bit à bit. Ce contrôle reprend la méthode de [Lucas Bauduin (HENK0O)](https://github.com/0xZKnw/trellis/pull/324). Sur une entrée de 2 320 tokens, les modes séquentiel et par blocs ont produit les mêmes quatre tokens de réponse avec un écart relatif L2 de 0,070892 sur les logits du premier token.
+
 ### Décodage SC sur M5
 
 Sur M5 avec au moins 24 Gio, Engine 3.0.3 active automatiquement le calcul groupé du 2,12 et du 2,60. Il charge chaque paire de matrices manquante et ses échelles en une lecture vectorisée, conserve les experts récemment utilisés et calcule les dix experts sélectionnés dans l’ordre du routeur. Le profil automatique requiert les 28 couches dans la disposition publiée et les réglages de décodage par défaut. `MLXL3_NEMO_DECODE=reference` rétablit les projections individuelles. Le moteur 3.0.2 ne groupe que le 2,12.
@@ -79,6 +89,12 @@ Le serveur local présente les fonctions de pi au modèle au premier message uti
 La prise en charge porte sur les fonctions transmises par le client. Le réglage MCP du pont direct, les images, les schémas de réponse et les séquences d’arrêt personnalisées restent indisponibles. Le catalogue et les résultats des outils comptent dans le contexte.
 
 ## Contexte long dans Agent et la CLI
+
+Le moteur local fixe une **limite expérimentale de 327 680 tokens** en SC et en MCG, réponse comprise. Dans la version locale de Trellis, choisir **Automatique** ou **327 680** avec ce moteur. Une limite inférieure enregistrée reste prioritaire. Avec 300 000 tokens d’entrée, balises et outils inclus, le budget maximal de réponse est de 27 680 tokens. Le moteur publié 3.0.4 garde sa limite de 131 072.
+
+Sur M5, WynnD QAD a retrouvé une clé placée au début d’une entrée de 20 566 tokens, après franchissement de la première page FP8. Le pic mémoire du processus a atteint 5,44 Go sur cet exemple répétitif. Les tests de l’attention ont couvert 300 000 et 327 680 positions. Le bridge a accepté puis annulé une demande de 300 000 tokens avec les poids WynnD. Le rappel, la stabilité et le débit du modèle complet à 300 000 tokens restent à vérifier.
+
+Le format FP8 E4M3FN s’applique aux clés, aux valeurs et à l’index de l’attention longue. Les poids restent en EXL3. Le préremplissage calcule les scores de l’index par groupes de quatre requêtes et quatre clés. À tuile pleine, une seule décompression de chaque clé sert aux quatre requêtes. Les groupes de moins de quatre requêtes gardent le calcul d’origine. Le tri porte toujours sur tout le préfixe : doubler la longueur multiplie approximativement par quatre le nombre de comparaisons requête-clé au premier tour. Les tours suivants peuvent réutiliser les blocs communs.
 
 Pour une demande dont le prompt et le budget de réponse peuvent dépasser 2 048 positions, les huit couches d’attention conservent K, V et la clé d’index normalisée dans le cache FP8 dès la première position. Le préfixe dense sert jusqu’à 2 048 positions. Dès que la longueur d’un bloc dépasse ce seuil, les requêtes utilisent l’indexeur DSA. Un masque causal exclut le futur, y compris au milieu d’un bloc. Le moteur libère alors le KV dense de la couche.
 
@@ -183,9 +199,9 @@ La CLI indique `readout_retries`, `expert_slots` (plafond par couche), `expert_c
 
 ### Budget du moteur MCG
 
-Le moteur lit les lignes d’embedding à la demande. Les 128k positions occupent 660 Mio de données FP8, échelles incluses. Le moteur rattache jusqu’à 16 pages de 8 192 lignes par couche au kernel d’attention. La reprise de préfixe partage les pages immuables et réserve une copie de la page en cours par couche, soit 41,25 Mio supplémentaires pour les huit couches.
+Le moteur lit les lignes d’embedding à la demande. À 300 000 positions, les données FP8 occupent 1 584 000 000 octets utiles, échelles incluses. Le moteur rattache jusqu’à 16 pages de 20 480 lignes par couche au kernel d’attention. La reprise de préfixe partage les pages immuables. Deux pages supplémentaires par couche couvrent les copies des pages en cours à 2 048 et au dernier bloc complet.
 
-Le calcul du budget part de 12 000 000 000 octets, déduit la mémoire au chargement (au moins 3 Gio), 1,5 Gio pour les allocations temporaires, l’allocateur et la récurrence, 32 Mio pour le KV dense initial et 701,25 Mio pour le cache FP8 avec sa marge de copie. Les 28 couches se partagent le solde à parts égales, au maximum 192 Mio chacune. Chaque paire coûte 1 245 184 ou 1 638 400 octets dans ce budget, selon la largeur de W2 et avec une provision d'alignement des échelles. `expert_charged_bytes` indique ce décompte. Le nombre retenu dépend des experts sélectionnés.
+Le calcul du budget part de 12 000 000 000 octets, déduit la mémoire au chargement (au moins 3 Gio), 1,5 Gio pour les allocations temporaires, l’allocateur et la récurrence, 32 Mio pour le KV dense initial et 1 856,25 Mio pour le cache FP8 avec sa marge de copie. Cette provision réduit la place disponible pour les experts même sur une conversation courte. Les 28 couches se partagent le solde à parts égales. Chaque paire coûte 1 245 184 ou 1 638 400 octets dans ce budget, selon la largeur de W2 et avec une provision d'alignement des échelles. `expert_charged_bytes` indique ce décompte. Le nombre retenu dépend des experts sélectionnés.
 
 L'empreinte du processus et les compteurs MLX sont contrôlés entre les tokens. Le moteur interrompt la requête si la marge de 512 Mio est épuisée. Le budget ne constitue pas un plafond imposé par macOS. Les allocations transitoires, la compression mémoire et les autres applications peuvent modifier la consommation et le débit.
 
@@ -335,25 +351,27 @@ Le plan réserve **12 000 000 000 octets au total**. Il calcule d’abord le max
 
 - Les poids hors experts routés ont une provision minimale de 4 Gio. Avec `--exl3`, le plan retient la valeur la plus élevée entre ce minimum et les tailles lues dans les en-têtes hors banques, en comptant les promotions FP32 du routeur, du biais et de la normalisation latente. Les modules annexes présents dans le dossier sont inclus par prudence.
 - Le calcul provisionne 512 Mio pour les temporaires, 512 Mio pour l’allocateur MLX et 64 Mio pour les états GDP.
-- Le KV et l’index DSA occupent 5 280 octets par position pour les huit couches en FP8, échelles incluses. Le plan ajoute une page transitoire par couche pour la copie sur écriture. `--context` couvre le prompt et la génération, avec 131 072 positions par défaut.
+- Le KV et l’index DSA occupent 5 280 octets par position pour les huit couches en FP8, échelles incluses. Le plan arrondit le contexte par pages de 20 480 positions et ajoute deux pages par couche pour les instantanés. `--context` couvre le prompt et la génération, avec 327 680 positions par défaut. Les projections du plan au-delà de cette longueur servent uniquement au dimensionnement.
 
 Le plan répartit ensuite le reliquat entre les banques. Il privilégie les plus petits enregistrements et, à coût égal, les couches les moins remplies dans l’ordre du modèle. La clé JSON `slots_per_layer` indique le minimum commun, `layers[].slots` la capacité de chaque banque et `total_slots` leur somme.
 
 | Contexte | Cache estimé en K2 uniforme | Experts par couche | Total |
 |---:|---:|---:|---:|
-| 4 096 | 6,07 Gio | 146 ou 147 | 4 095 |
-| 32 768 | 5,93 Gio | 142 ou 143 | 4 000 |
-| 131 072 | 5,45 Gio | 131 ou 132 | 3 674 |
+| 4 096 | 5,81 Gio | 139 ou 140 | 3 918 |
+| 32 768 | 5,71 Gio | 137 ou 138 | 3 850 |
+| 131 072 | 5,21 Gio | 125 ou 126 | 3 511 |
+| 300 000 | 4,40 Gio | 105 ou 106 | 2 967 |
+| 327 680 | 4,30 Gio | 103 ou 104 | 2 900 |
 
-À 128k, six couches obtiennent 132 emplacements et les 22 autres en ont 131. Les banques occupent 5 850 213 072 octets et le plan complet atteint 11 999 718 096 octets. `--cache-mib` permet de limiter davantage les banques. Le plan refuse les demandes qui ne laissent pas dix emplacements par couche. La commande ne charge aucun poids et ne limite pas la mémoire réelle du processus. Les réserves seront à confronter à la quantification et aux pics observés dans le moteur complet.
+À 327 680 positions, seize couches obtiennent 104 emplacements et les douze autres en ont 103. Les banques occupent 4 617 751 200 octets et le plan complet atteint 11 999 988 384 octets. `--cache-mib` permet de limiter davantage les banques. Le plan refuse les demandes qui ne laissent pas dix emplacements par couche. La commande ne charge aucun poids et ne limite pas la mémoire réelle du processus.
 
-## Stockage de l’attention à 128K
+## Stockage de l’attention en FP8
 
 Le composant MLX `DsaCache` reçoit des lignes FP16 finies avec K[256], V[256] et la clé d’index[128] déjà normalisée. Il suit le format [KV de Mistral](https://github.com/mistral/Mistral5-NemoChonk-Preview/blob/16916ca8d880553d3fa46e40715654c1b6d2f2c3/vllm/models/mistral/mistral_large5/nvidia/sparse_mqa_fp8_cache.py) et la variante à échelles FP32 de [l’index](https://github.com/mistral/Mistral5-NemoChonk-Preview/blob/16916ca8d880553d3fa46e40715654c1b6d2f2c3/vllm/models/mistral/mistral_large5/nvidia/indexer.py). Le modèle principal active ces deux caches. Le MTP reste hors périmètre.
 
 Chaque groupe de 128 valeurs utilise une échelle FP32 égale à la puissance de deux supérieure ou égale à `max(abs(x)) / 448`. Un groupe nul a une échelle nulle. L’écriture Metal arrondit en E4M3FN au plus proche avec départage au pair. Chaque ligne KV contient 512 octets FP8 puis quatre échelles, soit 528 octets. Pour l’index, MLX garde deux tableaux par page, 128 octets de codes et 4 octets d’échelle par ligne. Cette organisation locale diffère du tampon contigu par bloc de vLLM.
 
-Dans le prototype de dimensionnement, les pages contiennent au plus 4 096 positions. Une page pleine reste intacte. La dernière page est limitée au contexte demandé. `compressed_page` expose les trois tableaux initialisés, `page` restitue le préfixe valide en FP32 et `gather_page` décode jusqu’à 2 048 lignes sélectionnées dans une page. Évaluer chaque étape et libérer les anciennes vues avant la suivante. Conserver des instantanés persistants ou concaténer tout l’historique demanderait un budget supplémentaire.
+Dans le composant autonome `DsaCache::new`, les pages contiennent au plus 4 096 positions. Le moteur utilise `DsaCache::long` et ses pages de 20 480 positions. Une page pleine reste intacte. `compressed_page` expose les trois tableaux initialisés, `page` restitue le préfixe valide en FP32 et `gather_page` décode jusqu’à 2 048 lignes sélectionnées dans une page.
 
 Dans le test synthétique initial à 131 072 positions, les 256 pages des huit couches utilisent **660 Mio actifs MLX** sur le M5 de test, contre 1 280 Mio en FP16. Le pic atteint 680,625 Mio plus 1 940 octets de temporaires quand les huit dernières pages ont chacune une vue conservée. Ce test synthétique porte sur le stockage seul. L’oracle indépendant vérifie les codes, les échelles et la reconstruction des valeurs quantifiées. La précision des logits du modèle reste à mesurer.
 

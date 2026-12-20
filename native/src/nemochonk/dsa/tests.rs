@@ -223,3 +223,46 @@ fn full_context_page_storage() -> Result<()> {
     assert_eq!(bytes, 692_060_160);
     Ok(())
 }
+
+#[cfg(feature = "chat")]
+#[test]
+#[ignore = "isolated physical Apple GPU, eight full FP8 layers and two snapshots"]
+fn long_storage_fits_both_prefix_snapshots() -> Result<()> {
+    let mut layers = Vec::new();
+    for _ in 0..8 {
+        let mut cache = DsaCache::long();
+        let append = |cache: &mut DsaCache, until: u32| -> Result<()> {
+            while cache.positions() < until {
+                let count = (until - cache.positions()).min(4096);
+                cache.append(&Array::zeros_dtype(&[count as i32, 640], Dtype::Float16)?)?;
+                cache.pages.last().unwrap().eval()?;
+            }
+            Ok(())
+        };
+        append(&mut cache, 2048)?;
+        let anchor = cache.snapshot()?;
+        append(&mut cache, 299904)?;
+        let latest = cache.snapshot()?;
+        append(&mut cache, 327680)?;
+        layers.push([anchor, latest, cache]);
+    }
+    let mut unique = std::collections::BTreeMap::new();
+    for [anchor, latest, full] in &layers {
+        for (cache, n) in [(anchor, 2048), (latest, 299904), (full, 327680)] {
+            assert_eq!(cache.positions(), n);
+            assert_eq!(cache.pages.len(), n.div_ceil(20480) as usize);
+            for page in &cache.pages {
+                for plane in [&page.kv, &page.keys, &page.scales] {
+                    let (id, bytes) = plane.backing()?;
+                    unique.insert(id, bytes);
+                }
+            }
+        }
+    }
+    assert_eq!(unique.len(), 8 * 18 * 3);
+    assert_eq!(unique.values().sum::<u64>(), 1_946_419_200);
+    let memory = array::memory_stats(false)?;
+    eprintln!("{memory:?}");
+    assert!((1..=12_000_000_000).contains(&memory.process_lifetime_peak_bytes.unwrap()));
+    Ok(())
+}

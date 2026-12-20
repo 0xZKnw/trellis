@@ -11,8 +11,59 @@ fn nano_sc_end(start: u64, width: usize, bytes: u64) -> Option<u64> {
     (start >= 16 && end <= bytes && bytes <= i64::MAX as u64).then_some(end)
 }
 
+// QAD K2: two markers, four FP16 vectors and two trellis matrices in
+// separate runs. Each run must be addressable by pread on the pinned file.
+fn nano_qad_ranges([tags, scales, words]: [u64; 3], bytes: u64) -> Option<[(u64, u64); 3]> {
+    let tag_end = tags.checked_add(8)?;
+    let scale_end = scales.checked_add(19_456)?;
+    let word_end = words.checked_add(1_572_864)?;
+    (tags >= 16
+        && tag_end <= scales
+        && scale_end <= words
+        && word_end <= bytes
+        && bytes <= i64::MAX as u64)
+        .then_some([(tags, tag_end), (scales, scale_end), (words, word_end)])
+}
+
+#[cfg(kani)]
+#[kani::proof]
+fn nano_qad_bounds() {
+    let [t, s, w]: [u64; 3] = kani::any();
+    let bytes: u64 = kani::any();
+    let ranges = nano_qad_ranges([t, s, w], bytes);
+    let fits = t >= 16
+        && t <= s
+        && s - t >= 8
+        && s <= w
+        && w - s >= 4 * (768 + 4096)
+        && w <= bytes
+        && bytes - w >= 2 * 768 * 4096 / 4
+        && bytes <= i64::MAX as u64;
+    assert_eq!(ranges.is_some(), fits);
+    if let Some([a, b, c]) = ranges {
+        assert_eq!(a, (t, t + 8));
+        assert_eq!(b, (s, s + 19456));
+        assert_eq!(c, (w, w + 1572864));
+        assert!(a.1 <= b.0 && b.1 <= c.0 && c.1 <= bytes);
+        kani::cover!(w > u32::MAX as u64 && c.1 == bytes);
+        kani::cover!(a.1 == b.0 && b.1 == c.0);
+    }
+    kani::cover!(w == u64::MAX && ranges.is_none());
+    kani::cover!(w > s && w - s == 19455 && ranges.is_none());
+}
+
 #[test]
 fn nano_sc_records_check_file_boundaries() {
+    let w = (1_u64 << 32) + 1;
+    let end = w + 1_572_864;
+    assert_eq!(
+        nano_qad_ranges([16, 24, w], end),
+        Some([(16, 24), (24, 19480), (w, end)])
+    );
+    assert!(nano_qad_ranges([16, 23, w], end).is_none());
+    assert!(nano_qad_ranges([16, w - 19455, w], end).is_none());
+    assert!(nano_qad_ranges([16, 24, w], end - 1).is_none());
+    assert!(nano_qad_ranges([16, 24, u64::MAX], u64::MAX).is_none());
     for (width, len) in [(32, 1592328), (40, 1985544)] {
         let start = (1_u64 << 32) + 1;
         assert_eq!(nano_sc_end(start, width, start + len), Some(start + len));
@@ -209,6 +260,27 @@ fn nano_checkpoint_end(prefix: usize, block: usize) -> usize {
     }
 }
 
+// Report the executed path, including a block suffix after a full cache hit.
+// Sequential snapshots can also have a nonzero offset.
+fn nano_prefill_stats(batched: usize, offset: usize, paired: usize) -> (&'static str, usize) {
+    if batched != 0 {
+        ("blocked", batched - offset)
+    } else if paired != 0 {
+        ("paired", 0)
+    } else {
+        ("sequential", 0)
+    }
+}
+
+#[test]
+fn nano_prefill_counts_only_new_block_rows() {
+    assert_eq!(nano_prefill_stats(0, 128, 0), ("sequential", 0));
+    assert_eq!(nano_prefill_stats(0, 0, 24), ("paired", 0));
+    assert_eq!(nano_prefill_stats(2312, 0, 0), ("blocked", 2312));
+    assert_eq!(nano_prefill_stats(2312, 2304, 0), ("blocked", 8));
+    assert_eq!(nano_prefill_stats(2304, 2304, 0), ("blocked", 0));
+}
+
 // The final prompt token must still run through step() to produce logits.
 fn nano_serial_boundary(tokens: usize) -> usize {
     nano_checkpoint_end(tokens.saturating_sub(1), 128)
@@ -282,6 +354,19 @@ fn nano_prefix_bounds() {
     assert!(boundary <= p && boundary % 128 == 0);
     assert!(block == 128 || boundary == 0);
     assert!(block != 128 || p - boundary < 128);
+    let reused: usize = kani::any();
+    if p > 0 && reused <= boundary {
+        let (_, new) = nano_prefill_stats(p, reused, 0);
+        assert!(new + reused == p && new < n);
+        kani::cover!(n == 2320 && new == 8 && reused == 2304);
+        kani::cover!(new == 0 && reused > 0);
+    }
+    if p == 0 {
+        let paired: usize = kani::any();
+        assert_eq!(nano_prefill_stats(p, reused, paired).1, 0);
+        kani::cover!(paired == 0 && reused == 128);
+        kani::cover!(paired == 24 && reused == 0);
+    }
     if p > 0 && (tail == 4 || tail == 8) {
         let rows = n - p;
         assert!(valid_nano_suffix(rows));
@@ -295,6 +380,7 @@ fn nano_prefix_bounds() {
         kani::cover!(block == 128 && rows == 4 && row == 0);
     }
     kani::cover!(n == 131071 && block == 128 && boundary == 130944);
+    kani::cover!(n == 300000 && block == 128 && boundary == 299904);
     kani::cover!(boundary == 128 && p > boundary);
     kani::cover!(boundary == 0 && p > 0);
     assert!(p == 0 || (block > 0 && p + tail <= n && p + tail + 3 >= n));

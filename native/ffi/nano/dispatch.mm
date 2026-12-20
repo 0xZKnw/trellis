@@ -31,12 +31,12 @@ extern "C" uint64_t nano_release_staging() noexcept {
     return bytes;
 }
 
-// The borrowed host slices remain valid until this function returns. One
-// checked read per selected expert per layer, including across 128-row
-// blocks. The GPU still uses a separate route plan for each original block.
+// Borrow host slices until this function returns. Read each selected
+// expert once across all 128-row blocks, in the file's native layout.
 extern "C" int nano_batch(const char* shader, int fd, int layer, uint32_t rows,
                          uint64_t bytes, const uint32_t* records, uint32_t width, const uint64_t* sources,
-                         const uint16_t* x, const uint32_t* ids, const float* scores, float* out) noexcept {
+                         const uint64_t* scales, const uint16_t* x, const uint32_t* ids,
+                         const float* scores, float* out) noexcept {
     @autoreleasepool {
         try {
             if (!rows || rows>2048 || !shader || fd<0 || !x || !ids || !scores || !out) return -1;
@@ -48,7 +48,7 @@ extern "C" int nano_batch(const char* shader, int fd, int layer, uint32_t rows,
                 activeWidth = width;
             }
             auto& run = *runner;
-            nano::Layer bank(run.device,fd,bytes,records,width,sources,staging.weights);
+            nano::Layer bank(run.device,fd,bytes,records,width,sources,scales,staging.weights);
             // MCG preserves file offsets. SC stages one contiguous record per slot.
             {
                 bool errors[4]={};
@@ -67,8 +67,7 @@ extern "C" int nano_batch(const char* shader, int fd, int layer, uint32_t rows,
                 dispatch_apply(4,dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^(size_t j) {
                     for (size_t t=j*used/4;t<(j+1)*used/4;++t) {
                         auto e=table[work[t]];
-                        auto copy=[&](uint32_t off, uint32_t len) {
-                            uint64_t src=width ? sources[work[t]] : off;
+                        auto readAt=[&](uint64_t src, uint32_t off, uint32_t len) {
                             while (len) {
                                 auto count=pread(fd,dst+off,len,off_t(src));
                                 if (count<0 && errno==EINTR) continue;
@@ -79,9 +78,15 @@ extern "C" int nano_batch(const char* shader, int fd, int layer, uint32_t rows,
                             }
                         };
                         if (width) {
-                            copy(e.in1,nanoScStride(width));
+                            if (scales) {
+                                readAt(scales[work[t]],e.in1,nanoQadScales());
+                                readAt(sources[work[t]],e.up,nanoQadWords());
+                            } else {
+                                readAt(sources[work[t]],e.in1,nanoScStride(width));
+                            }
                             continue;
                         }
+                        auto copy=[&](uint32_t off, uint32_t len) { readAt(off,off,len); };
                         // Merge only contiguous checked spans of this expert. Never
                         // read across another expert, even on a reordered export.
                         if (uint64_t(e.up) + 786432 == e.down) {

@@ -7,6 +7,14 @@ use std::collections::HashMap;
 
 const RESERVED: usize = 1000;
 
+fn check_prompt_len(tokens: usize) -> Result<()> {
+    ensure!(
+        text_context(tokens, 1),
+        "NemoChonk context full: leave room for a reply within {TEXT_CONTEXT} tokens"
+    );
+    Ok(())
+}
+
 #[derive(Deserialize)]
 struct Entry {
     rank: usize,
@@ -123,6 +131,7 @@ impl Tekken {
         if !raw {
             ids.push(4);
         }
+        check_prompt_len(ids.len())?;
         Ok(ids)
     }
 
@@ -135,7 +144,7 @@ impl Tekken {
                 "invalid Tekken segmentation"
             );
             self.piece(m.as_str().as_bytes(), ids)?;
-            ensure!(ids.len() < TEXT_CONTEXT, "prompt too long");
+            check_prompt_len(ids.len())?;
             end = m.end();
         }
         ensure!(end == text.len(), "incomplete Tekken segmentation");
@@ -260,10 +269,7 @@ impl Tekken {
                 ensure!(!text.trim().is_empty(), "empty prompt");
             }
             ids.push(close);
-            ensure!(
-                ids.len() < TEXT_CONTEXT,
-                "NemoChonk context full: start a new conversation"
-            );
+            check_prompt_len(ids.len())?;
         }
         ensure!(
             needs_answer && pending.is_empty(),
@@ -272,7 +278,7 @@ impl Tekken {
         if off {
             ids.extend([34, 35]);
         }
-        ensure!(ids.len() < TEXT_CONTEXT, "NemoChonk context full");
+        check_prompt_len(ids.len())?;
         Ok(ids)
     }
 }
@@ -310,6 +316,24 @@ fn tool_catalog(tools: &[Value]) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn last_position_is_reserved_after_chat_markers() -> Result<()> {
+        let bpe = Tekken {
+            pattern: Regex::new("x{1,32}")?,
+            ranks: HashMap::from([(b"x".to_vec(), RESERVED)]),
+            tokens: Vec::new(),
+        };
+        let chat = |n| bpe.conversation(&[json!({"role":"user","content":"x".repeat(n)})]);
+        assert_eq!(chat(299995)?.len(), 300000);
+        assert_eq!(chat(327674)?.len(), 327679);
+        for n in [327675, 327677, 327680] {
+            assert!(chat(n).unwrap_err().to_string().contains("327680"));
+        }
+        assert_eq!(bpe.encode(&"x".repeat(327676), false)?.len(), 327679);
+        assert!(bpe.encode(&"x".repeat(327677), false).is_err());
+        Ok(())
+    }
+
     #[test]
     fn merges_by_rank_and_keeps_literal_controls_ordinary() -> Result<()> {
         let mut tokens = vec![vec![]; RESERVED];

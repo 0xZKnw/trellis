@@ -21,7 +21,7 @@ inline Buffer allocate(id<MTLDevice> d, size_t bytes) {
 struct Layer {
     Buffer table, weights;
     Layer(id<MTLDevice> device, int fd, uint64_t bytes, const uint32_t* records,
-          uint32_t width, const uint64_t* sources,
+          uint32_t width, const uint64_t* sources, const uint64_t* scales,
           __strong Buffer& active) {
         struct stat st {};
         if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size < 0 || uint64_t(st.st_size) != bytes)
@@ -32,11 +32,12 @@ struct Layer {
         if (width) {
             if (!sources || records) throw std::runtime_error("Invalid Nano SC table");
             for (uint32_t i = 0; i < 512; ++i)
-                if (!nanoScExpert(width, i, sources[i], bytes, experts[i]))
+                if (!(scales ? nanoQadExpert(width, i, sources[i], scales[i], bytes, experts[i])
+                             : nanoScExpert(width, i, sources[i], bytes, experts[i])))
                     throw std::runtime_error("Invalid Nano SC span");
-            length = nanoScStride(width)*512;
+            length = (scales ? nanoQadStride() : nanoScStride(width))*512;
         } else {
-            if (!records || sources || bytes > UINT32_MAX) throw std::runtime_error("Invalid Nano MCG table");
+            if (!records || sources || scales || bytes > UINT32_MAX) throw std::runtime_error("Invalid Nano MCG table");
             length = uint32_t(bytes);
             std::memcpy(experts, records, 512 * sizeof(Expert));
             for (size_t i = 0; i < 512; ++i)

@@ -185,6 +185,8 @@ const fn ch(id: &'static str, label: &'static str, revision: &'static str) -> Ch
 
 pub const NEMO: &str = "turboderp/NemoChonk-Nano-95B-A7B-Preview-exl3";
 pub const NEMO_212: &str = "df4cf9ec9e3922fc3b4ec87c92054971679649f3";
+pub const NEMO_QAD: &str = "WynnD/NemoChonk-Nano-95B-A7B-Preview-exl3-2.12bpw-QAD";
+pub const NEMO_QAD_212: &str = "40f865717ce39936684c4bd5489d67441ef16908";
 
 /// `ModelLibrary.recommendedFamilies`, in the app's order and with its pinned revisions.
 pub static FAMILIES: &[(&str, &[Recommended])] = &[
@@ -193,11 +195,14 @@ pub static FAMILIES: &[(&str, &[Recommended])] = &[
         &[rec(
             NEMO,
             "Mistral 5 Nano",
-            ("95B · A7B · Preview", "SC 2.12 · 2.60 bpw · 128K"),
+            ("95B · A7B · Preview", "SC 2.12 · QAD 2.12 · 2.60 bpw"),
             "square.stack.3d.up",
             NEMO_212,
             Some(""),
-            &[],
+            &[
+                ch(NEMO, "turboderp · SC", NEMO_212),
+                ch(NEMO_QAD, "WynnD · QAD 2.12 bpw", NEMO_QAD_212),
+            ],
         )],
     ),
     (
@@ -2111,6 +2116,21 @@ mod flow_tests {
             assert_eq!(s.lib.variant_id, folder);
             s.hub_download();
             assert_eq!(s.lib.downloading.as_deref(), Some(card.id));
+        }
+    }
+
+    #[test]
+    fn nano_qad_and_original_open_distinct_pinned_checkpoints() {
+        let mut s = state();
+        for (from, to, sha) in [
+            (NEMO, NEMO_QAD, "40f865717ce39936684c4bd5489d67441ef16908"),
+            (NEMO_QAD, NEMO, "df4cf9ec9e3922fc3b4ec87c92054971679649f3"),
+        ] {
+            s.lib.detail = Some(serde_json::from_str(&details(from, &[("", 123)])).unwrap());
+            s.hub_choose(to);
+            let (_, key, folder) = s.lib.detail_op.take().unwrap();
+            assert_eq!(key, format!("{to}@{sha}"));
+            assert_eq!(folder.as_deref(), Some(""));
         }
     }
 

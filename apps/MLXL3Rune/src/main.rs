@@ -6954,7 +6954,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires an Apple GPU, MLXL3_TEST_DESKTOP_APP and a registered turboderp Nano SC MLXL3_TEST_CHECKPOINT"]
+    #[ignore = "requires an Apple GPU, MLXL3_TEST_DESKTOP_APP and a Nano SC MLXL3_TEST_CHECKPOINT"]
     fn packaged_nano_sc_chat_with_mcp_preference() {
         check_packaged_nano_chat("nemochonk");
     }
@@ -6966,8 +6966,12 @@ mod tests {
         s.sampling.temperature = 0.;
         // High thinking shares the output budget with the final answer.
         s.sampling.max_tokens = 512;
-        let exe = std::path::PathBuf::from(std::env::var_os("MLXL3_TEST_DESKTOP_APP").unwrap())
-            .join("Contents/Resources/runtime/mlxl3");
+        let exe = std::env::var_os("MLXL3_TEST_NANO_ENGINE")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                std::path::PathBuf::from(std::env::var_os("MLXL3_TEST_DESKTOP_APP").unwrap())
+                    .join("Contents/Resources/runtime/mlxl3")
+            });
         let inbox = engine::Inbox::new(std::sync::Arc::new(|| {}));
         let _guard = engine::InboxGuard(inbox.clone());
         s.inbox = Some(inbox.clone());
@@ -6992,7 +6996,7 @@ mod tests {
         assert!(matches!(
             s.engine,
             EngineState::Ready {
-                context_limit: Some(131072),
+                context_limit: Some(327680),
                 ..
             }
         ));

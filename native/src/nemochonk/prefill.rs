@@ -13,6 +13,7 @@ unsafe extern "C" {
         experts: *const u32,
         sc_width: u32,
         sc_offsets: *const u64,
+        qad_scales: *const u64,
         x: *const u16,
         ids: *const u32,
         scores: *const f32,
@@ -49,12 +50,16 @@ fn nano_experts(
         "invalid expert metadata"
     );
     let shard = w.nano_shard(layer)?;
-    let (records, width, sources) = match &shard.records {
+    use std::ptr::null;
+    let (records, width, sources, scales) = match &shard.records {
         NanoRecords::Mcg(table) if table.len() == EXPERTS => {
-            (table.as_ptr().cast(), 0, std::ptr::null())
+            (table.as_ptr().cast(), 0, null(), null())
         }
         NanoRecords::Sc { width, offsets } if offsets.len() == EXPERTS => {
-            (std::ptr::null(), *width, offsets.as_ptr())
+            (null(), *width, offsets.as_ptr(), null())
+        }
+        NanoRecords::Qad { words, scales } if words.len() == EXPERTS && scales.len() == EXPERTS => {
+            (null(), 32, words.as_ptr(), scales.as_ptr())
         }
         _ => anyhow::bail!("incomplete Nano expert table"),
     };
@@ -66,7 +71,7 @@ fn nano_experts(
     let mut y = vec![f32::NAN; n * 768];
     // SAFETY: n is bounded above, all slices have checked lengths and remain
     // alive until the synchronous call returns. The source string is terminated.
-    // The inspected file stays open. Its 512 MCG records or SC offsets
+    // The inspected file stays open. Its 512 MCG records or SC offset tables
     // are contiguous and reference fully validated disjoint byte ranges.
     let ok = unsafe {
         nano_batch(
@@ -78,6 +83,7 @@ fn nano_experts(
             records,
             width,
             sources,
+            scales,
             x.as_ptr(),
             ids.as_ptr(),
             scores.as_ptr(),

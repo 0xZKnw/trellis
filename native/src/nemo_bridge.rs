@@ -202,6 +202,7 @@ fn turn(
         "context_full":used>=limit,"stats":{"prompt_tokens":ids.len(),"generated_tokens":count,
         "cached_prompt_tokens":cached,"evaluated_prompt_tokens":evaluated,
         "nano_prefill_tokens":result["nano_prefill_tokens"],
+        "prefill_mode":result["prefill_mode"],"nano_new_block_tokens":result["nano_new_block_tokens"],
         "prefill_seconds":first,"decode_seconds":result["decode_s"],
         "dsa_fp8_tokens":result["dsa_fp8_tokens"], "nano_reused_tokens":result["nano_reused_tokens"],
         "ram_budget_bytes":result["ram_budget_bytes"],"kv_bytes":result["kv_bytes"],

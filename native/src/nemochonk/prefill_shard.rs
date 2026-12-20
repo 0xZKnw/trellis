@@ -13,7 +13,14 @@ enum NanoRecords {
     // followed by the W2 tile rate and a reserved word.
     Mcg(Box<[[u32; 8]]>),
     // SC files can exceed 4 GiB. Metal offsets are generated per staging slot.
-    Sc { width: u32, offsets: Box<[u64]> },
+    Sc {
+        width: u32,
+        offsets: Box<[u64]>,
+    },
+    Qad {
+        words: Box<[u64]>,
+        scales: Box<[u64]>,
+    },
 }
 
 impl Weights {
@@ -68,7 +75,11 @@ impl NanoShard {
             grouped::sc_span(cp, &format!("layers.{layer}.experts.{id}"), width)
                 .context("expected contiguous SC expert record")
         };
-        let (file, first) = get(0)?;
+        let (file, first) = match get(0) {
+            Ok(first) => first,
+            Err(_) if width == 32 => return Self::inspect_qad(cp, layer),
+            Err(e) => return Err(e),
+        };
         let metadata = file.metadata()?;
         let bytes = metadata.len();
         ensure!(metadata.is_file(), "invalid SC file");
@@ -93,6 +104,86 @@ impl NanoShard {
             records: NanoRecords::Sc {
                 width: width as u32,
                 offsets: offsets.into_boxed_slice(),
+            },
+        })
+    }
+
+    // WynnD groups tensors by dtype, then expert. The file order of experts
+    // need not be numeric. Validate each run in logical projection order.
+    fn inspect_qad(cp: &Checkpoint, layer: usize) -> Result<Self> {
+        use std::sync::Arc;
+        let first = cp
+            .tensors
+            .get(&format!("layers.{layer}.experts.0.w1.trellis"))
+            .context("missing QAD shard")?;
+        let file = first.handle.as_ref().context("missing QAD file")?;
+        let metadata = file.metadata()?;
+        let bytes = metadata.len();
+        ensure!(
+            metadata.is_file() && first.payload_offset >= 16,
+            "invalid QAD file"
+        );
+        let mut words = Vec::with_capacity(EXPERTS);
+        let mut scales = Vec::with_capacity(EXPERTS);
+        let mut spans = Vec::with_capacity(3 * EXPERTS);
+        for id in 0..EXPERTS {
+            let prefix = format!("layers.{layer}.experts.{id}");
+            for w in ["w1", "w2"] {
+                ensure!(
+                    grouped::supported(cp, &format!("{prefix}.{w}")),
+                    "invalid QAD shape at {prefix}.{w}"
+                );
+            }
+            // Weights::load has already checked the actual MUL1 values.
+            let range = |suffix: &str| -> Result<[u64; 2]> {
+                let t = cp
+                    .tensors
+                    .get(&format!("{prefix}.{suffix}"))
+                    .context("missing QAD tensor")?;
+                ensure!(
+                    t.handle.as_ref().is_some_and(|f| Arc::ptr_eq(file, f))
+                        && t.payload_offset == first.payload_offset
+                        && (!suffix.ends_with("mul1") || (t.dtype == "I32" && t.shape.is_empty())),
+                    "invalid QAD tensor {prefix}.{suffix}"
+                );
+                crate::contracts::absolute_data_range(t.payload_offset, t.data_offsets)
+                    .context("QAD offset overflow")
+            };
+            let tags = range("w1.mul1")?[0];
+            let s = range("w1.suh")?[0];
+            let w = range("w1.trellis")?[0];
+            let runs = nano_qad_ranges([tags, s, w], bytes).context("invalid QAD ranges")?;
+            for (name, start, len) in [
+                ("w1.mul1", tags, 4),
+                ("w2.mul1", tags + 4, 4),
+                ("w1.suh", s, 1536),
+                ("w1.svh", s + 1536, 8192),
+                ("w2.suh", s + 9728, 8192),
+                ("w2.svh", s + 17920, 1536),
+                ("w1.trellis", w, 786432),
+                ("w2.trellis", w + 786432, 786432),
+            ] {
+                ensure!(
+                    range(name)? == [start, start + len],
+                    "noncontiguous QAD tensor {prefix}.{name}"
+                );
+            }
+            spans.extend(runs);
+            words.push(w);
+            scales.push(s);
+        }
+        spans.sort_unstable();
+        ensure!(
+            spans.windows(2).all(|p| p[0].1 <= p[1].0),
+            "overlapping QAD experts"
+        );
+        Ok(Self {
+            file: Arc::clone(file),
+            bytes,
+            modified: metadata.modified()?,
+            records: NanoRecords::Qad {
+                words: words.into(),
+                scales: scales.into(),
             },
         })
     }
@@ -293,6 +384,83 @@ mod nano_shard_tests {
             last.data_offsets[0] += 1;
             assert!(NanoShard::inspect_sc(&cp, 5).is_err());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn qad_split_experts_preserve_ids_and_reject_corrupt_runs() -> Result<()> {
+        let (mut cp, file) = sparse_nano_checkpoint("BF16")?;
+        cp.bits = Some(2.12);
+        cp.model_type = "nemochonk".into();
+        let seed = cp.tensors[NANO_EMBEDDINGS].clone();
+        let start = (1u64 << 32) + 7;
+        let mut cursor = start;
+        for kind in ["mul1", "vectors", "trellis"] {
+            for id in (0..512).rev() {
+                for (j, i, o) in [(1, 768, 4096), (2, 4096, 768)] {
+                    for (group, suffix, dtype, shape, bytes) in [
+                        ("vectors", "suh", "F16", vec![i], 2 * i as u64),
+                        ("vectors", "svh", "F16", vec![o], 2 * o as u64),
+                        ("mul1", "mul1", "I32", vec![], 4),
+                        (
+                            "trellis",
+                            "trellis",
+                            "I16",
+                            vec![i / 16, o / 16, 32],
+                            786432,
+                        ),
+                    ] {
+                        if kind != group {
+                            continue;
+                        }
+                        let mut t = seed.clone();
+                        t.dtype = dtype.into();
+                        t.shape = shape;
+                        t.data_offsets = [cursor, cursor + bytes];
+                        cursor += bytes;
+                        cp.tensors
+                            .insert(format!("layers.5.experts.{id}.w{j}.{suffix}"), t);
+                    }
+                }
+            }
+        }
+        let len = cursor + seed.payload_offset;
+        file.as_file().set_len(len)?;
+        let NanoRecords::Qad { words, scales } = NanoShard::inspect_sc(&cp, 5)?.records else {
+            panic!("expected separate QAD runs")
+        };
+        assert_eq!((words.len(), scales.len()), (512, 512));
+        for id in 0..512 {
+            assert_eq!(words[id], len - (id as u64 + 1) * 1572864);
+            assert_eq!(
+                scales[id],
+                seed.payload_offset + start + 4096 + (511 - id as u64) * 19456
+            );
+        }
+        file.as_file().set_len(len - 1)?;
+        assert!(NanoShard::inspect_sc(&cp, 5).is_err());
+        file.as_file().set_len(len)?;
+        let key = "layers.5.experts.1.w2.trellis";
+        let good = cp.tensors[key].clone();
+        let mut bad = good.clone();
+        bad.dtype = "F16".into();
+        cp.tensors.insert(key.into(), bad);
+        assert!(NanoShard::inspect_sc(&cp, 5).is_err());
+        let mut bad = good.clone();
+        bad.handle = Some(std::sync::Arc::new(file.reopen()?));
+        cp.tensors.insert(key.into(), bad);
+        assert!(NanoShard::inspect_sc(&cp, 5).is_err());
+        let mut bad = good.clone();
+        bad.data_offsets = bad.data_offsets.map(|x| x + 1);
+        cp.tensors.insert(key.into(), bad);
+        assert!(NanoShard::inspect_sc(&cp, 5).is_err());
+        cp.tensors.insert(key.into(), good);
+        for j in [1, 2] {
+            let alias = cp.tensors[&format!("layers.5.experts.0.w{j}.trellis")].clone();
+            cp.tensors
+                .insert(format!("layers.5.experts.1.w{j}.trellis"), alias);
+        }
+        assert!(NanoShard::inspect_sc(&cp, 5).is_err());
         Ok(())
     }
 

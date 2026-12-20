@@ -418,10 +418,8 @@ fn model_preview(config: &Value) -> ModelPreview {
     ModelPreview {
         model_type,
         architecture_supported,
-        maximum_context: if sc {
+        maximum_context: if sc || nano {
             Some(crate::nemochonk::TEXT_CONTEXT as u64)
-        } else if nano {
-            Some(2048)
         } else {
             text["max_position_embeddings"]
                 .as_u64()
@@ -2557,7 +2555,7 @@ mod tests {
             assert_eq!(list.len(), 1);
             assert_eq!(list[0].files.len(), files.len());
             let p = list[0].preview.as_ref().unwrap();
-            assert_eq!(p.maximum_context, Some(2048));
+            assert_eq!(p.maximum_context, Some(327680));
             assert_eq!(p.architecture_supported, missing.is_none());
             if let Some(name) = missing {
                 files.insert(name.into(), 1);

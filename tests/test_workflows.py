@@ -5,6 +5,7 @@ from a filter would silently stop a check from running on the changes it covers.
 """
 
 import re
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -141,6 +142,29 @@ def tracked(pattern):
         return [base]
     folder = base if base.is_dir() else base.parent
     return [f for f in folder.rglob("*") if f.is_file() and ".git" not in f.parts]
+
+
+def test_kani_cbmc_sources_and_local_includes_are_tracked():
+    workflow = (ROOT / ".github/workflows/kani.yml").read_text()
+    sources = set(re.findall(r"\bnative/tests/[\w./-]+\.(?:cpp|c)\b", workflow))
+    assert sources
+    inputs = set(sources)
+    for name in sources:
+        source = ROOT / name
+        assert source.is_file(), name
+        for header in re.findall(r'^\s*#\s*include\s*"([^"]+)"', source.read_text(), re.MULTILINE):
+            path = source.parent / header
+            if not path.is_file():
+                path = ROOT / "native/ffi" / header  # -I native/ffi in kani.yml
+            assert path.is_file(), f"{name}: missing {header}"
+            inputs.add(path.resolve().relative_to(ROOT).as_posix())
+    # An untracked proof can pass locally and still be missing on the runner.
+    if (ROOT / ".git").exists():
+        tracked = subprocess.check_output(
+            ["git", "ls-files", "-z", "--", "native"], cwd=ROOT, text=True, timeout=10
+        )
+        missing = sorted(inputs.difference(tracked.split("\0")))
+        assert missing == [], f"Untracked CBMC inputs: {missing}"
 
 
 def desktop_paths():

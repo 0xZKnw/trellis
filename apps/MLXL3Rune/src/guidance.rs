@@ -6,6 +6,13 @@ pub enum Goal {
     Performance,
 }
 
+pub fn context_presets(max: u64) -> impl Iterator<Item = u64> {
+    IntoIterator::into_iter([
+        2048, 4096, 8192, 16384, 32768, 65536, 131072, 262144, 327680,
+    ])
+    .take_while(move |&n| n <= max)
+}
+
 /// Never silently shrink the current conversation. Defaults are conservative
 /// targets, not a claim that a checkpoint fits or reaches a given speed.
 pub fn plan(
@@ -125,8 +132,17 @@ fn workspace_limits() {
 
 #[cfg(kani)]
 #[kani::proof]
-#[kani::unwind(4)]
+#[kani::unwind(11)]
 fn desktop_limits() {
+    let ceiling: u64 = kani::any();
+    let mut last = 0;
+    for n in context_presets(ceiling) {
+        assert!(n > last && n <= ceiling);
+        last = n;
+    }
+    assert_eq!(last == 327680, ceiling >= 327680);
+    kani::cover!(ceiling == 131072 && last == 131072);
+    kani::cover!(ceiling == 327680 && last == 327680);
     let (blocked, current, target): (bool, i64, u64) = (kani::any(), kani::any(), kani::any());
     let reduce = can_reduce(blocked, current, target);
     assert_eq!(
@@ -236,6 +252,14 @@ fn preflight_bounds() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn presets_respect_the_running_engine() {
+        assert_eq!(context_presets(0).next(), None);
+        assert_eq!(context_presets(131072).last(), Some(131072));
+        assert_eq!(context_presets(327679).last(), Some(262144));
+        assert_eq!(context_presets(327680).last(), Some(327680));
+    }
+
     #[test]
     fn bounded_profiles() {
         assert_eq!(

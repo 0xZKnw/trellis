@@ -27,6 +27,27 @@ inline bool nanoScExpert(uint32_t width, uint32_t id, uint64_t src, uint64_t byt
     return true;
 }
 
+// Two direct reads into one slot. The shader uses the same MUL1 codebook;
+// its offsets address only the four vectors and the two matrices.
+inline uint32_t nanoQadScales() { return 2 * (1536 + 8192); }
+inline uint32_t nanoQadWords() { return 2 * 786432; }
+inline uint32_t nanoQadStride() { return nanoQadScales() + nanoQadWords(); }
+inline bool nanoQadExpert(uint32_t width, uint32_t id, uint64_t words, uint64_t scales,
+                          uint64_t bytes, Expert& e) {
+    if (width != 32 || id >= 512 || bytes > INT64_MAX || scales < 16 ||
+        scales > words || words - scales < nanoQadScales() ||
+        words > bytes || bytes - words < nanoQadWords()) return false;
+    e.in1 = id * nanoQadStride();
+    e.out1 = e.in1 + 1536;
+    e.in2 = e.out1 + 8192;
+    e.out2 = e.in2 + 8192;
+    e.up = e.in1 + nanoQadScales();
+    e.down = e.up + 786432;
+    e.k = 2;
+    e.pad = 0;
+    return true;
+}
+
 inline bool nanoSpanFits(uint32_t bytes, uint32_t off, uint32_t len) {
     return off % 8 == 0 && off >= 16 && off <= bytes && len <= bytes - off;
 }

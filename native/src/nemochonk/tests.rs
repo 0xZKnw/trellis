@@ -7,8 +7,8 @@ fn automatic_experts_require_a_supported_gpu_and_enough_ram() {
     assert_eq!(default_expert_slots(true, Some(minimum)), Some(32));
     assert_eq!(default_expert_slots(true, Some(u64::MAX)), Some(32));
     use decode_budget::*;
-    assert_eq!(layer_limit(0), Some(192 << 20));
-    let boundary = 12_000_000_000 - (1568 << 20) - 139264 * 5280 - 28 * 10 * 1_638_400;
+    assert_eq!(layer_limit(0), Some(185_292_434));
+    let boundary = 12_000_000_000 - (1568 << 20) - 18 * 20480 * 5280 - 28 * 10 * 1_638_400;
     assert_eq!(layer_limit(boundary), Some(16_384_000));
     assert_eq!(layer_limit(boundary + 1), None);
     assert!(adjacent(20, 786432, 786452));
@@ -95,9 +95,18 @@ fn text_context_includes_the_prompt() {
     assert!(text_context(131071, 1));
     assert_eq!(reply_budget(131072, 131071, -1), Some(1));
     assert_eq!(reply_budget(131072, 131070, 999), Some(2));
-    assert_eq!(reply_budget(131073, 131070, 1), None);
+    assert!(text_context(300000, 27680));
+    assert_eq!(reply_budget(327680, 300000, -1), Some(27680));
+    assert_eq!(reply_budget(327680, 327679, 999), Some(1));
+    assert_eq!(reply_budget(327681, 131070, 1), None);
     assert_eq!(reply_budget(131072, 131072, -1), None);
-    for pair in [(0, 1), (1, 0), (131072, 1), (1, usize::MAX), (131071, 2)] {
+    for pair in [
+        (0, 1),
+        (1, 0),
+        (327680, 1),
+        (1, usize::MAX),
+        (300000, 27681),
+    ] {
         assert!(!super::text_context(pair.0, pair.1));
     }
 }
@@ -137,7 +146,7 @@ fn preview_metadata_and_budget() -> Result<()> {
     );
     assert!(plan(path, None, Some(425), 4096).is_err());
     assert_eq!(plan(path, None, Some(426), 4096)?["slots_per_layer"], 10);
-    assert_eq!(plan(path, None, Some(65536), 4096)?["slots_per_layer"], 146);
+    assert_eq!(plan(path, None, Some(65536), 4096)?["slots_per_layer"], 139);
     assert!(plan(path, None, Some(u64::MAX), 4096).is_err());
     assert!(plan(path, Some(path), Some(4096), 4096).is_err());
     fs::write(
@@ -264,9 +273,11 @@ fn memory_plan_fits_the_largest_whole_bank_across_contexts() -> Result<()> {
     let dir = tempfile::tempdir()?;
     fs::write(dir.path().join("params.json"), params().to_string())?;
     for (positions, expected, count) in [
-        (4096, 146, 4095u64),
-        (32768, 142, 4000),
-        (131072, 131, 3674),
+        (4096, 139, 3918u64),
+        (32768, 137, 3850),
+        (131072, 125, 3511),
+        (300000, 105, 2967),
+        (327680, 103, 2900),
     ] {
         let p = plan(dir.path(), None, None, positions)?;
         assert_eq!(p["slots_per_layer"], expected);
@@ -274,13 +285,15 @@ fn memory_plan_fits_the_largest_whole_bank_across_contexts() -> Result<()> {
         let total = p["estimated_total_bytes"].as_u64().unwrap();
         assert_eq!(
             total,
-            5_435_817_984 + 5280 * (u64::from(positions) + 4096) + 1_592_328 * count
+            5_435_817_984
+                + 5280 * 20480 * (2 + u64::from(positions).div_ceil(20480))
+                + 1_592_328 * count
         );
         assert!(total <= 12_000_000_000 && total + 1_592_328 > 12_000_000_000);
     }
     assert_eq!(
         plan(dir.path(), None, None, MAX_CONTEXT)?["slots_per_layer"],
-        22
+        16
     );
     for positions in [0, 1_048_577, u32::MAX] {
         assert!(plan(dir.path(), None, None, positions).is_err());
@@ -295,15 +308,27 @@ fn header_accounting_excludes_experts_and_includes_promotions() -> Result<()> {
     let dense = 4 * (512 * 3072 + 512 + 768) + 2 * (2 * 3072 * 768 + 2 * 3072 * 4096);
     assert_eq!(resident_bytes(&t, 512 * 1_592_328)?, dense);
     assert!(resident_bytes(&t, u64::MAX).is_err());
-    assert_eq!(bank_budget(6 << 30, 4096, u64::MAX), Some(4_373_444_608));
+    assert_eq!(bank_budget(6 << 30, 4096, u64::MAX), Some(4_092_295_168));
     assert_eq!(bank_budget(u64::MAX, 4096, u64::MAX), None);
     Ok(())
 }
 
 #[test]
 fn dsa_pages_keep_tail_and_reject_out_of_context_appends() {
-    for n in [1, 4095, 4096, 4097, 8193, 131072, 1048576] {
-        assert_eq!(attention_bytes(n), 5280 * (n + n.min(4096)) as u64);
+    for (n, pages) in [
+        (1, 1),
+        (4095, 1),
+        (4096, 1),
+        (4097, 1),
+        (8193, 1),
+        (20480, 1),
+        (20481, 2),
+        (131072, 7),
+        (300000, 15),
+        (327680, 16),
+        (1048576, 52),
+    ] {
+        assert_eq!(attention_bytes(n), 5280 * 20480 * (pages + 2u64));
         for used in [0, 1, 4095, 4096, n - 1, n, u32::MAX] {
             for rows in [0, 1, 2, 4096, 4097, u32::MAX] {
                 let sum = u64::from(used) + u64::from(rows);

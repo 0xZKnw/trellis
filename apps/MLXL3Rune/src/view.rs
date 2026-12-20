@@ -4284,10 +4284,7 @@ fn context_settings(s: &State, p: &Palette, k: &Kit) -> El {
                     menu = menu.item(PopupItem::new(key, title));
                 }
             }
-            for n in [2048u64, 4096, 8192, 16384, 32768, 65536, 131072, 262144]
-                .into_iter()
-                .filter(|n| *n <= max)
-            {
+            for n in crate::guidance::context_presets(max) {
                 menu = menu.item(PopupItem::new(
                     n.to_string(),
                     crate::store::grouped(n as i64),

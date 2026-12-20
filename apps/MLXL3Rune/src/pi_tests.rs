@@ -664,6 +664,16 @@ fn agent_mtp_toggle_restarts_the_server_and_unload_releases_it() {
 #[test]
 #[ignore = "requires an Apple GPU, Nano, the packaged engine and pi"]
 fn packaged_nano_agent_uses_tools() {
+    check_nano_agent("mistral_large5");
+}
+
+#[test]
+#[ignore = "requires an Apple GPU, Nano SC, the packaged engine and pi"]
+fn packaged_nano_sc_agent_uses_tools() {
+    check_nano_agent("nemochonk");
+}
+
+fn check_nano_agent(family: &str) {
     let bundle = PathBuf::from(std::env::var_os("MLXL3_TEST_DESKTOP_APP").unwrap())
         .join("Contents/Resources");
     let model = std::env::var("MLXL3_TEST_CHECKPOINT").unwrap();
@@ -675,7 +685,7 @@ fn packaged_nano_agent_uses_tools() {
             .unwrap_or_else(|| bundle.join("runtime/mlxl3")),
     );
     f.s.pi.executable_override = Some(bundle.join("pi/pi"));
-    f.s.models[0].model_type = "mistral_large5".into();
+    f.s.models[0].model_type = family.into();
     f.s.models[0].path = model.clone();
     f.s.models[0].name = model.clone();
     f.s.ws.model = Some(model);
@@ -721,7 +731,7 @@ fn packaged_nano_agent_uses_tools() {
         assert!(f.s.active.is_none(), "Agent timeout");
         let reply = f.s.conversation().unwrap().messages.last().unwrap();
         assert!(reply.error.is_none(), "{:?}", reply.error);
-        assert_eq!(f.s.context_limit(), Some(131072));
+        assert_eq!(f.s.context_limit(), Some(327680));
         assert_eq!(f.s.accel.mtp_active, Some(false));
         let stats = reply.stats.as_ref().unwrap();
         println!(

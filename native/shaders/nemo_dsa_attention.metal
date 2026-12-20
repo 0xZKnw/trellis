@@ -6,6 +6,7 @@ uint lane = thread_position_in_grid.x % 32u;
 uint split = thread_position_in_grid.x / 32u;
 uint head = thread_position_in_grid.y;
 uint row = head / 16u;
+uint stride = kv0_shape[0];
 uint base = head*256 + lane*4;
 float4 qa = float4(q[base],q[base+1],q[base+2],q[base+3]);
 float4 qb = float4(q[base+128],q[base+129],q[base+130],q[base+131]);
@@ -13,8 +14,8 @@ float4 va = 0, vb = 0;
 float total = 0, peak = -FLT_MAX;
 for (uint j = 0; j < 64; ++j) {
     uint id = selected[row*2048 + split*64 + j];
-    if (id > first[0]+row || id >= 131072u) continue;
-    device const uint* p = pages[id/8192] + (id%8192)*132;
+    if (id > first[0]+row || id >= 16u*stride) continue;
+    device const uint* p = pages[id/stride] + (id%stride)*132;
     float4 ka = nemo_unpack(p[lane]) * as_type<float>(p[128]);
     float4 kb = nemo_unpack(p[lane+32]) * as_type<float>(p[129]);
     float score = simd_sum(dot(qa,ka) + dot(qb,kb)) * 0.0625f;

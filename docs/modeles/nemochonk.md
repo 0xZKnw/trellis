@@ -30,6 +30,21 @@ La CLI et le bridge indiquent le chemin utilisé dans `prefill_mode` : `blocked`
 
 Sur WynnD QAD, le test d’appel d’outil sur M5 a traité 4 243 des 4 251 tokens d’entrée par blocs. Après la lecture du fichier, le moteur a repris 4 224 tokens et restitué la clé attendue. Sur quatre comparaisons entre reprise et calcul à froid par blocs, les 17 vecteurs de logits vérifiés jusqu’au token de fin étaient identiques bit à bit. Ce contrôle reprend la méthode de [Lucas Bauduin (HENK0O)](https://github.com/0xZKnw/trellis/pull/324). Sur une entrée de 2 320 tokens, les modes séquentiel et par blocs ont produit les mêmes quatre tokens de réponse avec un écart relatif L2 de 0,070892 sur les logits du premier token.
 
+### MTP1 intégré à SC 2,12 bpw (expérimental, moteur local)
+
+Le moteur peut charger la tête `mtp.*` incluse dans les poids de [WynnD QAD `40f86571…`](../performance/general/nano-qad-mtp1-20261220.md) ou de [turboderp `df4cf9ec…`](../performance/general/nano-sc-mtp1-20261220.md). Définissez `model` avec le chemin du dossier de poids choisi. Le lecteur reconnaît automatiquement les deux dispositions des matrices et des échelles. La tête demande un M5 avec au moins 24 Gio et les réglages automatiques du décodage SC. Elle est désactivée par défaut. Engine 3.0.4 publié ne prend pas en charge cette option.
+
+```sh
+MLXL3_NEMO_MTP_HEAD=bundled target/release/trellis nemo "$model" \
+  -p 'Write a Python function lower_bound(a, x) using binary search to find the first index where x can be inserted in a sorted list. Do not use bisect. Return only Python code.' -n 256
+```
+
+En [prose française](../performance/general/nano-sc-mtp1-20261220.md#prose-française), le décodage classique reste recommandé. Sur les deux [fonctions Python courtes de turboderp](../performance/general/nano-sc-mtp1-20261220.md#fonctions-python-complètes), MTP1 accélère la génération sans atteindre durablement 30 tok/s. Les [mesures WynnD](../performance/general/nano-qad-mtp1-20261220.md) utilisent des références propres à cette quantification.
+
+Le mode par défaut de cette tête, `compact-io`, propose un token parmi 40 960 et anticipe la lecture des experts de la deuxième position. `MLXL3_NEMO_MTP_WINDOW=2-io` étend la proposition aux 262 144 tokens. Les variantes `compact` et `2` coupent la prélecture. Dans les quatre cas, la cible vérifie la proposition sur les 262 144 scores. Elle conserve les états de la deuxième position uniquement en cas d’accord. La CLI indique `mtp_active`, `mtp_accepted`, `mtp_proposed` et `mtp_bonus`. Seuls les bonus économisent un passage de la cible.
+
+Laisser `TRELLIS_NANO_BLOCK` absent ou à `0`. Dans un bridge démarré avec cette tête, demander `mtp: true`, `mtp_depth: 1`, une température nulle et une pénalité de répétition de 1. Au-delà de 2 048 tokens, entrée et budget de sortie cumulés, la génération reprend le chemin classique. Pour retrouver le moteur sans tête résidente, relancer sans `MLXL3_NEMO_MTP_HEAD`. Les réglages de la tête Shelf ci-dessous concernent Henk0o.
+
 ### Décodage SC sur M5
 
 Sur M5 avec au moins 24 Gio, Engine 3.0.3 active automatiquement le calcul groupé du 2,12 et du 2,60. Il charge chaque paire de matrices manquante et ses échelles en une lecture vectorisée, conserve les experts récemment utilisés et calcule les dix experts sélectionnés dans l’ordre du routeur. Le profil automatique requiert les 28 couches dans la disposition publiée et les réglages de décodage par défaut. `MLXL3_NEMO_DECODE=reference` rétablit les projections individuelles. Le moteur 3.0.2 ne groupe que le 2,12.

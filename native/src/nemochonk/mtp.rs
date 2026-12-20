@@ -1,5 +1,5 @@
-//! One-step Mistral 5 draft layer. The Shelf codebook, tile permutation and
-//! packing are distinct from the MCG projections in the target checkpoint.
+//! One-step Mistral 5 draft layer. Share the causal state machine across
+//! the external Shelf head and the bundled EXL3-SC head.
 use super::*;
 
 type Tensors = BTreeMap<String, TensorInfo>;
@@ -119,28 +119,146 @@ impl Ffn {
     }
 }
 
+enum Projection {
+    Shelf(Linear),
+    Sc(Plan),
+    Dense(Array),
+}
+
+impl Projection {
+    fn forward(&self, x: &Array) -> Result<Array> {
+        match self {
+            Self::Shelf(l) => l.forward(x),
+            Self::Sc(p) => p.forward(x),
+            Self::Dense(w) => x.matmul(w),
+        }
+    }
+}
+
+enum Experts {
+    Shelf(Vec<Ffn>),
+    Sc(grouped::DraftBank),
+}
+
+impl Experts {
+    fn forward(&self, x: &Array, ids: &[u32; TOP]) -> Result<Array> {
+        match self {
+            Self::Sc(bank) => bank.forward(x, ids),
+            Self::Shelf(bank) => {
+                let outputs = ids
+                    .iter()
+                    .map(|&id| bank[id as usize].forward(x))
+                    .collect::<Result<Vec<_>>>()?;
+                Array::concatenate(&outputs.iter().collect::<Vec<_>>(), 0)
+            }
+        }
+    }
+}
+
 pub(super) struct Head {
     ne: Array,
     nh: Array,
     norm: Array,
-    join: Linear,
+    join: Projection,
     na: Array,
-    q: Linear,
-    k: Linear,
-    v: Linear,
-    o: Linear,
+    q: Projection,
+    k: Projection,
+    v: Projection,
+    o: Projection,
     nf: Array,
-    shared: Ffn,
+    shared: [Projection; 2],
     shortcut: Array,
     gate: Array,
     bias: Vec<f32>,
-    down: Array,
+    down: Projection,
     latent: Array,
-    up: Array,
-    experts: Vec<Ffn>,
+    up: Projection,
+    experts: Experts,
 }
 
 impl Head {
+    // Load before sc::adapt discards non-target tensors. Only the dense
+    // attention prefix (<=2048) is used; no draft indexer is needed.
+    pub(super) fn bundled(cp: &Checkpoint) -> Result<Self> {
+        let config: Value = serde_json::from_slice(&fs::read(cp.path.join("config.json"))?)?;
+        ensure!(
+            sc::supported(&config)
+                && cp.bits == Some(2.12)
+                && sc::draft_supported(&config["text_config"]),
+            "incompatible SC MTP configuration"
+        );
+        let t = &cp.tensors;
+        let marker = |key: &str| -> Result<()> {
+            let m = t
+                .get(&format!("{key}.mul1"))
+                .context("missing SC MTP multiplier")?;
+            ensure!(
+                m.dtype == "I32"
+                    && m.shape.is_empty()
+                    && m.read_bytes()? == 0x83dcd12du32.to_le_bytes()
+                    && !t.contains_key(&format!("{key}.mcg")),
+                "invalid SC MTP multiplier: {key}"
+            );
+            Ok(())
+        };
+        for i in 0..EXPERTS {
+            for w in 1..=2 {
+                marker(&format!("mtp.layers.0.ffn.experts.{i}.w{w}"))?;
+            }
+        }
+        let plan = |name: &str, input: usize, output: usize, bits: usize| -> Result<Projection> {
+            let key = format!("mtp.{name}");
+            marker(&key)?;
+            ensure!(
+                t.get(&format!("{key}.trellis")).is_some_and(
+                    |a| a.dtype == "I16" && a.shape == [input / 16, output / 16, 16 * bits]
+                ),
+                "invalid SC MTP projection {key}"
+            );
+            let p = Exl3Linear::from_checkpoint(cp, &key)?;
+            Ok(Projection::Sc(
+                Plan::new(&p, true)?.with_context(|| format!("unsupported {key}"))?,
+            ))
+        };
+        let norm = |name: &str, size| {
+            tensor(t, &format!("mtp.{name}.weight"), &[size], Dtype::BFloat16)?.astype(Float32)
+        };
+        let gate = tensor(
+            t,
+            "mtp.layers.0.ffn.gate.weight",
+            &[512, 3072],
+            Dtype::Float16,
+        )?;
+        let bias = tensor(t, "mtp.layers.0.ffn.router_biases", &[512], Float32)?.to_f32()?;
+        ensure!(
+            bias.len() == 512 && bias.iter().all(|v| v.is_finite()),
+            "invalid SC MTP bias"
+        );
+        Ok(Self {
+            ne: norm("pre_fc_norm_embedding", 3072)?,
+            nh: norm("pre_fc_norm_hidden", 3072)?,
+            norm: norm("norm", 3072)?,
+            join: plan("fc", 6144, 3072, 4)?,
+            na: norm("layers.0.attention_norm", 3072)?,
+            q: plan("layers.0.mixer.q_proj", 3072, 4096, 6)?,
+            k: plan("layers.0.mixer.k_proj", 3072, 256, 6)?,
+            v: plan("layers.0.mixer.v_proj", 3072, 256, 6)?,
+            o: plan("layers.0.mixer.o_proj", 4096, 3072, 6)?,
+            nf: norm("layers.0.ffn_norm", 3072)?,
+            shared: [
+                plan("layers.0.ffn.shared_w1", 3072, 4096, 4)?,
+                plan("layers.0.ffn.shared_w2", 4096, 3072, 4)?,
+            ],
+            shortcut: norm("layers.0.ffn.shortcut_moe_pre_norm", 3072)?,
+            gate: gate.astype(Float32)?.transpose(&[1, 0])?,
+            bias,
+            down: plan("layers.0.ffn.routed_expert_down_proj", 3072, 768, 6)?,
+            latent: norm("layers.0.ffn.routed_expert_norm", 768)?,
+            up: plan("layers.0.ffn.routed_expert_up_proj", 768, 3072, 6)?,
+            experts: Experts::Sc(grouped::DraftBank::load(cp)?),
+        })
+    }
+
     pub(super) fn load(path: &Path, params: &Value) -> Result<Self> {
         let p = &params["mtp"];
         ensure!(
@@ -159,28 +277,36 @@ impl Head {
         let layer = |k: &str, shape: &[i32]| bf(&format!("mtp_layers.0.{k}.weight"), shape);
         let att = |k: &str, rows, cols| {
             Linear::load(&t, &format!("mtp_layers.0.attention.{k}"), rows, cols, 12)
+                .map(Projection::Shelf)
         };
+        let Ffn(w1, w2) = Ffn::load(&t, "mtp_layers.0.shared_experts", false)?;
         Ok(Self {
             ne: bf("mtp_norm_e.weight", &[3072])?,
             nh: bf("mtp_norm_h.weight", &[3072])?,
             norm: bf("mtp_norm.weight", &[3072])?,
-            join: Linear::load(&t, "mtp_linear", 6144, 3072, 12)?,
+            join: Projection::Shelf(Linear::load(&t, "mtp_linear", 6144, 3072, 12)?),
             na: layer("attention_norm", &[3072])?,
             q: att("wq", 3072, 4096)?,
             k: att("wk", 3072, 256)?,
             v: att("wv", 3072, 256)?,
             o: att("wo", 4096, 3072)?,
             nf: layer("ffn_norm", &[3072])?,
-            shared: Ffn::load(&t, "mtp_layers.0.shared_experts", false)?,
+            shared: [Projection::Shelf(w1), Projection::Shelf(w2)],
             shortcut: layer("shortcut_moe_pre_norm", &[3072])?,
             gate: layer("gate", &[512, 3072])?.transpose(&[1, 0])?,
             bias: tensor(&t, "mtp_layers.0.router_biases", &[512], Float32)?.to_f32()?,
-            down: layer("routed_expert_down_proj", &[768, 3072])?.transpose(&[1, 0])?,
+            down: Projection::Dense(
+                layer("routed_expert_down_proj", &[768, 3072])?.transpose(&[1, 0])?,
+            ),
             latent: layer("routed_expert_norm", &[768])?,
-            up: layer("routed_expert_up_proj", &[3072, 768])?.transpose(&[1, 0])?,
-            experts: (0..EXPERTS)
-                .map(|i| Ffn::load(&t, &format!("mtp_layers.0.experts.{i}"), true))
-                .collect::<Result<_>>()?,
+            up: Projection::Dense(
+                layer("routed_expert_up_proj", &[3072, 768])?.transpose(&[1, 0])?,
+            ),
+            experts: Experts::Shelf(
+                (0..EXPERTS)
+                    .map(|i| Ffn::load(&t, &format!("mtp_layers.0.experts.{i}"), true))
+                    .collect::<Result<_>>()?,
+            ),
         })
     }
 }
@@ -271,18 +397,16 @@ impl State {
                 .scalar_mul(1. / 16.)?
                 .softmax_precise()?;
         let residual = input.add(&h.o.forward(&weights.matmul(v)?.reshape(&[1, 4096])?)?)?;
-        let shared = h.shared.forward(&residual.rms_norm(&h.nf, 1e-5)?)?;
-        let z = shortcut.matmul(&h.down)?;
+        let mid = h.shared[0].forward(&residual.rms_norm(&h.nf, 1e-5)?)?;
+        let shared = h.shared[1].forward(&relu2(&mid, false)?)?;
+        let z = h.down.forward(&shortcut)?;
         Array::async_eval_all(&[&shared, &z])?;
         let (ids, mix) = route(&scores.to_f32()?, &h.bias)?;
-        let outputs = ids
-            .iter()
-            .map(|&id| h.experts[id as usize].forward(&z))
-            .collect::<Result<Vec<_>>>()?;
+        let outputs = h.experts.forward(&z, &ids)?;
         let routed = Array::from_f32(&mix, &[1, TOP as i32])?
-            .matmul(&Array::concatenate(&outputs.iter().collect::<Vec<_>>(), 0)?)?
-            .rms_norm(&h.latent, 1e-5)?
-            .matmul(&h.up)?;
+            .matmul(&outputs)?
+            .rms_norm(&h.latent, 1e-5)?;
+        let routed = h.up.forward(&routed)?;
         let draft = residual
             .add(&shared.add(&routed)?)?
             .rms_norm(&h.norm, 1e-5)?;
@@ -305,7 +429,7 @@ impl State {
 }
 
 #[test]
-#[ignore = "physical M5, pinned Henk0o + Shelf, compact draft"]
+#[ignore = "physical M5, bundled SC 2.12 or Henk0o + Shelf, compact draft"]
 fn compact_projection_matches_full_blocks() -> Result<()> {
     let path = std::env::var("NEMO_TEST_SNAPSHOT")?;
     let model = TextModel::load(checkpoint::inspect(Path::new(&path))?)?;
@@ -351,6 +475,56 @@ fn compact_projection_matches_full_blocks() -> Result<()> {
         assert!(plan.forward(&x).is_err());
         assert!(w.plans["output"].forward_draft(&x, &blocks).is_err());
     }
+    Ok(())
+}
+
+#[test]
+#[ignore = "physical M5 and pinned SC 2.12 snapshot"]
+fn bundled_projections_match_individual() -> Result<()> {
+    let path = std::env::var("NEMO_TEST_SNAPSHOT")?;
+    let mut cp = checkpoint::inspect(Path::new(&path))?;
+    let h = Head::bundled(&cp)?;
+    let input = |n: i32| {
+        Array::from_f32(
+            &(0..n)
+                .map(|i| (i as f32 * 0.173).cos() * 0.125)
+                .collect::<Vec<_>>(),
+            &[1, n],
+        )
+    };
+    for (name, plan) in [
+        ("fc", &h.join),
+        ("layers.0.mixer.q_proj", &h.q),
+        ("layers.0.mixer.k_proj", &h.k),
+        ("layers.0.mixer.v_proj", &h.v),
+        ("layers.0.mixer.o_proj", &h.o),
+        ("layers.0.ffn.shared_w1", &h.shared[0]),
+        ("layers.0.ffn.shared_w2", &h.shared[1]),
+        ("layers.0.ffn.routed_expert_down_proj", &h.down),
+        ("layers.0.ffn.routed_expert_up_proj", &h.up),
+    ] {
+        let p = Exl3Linear::from_checkpoint(&cp, &format!("mtp.{name}"))?;
+        let x = input(p.input_dims())?;
+        identical(&project(&p, &x)?, &plan.forward(&x)?, &[1, p.output_dims()])?;
+    }
+    let x = input(768)?;
+    let ids = [511, 2, 14, 0, 298, 77, 3, 425, 5, 21];
+    let mut expected = Vec::new();
+    for id in ids {
+        let expert =
+            |n| Exl3Linear::from_checkpoint(&cp, &format!("mtp.layers.0.ffn.experts.{id}.w{n}"));
+        let mid = expert(1)?
+            .nemo_expert_w1(&x.astype(Dtype::Float16)?)?
+            .astype(Float32)?;
+        expected.push(project(&expert(2)?, &relu2(&mid, true)?)?);
+    }
+    let rows = Array::concatenate(&expected.iter().collect::<Vec<_>>(), 0)?;
+    identical(&rows, &h.experts.forward(&x, &ids)?, &[10, 768])?;
+    assert!(h.experts.forward(&x, &[512; TOP]).is_err());
+    cp.tensors
+        .remove("mtp.layers.0.ffn.experts.511.w2.mul1")
+        .unwrap();
+    assert!(Head::bundled(&cp).is_err());
     Ok(())
 }
 

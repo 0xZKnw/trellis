@@ -18,6 +18,8 @@ These reports are historical: check their dates, revisions, and limitations befo
 - [metal-quantization-optimization](metal-quantization-optimization.md)
 - [Mistral 5 Nano EXL3: decode profile on M5](nemochonk-decode-20261217.md)
 - [Mistral 5 Nano EXL3: grouped MCG decode on M5](nemochonk-mcg-20261217.md)
+- [Mistral 5 Nano EXL3-SC: MTP1 on turboderp 2.12 bpw](nano-sc-mtp1-20261220.md)
+- [Mistral 5 Nano EXL3-SC: WynnD QAD, MTP1 and expert caching](nano-qad-mtp1-20261220.md)
 - [prefill-investigation-2026-09-11](prefill-investigation-2026-09-11.md)
 - [research-app-engine-20261009](research-app-engine-20261009.md)
 - [tool-prefill-rd-2026-09-05](tool-prefill-rd-2026-09-05.md)

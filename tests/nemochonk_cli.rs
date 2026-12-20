@@ -42,20 +42,24 @@ fn desktop_bridge_recovers_and_streams_a_text_turn() -> anyhow::Result<()> {
     let accepted = done["stats"]["mtp_accepted"].as_u64().unwrap();
     let windows = done["stats"]["mtp_windows"].as_u64().unwrap();
     let bonus = done["stats"]["mtp_bonus"].as_u64().unwrap();
-    let paired = matches!(
-        std::env::var("MLXL3_NEMO_MTP_WINDOW").as_deref(),
-        Ok("2" | "2-io" | "auto" | "compact" | "compact-io")
-    );
+    let bundled = std::env::var("MLXL3_NEMO_MTP_HEAD").as_deref() == Ok("bundled");
+    let default_sc = bundled && std::env::var_os("MLXL3_NEMO_MTP_WINDOW").is_none();
+    let paired = default_sc
+        || matches!(
+            std::env::var("MLXL3_NEMO_MTP_WINDOW").as_deref(),
+            Ok("2" | "2-io" | "auto" | "compact" | "compact-io")
+        );
     assert_eq!(windows > 0, paired);
     assert_eq!(
         done["stats"]["prefill_mode"],
         if paired { "paired" } else { "sequential" }
     );
     assert_eq!(done["stats"]["nano_new_block_tokens"], 0);
-    let compact = matches!(
-        std::env::var("MLXL3_NEMO_MTP_WINDOW").as_deref(),
-        Ok("compact" | "compact-io")
-    );
+    let compact = default_sc
+        || matches!(
+            std::env::var("MLXL3_NEMO_MTP_WINDOW").as_deref(),
+            Ok("compact" | "compact-io")
+        );
     let vocab = if compact { 40960 } else { 262144 };
     assert_eq!(done["stats"]["mtp_draft_vocab"], vocab * usize::from(mtp));
     assert_eq!(bonus > 0, paired);
@@ -90,7 +94,11 @@ fn nemo_answers_in_french() -> anyhow::Result<()> {
     assert!(answer.contains("Paris"), "{answer}");
     let stats: serde_json::Value = serde_json::from_slice(&out.stderr)?;
     assert_eq!(stats["prompt_tokens"], 13);
-    let expected = if std::env::var("MLXL3_NEMO_MTP_TILES").as_deref() == Ok("1") {
+    let expected = if std::env::var("MLXL3_NEMO_MTP_HEAD").as_deref() == Ok("bundled") {
+        assert_eq!(stats["mtp_active"], true);
+        assert!(stats["mtp_windows"].as_u64().unwrap() > 0);
+        [0, 313, 0]
+    } else if std::env::var("MLXL3_NEMO_MTP_TILES").as_deref() == Ok("1") {
         [169, 144, 0]
     } else if stats["mtp_prefill_pairs"] == 6 {
         [0, 1, 312]

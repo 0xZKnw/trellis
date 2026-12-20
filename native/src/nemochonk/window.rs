@@ -17,6 +17,19 @@ fn two(mut f: impl FnMut(usize) -> Result<Array>) -> Result<Rows> {
     Ok([f(0)?, f(1)?])
 }
 
+fn write_pair(
+    w: &Weights,
+    p: &str,
+    [a, b]: [Residual; 2],
+    update: &Rows,
+    routed: Option<&Rows>,
+) -> Result<[Residual; 2]> {
+    Ok([
+        a.write(w, p, &update[0], routed.map(|x| &x[0]))?,
+        b.write(w, p, &update[1], routed.map(|x| &x[1]))?,
+    ])
+}
+
 impl Weights {
     fn pair(&self, key: &str, x: &Array) -> Result<Array> {
         self.window
@@ -71,7 +84,7 @@ fn moe(
     w: &Weights,
     p: &str,
     cache: &mut Cache,
-    shared: Rows,
+    shared: &Rows,
     shortcut: Rows,
     scores: Rows,
 ) -> Result<(Rows, grouped::Pending)> {
@@ -90,7 +103,7 @@ fn moe(
     };
     let mixed = join(&[mix(&wa, &first)?, mix(&wb, &second)?])?;
     let routed = split(&w.pair(&format!("{p}.routed_expert_up_proj"), &mixed)?)?;
-    Ok((two(|i| shared[i].add(&routed[i]))?, pending))
+    Ok((routed, pending))
 }
 
 pub(super) struct Window {
@@ -118,31 +131,28 @@ impl Pair {
 }
 
 fn body(w: &Weights, mixers: &mut [Mixer], tokens: [usize; 2]) -> Result<Pair> {
-    let mut streams = two(|i| w.embedding(tokens[i])?.broadcast_to(&[3, 3072]))?;
+    let mut rows = two(|i| w.embedding(tokens[i])?.broadcast_to(&[3, 3072]))?.map(Residual::new);
     let mut staged = Vec::new();
     for (i, symbol) in PATTERN.bytes().take(PATTERN.len() - 1).enumerate() {
         if symbol == b'E' {
             continue;
         }
         let p = format!("layers.{i}");
-        let input = |part: &str, rows: &Rows| {
-            let reader = format!("{p}.{part}_connection.reader.read_logit");
-            let norm = format!("{p}.{part}_norm.weight");
-            two(|r| w.read(&rows[r], &reader, &norm))
-        };
         let ffn = format!("{p}.ffn");
         if symbol == b'-' {
-            let y = w.pair_ffn(&format!("{ffn}.ffn"), &input("ffn", &streams)?)?;
-            streams = two(|r| w.write(&streams[r], &ffn, &y[r]))?;
+            let x = two(|r| rows[r].input(w, &ffn))?;
+            let y = w.pair_ffn(&format!("{ffn}.ffn"), &x)?;
+            rows = write_pair(w, &ffn, rows, &y, None)?;
             continue;
         }
         let shortcut = if PATTERN.as_bytes()[i + 1] == b'E' {
-            let x = two(|r| {
-                w.read(
-                    &streams[r],
+            let x = two(|r| match rows[r].shortcut.take() {
+                Some(x) => Ok(x),
+                None => w.read(
+                    &rows[r].streams,
                     &format!("{p}.shortcut_moe_reader.read_logit"),
                     &format!("{p}.shortcut_moe_pre_norm.weight"),
-                )
+                ),
             })?;
             let scores = two(|r| w.dense(&format!("{p}.gate.weight"), &x[r])?.sigmoid())?;
             Array::async_eval_all(&[&scores[0], &scores[1]])?;
@@ -151,23 +161,28 @@ fn body(w: &Weights, mixers: &mut [Mixer], tokens: [usize; 2]) -> Result<Pair> {
             None
         };
         let attn = format!("{p}.attention");
-        let (y, tail) =
-            mixers[i].pair_attention(w, &attn, &input("attention", &streams)?, symbol == b'M')?;
-        streams = two(|r| w.write(&streams[r], &attn, &y[r]))?;
+        let input = two(|r| rows[r].input(w, &attn))?;
+        let (y, tail) = mixers[i].pair_attention(w, &attn, &input, symbol == b'M')?;
+        rows = write_pair(w, &attn, rows, &y, None)?;
         let pending = if let Some((x, scores)) = shortcut {
-            let shared = w.pair_ffn(&format!("{p}.shared_experts"), &input("ffn", &streams)?)?;
-            let (combined, pending) = moe(w, &p, &mut mixers[i].cache, shared, x, scores)?;
-            streams = two(|r| w.write(&streams[r], &ffn, &combined[r]))?;
+            let input = two(|r| rows[r].input(w, &ffn))?;
+            let shared = w.pair_ffn(&format!("{p}.shared_experts"), &input)?;
+            let (routed, pending) = moe(w, &p, &mut mixers[i].cache, &shared, x, scores)?;
+            rows = write_pair(w, &ffn, rows, &shared, Some(&routed))?;
             Some(pending)
         } else {
             None
         };
         staged.push((i, tail, pending));
     }
-    Ok(Pair { streams, staged })
+    Ok(Pair {
+        streams: rows.map(|row| row.streams),
+        staged,
+    })
 }
 
 pub(super) fn prefill(w: &Weights, mixers: &mut [Mixer], tokens: [usize; 2]) -> Result<Rows> {
+    let _scope = w.kernel_scope();
     body(w, mixers, tokens)?.commit(mixers, w.layer_limit)
 }
 
@@ -178,10 +193,27 @@ pub(super) fn run(
     proposal: usize,
     remaining: usize,
 ) -> Result<Window> {
+    let _scope = w.kernel_scope();
     ensure!(remaining >= 2 && proposal != 2, "invalid MTP window");
     let pair = body(w, mixers, [token, proposal])?;
     let streams = &pair.streams;
-    let hidden = two(|r| readout(w, &streams[r], false))?;
+    let hidden = if w.sc_decode().is_some() {
+        // Keep both original streams for the isolated scalar FP32 retry.
+        let x = two(|r| {
+            w.read(
+                &streams[r],
+                "layers.71.ffn_connection.reader.read_logit",
+                "layers.71.ffn_norm.weight",
+            )
+        })?;
+        let y = w.pair_ffn("layers.71.ffn.ffn", &x)?;
+        two(|r| {
+            let updated = w.write(&streams[r], "layers.71.ffn", &y[r])?;
+            w.read(&updated, "wide_residual_readout.read_logit", "norm.weight")
+        })?
+    } else {
+        two(|r| readout(w, &streams[r], false))?
+    };
     let output = w.pair("output", &join(&hidden)?)?;
     ensure!(output.shape() == [2, 262144], "invalid paired logits");
     let mut values = output.to_f32()?;

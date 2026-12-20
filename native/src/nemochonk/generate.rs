@@ -53,7 +53,7 @@ pub(super) struct Weights {
 
 // An explicit decode configuration retains its existing defaults, including
 // the reference and fixed-capacity paths used for parity comparisons.
-fn automatic_decode(mode: Mode, reader: &grouped::Reader) -> bool {
+fn automatic_decode(mode: Mode, reader: &grouped::Reader, sc: bool) -> bool {
     let manual = [
         "MLXL3_NEMO_DECODE",
         "MLXL3_NEMO_PIPELINE",
@@ -61,10 +61,10 @@ fn automatic_decode(mode: Mode, reader: &grouped::Reader) -> bool {
         "MLXL3_NEMO_GDP",
         "MLXL3_NEMO_EXPERT_ROTATIONS",
         "MLXL3_NEMO_READER",
-        "MLXL3_NEMO_MTP_HEAD",
     ]
     .iter()
-    .any(|key| std::env::var_os(key).is_some());
+    .any(|key| std::env::var_os(key).is_some())
+        || (!sc && std::env::var_os("MLXL3_NEMO_MTP_HEAD").is_some());
     pipeline::m5_defaults(mode == Mode::Grouped(32), reader.packed_layers(), manual)
 }
 
@@ -111,14 +111,18 @@ impl Weights {
             }
         }
         let reader = grouped::Reader::new(&checkpoint, mode)?;
-        let tuned = automatic_decode(mode, &reader);
+        let tuned = automatic_decode(mode, &reader, sc);
         let fused_gdp = match std::env::var("MLXL3_NEMO_GDP").as_deref() {
             Err(std::env::VarError::NotPresent) if tuned => gdp_compatible()?,
             Ok("0") | Err(std::env::VarError::NotPresent) => false,
             Ok("1") => matches!(mode, Mode::Grouped(_)) && array::is_m5_gpu()? && gdp_compatible()?,
             _ => anyhow::bail!("MLXL3_NEMO_GDP expects 0 or 1"),
         };
-        let tune_sc = sc && tuned && fused_gdp && !paired;
+        let tune_sc = sc && tuned && fused_gdp;
+        ensure!(
+            !sc || !paired || tune_sc,
+            "bundled MTP requires automatic SC decode on M5 with 24 GiB or more"
+        );
         for name in checkpoint.tensors.keys() {
             if name == NANO_EMBEDDINGS
                 || (sc && name.starts_with("embed_tokens."))
@@ -997,12 +1001,13 @@ impl TextModel {
         };
         let head = std::env::var_os("MLXL3_NEMO_MTP_HEAD");
         let sc = checkpoint.model_type == "nemochonk";
+        let bundled = sc && head.as_deref() == Some(std::ffi::OsStr::new("bundled"));
         if sc {
             ensure!(
-                matches!(block, 0 | 128) && head.is_none(),
-                "Nano EXL3-SC requires TRELLIS_NANO_BLOCK=0 or 128 and no MTP head"
+                matches!(block, 0 | 128)
+                    && (head.is_none() || (bundled && checkpoint.bits == Some(2.12))),
+                "Nano EXL3-SC requires TRELLIS_NANO_BLOCK=0 or 128; only 2.12 supports MLXL3_NEMO_MTP_HEAD=bundled"
             );
-            sc::adapt(&mut checkpoint)?;
         }
         ensure!(
             nano_block_allowed(block, head.is_some()),
@@ -1039,24 +1044,35 @@ impl TextModel {
         array::set_default_cache_limit(512 << 20)?;
         // Charge the resident draft weights before computing the target's
         // per-layer expert cache allowance.
-        let mtp = head
-            .map(|path| mtp::Head::load(Path::new(&path), &params))
-            .transpose()?;
+        let mtp = if bundled {
+            Some(mtp::Head::bundled(&checkpoint)?)
+        } else {
+            head.map(|path| mtp::Head::load(Path::new(&path), &params))
+                .transpose()?
+        };
+        if sc {
+            sc::adapt(&mut checkpoint)?;
+        }
         let setting = std::env::var("MLXL3_NEMO_MTP_WINDOW");
         let window = match setting.as_deref() {
+            Err(std::env::VarError::NotPresent) if bundled => "compact-io",
             Ok("1") | Err(std::env::VarError::NotPresent) => "1",
             Ok(mode @ ("2" | "2-io" | "auto" | "compact" | "compact-io")) if mtp.is_some() => mode,
             _ => anyhow::bail!(
                 "MLXL3_NEMO_MTP_WINDOW expects 1, 2, 2-io, auto, compact or compact-io (paired modes require a head)"
             ),
         };
+        ensure!(
+            !bundled || matches!(window, "2" | "2-io" | "compact" | "compact-io"),
+            "bundled MTP requires 2, 2-io, compact or compact-io"
+        );
         let mut weights = Weights::load(checkpoint, window != "1")?;
         weights.parallel_reads = matches!(window, "2-io" | "compact-io");
         weights.joint_experts = match std::env::var("MLXL3_NEMO_MTP_JOINT").as_deref() {
             Ok("0") | Err(std::env::VarError::NotPresent) => false,
-            Ok("1") if !weights.window.is_empty() && weights.expert_rotations => true,
+            Ok("1") if !sc && !weights.window.is_empty() && weights.expert_rotations => true,
             _ => anyhow::bail!(
-                "MLXL3_NEMO_MTP_JOINT expects 0 or 1 (1 requires a paired window and expert rotations)"
+                "MLXL3_NEMO_MTP_JOINT expects 0 or 1 (1 requires a paired MCG window and expert rotations)"
             ),
         };
         if matches!(window, "compact" | "compact-io") {
@@ -1777,7 +1793,7 @@ fn grouped_decode_matches_scalar_and_recovers_readout() -> Result<()> {
     let w = &mut model.weights;
     assert_eq!(
         w.expert_rotations,
-        automatic_decode(w.mode, &w.reader)
+        automatic_decode(w.mode, &w.reader, false)
             || std::env::var("MLXL3_NEMO_EXPERT_ROTATIONS").as_deref() == Ok("1")
     );
     let latent = Array::from_f32(
@@ -1874,7 +1890,8 @@ fn sc_grouped_matches_individual() -> Result<()> {
     assert!(matches!(w.checkpoint.bits, Some(2.12 | 2.60)));
     assert!(matches!(w.embeddings, NanoEmbeddings::Trellis(_)));
     assert_eq!(w.mode, Mode::Grouped(32));
-    assert!(automatic_decode(w.mode, &w.reader));
+    assert!(automatic_decode(w.mode, &w.reader, true));
+    assert_eq!(w.window.len(), if model.mtp.is_some() { 313 } else { 0 });
     assert_eq!(w.pipeline, Pipeline::Scheduled);
     assert!(w.fused_gdp && w.expert_rotations);
     assert_eq!(w.plans.len(), 313);
@@ -1900,6 +1917,14 @@ fn sc_grouped_matches_individual() -> Result<()> {
             &[1, p.input_dims()],
         )?;
         identical(&project(p, &x)?, &plan.forward(&x)?, &[1, p.output_dims()])?;
+        if let Some(pair) = w.window.get(name) {
+            let other = x.scalar_mul(-0.75)?.scalar_add(0.01)?;
+            let expected = Array::concatenate(&[&project(p, &x)?, &project(p, &other)?], 0)?;
+            let actual = pair.forward(&Array::concatenate(&[&x, &other], 0)?)?;
+            identical(&expected, &actual, &[2, p.output_dims()])?;
+            assert_eq!(pair.tile_width(), 2);
+            assert!(pair.forward(&x).is_err());
+        }
     }
     let x = Array::from_f32(
         &(0..LATENT)
@@ -1928,7 +1953,7 @@ fn sc_grouped_matches_individual() -> Result<()> {
             )?;
         }
         assert_eq!(cache.hits, TOP);
-        assert_eq!(cache.profile.records, if packed { TOP } else { TOP * 6 });
+        assert_eq!(cache.profile.records, TOP * w.reader.records_per_pair(p));
     }
     w.profile = false;
     w.reader = grouped::Reader::new(&w.checkpoint, w.mode)?;
@@ -1946,7 +1971,7 @@ fn pipeline_decode_matches_scalar_and_exercises_schedule() -> Result<()> {
     let w = &model.weights;
     assert!(!w.tensors.contains_key(NANO_EMBEDDINGS));
     assert!(matches!(w.embeddings, NanoEmbeddings::Stored { .. }));
-    let tuned = automatic_decode(w.mode, &w.reader);
+    let tuned = automatic_decode(w.mode, &w.reader, false);
     assert_eq!(
         w.fused_gdp,
         (tuned || std::env::var("MLXL3_NEMO_GDP").as_deref() == Ok("1")) && gdp_compatible()?
@@ -2033,6 +2058,8 @@ fn compare_decode<const N: usize>(model: &mut TextModel, modes: [Mode; N]) -> Re
         for (index, mode) in modes.iter().enumerate() {
             w.mode = *mode;
             sc_decode::counts(true);
+            // A cached second row has already run in the preceding pair.
+            let cached_row = index == 1 && (prefill_tail.is_some() || bonus.is_some());
             let (values, retry, hidden) =
                 if index == 1 && !w.window.is_empty() && pos < paired_prefix(prompt.len()) {
                     let streams = if let Some(row) = prefill_tail.take() {
@@ -2085,13 +2112,18 @@ fn compare_decode<const N: usize>(model: &mut TextModel, modes: [Mode; N]) -> Re
             assert_eq!(values.len(), 262144);
             assert!(values.iter().all(|v| v.is_finite()));
             let counts = sc_decode::counts(false);
-            assert!(
-                sc::geometry::reuse_valid(w.reuse_mode(), counts),
-                "counts {counts:?}"
-            );
-            if w.reuse_mode() == 2 {
+            // Prefill still runs the single-row readout, bonus rows do not.
+            if cached_row && pos >= prompt.len() {
+                assert_eq!(counts, [0; 4]);
+            } else {
+                assert!(
+                    sc::geometry::reuse_valid(w.reuse_mode(), counts),
+                    "counts {counts:?}"
+                );
+            }
+            if !cached_row && w.reuse_mode() == 2 {
                 assert!(counts[0] >= 1000);
-                assert!(counts[1] >= 900);
+                assert!(counts[1] >= 900, "reuse at {pos}: {counts:?}");
                 if pos == 0 || pos == 88 {
                     eprintln!("reuse {} position {pos}: {counts:?}", w.reuse_mode());
                 }

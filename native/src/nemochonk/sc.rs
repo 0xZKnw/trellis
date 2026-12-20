@@ -51,6 +51,32 @@ pub(crate) fn supported(config: &Value) -> bool {
 }
 
 #[cfg(any(test, all(feature = "mlx", feature = "chat")))]
+pub(super) fn draft_supported(t: &Value) -> bool {
+    t["mtp_num_hidden_layers"] == 1
+        && t["mtp_norm_strategy"] == "megatron"
+        && t["mtp_is_moe"] == true
+        && t["mtp_shortcut_moe"] == true
+        && t["mtp_dsa_topk"] == super::MTP_CONTEXT
+}
+
+#[test]
+fn bundled_mtp_requires_the_single_shortcut_layer() {
+    let text = serde_json::json!({
+        "mtp_num_hidden_layers":1, "mtp_norm_strategy":"megatron",
+        "mtp_is_moe":true, "mtp_shortcut_moe":true, "mtp_dsa_topk":2048
+    });
+    assert!(draft_supported(&text));
+    for key in text.as_object().unwrap().keys() {
+        let mut bad = text.clone();
+        bad[key] = Value::Null;
+        assert!(!draft_supported(&bad));
+    }
+    let mut bad = text;
+    bad["mtp_dsa_topk"] = 2047.into();
+    assert!(!draft_supported(&bad));
+}
+
+#[cfg(any(test, all(feature = "mlx", feature = "chat")))]
 fn text_name(name: &str) -> Option<String> {
     if name == "lm_head" {
         return Some("output".to_owned());
@@ -124,7 +150,7 @@ pub(super) fn adapt(cp: &mut crate::checkpoint::Checkpoint) -> anyhow::Result<()
         "expected the Nano EXL3-SC 2.12 or 2.60 bpw text layout"
     );
     // Keep the inspected shard handles and offsets. Never materialize the
-    // vision tower, multimodal projector or bundled draft weights.
+    // vision tower, multimodal projector or draft weights in the target.
     let mut tensors = std::collections::BTreeMap::new();
     for (name, info) in std::mem::take(&mut cp.tensors) {
         if name.starts_with("mtp.")

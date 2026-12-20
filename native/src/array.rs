@@ -944,7 +944,7 @@ impl ScUpload {
         delay: u32,
     ) -> Result<Self> {
         ensure!(
-            sources.len() == buffers.len() && (1..=10).contains(&buffers.len()),
+            sources.len() == buffers.len() && (1..=20).contains(&buffers.len()),
             "invalid SC uploads"
         );
         let mut files = Vec::with_capacity(buffers.len());

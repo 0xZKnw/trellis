@@ -1,4 +1,4 @@
-//! Fixed Nano projections: MCG and single-row EXL3-SC MUL1.
+//! Fixed Nano projections: MCG and EXL3-SC MUL1.
 //! The three kernels keep the half rounding points of the original path.
 use super::{Exl3Linear, LANE_HADAMARD_HEADER, codebook_header};
 use crate::{
@@ -39,7 +39,12 @@ impl Plan {
     }
 
     pub(crate) fn window(p: &Exl3Linear, tune_pair: bool) -> Result<Option<Self>> {
-        Self::build(p, 2, p.cols, nemo_tile(p.rows, p.cols, p.k, tune_pair))
+        let tile = if p.cb == Codebook::Mul1 {
+            crate::nemochonk::sc::geometry::pair_tile(p.rows, p.cols, p.k)
+        } else {
+            nemo_tile(p.rows, p.cols, p.k, tune_pair)
+        };
+        Self::build(p, 2, p.cols, tile)
     }
 
     pub(crate) fn tile_width(&self) -> i32 {
@@ -48,11 +53,19 @@ impl Plan {
 
     pub(crate) fn draft(p: &Exl3Linear) -> Result<Option<Self>> {
         ensure!(
-            (p.rows, p.cols, p.k) == (3072, 262144, 6),
+            (p.rows, p.cols) == (3072, 262144)
+                && matches!((p.cb, p.k), (Codebook::Mcg, 6) | (Codebook::Mul1, 3)),
             "invalid draft matrix"
         );
         let output = DRAFT_BLOCKS as i32 * 128;
-        Self::build(p, 1, output, nemo_tile(p.rows, output, p.k, false))
+        // The block map selects complete H128s in the full matrix. Only
+        // the destination grid shrinks, never the source stride or splits.
+        let tile = if p.cb == Codebook::Mul1 {
+            Some((2, output / 32 * 256))
+        } else {
+            nemo_tile(p.rows, output, p.k, false)
+        };
+        Self::build(p, 1, output, tile)
     }
 
     fn build(
@@ -66,7 +79,7 @@ impl Plan {
         let Some((nt, grid)) = tile else {
             return Ok(None);
         };
-        if !(p.cb == Codebook::Mcg || (p.cb == Codebook::Mul1 && rows == 1 && !compact))
+        if !matches!(p.cb, Codebook::Mcg | Codebook::Mul1)
             || p.fractional()
             || p.bias.is_some()
             || p.reference_accumulation

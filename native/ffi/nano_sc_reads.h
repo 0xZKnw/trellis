@@ -1,9 +1,10 @@
 #pragma once
 
 #include "disk_reader.h"
+#include "nano_sc_layout.h"
 
 namespace mlxl3 {
-// One private, contiguous destination per confirmed expert. No MLX calls
+// One private, contiguous destination per read. No MLX calls
 // on workers. read_disk_records returns (or throws) only after every writer
 // has stopped, including when a file shrinks after range validation.
 class ScReads final {
@@ -13,7 +14,7 @@ class ScReads final {
                    void* context, unsigned test_delay_us = 0)
       : reads_(std::move(reads)), schedule_(schedule), notify_(notify),
         context_(context), delay_(test_delay_us) {
-    if (reads_.size() > 10 || delay_ > 200000)
+    if (reads_.size() > 20 || delay_ > 200000)
       throw std::invalid_argument("invalid SC group");
     validate_disk_reads(reads_);
     for (const auto& read : reads_) {

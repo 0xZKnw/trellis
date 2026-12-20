@@ -174,16 +174,18 @@ void mlxl3_nano_counts(uint64_t* out, bool reset) noexcept {
 int mlxl3_nano_reads(const int* fds, const uint64_t* offsets, void* const* buffers,
                      size_t count, unsigned delay, void** out) noexcept {
   return protect([&] {
-    if (!fds || !offsets || !buffers || !out || !count || count > 10)
+    if (!fds || !offsets || !buffers || !out || !count || count > 20)
       throw std::invalid_argument("invalid SC sources");
     *out = nullptr;
     auto op = std::make_unique<ScUpload>();
     op->owners = arrays(buffers, count);
+    const bool separate = op->owners.front().nbytes() == 1572864;
     std::vector<mlxl3::DiskRead> reads;
     for (size_t i = 0; i < count; ++i) {
       auto& a = op->owners[i];
       if (!a.is_available() || !a.flags().row_contiguous || a.offset() ||
-          a.ndim() != 1 || a.dtype() != mx::uint32 || a.nbytes() != 1592328)
+          a.ndim() != 1 || !mlxl3::sc_source_valid(separate, count, i, a.dtype() == mx::uint32,
+                                                  a.dtype() == mx::float16, a.nbytes()))
         throw std::invalid_argument("invalid SC allocation");
       reads.push_back({fds[i], offsets[i], {{a.data<uint8_t>(), a.nbytes()}}});
     }

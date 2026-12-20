@@ -1,8 +1,44 @@
-//! SC K2: preserve the two interleaved projections in file order.
+//! SC K2: one interleaved record or separate trellis and scale records.
 use super::TOP;
 
-#[cfg(all(feature = "mlx", feature = "chat"))]
 pub(super) const BYTES: usize = 2 * (9728 + 4 + 786432);
+pub(super) const WORDS: usize = 2 * 786432;
+pub(super) const SCALES: usize = 2 * 9728;
+
+// Both ranges refer to the same pinned file. File lengths may exceed 4 GiB.
+pub(super) fn separate_ranges(words: u64, scales: u64, size: u64) -> bool {
+    let Some(w) = words.checked_add(WORDS as u64) else {
+        return false;
+    };
+    let Some(s) = scales.checked_add(SCALES as u64) else {
+        return false;
+    };
+    w <= size && s <= size && (w <= scales || s <= words)
+}
+
+#[cfg(kani)]
+#[kani::proof]
+fn nano_sc_separate_ranges() {
+    let (a, b, n): (u64, u64, u64) = kani::any();
+    let valid = separate_ranges(a, b, n);
+    let (x, y, len) = (a as u128, b as u128, n as u128);
+    let end_words = x + 2 * 768 * 4096 / 4;
+    let end_scales = y + 4 * (768 + 4096);
+    assert_eq!(
+        valid,
+        end_words <= len && end_scales <= len && !(x < end_scales && y < end_words)
+    );
+    kani::cover!(valid && b > u32::MAX as u64 && end_scales == x && end_words == len);
+    kani::cover!(valid && end_words == y);
+    kani::cover!(!valid && end_scales == x + 1 && end_words <= len);
+    kani::cover!(!valid && end_words > u64::MAX as u128);
+    kani::cover!(!valid && end_scales == len + 1 && end_words <= y);
+}
+
+// Only uniform K2 has both the in-record scales and these exact view offsets.
+pub(super) fn contiguous(separate_scales: bool, k: i32, bytes: usize) -> bool {
+    !separate_scales && k == 2 && bytes == BYTES
+}
 
 // Compact just the missing IDs in router order. A value of TOP denotes a
 // resident; all other entries address the new, private read destinations.
@@ -40,6 +76,18 @@ pub(super) fn cohort(ids: &[u32; TOP], resident: [bool; TOP]) -> Option<Cohort> 
 #[kani::proof]
 #[kani::unwind(11)]
 fn nano_sc_cohort() {
+    let separate: bool = kani::any();
+    let k: i32 = kani::any();
+    let bytes: usize = kani::any();
+    if contiguous(separate, k, bytes) {
+        assert!(!separate && k == 2);
+        assert_eq!(bytes, 2 * (2 * (768 + 4096) + 4 + 768 * 4096 / 4));
+        assert_eq!(bytes / 4, 398082);
+        kani::cover!(bytes == 1592328);
+    } else {
+        kani::cover!(!separate && k == 2 && bytes == 1985544);
+        kani::cover!(separate && k == 2 && bytes == 1592328);
+    }
     let ids: [u32; TOP] = kani::any();
     let resident: [bool; TOP] = kani::any();
     let mut valid = true;
@@ -75,6 +123,31 @@ fn nano_sc_cohort() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn separate_sc_ranges_require_two_complete_disjoint_records() {
+        let w = 1u64 << 33;
+        let s = w + 1_572_864;
+        let size = s + 19_456;
+        assert!(separate_ranges(w, s, size));
+        assert!(separate_ranges(w + 19_456, w, size));
+        assert!(!separate_ranges(w, s, size - 1));
+        assert!(!separate_ranges(w + 19_456, w, size - 1));
+        assert!(!separate_ranges(w, s - 1, size));
+        assert!(!separate_ranges(w + 19_455, w, size));
+        assert!(!separate_ranges(u64::MAX, s, u64::MAX));
+        assert!(!separate_ranges(w, u64::MAX, u64::MAX));
+    }
+
+    #[test]
+    fn contiguous_k2_requires_embedded_scales_and_exact_length() {
+        assert!(contiguous(false, 2, 1_592_328));
+        for n in [0, 1_592_327, 1_592_329, 1_985_544, usize::MAX] {
+            assert!(!contiguous(false, 2, n));
+        }
+        assert!(!contiguous(true, 2, 1_592_328));
+        assert!(!contiguous(false, 1, 1_592_328));
+    }
 
     #[test]
     fn sc_cohort_order() {

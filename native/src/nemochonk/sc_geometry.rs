@@ -1,4 +1,4 @@
-//! Geometry for one SC token on M5. This is separate from the MCG MTP plan.
+//! Geometry for SC decode and two-position verification on M5.
 use super::PATTERN;
 
 /// Only grouped SC 2.12 decode can reuse prepared primitives.
@@ -55,6 +55,13 @@ pub(crate) fn tile(input: i32, output: i32, bits: usize) -> Option<(i32, i32)> {
     Some((nt, output / 16 / nt * 256))
 }
 
+// Two rows double the accumulator count. On the 2.12 export NT2 keeps
+// the same reduction tree and covers exactly 32 columns per group.
+pub(crate) fn pair_tile(input: i32, output: i32, bits: usize) -> Option<(i32, i32)> {
+    tile(input, output, bits)?;
+    Some((2, output / 32 * 256))
+}
+
 /// MLX GEMV group counts, in SIMD groups along M and N respectively.
 pub(crate) fn gemv(shape: &[i32]) -> Option<(i32, i32)> {
     match shape {
@@ -82,6 +89,15 @@ fn nano_sc_decode_geometry() {
     let output: i32 = kani::any();
     let bits: usize = kani::any();
     let plan = tile(input, output, bits);
+    let pair = pair_tile(input, output, bits);
+    assert_eq!(pair.is_some(), plan.is_some());
+    if let Some((nt, grid)) = pair {
+        assert_eq!(nt, 2);
+        assert!(grid > 0 && grid % 256 == 0 && grid / 256 * 32 == output);
+        assert!(bits != 3 || (input == 3072 && output == 262144));
+        kani::cover!(bits == 3 && grid == 2_097_152);
+        kani::cover!(bits == 6 && output == 256);
+    }
     if let Some((nt, grid)) = plan {
         assert!(input > 0 && output > 0 && grid > 0 && grid % 256 == 0);
         assert!(input % 128 == 0 && output % 128 == 0);
@@ -151,6 +167,7 @@ mod tests {
             (768, 3072, 6, 4),
         ] {
             assert_eq!(tile(i, o, k), Some((nt, o * 16 / nt)));
+            assert_eq!(pair_tile(i, o, k), Some((2, o * 8)));
         }
         assert_eq!(super::super::super::nemo_tile(3072, 262144, 3, false), None);
         for (i, o, k) in [
@@ -161,6 +178,7 @@ mod tests {
             (3072, 262144, 2),
         ] {
             assert_eq!(tile(i, o, k), None);
+            assert_eq!(pair_tile(i, o, k), None);
         }
     }
 

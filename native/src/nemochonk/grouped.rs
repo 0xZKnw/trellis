@@ -120,6 +120,29 @@ impl Matrix {
 
 type Pair = [Matrix; 2];
 
+// Unlike the target's 28 banks, the single draft bank fits in the fixed
+// weight budget. Keep it resident and dispatch only the ten selected pairs.
+pub(super) struct DraftBank(Vec<Pair>);
+
+impl DraftBank {
+    pub(super) fn load(cp: &Checkpoint) -> Result<Self> {
+        let mut pairs = Vec::with_capacity(EXPERTS);
+        for ids in (0..EXPERTS as u32).collect::<Vec<_>>().chunks(TOP) {
+            pairs.extend(load(cp, "mtp.layers.0.ffn", ids)?);
+        }
+        ensure!(pairs.len() == EXPERTS, "incomplete SC draft bank");
+        Ok(Self(pairs))
+    }
+
+    pub(super) fn forward(&self, x: &Array, ids: &[u32; TOP]) -> Result<Array> {
+        let rows = ids
+            .iter()
+            .map(|&id| self.0.get(id as usize).context("invalid SC draft expert"))
+            .collect::<Result<Vec<_>>>()?;
+        project_subset(x, &rows, true, true)
+    }
+}
+
 struct Span {
     file: Arc<File>,
     offset: u64,
@@ -158,14 +181,15 @@ fn span(c: &Checkpoint, prefix: &str, parts: &[(&str, usize)]) -> Option<Span> {
 }
 
 struct Layout {
-    // MCG: two independent spans. SC: one interleaved record in `words`.
+    // Both MCG and some MUL1 exports store scales separately.
     words: Span,
     scales: Option<Span>,
     k: i32,
+    cb: Codebook,
 }
 
-// SC exporters interleave scales, multiplier and words for each projection.
-// Both the block and the single-token reader require the same checked span.
+// Check the original SC layout shared by block and single-token readers.
+// Separately grouped scales and trellises are handled by each reader.
 pub(super) fn sc_span(c: &Checkpoint, prefix: &str, width: usize) -> Option<(Arc<File>, u64)> {
     let words = match width {
         32 => 786432,
@@ -198,17 +222,22 @@ impl Layout {
     fn new(c: &Checkpoint, prefix: &str) -> Option<Self> {
         if c.model_type == "nemochonk" {
             let width = expert_width(c);
-            let (file, offset) = sc_span(c, prefix, width)?;
-            return Some(Self {
-                words: Span {
-                    file,
-                    offset,
-                    bytes: decode_budget::sc_word_bytes(width == 40)
-                        + decode_budget::SC_SCALE_BYTES,
-                },
-                scales: None,
-                k: 2,
-            });
+            if let Some((file, offset)) = sc_span(c, prefix, width) {
+                return Some(Self {
+                    words: Span {
+                        file,
+                        offset,
+                        bytes: decode_budget::sc_word_bytes(width == 40)
+                            + decode_budget::SC_SCALE_BYTES,
+                    },
+                    scales: None,
+                    k: 2,
+                    cb: Codebook::Mul1,
+                });
+            }
+            if c.bits != Some(2.12) {
+                return None;
+            }
         }
         for w in ["w1", "w2"] {
             let key = format!("{prefix}.{w}");
@@ -217,7 +246,7 @@ impl Layout {
             }
         }
         let k = c.tensors.get(&format!("{prefix}.w2.trellis"))?.shape[2] / 16;
-        Some(Self {
+        let layout = Self {
             words: span(
                 c,
                 prefix,
@@ -234,7 +263,27 @@ impl Layout {
                 ],
             )?),
             k: k as i32,
-        })
+            cb: if c.model_type == "nemochonk" {
+                Codebook::Mul1
+            } else {
+                Codebook::Mcg
+            },
+        };
+        if layout.cb == Codebook::Mul1 {
+            // The marker values were validated by Weights::load. They are
+            // separate from both payloads in the QAD export.
+            let scales = layout.scales.as_ref()?;
+            if !Arc::ptr_eq(&layout.words.file, &scales.file)
+                || !super::sc_io::separate_ranges(
+                    layout.words.offset,
+                    scales.offset,
+                    layout.words.file.metadata().ok()?.len(),
+                )
+            {
+                return None;
+            }
+        }
+        Some(layout)
     }
 }
 
@@ -260,7 +309,11 @@ impl Reader {
                 let layer: Option<Vec<_>> = (0..EXPERTS)
                     .map(|id| Layout::new(c, &format!("{p}.experts.{id}")))
                     .collect();
-                if let Some(layouts) = layer {
+                if let Some(layouts) = layer
+                    && layouts
+                        .iter()
+                        .all(|l| l.scales.is_some() == layouts[0].scales.is_some())
+                {
                     reader.layers.insert(p, layouts);
                 }
             }
@@ -270,6 +323,13 @@ impl Reader {
 
     pub(super) fn packed_layers(&self) -> usize {
         self.layers.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn records_per_pair(&self, p: &str) -> usize {
+        self.layers
+            .get(p)
+            .map_or(6, |l| 1 + usize::from(l[0].scales.is_some()))
     }
 }
 
@@ -285,11 +345,19 @@ fn packed(layer: &[Layout], ids: &[u32], split: bool) -> Result<(Vec<Pair>, usiz
 // On K2, each pair fits a single contiguous allocation. The halfword
 // packet reader only requires 2-byte alignment, including for W1 at +9732.
 fn sc_pairs(layer: &[Layout], ids: &[u32]) -> Result<(Vec<Pair>, usize)> {
-    use super::sc_io::BYTES;
     if ids.is_empty() {
         return Ok((Vec::new(), 0));
     }
-    ensure!(ids.len() <= TOP, "invalid SC cohort");
+    if layer.first().is_some_and(|l| l.scales.is_some()) {
+        return packed(layer, ids, false);
+    }
+    let read = sc_read(layer, ids, false)?;
+    Ok((read.finish(layer, ids)?, ids.len()))
+}
+
+fn sc_read(layer: &[Layout], ids: &[u32], prefetch: bool) -> Result<PackedRead> {
+    use super::sc_io::BYTES;
+    ensure!((1..=TOP).contains(&ids.len()), "invalid SC cohort");
     let mut buffers = Vec::with_capacity(ids.len());
     let mut sources = Vec::with_capacity(ids.len());
     let mut destinations = Vec::with_capacity(ids.len());
@@ -297,7 +365,7 @@ fn sc_pairs(layer: &[Layout], ids: &[u32]) -> Result<(Vec<Pair>, usize)> {
         let layout = layer.get(id as usize).context("invalid packed expert")?;
         let span = &layout.words;
         ensure!(
-            layout.scales.is_none() && layout.k == 2 && span.bytes == BYTES,
+            super::sc_io::contiguous(layout.scales.is_some(), layout.k, span.bytes),
             "invalid SC K2 record"
         );
         sources.push((span.file.as_ref(), span.offset));
@@ -310,8 +378,20 @@ fn sc_pairs(layer: &[Layout], ids: &[u32]) -> Result<(Vec<Pair>, usize)> {
         .iter()
         .map(|d| d.as_slice())
         .collect::<Vec<_>>();
-    Array::read_records(&sources, &mut buffers, &ranges, 4)?;
-    Ok((sc_views(buffers)?, sources.len()))
+    let batch = if prefetch {
+        // SAFETY: disjoint full records, private until finish. PackedRead
+        // drops its join guard before the buffers on every exit.
+        Some(unsafe { Array::begin_read_records(&sources, &mut buffers, &ranges, 4)? })
+    } else {
+        Array::read_records(&sources, &mut buffers, &ranges, 4)?;
+        None
+    };
+    Ok(PackedRead {
+        batch,
+        buffers,
+        records: ids.len(),
+        contiguous_sc: true,
+    })
 }
 
 fn sc_views(buffers: Vec<Array>) -> Result<Vec<Pair>> {
@@ -342,6 +422,7 @@ pub(super) struct ScPending {
     upload: array::ScUpload,
     batch: Pending,
     start: Option<Instant>,
+    records: usize,
 }
 
 // Keep the join guard before the private destinations, including on early
@@ -350,6 +431,7 @@ struct PackedRead {
     batch: Option<array::ReadBatch>,
     buffers: Vec<Array>,
     records: usize,
+    contiguous_sc: bool,
 }
 
 impl PackedRead {
@@ -427,6 +509,7 @@ impl PackedRead {
             batch,
             buffers,
             records: sources.len(),
+            contiguous_sc: false,
         })
     }
 
@@ -435,6 +518,16 @@ impl PackedRead {
             batch.finish()?;
         }
         let buffers = self.buffers;
+        if self.contiguous_sc {
+            ensure!(buffers.len() == ids.len(), "incomplete SC reads");
+            return sc_views(buffers);
+        }
+        Self::views(&buffers, layer, ids)
+    }
+
+    // Metadata-only views: callers either joined the readers or installed
+    // the SC event on the default Metal queue before constructing the graph.
+    fn views(buffers: &[Array], layer: &[Layout], ids: &[u32]) -> Result<Vec<Pair>> {
         let (pairs, tail) = buffers.as_chunks::<2>();
         ensure!(
             tail.is_empty() && pairs.len() == ids.len(),
@@ -445,11 +538,7 @@ impl PackedRead {
             .zip(pairs)
             .map(|(&id, [words, scales])| {
                 let layout = layer.get(id as usize).context("invalid packed expert")?;
-                let cb = if layout.scales.is_some() {
-                    Codebook::Mcg
-                } else {
-                    Codebook::Mul1
-                };
+                let cb = layout.cb;
                 let fractional = cb == Codebook::Mul1 && words.shape()[0] == 2 * 245760;
                 let split = if fractional { 245760 } else { 196608 };
                 Ok([
@@ -678,7 +767,20 @@ impl Cache {
         if ids.is_empty() {
             return None;
         }
-        let read = PackedRead::start(layer, &ids, reader.split, Some(2)).ok()?;
+        // The bundled K2 window can use the same packet views as its
+        // confirmed row. Demand still handles misses caused by eviction.
+        let layout = layer.get(ids[0] as usize)?;
+        let read =
+            if super::sc_io::contiguous(layout.scales.is_some(), layout.k, layout.words.bytes) {
+                sc_read(layer, &ids, true).ok()?
+            } else {
+                let workers = if layout.cb == Codebook::Mul1 && layout.scales.is_some() {
+                    4
+                } else {
+                    2
+                };
+                PackedRead::start(layer, &ids, reader.split, Some(workers)).ok()?
+            };
         self.prefetched += ids.len();
         Some(Prediction { ids, read })
     }
@@ -731,6 +833,15 @@ impl Cache {
         let first = if w.joint_experts {
             self.prepare(w, p, &a, 32, None, None)?;
             None
+        } else if w.parallel_reads
+            && w.sc_decode().is_some()
+            && let Some((first, upload)) = self.enqueue_sc(w, p, &latent.slice(0, 0, 1)?, &a)?
+        {
+            // Schedule behind the upload fence; only a completed first
+            // route may affect which entries the speculative route finds.
+            Array::async_eval_all(&[&first])?;
+            self.complete_sc(upload, w.layer_limit)?;
+            Some(first)
         } else {
             let first = self.forward(w, p, &latent.slice(0, 0, 1)?, &a, 32)?;
             Array::async_eval_all(&[&first])?;
@@ -753,7 +864,12 @@ impl Cache {
         let outputs = if let Some(first) = first {
             [
                 first,
-                project_subset(&latent.slice(0, 1, 2)?, &rows, w.expert_rotations, false)?,
+                project_subset(
+                    &latent.slice(0, 1, 2)?,
+                    &rows,
+                    w.expert_rotations,
+                    w.sc_decode().is_some(),
+                )?,
             ]
         } else {
             let pairs = std::array::from_fn::<_, { 2 * TOP }, _>(|i| {
@@ -893,7 +1009,7 @@ impl Cache {
         latent: &Array,
         ids: &[u32; TOP],
     ) -> Result<Option<(Array, ScPending)>> {
-        use super::sc_io::{BYTES, cohort};
+        use super::sc_io::{BYTES, SCALES, WORDS, cohort};
         if w.sc_decode().is_none()
             || w.checkpoint.bits != Some(2.12)
             || w.pipeline != pipeline::Pipeline::Scheduled
@@ -916,25 +1032,40 @@ impl Cache {
         }
         let start = w.profile.then(Instant::now);
         let missing = plan.cold[..plan.count].to_vec();
-        let mut sources = Vec::with_capacity(plan.count);
-        let mut buffers = Vec::with_capacity(plan.count);
+        let separate = layer.first().is_some_and(|l| l.scales.is_some());
+        let records = plan.count * if separate { 2 } else { 1 };
+        let mut sources = Vec::with_capacity(records);
+        let mut buffers = Vec::with_capacity(records);
         for &id in &missing {
             let layout = layer.get(id as usize).context("invalid SC expert")?;
             let span = &layout.words;
             ensure!(
-                layout.k == 2 && layout.scales.is_none() && span.bytes == BYTES,
+                layout.cb == Codebook::Mul1 && layout.k == 2 && layout.scales.is_some() == separate,
                 "invalid SC record"
             );
+            let bytes = if separate { WORDS } else { BYTES };
+            ensure!(span.bytes == bytes, "invalid SC words");
             sources.push((Arc::clone(&span.file), span.offset));
             // SAFETY: fresh full allocation, read completely or cleared before
             // consumption. No pointer is reused at a later step.
-            buffers.push(unsafe { Array::uninitialized(&[(BYTES / 4) as i32], Dtype::UInt32)? });
+            buffers.push(unsafe { Array::uninitialized(&[(bytes / 4) as i32], Dtype::UInt32)? });
+            if let Some(scales) = &layout.scales {
+                ensure!(scales.bytes == SCALES, "invalid SC scales");
+                sources.push((Arc::clone(&scales.file), scales.offset));
+                // SAFETY: the same private batch owns and fills this buffer.
+                buffers
+                    .push(unsafe { Array::uninitialized(&[(SCALES / 2) as i32], Dtype::Float16)? });
+            }
         }
         // SAFETY: only metadata views and lazy GPU operations below. Insert a
         // wait on the same default stream before constructing the graph.
         // The owner joins before publishing.
         let upload = unsafe { array::ScUpload::begin(sources, &mut buffers, 0)? };
-        let loaded = sc_views(buffers)?;
+        let loaded = if separate {
+            PackedRead::views(&buffers, layer, &missing)?
+        } else {
+            sc_views(buffers)?
+        };
         let active = hits
             .iter()
             .zip(plan.origin)
@@ -955,6 +1086,7 @@ impl Cache {
                 upload,
                 batch,
                 start,
+                records,
             },
         )))
     }
@@ -966,7 +1098,7 @@ impl Cache {
             // This interval includes overlapping graph construction.
             self.profile.read_ns += begin.elapsed().as_nanos() as u64;
             self.profile.misses += batch.missing.len();
-            self.profile.records += batch.missing.len();
+            self.profile.records += item.records;
         }
         reserve(
             &mut self.entries,
@@ -1553,16 +1685,82 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "physical Apple GPU and turboderp SC 2.12 or 2.60"]
+    fn separate_sc_layout_checks_both_ranges_and_the_codebook() -> Result<()> {
+        use std::io::Write;
+        let mut file = tempfile::NamedTempFile::new()?;
+        let mut header = serde_json::Map::new();
+        let p = "layers.5.experts.1";
+        let mut end = 0u64;
+        for (name, dtype, shape, bytes) in [
+            ("w1.mul1", "I32", vec![], 4),
+            ("w2.mul1", "I32", vec![], 4),
+            ("w1.suh", "F16", vec![768], 1536),
+            ("w1.svh", "F16", vec![4096], 8192),
+            ("w2.suh", "F16", vec![4096], 8192),
+            ("w2.svh", "F16", vec![768], 1536),
+            ("w1.trellis", "I16", vec![48, 256, 32], 786432),
+            ("w2.trellis", "I16", vec![256, 48, 32], 786432),
+        ] {
+            let start = end;
+            end += bytes;
+            header.insert(
+                format!("{p}.{name}"),
+                serde_json::json!({"dtype":dtype,"shape":shape,"data_offsets":[start,end]}),
+            );
+        }
+        let header = serde_json::to_vec(&header)?;
+        file.write_all(&(header.len() as u64).to_le_bytes())?;
+        file.write_all(&header)?;
+        let base = 8 + header.len() as u64;
+        file.as_file().set_len(base + end)?;
+        let mut cp = Checkpoint {
+            path: file.path().to_owned(),
+            model_type: "nemochonk".into(),
+            bits: Some(2.12),
+            size_bytes: base + end,
+            modules: Vec::new(),
+            tensors: crate::checkpoint::read_header(file.path())?,
+        };
+        assert!(sc_span(&cp, p, 32).is_none());
+        let layout = Layout::new(&cp, p).unwrap();
+        assert_eq!((layout.cb, layout.k), (Codebook::Mul1, 2));
+        let scales = layout.scales.unwrap();
+        assert_eq!((scales.offset, scales.bytes), (base + 8, 19456));
+        assert_eq!(
+            (layout.words.offset, layout.words.bytes),
+            (base + 19464, 1572864)
+        );
+        file.as_file().set_len(base + end - 1)?;
+        assert!(Layout::new(&cp, p).is_none());
+        file.as_file().set_len(base + end)?;
+        let key = format!("{p}.w2.svh");
+        let good = cp.tensors[&key].clone();
+        cp.tensors.get_mut(&key).unwrap().payload_offset += 1;
+        assert!(Layout::new(&cp, p).is_none());
+        cp.tensors.insert(key, good);
+        assert!(Layout::new(&cp, p).is_some());
+        let other = Arc::new(file.reopen()?);
+        for i in [1, 2] {
+            cp.tensors
+                .get_mut(&format!("{p}.w{i}.trellis"))
+                .unwrap()
+                .handle = Some(Arc::clone(&other));
+        }
+        assert!(Layout::new(&cp, p).is_none());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "physical Apple GPU and SC 2.12 (including QAD) or 2.60"]
     fn sc_packed_pair_matches_shard_and_checks_boundaries() -> Result<()> {
         let path = std::env::var("NEMO_TEST_SNAPSHOT")?;
         let mut c = crate::checkpoint::inspect(std::path::Path::new(&path))?;
         super::super::sc::adapt(&mut c)?;
         let p = "layers.5.experts.511";
         let layer = [Layout::new(&c, p).unwrap()];
-        assert!(layer[0].scales.is_none());
+        let separate = layer[0].scales.is_some();
         let (pairs, n) = packed(&layer, &[0], false)?;
-        assert_eq!((n, pairs.len()), (1, 1));
+        assert_eq!((n, pairs.len()), (1 + usize::from(separate), 1));
         let fractional = c.bits == Some(2.60);
         assert_eq!(
             Cache::charge(&pairs[0]),
@@ -1578,6 +1776,14 @@ mod tests {
             }
         }
         let key = format!("{p}.w2.trellis");
+        if separate {
+            assert!(!fractional);
+            let scale = format!("{p}.w1.svh");
+            c.tensors.get_mut(&scale).unwrap().payload_offset += 1;
+            assert!(Layout::new(&c, p).is_none());
+            c.tensors.get_mut(&scale).unwrap().payload_offset -= 1;
+            assert!(Layout::new(&c, p).is_some());
+        }
         let width = c.tensors[&key].shape[2];
         c.tensors.get_mut(&key).unwrap().shape[2] = if fractional { 32 } else { 40 };
         assert!(!supported(&c, &format!("{p}.w2")));
@@ -1603,9 +1809,12 @@ mod tests {
             .collect::<Vec<_>>();
         let ids = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
         assert_eq!(sc_pairs(&layer, &[])?.1, 0);
-        for count in [1, 2, 3, 10] {
-            let (pairs, n) = sc_pairs(&layer, &ids[..count])?;
-            assert_eq!(n, count);
+        assert!(sc_read(&layer, &[], true).is_err());
+        for (count, prefetch) in (1..=TOP).flat_map(|n| [(n, false), (n, true)]) {
+            let read = sc_read(&layer, &ids[..count], prefetch)?;
+            assert_eq!(read.records, count);
+            assert_eq!(read.batch.is_some(), prefetch);
+            let pairs = read.finish(&layer, &ids[..count])?;
             assert_eq!(pairs.len(), count);
             let mut unique = std::collections::HashSet::new();
             for (p, pair) in keys.iter().zip(pairs) {
@@ -1631,12 +1840,23 @@ mod tests {
             }
         }
         assert!(sc_pairs(&layer, &[10]).is_err());
+        assert!(sc_read(&layer, &[10], true).is_err());
+        assert!(
+            sc_read(&layer, &ids, true)?
+                .finish(&layer, &ids[..9])
+                .is_err()
+        );
         assert!(sc_pairs(&layer, &[1; 11]).is_err());
         layer[1].words.bytes -= 1;
         assert!(sc_pairs(&layer, &[0, 1]).is_err());
         layer[1].words.bytes += 1;
         layer[1].words.offset = layer[1].words.file.metadata()?.len() - 1_592_327;
         assert!(sc_pairs(&layer, &[0, 1]).is_err());
+        assert!(
+            sc_read(&layer, &[0, 1], true)
+                .and_then(|r| r.finish(&layer, &[0, 1]))
+                .is_err()
+        );
         layer[1].words.offset = u64::MAX;
         assert!(sc_pairs(&layer, &[0, 1]).is_err());
         Ok(())

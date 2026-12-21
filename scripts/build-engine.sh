@@ -23,74 +23,44 @@ if [[ ! -x "${cargo_bin}" ]]; then
     exit 2
 fi
 
-backend="${MLXL3_ENGINE_BACKEND:-mlx}"
-if [[ "${backend}" == metal || "${backend}" == hybrid ]]; then
-    print -u2 "Les moteurs metal et hybrid sont désactivés pour la v2. Utilise MLXL3_ENGINE_BACKEND=mlx."
-    exit 2
-fi
-engine_binary="${CARGO_TARGET_DIR:-${repo_dir}/target}/release/mlxl3-rs"
-package_backend="${backend}"
-case "${backend}" in
-    metal)
-        MACOSX_DEPLOYMENT_TARGET=26.2 "${cargo_bin}" build --release --locked --no-default-features --features direct-metal,chat --manifest-path "${repo_dir}/Cargo.toml"
+case "${MLXL3_ENGINE_BACKEND:-mlx}" in
+    mlx) ;;
+    metal|hybrid)
+        print -u2 "Les moteurs metal et hybrid sont désactivés. Utilise MLXL3_ENGINE_BACKEND=mlx."
+        exit 2
         ;;
-    mlx|hybrid)
-        if [[ -z "${mlx_root}" ]]; then
-            mlx_candidates=("${repo_dir}"/.venv/lib/python*/site-packages/mlx(N))
-            mlx_root="${mlx_candidates[1]:-}"
-        fi
-        if [[ ! -f "${mlx_root}/lib/libmlx.dylib" || ! -f "${mlx_root}/lib/mlx.metallib" ]]; then
-            print -u2 "MLX natif introuvable. Définis MLXL3_MLX_ROOT vers le paquet MLX 0.32.2."
-            exit 2
-        fi
-        MLXL3_MLX_ROOT="${mlx_root}" MACOSX_DEPLOYMENT_TARGET=26.2 \
-            "${cargo_bin}" build --release --locked --no-default-features --features mlx,chat --bin mlxl3-rs --manifest-path "${repo_dir}/Cargo.toml"
-        if [[ "${backend}" == hybrid ]]; then
-            helper_dir="${repo_dir}/build/hybrid-helpers"
-            install -d "${helper_dir}"
-            install -m 755 "${engine_binary}" "${helper_dir}/mlx"
-            MACOSX_DEPLOYMENT_TARGET=26.2 "${cargo_bin}" build --release --locked --no-default-features --features direct-metal,chat --bin mlxl3-rs --manifest-path "${repo_dir}/Cargo.toml"
-            install -m 755 "${engine_binary}" "${helper_dir}/metal"
-            for helper in mlx metal; do
-                codesign --force --sign - "${helper_dir}/${helper}"
-                lipo "${helper_dir}/${helper}" -verify_arch arm64
-                codesign --verify --strict "${helper_dir}/${helper}"
-                otool -L "${helper_dir}/${helper}" > "${helper_dir}/${helper}-dependencies.txt"
-                DYLD_LIBRARY_PATH="${mlx_root}/lib" DYLD_PRINT_LIBRARIES=1 "${helper_dir}/${helper}" runtime-info > "${helper_dir}/${helper}-runtime.json" 2> "${helper_dir}/${helper}-dyld.txt"
-            done
-            "${cargo_bin}" run --quiet --locked --manifest-path "${script_dir}/packaging/Cargo.toml" -- \
-                check-runtime "${helper_dir}" --hybrid
-            MLXL3_MLX_HELPER="${helper_dir}/mlx" MLXL3_METAL_HELPER="${helper_dir}/metal" MACOSX_DEPLOYMENT_TARGET=26.2 \
-                "${cargo_bin}" build --release --locked --no-default-features --features hybrid-dispatch --bin mlxl3-hybrid --manifest-path "${repo_dir}/Cargo.toml"
-            engine_binary="${CARGO_TARGET_DIR:-${repo_dir}/target}/release/mlxl3-hybrid"
-            package_backend=mlx
-        fi
-        ;;
-    *) print -u2 "MLXL3_ENGINE_BACKEND doit être metal, mlx ou hybrid."; exit 2 ;;
+    *) print -u2 "MLXL3_ENGINE_BACKEND doit être mlx."; exit 2 ;;
 esac
+
+if [[ -z "${mlx_root}" ]]; then
+    mlx_candidates=("${repo_dir}"/.venv/lib/python*/site-packages/mlx(N))
+    mlx_root="${mlx_candidates[1]:-}"
+fi
+dylibs=(libmlx.dylib libjaccl.dylib)
+for file in "${dylibs[@]}" mlx.metallib; do
+    if [[ -z "${mlx_root}" || ! -f "${mlx_root}/lib/${file}" ]]; then
+        print -u2 "MLX natif introuvable (${file}). Définis MLXL3_MLX_ROOT vers le paquet MLX 0.32.2."
+        exit 2
+    fi
+done
+
+engine_binary="${CARGO_TARGET_DIR:-${repo_dir}/target}/release/mlxl3-rs"
+MLXL3_MLX_ROOT="${mlx_root}" MACOSX_DEPLOYMENT_TARGET=26.2 \
+    "${cargo_bin}" build --release --locked --no-default-features --features mlx,chat --bin mlxl3-rs --manifest-path "${repo_dir}/Cargo.toml"
 rm -rf "${runtime_dist_dir}"
 install -d "${runtime_dist_dir}"
 install -m 755 "${engine_binary}" "${runtime_dist_dir}/mlxl3"
-components=(mlxl3)
-if [[ "${package_backend}" == mlx ]]; then
-    install -m 755 "${mlx_root}/lib/libmlx.dylib" "${runtime_dist_dir}/libmlx.dylib"
-    install -m 755 "${mlx_root}/lib/libjaccl.dylib" "${runtime_dist_dir}/libjaccl.dylib"
-    install -m 644 "${mlx_root}/lib/mlx.metallib" "${runtime_dist_dir}/mlx.metallib"
-    components+=(libmlx.dylib libjaccl.dylib)
-fi
-for component in "${components[@]}"; do
+for file in "${dylibs[@]}"; do
+    install -m 755 "${mlx_root}/lib/${file}" "${runtime_dist_dir}/${file}"
+done
+install -m 644 "${mlx_root}/lib/mlx.metallib" "${runtime_dist_dir}/mlx.metallib"
+for component in mlxl3 "${dylibs[@]}"; do
     codesign --force --sign - "${runtime_dist_dir}/${component}"
     lipo "${runtime_dist_dir}/${component}" -verify_arch arm64
 done
-if [[ "${backend}" == metal ]]; then
-    otool -L "${runtime_dist_dir}/mlxl3" > "${runtime_dist_dir}/../native-dependencies.txt"
-    DYLD_PRINT_LIBRARIES=1 "${runtime_dist_dir}/mlxl3" runtime-info > "${runtime_dist_dir}/../native-runtime.json" 2> "${runtime_dist_dir}/../native-dyld.txt"
-    "${cargo_bin}" run --quiet --locked --manifest-path "${script_dir}/packaging/Cargo.toml" -- \
-        check-runtime "${runtime_dist_dir}/.."
-fi
 identity_args=()
 if [[ -n "${MLXL3_ENGINE_RELEASE_TAG:-}" ]]; then
     identity_args+=(--release-tag "${MLXL3_ENGINE_RELEASE_TAG}")
 fi
 "${cargo_bin}" run --quiet --locked --manifest-path "${script_dir}/packaging/Cargo.toml" -- \
-    engine "${runtime_dist_dir}" "${repo_dir}/dist" --backend "${package_backend}" "${identity_args[@]}"
+    engine "${runtime_dist_dir}" "${repo_dir}/dist" --backend mlx "${identity_args[@]}"

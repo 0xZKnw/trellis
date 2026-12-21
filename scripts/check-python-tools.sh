@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# CPU-only lint and self-checks of the Python tooling that the full pytest suite
+# CPU-only lint and self-checks of the Python tooling that the regression suite
 # (scripts/check-e2e.sh) does not cover: Ruff over the reviewed tool list,
 # archived measurement scripts (stored as .py or .txt) and their self-checks,
-# supervisor guards, the Linux-only Kani orchestration tests and the bundled
+# supervisor guards and the bundled
 # Image21 worker copy. Every test under tests/ already runs in check-e2e.sh.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -13,9 +13,6 @@ ruff=("$python" -m ruff)
 formatted=(
     scripts/copy-test-runtime.py
     scripts/nemo_mtp.py
-    tests/test_nemo_mtp.py
-    tests/test_copy_test_runtime.py
-    tests/test_desktop_swift_toolchain.py
     apps/MLXL3Studio/Resources/Image21/edit_vision.py
     apps/MLXL3Studio/Resources/Image21/render.py
     benchmarks/analyze_smallm_profile.py
@@ -104,89 +101,23 @@ formatted=(
     src/mlxl3_quantizer/capture.py
     src/mlxl3_quantizer/transforms.py
     tests/cold_legacy_contracts.py
+    tests/fixtures/q4_wire.py
     tests/image21-metal.py
     tests/physical_flash_ar_bridge.py
     tests/physical_flash_nt2.py
     tests/physical_model_ops.py
     tests/physical_qwen_bridge.py
     tests/physical_qwen35_quality.py
-    tests/test_build_manifest.py
-    tests/test_cold_schedule_diagnostic.py
-    tests/test_compare_native.py
-    tests/test_copy_test_runtime.py
-    tests/test_decode_capture.py
-    tests/test_decode_microbenchmarks.py
-    tests/test_dflash2_check.py
-    tests/test_discord_release.py
-    tests/test_telegram_release.py
-    tests/test_mlxl3_publish.py
-    tests/test_engine_builder.py
-    tests/test_experimental_draft_head.py
-    tests/test_flash_benchmark.py
-    tests/test_flash_cache53.py
-    tests/test_flash_cache_profile.py
-    tests/test_flash_cache_width.py
-    tests/test_flash_calibration.py
-    tests/test_flash_cycle_cache.py
-    tests/test_flash_draft_supervisor.py
-    tests/test_flash_drafts.py
-    tests/test_flash_fixed_width.py
-    tests/test_flash_gpu_hot.py
-    tests/test_flash_grouped65.py
-    tests/test_flash_hybrid56.py
-    tests/test_flash_larger_cache.py
-    tests/test_flash_memory.py
-    tests/test_flash_memory_admission.py
-    tests/test_flash_modes.py
-    tests/test_flash_monitor_timeout.py
-    tests/test_flash_pair_kernel.py
-    tests/test_flash_pool_driver.py
-    tests/test_flash_process_memory.py
-    tests/test_flash_profile.py
-    tests/test_flash_profile_export.py
-    tests/test_flash_qmv54.py
-    tests/test_flash_quality_run.py
-    tests/test_flash_request_memory.py
-    tests/test_flash_resident_gate.py
-    tests/test_flash_shared_pool.py
-    tests/test_flash_slot_benchmark.py
-    tests/test_flash_slotstream_supervisor.py
-    tests/test_flash_splash60.py
-    tests/test_flash_variance_diagnostic.py
-    tests/test_idle_memory_benchmark.py
-    tests/test_image21_edit_vision.py
-    tests/test_image21_worker.py
-    tests/test_kani_ci.py
-    tests/test_workflows.py
-    tests/test_kani_manifest.py
-    tests/test_lfm25_quality.py
-    tests/test_mtp_model_switch.py
-    tests/test_qwen4_mtp_compare.py
-    tests/test_native_ar_profile.py
-    tests/test_native_ar_profile_analysis.py
-    tests/test_native_capture.py
-    tests/test_native_json_process.py
-    tests/test_native_trace_analyzer.py
-    tests/test_native_transforms.py
-    tests/test_package_engine.py
-    tests/test_physical_flash_ar_bridge.py
-    tests/test_physical_flash_nt2.py
-    tests/test_physical_model_ops.py
-    tests/test_physical_qwen_bridge.py
-    tests/test_qmm_tiles.py
-    tests/test_research_journal.py
-    tests/test_smallm_benchmark.py
-    tests/test_smallm_profile.py
-    tests/test_smallm_reuse.py
-    tests/test_v2_snapshot.py
+    tests/fixtures/archived_flash_drafts.py
+    tests/fixtures/image_worker.py
+    tests/fixtures/studio_inputs.py
+    tests/native_trace_contracts.py
 )
 # Linted only (kept unformatted on purpose).
 lint_only=(
     docs/measurements/decode-profile-p09-20261101/analyze.py
     docs/measurements/decode-profile-p09-20261101/run-mtp-head.py
     docs/measurements/decode-profile-p09-20261101/run.py
-    tests/test_decode_p09_attribution.py
-    tests/test_decode_profile_p09.py
 )
 "${ruff[@]}" format --check "${formatted[@]}"
 "${ruff[@]}" check "${formatted[@]}" "${lint_only[@]}"
@@ -243,8 +174,12 @@ guards=(
 )
 copy_tree=(cp -R)
 [[ "$(uname)" == Darwin ]] && copy_tree=(cp -cR) # APFS clones: no data copied
-mkdir -p "$scratch/guards/$(dirname "$measurements")"
-"${copy_tree[@]}" benchmarks scripts tests src "$scratch/guards/"
+mkdir -p "$scratch/guards/$(dirname "$measurements")" "$scratch/guards/tests"
+"${copy_tree[@]}" benchmarks scripts src "$scratch/guards/"
+# The archived draft supervisors parse diagnostic_fixture from the old path
+# and require at least 24 actual pytest passes. Restore it only in this copy.
+"${copy_tree[@]}" tests/*.py tests/fixtures "$scratch/guards/tests/"
+cp tests/fixtures/archived_flash_drafts.py "$scratch/guards/tests/test_flash_drafts.py"
 "${copy_tree[@]}" "$measurements" "$scratch/guards/$measurements"
 (
     cd "$scratch/guards"
@@ -273,8 +208,7 @@ done
 "$python" docs/measurements/tune-feedback-20261010/diagnose-tune.py --self-test
 "$python" -B docs/measurements/flashnext-agent-cache-2026-11-26/test_flash_agent_trial.py
 "$python" -B -m unittest discover -s docs/measurements/flashnext-dflash2-agent-cache-2026-11-27 -p 'test_*.py'
-"$python" -m pytest -q -p no:cacheprovider --import-mode=importlib tests/test_kani_ci.py \
-    tests/test_workflows.py \
+"$python" -m pytest -q -p no:cacheprovider --import-mode=importlib \
     docs/measurements/post-p08-dense-epilogue-20261031/bounded_guard_selftest.py \
     "$cold"/gpu_runner_selftest.py \
     docs/measurements/decode-profile-20261031/natural-r2/attribution-partial/test_analysis_contracts.py \

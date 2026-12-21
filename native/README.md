@@ -122,13 +122,23 @@ MLXL3_NEMO_MTP_HEAD=bundled MLXL3_NEMO_MTP_WINDOW=mtp2-k2 \
 ```
 
 Use automatic SC settings. The bridge requires `mtp: true`, matching depth,
-greedy sampling, repetition penalty 1, no tools and reasoning effort `none`.
-Requests with a different depth or a prompt plus output budget above 2,048
-tokens use ordinary decoding. The target checks proposals in order and
-discards the suffix from the first mismatch. `mtp_triple_prefix` counts
+no tools and reasoning effort `none`. By default, MTP also requires greedy
+sampling with repetition penalty 1 and zero presence and frequency penalties.
+Requests with a different depth, a single output token or a prompt plus
+output budget above 2,048 tokens use ordinary decoding. The target checks
+proposals in order and discards the suffix from the first mismatch.
+`mtp_triple_prefix` counts
 three-row windows with zero, one or two accepted proposals. `mtp_bonus`
 can exceed the number of windows at depth two. Speed depends on the prompt
 and acceptance rate; short or unpredictable prose may slow down.
+
+For experimental **bridge sampling**, set `MLXL3_NEMO_MTP_COUPLED=1` at
+load time with `MLXL3_NEMO_MTP_HEAD=bundled` and `MLXL3_NEMO_MTP_WINDOW`
+set to `hybrid` or `mtp2-k2`. Other combinations with `COUPLED=1` fail at
+load time. This mode uses the ordinary bridge sampler for each eligible
+position, including greedy requests. Discarded rows consume no random
+draws. The standalone `nemo` command keeps its greedy selector. See the
+[M5 checks and throughput limits](../docs/research/2026-12-21/nano-mtp-couplage.md).
 
 ### Managed heads and prefix reuse
 

@@ -212,19 +212,21 @@ fn reduction_edges() -> Result<()> {
 
 struct Pair {
     streams: Rows,
-    staged: Vec<(usize, Mixer, Option<grouped::Pending>)>,
+    staged: Tails,
 }
 
-impl Pair {
-    fn commit(self, mixers: &mut [Mixer], limit: u64) -> Result<Rows> {
-        for (i, mut tail, pending) in self.staged {
+pub(super) struct Tails(Vec<(usize, Mixer, Option<grouped::Pending>)>);
+
+impl Tails {
+    pub(super) fn commit(self, mixers: &mut [Mixer], limit: u64) -> Result<()> {
+        for (i, mut tail, pending) in self.0 {
             std::mem::swap(&mut tail.cache, &mut mixers[i].cache);
             if let Some(pending) = pending {
                 tail.cache.commit(pending, limit)?;
             }
             mixers[i] = tail;
         }
-        Ok(self.streams)
+        Ok(())
     }
 }
 
@@ -275,26 +277,29 @@ fn body(w: &Weights, mixers: &mut [Mixer], tokens: [usize; 2]) -> Result<Pair> {
     }
     Ok(Pair {
         streams: rows.map(|row| row.streams),
-        staged,
+        staged: Tails(staged),
     })
 }
 
 pub(super) fn prefill(w: &Weights, mixers: &mut [Mixer], tokens: [usize; 2]) -> Result<Rows> {
     let _scope = w.kernel_scope();
-    body(w, mixers, tokens)?.commit(mixers, w.layer_limit)
+    let pair = body(w, mixers, tokens)?;
+    pair.staged.commit(mixers, w.layer_limit)?;
+    Ok(pair.streams)
 }
 
-pub(super) fn run(
+pub(super) struct Scores<const N: usize> {
+    pub(super) streams: [Array; N],
+    pub(super) hidden: [Array; N],
+    pub(super) output: Array,
+}
+
+pub(super) fn prepare(
     w: &Weights,
     mixers: &mut [Mixer],
-    token: usize,
-    proposal: usize,
-    remaining: usize,
-) -> Result<Window> {
-    let _scope = w.kernel_scope();
-    ensure!(remaining >= 2 && proposal != 2, "invalid MTP window");
-    let pair = body(w, mixers, [token, proposal])?;
-    let streams = &pair.streams;
+    tokens: [usize; 2],
+) -> Result<(Scores<2>, Tails)> {
+    let Pair { streams, staged } = body(w, mixers, tokens)?;
     let hidden = if w.sc_decode().is_some() {
         // Keep both original streams for the isolated scalar FP32 retry.
         let x = two(|r| {
@@ -314,6 +319,33 @@ pub(super) fn run(
     };
     let output = w.pair("output", &join(&hidden)?)?;
     ensure!(output.shape() == [2, 262144], "invalid paired logits");
+    Ok((
+        Scores {
+            streams,
+            hidden,
+            output,
+        },
+        staged,
+    ))
+}
+
+pub(super) fn run(
+    w: &Weights,
+    mixers: &mut [Mixer],
+    token: usize,
+    proposal: usize,
+    remaining: usize,
+) -> Result<Window> {
+    let _scope = w.kernel_scope();
+    ensure!(remaining >= 2 && proposal != 2, "invalid MTP window");
+    let (
+        Scores {
+            streams,
+            hidden,
+            output,
+        },
+        pair,
+    ) = prepare(w, mixers, [token, proposal])?;
     let reduced = w.hybrid;
     if reduced {
         ensure!(proposal < 262144, "proposal outside vocabulary");

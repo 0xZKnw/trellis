@@ -254,6 +254,7 @@ def test_required_obligations_preserve_baseline_and_complete_partitions():
         ]
     )
     added = {
+        "nemochonk::causal::nano_causal_choices",
         "nemochonk::hybrid::nano_evicted_owner",
         "nemochonk::hybrid::nano_hybrid_held",
         "nemochonk::hybrid::nano_hybrid_policy",

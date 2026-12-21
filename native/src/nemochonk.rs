@@ -5,6 +5,8 @@ use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, fs, path::Path};
 
+#[cfg(any(test, kani, all(feature = "mlx", feature = "chat")))]
+mod causal;
 #[cfg(feature = "mlx")]
 mod experts;
 #[cfg(feature = "mlx")]

@@ -112,7 +112,7 @@ fn turn(
         && effort == "none"
         && tools.is_empty()
         && r.mtp_depth == model.mtp_depth()
-        && sampler.is_greedy()
+        && (sampler.is_greedy() || model.mtp_coupled())
         && model.mtp_supported()
         && n > 1
         && ids.len() + n <= MTP_CONTEXT;
@@ -151,25 +151,25 @@ fn turn(
         bytes.clear();
         Ok(())
     };
-    let result = if mtp {
+    let result = if mtp && !model.mtp_coupled() {
         model.decode_mtp(&ids, n, cancelled, |chunk| emit("answer", chunk))?
     } else {
-        model.decode_tokens(
-            &ids,
-            n,
-            cancelled,
-            |values| {
-                let token = super::sample_values(values, &history, &sampler, random)?;
-                history.push(token);
-                Ok(token as usize)
-            },
-            |token, chunk| {
-                if let Some(phase) = output.consume(token, chunk, &tools)? {
-                    emit(phase, chunk)?;
-                }
-                Ok(())
-            },
-        )?
+        let choose = |values| {
+            let token = super::sample_values(values, &history, &sampler, random)?;
+            history.push(token);
+            Ok(token as usize)
+        };
+        let deliver = |token, chunk: &[u8]| {
+            if let Some(phase) = output.consume(token, chunk, &tools)? {
+                emit(phase, chunk)?;
+            }
+            Ok(())
+        };
+        if mtp {
+            model.decode_coupled(&ids, n, cancelled, choose, deliver)?
+        } else {
+            model.decode_tokens(&ids, n, cancelled, choose, deliver)?
+        }
     };
     if !bytes.is_empty() {
         bridge_emit_delta(

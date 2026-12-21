@@ -103,6 +103,113 @@ pub(super) struct Depth {
     pub(super) third: Option<(window::Readout, usize)>,
     pub(super) counts: [usize; 3],
 }
+
+type Stage = (usize, [Mixer; 2], Option<[grouped::Pending; 2]>);
+pub(super) struct Tails(Vec<Stage>);
+
+impl Tails {
+    pub(super) fn commit(self, mixers: &mut [Mixer], n: usize, limit: u64) -> Result<()> {
+        ensure!(n <= 2, "invalid triple prefix");
+        if n > 0 {
+            for (i, [second, third], pending) in self.0 {
+                let mut tail = if n == 2 { third } else { second };
+                std::mem::swap(&mut tail.cache, &mut mixers[i].cache);
+                if let Some(rows) = pending {
+                    tail.cache.commit_prefix(rows, n, limit)?;
+                }
+                mixers[i] = tail;
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn prepare(
+    w: &Weights,
+    mixers: &mut [Mixer],
+    tokens: [usize; 3],
+) -> Result<(window::Scores<3>, Tails)> {
+    let mut rows = three(|i| w.embedding(tokens[i])?.broadcast_to(&[3, 3072]))?.map(Residual::new);
+    let mut staged = Vec::new();
+    for (i, symbol) in PATTERN.bytes().take(PATTERN.len() - 1).enumerate() {
+        if symbol == b'E' {
+            continue;
+        }
+        let p = format!("layers.{i}");
+        let key = format!("{p}.ffn");
+        if symbol == b'-' {
+            let y = ffn(
+                w,
+                &format!("{key}.ffn"),
+                &three(|r| rows[r].input(w, &key))?,
+            )?;
+            rows = write(w, &key, rows, &y, None)?;
+            continue;
+        }
+        let shortcut = if PATTERN.as_bytes()[i + 1] == b'E' {
+            let x = three(|r| {
+                if let Some(x) = rows[r].shortcut.take() {
+                    return Ok(x);
+                }
+                w.read(
+                    &rows[r].streams,
+                    &format!("{p}.shortcut_moe_reader.read_logit"),
+                    &format!("{p}.shortcut_moe_pre_norm.weight"),
+                )
+            })?;
+            let scores = three(|r| w.dense(&format!("{p}.gate.weight"), &x[r])?.sigmoid())?;
+            Array::async_eval_all(&[&scores[0], &scores[1], &scores[2]])?;
+            Some((x, scores))
+        } else {
+            None
+        };
+        let attn = format!("{p}.attention");
+        let (y, tails) = attention(
+            &mut mixers[i],
+            w,
+            &attn,
+            &three(|r| rows[r].input(w, &attn))?,
+            symbol == b'M',
+        )?;
+        rows = write(w, &attn, rows, &y, None)?;
+        let pending = if let Some((x, scores)) = shortcut {
+            let shared = ffn(
+                w,
+                &format!("{p}.shared_experts"),
+                &three(|r| rows[r].input(w, &key))?,
+            )?;
+            let (out, pending) = moe(w, &p, &mut mixers[i].cache, &shared, x, scores)?;
+            rows = write(w, &key, rows, &shared, Some(&out))?;
+            Some(pending)
+        } else {
+            None
+        };
+        staged.push((i, tails, pending));
+    }
+    let streams = rows.map(|r| r.streams);
+    let input = three(|r| {
+        w.read(
+            &streams[r],
+            "layers.71.ffn_connection.reader.read_logit",
+            "layers.71.ffn_norm.weight",
+        )
+    })?;
+    let y = ffn(w, "layers.71.ffn.ffn", &input)?;
+    let hidden = three(|r| {
+        let updated = w.write(&streams[r], "layers.71.ffn", &y[r])?;
+        w.read(&updated, "wide_residual_readout.read_logit", "norm.weight")
+    })?;
+    let output = proj(w, "output", &join(&hidden)?)?;
+    Ok((
+        window::Scores {
+            streams,
+            hidden,
+            output,
+        },
+        Tails(staged),
+    ))
+}
+
 impl Depth {
     pub(super) fn run(
         &mut self,
@@ -122,78 +229,14 @@ impl Depth {
         );
         let tokens = [pair[0], pair[1], last];
         let _scope = w.kernel_scope();
-        let mut rows =
-            three(|i| w.embedding(tokens[i])?.broadcast_to(&[3, 3072]))?.map(Residual::new);
-        let mut staged = Vec::new();
-        for (i, symbol) in PATTERN.bytes().take(PATTERN.len() - 1).enumerate() {
-            if symbol == b'E' {
-                continue;
-            }
-            let p = format!("layers.{i}");
-            let key = format!("{p}.ffn");
-            if symbol == b'-' {
-                let y = ffn(
-                    w,
-                    &format!("{key}.ffn"),
-                    &three(|r| rows[r].input(w, &key))?,
-                )?;
-                rows = write(w, &key, rows, &y, None)?;
-                continue;
-            }
-            let shortcut = if PATTERN.as_bytes()[i + 1] == b'E' {
-                let x = three(|r| {
-                    if let Some(x) = rows[r].shortcut.take() {
-                        return Ok(x);
-                    }
-                    w.read(
-                        &rows[r].streams,
-                        &format!("{p}.shortcut_moe_reader.read_logit"),
-                        &format!("{p}.shortcut_moe_pre_norm.weight"),
-                    )
-                })?;
-                let scores = three(|r| w.dense(&format!("{p}.gate.weight"), &x[r])?.sigmoid())?;
-                Array::async_eval_all(&[&scores[0], &scores[1], &scores[2]])?;
-                Some((x, scores))
-            } else {
-                None
-            };
-            let attn = format!("{p}.attention");
-            let (y, tails) = attention(
-                &mut mixers[i],
-                w,
-                &attn,
-                &three(|r| rows[r].input(w, &attn))?,
-                symbol == b'M',
-            )?;
-            rows = write(w, &attn, rows, &y, None)?;
-            let pending = if let Some((x, scores)) = shortcut {
-                let shared = ffn(
-                    w,
-                    &format!("{p}.shared_experts"),
-                    &three(|r| rows[r].input(w, &key))?,
-                )?;
-                let (out, pending) = moe(w, &p, &mut mixers[i].cache, &shared, x, scores)?;
-                rows = write(w, &key, rows, &shared, Some(&out))?;
-                Some(pending)
-            } else {
-                None
-            };
-            staged.push((i, tails, pending));
-        }
-        let streams = rows.map(|r| r.streams);
-        let input = three(|r| {
-            w.read(
-                &streams[r],
-                "layers.71.ffn_connection.reader.read_logit",
-                "layers.71.ffn_norm.weight",
-            )
-        })?;
-        let y = ffn(w, "layers.71.ffn.ffn", &input)?;
-        let hidden = three(|r| {
-            let updated = w.write(&streams[r], "layers.71.ffn", &y[r])?;
-            w.read(&updated, "wide_residual_readout.read_logit", "norm.weight")
-        })?;
-        let output = proj(w, "output", &join(&hidden)?)?;
+        let (
+            window::Scores {
+                streams,
+                hidden,
+                output,
+            },
+            staged,
+        ) = prepare(w, mixers, tokens)?;
         let ids = window::winners::<3>(&output)?;
         let resolve = |i: usize| -> Result<(window::Readout, usize)> {
             if let Some(id) = ids[i] {
@@ -224,16 +267,7 @@ impl Depth {
         if n == 2 {
             self.third = Some(resolve(2)?);
         }
-        if n > 0 {
-            for (i, [second, third], pending) in staged {
-                let mut tail = if n == 2 { third } else { second };
-                std::mem::swap(&mut tail.cache, &mut mixers[i].cache);
-                if let Some(rows) = pending {
-                    tail.cache.commit_prefix(rows, n, w.layer_limit)?;
-                }
-                mixers[i] = tail;
-            }
-        }
+        staged.commit(mixers, n, w.layer_limit)?;
         Ok(window::Window {
             first,
             bonus,

@@ -14,6 +14,8 @@ use crate::{
 };
 use std::{collections::HashMap, time::Instant};
 
+#[path = "coupled.rs"]
+mod coupled;
 #[path = "mtp.rs"]
 mod mtp;
 #[path = "sc_decode.rs"]
@@ -1029,6 +1031,7 @@ pub fn generate(
 enum Prompt<'a> {
     Block(usize),
     Mtp(&'a mtp::Head),
+    Coupled(&'a mtp::Head),
 }
 
 pub struct TextModel {
@@ -1038,6 +1041,7 @@ pub struct TextModel {
     weights: Weights,
     mtp: Option<mtp::Head>,
     adaptive_mtp: bool,
+    coupled: bool,
 }
 
 impl TextModel {
@@ -1102,6 +1106,13 @@ impl TextModel {
             sc::adapt(&mut checkpoint)?;
         }
         let setting = std::env::var("MLXL3_NEMO_MTP_WINDOW");
+        let coupled = match std::env::var("MLXL3_NEMO_MTP_COUPLED").as_deref() {
+            Ok("0") | Err(std::env::VarError::NotPresent) => false,
+            Ok("1") if bundled && matches!(setting.as_deref(), Ok("hybrid" | "mtp2-k2")) => true,
+            _ => anyhow::bail!(
+                "MLXL3_NEMO_MTP_COUPLED expects 0 or 1 (1 requires bundled hybrid or mtp2-k2)"
+            ),
+        };
         let hybrid = matches!(setting.as_deref(), Ok("hybrid" | "mtp2" | "mtp2-k2"));
         let depth_two = matches!(setting.as_deref(), Ok("mtp2" | "mtp2-k2"));
         let window = match setting.as_deref() {
@@ -1161,6 +1172,7 @@ impl TextModel {
             weights,
             mtp,
             adaptive_mtp: window == "auto",
+            coupled,
         })
     }
 
@@ -1184,6 +1196,10 @@ impl TextModel {
 
     pub fn mtp_supported(&self) -> bool {
         self.mtp.is_some()
+    }
+
+    pub fn mtp_coupled(&self) -> bool {
+        self.coupled
     }
 
     pub fn mtp_depth(&self) -> usize {
@@ -1256,6 +1272,26 @@ impl TextModel {
         )
     }
 
+    pub fn decode_coupled(
+        &self,
+        ids: &[usize],
+        max_tokens: usize,
+        cancelled: &std::sync::atomic::AtomicBool,
+        choose: impl FnMut(Vec<f32>) -> Result<usize>,
+        emit: impl FnMut(usize, &[u8]) -> Result<()>,
+    ) -> Result<Value> {
+        ensure!(self.coupled, "coupled verification disabled");
+        let head = self.mtp.as_ref().context("missing NemoChonk MTP head")?;
+        self.decode_inner(
+            ids,
+            max_tokens,
+            cancelled,
+            Prompt::Coupled(head),
+            choose,
+            emit,
+        )
+    }
+
     fn decode_inner(
         &self,
         ids: &[usize],
@@ -1279,6 +1315,7 @@ impl TextModel {
         let w = &self.weights;
         let loaded = Instant::now();
         let long = ids.len() + max_tokens > MTP_CONTEXT;
+        let coupled = matches!(prompt, Prompt::Coupled(_)) && !long && max_tokens > 1;
         let (size, head) = match prompt {
             _ if nano_auto_block(
                 ids.len(),
@@ -1289,9 +1326,10 @@ impl TextModel {
             {
                 (128, None)
             }
-            Prompt::Mtp(_) if long => (0, None),
+            Prompt::Mtp(_) | Prompt::Coupled(_) if long => (0, None),
+            Prompt::Coupled(_) if !coupled => (0, None),
             Prompt::Block(size) => (size, None),
-            Prompt::Mtp(head) => (0, Some(head)),
+            Prompt::Mtp(head) | Prompt::Coupled(head) => (0, Some(head)),
         };
         let batched = nano_prefix(ids.len(), size, if ids.len() < 32 { 4 } else { 8 });
         let serial = size == 0 && head.is_none() && w.checkpoint.model_type == "nemochonk";
@@ -1385,6 +1423,7 @@ impl TextModel {
         let mut bonuses = 0usize;
         let mut bonus_id = None;
         let mut depth = triple::Depth::default();
+        let mut queued: Option<coupled::Batch> = None;
         let mut reductions = 0usize;
         let mut history = DraftHistory::default();
         let (mut verified, mut accepted) = (0usize, 0usize);
@@ -1433,7 +1472,29 @@ impl TextModel {
             }
             let mut verified_id = None;
             let from_bonus = bonus.is_some();
-            let (values, retry, hidden) = if let Some(row) = bonus.take() {
+            if coupled {
+                if queued.is_some() {
+                    ensure!(proposal.is_none(), "draft while sampling a bonus");
+                    bonuses += 1;
+                } else if let Some(draft) = proposal
+                    && draft != 2
+                    && max_tokens - pos >= 2
+                {
+                    queued = Some(coupled::Batch::prepare(
+                        w,
+                        &mut mixers,
+                        token,
+                        draft,
+                        state.second.take(),
+                        max_tokens - pos,
+                    )?);
+                    windows += 1;
+                    proposal = None;
+                }
+            }
+            let (values, retry, hidden) = if let Some(batch) = queued.as_ref() {
+                batch.read(w)?
+            } else if let Some(row) = bonus.take() {
                 bonuses += 1;
                 row
             } else if let Some(draft) = proposal
@@ -1465,7 +1526,25 @@ impl TextModel {
                 logits(w, &streams)?
             };
             retries += usize::from(retry);
-            token = if let Some(id) = proposal.take() {
+            token = if coupled {
+                let winner = choose(values)?;
+                ensure!(winner < 262144, "invalid target token");
+                let comparison = if let Some(batch) = queued.as_mut() {
+                    let hit =
+                        batch.selected(winner, &mut mixers, w.layer_limit, &mut depth.counts)?;
+                    if batch.done() {
+                        queued = None;
+                    }
+                    hit
+                } else {
+                    proposal.take().map(|id| id == winner)
+                };
+                if let Some(hit) = comparison {
+                    verified += 1;
+                    accepted += usize::from(hit);
+                }
+                winner
+            } else if let Some(id) = proposal.take() {
                 let winner = verified_id
                     .or_else(|| verify_draft(&values, id))
                     .context("invalid MTP verification")?;
@@ -1489,6 +1568,12 @@ impl TextModel {
                 bonus = Some(third);
                 bonus_id = Some(id);
             }
+            #[cfg(test)]
+            coupled::trace::observe(
+                &mixers,
+                ids.len() + pos,
+                queued.is_some() || bonus.is_some(),
+            )?;
             check()?;
             if token == 2 {
                 break;
@@ -1514,11 +1599,11 @@ impl TextModel {
                     || (!history.stop() && (bonus.is_some() || max_tokens - output.len() >= 2)))
             {
                 check()?;
-                if bonus.is_some() {
+                if bonus.is_some() || queued.is_some() {
                     // This token was verified together with the next logits.
                     // Advance the draft KV without another FFN or vocab read.
                     state.advance(head, w, &hidden, token)?;
-                } else {
+                } else if !coupled || max_tokens - output.len() >= 2 {
                     proposal =
                         Some(state.draft(head, w, &hidden, token, max_tokens - output.len())?);
                 }

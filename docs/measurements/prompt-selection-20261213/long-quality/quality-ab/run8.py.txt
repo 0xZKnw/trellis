@@ -1,0 +1,165 @@
+"""Paired comparison of the frozen AA selector with the current client."""
+
+import argparse
+import json
+import signal
+from pathlib import Path
+
+import evaluate_aa as aa
+import previous
+from census import DATA_SHA, checksum, length, public, save, sha, tokenizer
+from duel import connect, lookup, plan, power, prepare, request, response_format, structured
+
+aa.original = previous
+
+
+def baseline(args):
+    targets = {}
+    for name in ("dev", "unseen"):
+        d = json.loads((args.aa / (name + ".json")).read_text())
+        if (
+            d["status"] != "complete"
+            or d["binary"] != checksum(args.binary)
+            or d["model"] != args.model.name
+            or d["tokenizer"] != checksum(args.model / "tokenizer.json")
+            or d["passages"] != checksum(Path(previous.__file__))
+            or d["selector"] != checksum(args.aa.parent / "quality-ab" / "ab-probe.txt")
+        ):
+            raise ValueError("Reference drift")
+        for r in d["rows"]:
+            targets[r["id"]] = r
+    if len(targets) != 39:
+        raise ValueError("Missing controls")
+    return targets
+
+
+def jobs(args):
+    t = tokenizer(args.model)
+    data = json.loads(args.census.read_text())
+    refs = baseline(args)
+    if (
+        data["status"] != "complete"
+        or data["dataset"] != DATA_SHA
+        or data["tokenizer"] != checksum(args.model / "tokenizer.json")
+        or len(data["rows"]) != 503
+    ):
+        raise ValueError("Census drift")
+    for doc, info in zip(public(args.dataset), data["rows"], strict=True):
+        n = info["source_tokens"]
+        if not (18000 < n <= 26000 if args.unseen else 0 < n <= 18000):
+            continue
+        source = doc["context"]
+        q = request(doc)
+        fq = response_format(q)
+        if (
+            length(t, source) != n
+            or sha(source) != info["source_sha256"]
+            or doc["_id"] != info["id"]
+            or doc["answer"] not in list("ABCD")
+        ):
+            raise ValueError("Source drift")
+        row = dict(info, expected=doc["answer"], question_sha256=sha(q))
+        old = prepare(previous.passages(source, q), fq, full=True, matched_header=True)[0]
+        new, fallback = structured(source, q)
+        full = prepare(source, fq, full=True, matched_header=True)[0]
+        if fallback or old == full or not new.endswith("\n\nQuestion : " + fq):
+            raise ValueError("Unexpected fallback or suffix")
+        row["fallback"] = False
+        for tag, text in (("old", old), ("new", new)):
+            size = length(t, text)
+            if not 0 < size <= 6000:
+                raise ValueError("Unexpected length")
+            row[tag + "_sha256"] = sha(text)
+            row[tag + "_size"] = size
+        if not args.unseen:
+            prev = refs[row["id"]]
+            if (
+                any(
+                    row[k] != prev[k]
+                    for k in ("source_sha256", "question_sha256", "expected", "source_tokens")
+                )
+                or row["old_sha256"] != prev["new"]["prompt_sha256"]
+                or sha(full) != prev["full"]["prompt_sha256"]
+            ):
+                raise ValueError("Different controls")
+            row["old"] = dict(prev["new"], archived="AA")
+            row["full"] = dict(prev["full"], archived="AA")
+        yield row, source, q, fq
+
+
+def campaign(args, data):
+    data.update(
+        binary=checksum(args.binary),
+        tokenizer=checksum(args.model / "tokenizer.json"),
+        model=args.model.name,
+        passages=checksum(Path("benchmarks/context_passages.py")),
+        selector=checksum(Path("benchmarks/context_probe.py")),
+        unseen=args.unseen,
+    )
+    tasks = sorted(jobs(args), key=lambda j: j[0]["source_tokens"])
+    rows = [job[0] for job in tasks]
+    if len(rows) != 39 or len({r["id"] for r in rows}) != 39:
+        raise ValueError("Wrong cases")
+    data["rows"] = rows
+    if not args.unseen:
+        control = json.loads((args.baseline / "controls.json").read_text())
+        if control["status"] != "complete" or len(control["rows"]) != 16:
+            raise ValueError("Missing Z2")
+        for (r, *_), prev in zip(plan(args), control["rows"], strict=True):
+            if any(r[k] != prev[k] for k in ("source_sha256", "compressed_sha256", "expected")):
+                raise ValueError("Z2 regression")
+    reuse = {}
+    for path in args.reuse:
+        archive = json.loads(path.read_text())
+        if (
+            args.unseen
+            or archive["status"] != "complete"
+            or any(
+                archive[k] != data[k]
+                for k in ("model", "binary", "tokenizer", "unseen", "selector")
+            )
+        ):
+            raise ValueError("Bad archive")
+        for r in archive["rows"]:
+            reuse[(r["id"], r["new_sha256"])] = dict(r["new"], archived=path.name)
+    save(args.output, data)
+    print(
+        "prepared",
+        len(rows),
+        min(r["new_size"] for r in rows),
+        max(r["new_size"] for r in rows),
+        flush=True,
+    )
+    with connect(args) as client:
+        warm = lookup(12, 6)
+        if client.ask(*warm[:2], True, 24, 150)["answer"] != warm[2]:
+            raise ValueError("Warmup failed")
+        for i, (r, source, q, fq) in enumerate(tasks):
+            seq = ["old", "new"][:: (-1 if i % 2 else 1)] if args.unseen else ["new"]
+            r.update(order=seq, power=power())
+            for tag in seq:
+                key = r["id"], r["new_sha256"]
+                if not args.unseen and key in reuse:
+                    r[tag] = reuse[key]
+                elif not args.unseen and r["old_sha256"] == r["new_sha256"]:
+                    r[tag] = r["old"]
+                else:
+                    r[tag] = aa.ask(client, tag, r, source, q, fq)
+                if r[tag]["prompt_sha256"] != r[tag + "_sha256"] or r[tag]["correct"] != (
+                    r[tag]["answer"] == r["expected"]
+                ):
+                    raise ValueError("Corrupt result")
+                save(args.output, data)
+            print(i, "done", flush=True)
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
+    p = argparse.ArgumentParser()
+    for name in ("binary", "model", "dataset", "census", "baseline", "aa", "output"):
+        p.add_argument(name, type=Path)
+    p.add_argument("--unseen", action="store_true")
+    p.add_argument("--reuse", type=Path, nargs="*", default=[])
+    p.set_defaults(kind="controls", timeout=150)
+    aa.campaign = campaign
+    aa.main(p.parse_args())

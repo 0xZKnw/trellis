@@ -1,0 +1,250 @@
+"""Recompute paired quality before displaying durations. Reject malformed or partial runs."""
+
+from __future__ import annotations
+
+import json
+import math
+import re
+import sys
+from collections import Counter
+from pathlib import Path
+from statistics import mean, median
+from types import SimpleNamespace
+
+from census import checksum, public, sha, tokenizer
+from duel import plan
+from isolated import ORDER
+from recheck import request
+
+ARMS = ("full", "compressed")
+FIELDS = (
+    "prompt_tokens",
+    "generated_tokens",
+    "prepare_client_s",
+    "prefill_seconds",
+    "ttft_seconds",
+    "first_text_s",
+    "decode_seconds",
+    "total_client_s",
+    "mlx_peak_bytes",
+    "process_lifetime_peak_bytes",
+    "process_footprint_bytes",
+)
+
+
+def verify(row):
+    x, y = [row[tag] for tag in ARMS]
+    for key, v in zip(ARMS, (x, y), strict=True):
+        if (
+            v["full"] is not (key == "full")
+            or v["fallback"] is not (key == "compressed" and row["fallback"])
+            or row[key + "_sha256"] != v["prompt_sha256"]
+            or v["cached_prompt_tokens"] != 0
+            or not v["token_hash"]
+            or not 1 <= v["generated_tokens"] <= 24
+            or not row[key + "_size"] - 2 <= v["prompt_tokens"] <= row[key + "_size"] + 128
+            or v["correct"] is not (v["answer"] == row["expected"])
+        ):
+            raise ValueError("Invalid arm")
+        if not (v["answer"] or re.fullmatch("[a-f0-9]{64}", v.get("invalid_sha256", ""))):
+            raise ValueError("Missing answer")
+        if (
+            any(not math.isfinite(v[k]) or v[k] < 0 for k in FIELDS)
+            or not v["total_client_s"] >= v["first_text_s"] >= v["prepare_client_s"] > 0
+        ):
+            raise ValueError("Invalid duration or statistics")
+    correct = tuple(i["answer"] == row["expected"] for i in [x, y])
+    label = {
+        (True, True): "both",
+        (False, False): "neither",
+        (False, True): "won",
+        (True, False): "lost",
+    }[correct]
+    same = x.get("invalid_sha256", x["answer"]) == y.get("invalid_sha256", y["answer"])
+    if label != row["transition"] or row["same_answer"] != same:
+        raise ValueError("Wrong outcome")
+
+
+def validate(args):
+    d = json.loads((args.root / (args.kind + ".json")).read_text())
+    rows = d["rows"]
+    real = args.kind == "public"
+    if (
+        d["status"] != "complete"
+        or d["kind"] != args.kind
+        or len(rows) != (22 if real else 16)
+        or d["tokenizer"] != checksum(args.model / "tokenizer.json")
+        or d["binary"] != checksum(args.binary)
+        or d["model"] != args.model.name
+        or d["selector"] != checksum(Path("benchmarks/context_probe.py"))
+        or d["passages"] != checksum(Path("benchmarks/context_passages.py"))
+    ):
+        raise ValueError("Run not complete or incorrect inputs")
+    gold = {}
+    if real:
+        ids = {r["id"] for r in rows}
+        for item in public(args.dataset):
+            if item["_id"] in ids:
+                gold[item["_id"]] = (item["answer"], sha(item["context"]), sha(request(item)))
+    t = tokenizer(args.model)
+    prev = ""
+    for j, (row, (meta, doc, q, _)) in enumerate(zip(rows, plan(args), strict=True)):
+        if (
+            any(row[k] != v for k, v in meta.items())
+            or row["order"] != list(ARMS)[:: (-1 if j % 2 else 1)]
+        ):
+            raise ValueError("Unmatched case")
+        if (
+            not 1
+            <= len(t.encode(doc, add_special_tokens=False).ids)
+            == row["source_tokens"]
+            <= 16000
+        ):
+            raise ValueError("Wrong source length")
+        if real:
+            if not row["same_suffix"] or gold[row["id"]] != (row["expected"], sha(doc), sha(q)):
+                raise ValueError("Wrong gold or query")
+        else:
+            if j % 2 and (
+                row["question_sha256"] != rows[j - 1]["question_sha256"]
+                or row["expected"] == rows[j - 1]["expected"]
+                or sum(a != b for a, b in zip(doc.splitlines(), prev.splitlines(), strict=True))
+                != 1
+            ):
+                raise ValueError("Invalid counterfactual pair")
+            prev = doc
+            if row["domain"] == "count":
+                present = set(re.findall(r"(?:admits|admet) (VX\d+)", doc))
+                removed = set(re.findall(r"(VX\d+) (?:leaves|est exclu)", doc))
+                if len(present - removed) != int(row["expected"]):
+                    raise ValueError("Wrong roster")
+            elif row["expected"] not in doc:
+                raise ValueError("Missing target")
+        verify(row)
+    return rows
+
+
+def metrics(label, rows):
+    if not rows:
+        raise ValueError("Empty group")
+    print(
+        label,
+        len(rows),
+        dict(Counter(i["transition"] for i in rows)),
+        "same",
+        sum(i["same_answer"] for i in rows),
+    )
+    for k in ARMS:
+        print(
+            k,
+            "exact",
+            sum(i[k]["correct"] for i in rows),
+            "invalid public",
+            sum(i[k]["answer"] is None for i in rows),
+        )
+    print(
+        "first text median",
+        *[round(median(i[k]["first_text_s"] for i in rows), 4) for k in ARMS],
+        "ratio of sums",
+        round(
+            sum(i["full"]["first_text_s"] for i in rows)
+            / sum(i["compressed"]["first_text_s"] for i in rows),
+            3,
+        ),
+    )
+
+
+def summary(rows):
+    metrics("all", rows)
+    print(
+        "power",
+        dict(Counter(r["power"] for r in rows)),
+        "fallback",
+        sum(i["fallback"] for i in rows),
+        "exceeding 4096",
+        sum(i["compressed_size"] > 4096 for i in rows),
+    )
+    for k in FIELDS:
+        print(
+            k,
+            "min median mean max",
+            *[
+                [round(f([r[tag][k] for r in rows]), 5) for f in (min, median, mean, max)]
+                for tag in ARMS
+            ],
+        )
+    for key in ["first_text_s", "prompt_tokens", "total_client_s"]:
+        print(
+            key,
+            "ratio of sums",
+            sum(i["full"][key] for i in rows) / sum(i["compressed"][key] for i in rows),
+            "median ratio",
+            median(i["full"][key] / i["compressed"][key] for i in rows),
+        )
+    for name in sorted({i["domain"] for i in rows}):
+        metrics(name, [i for i in rows if i["domain"] == name])
+    for name in ARMS:
+        metrics(name + " first", [i for i in rows if i["order"][0] == name])
+    correct = [i for i in rows if i["transition"] == "both"]
+    if correct:
+        metrics("both correct", correct)
+    if "proof_found" in rows[0]:
+        print(
+            "both facts in pair correct",
+            *[
+                sum(
+                    a[k]["correct"] and b[k]["correct"]
+                    for a, b in zip(rows[::2], rows[1::2], strict=True)
+                )
+                for k in ARMS
+            ],
+        )
+
+
+def memory(root):
+    d = json.loads((root / "isolated.json").read_text())
+    base = json.loads((root / "public.json").read_text())
+    r = base["rows"][11]
+    if (
+        base["status"] != "complete"
+        or d["status"] != "complete"
+        or d["id"] != r["id"]
+        or d["baseline"] != checksum(root / "public.json")
+        or tuple(i["tag"] for i in d["rows"]) != ORDER
+    ):
+        raise ValueError("Unmatched isolated trials")
+    for item in d["rows"]:
+        x = item["result"]
+        if any(
+            x[k] != r[item["tag"]][k]
+            for k in [
+                "prompt_sha256",
+                "answer",
+                "token_hash",
+                "correct",
+                "prompt_tokens",
+                "generated_tokens",
+            ]
+        ):
+            raise ValueError("Failed replay")
+    print("source", d["source_tokens"], r["transition"])
+    for field in FIELDS:
+        print(
+            field,
+            *[[item["result"][field] for item in d["rows"] if item["tag"] == tag] for tag in ARMS],
+        )
+
+
+if __name__ == "__main__":
+    root, binary, model, dataset, census = map(Path, sys.argv[1:6])
+    kind = sys.argv[6]
+    if kind == "isolated":
+        memory(root)
+    else:
+        summary(
+            validate(
+                SimpleNamespace(
+                    root=root, kind=kind, binary=binary, model=model, dataset=dataset, census=census
+                )
+            )
+        )

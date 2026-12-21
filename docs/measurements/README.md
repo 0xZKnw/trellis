@@ -240,6 +240,7 @@ local archive with an index committed here, not in the tree.
 - [pr30-review/](pr30-review/)
 - [pr72-cloud-20261103/](pr72-cloud-20261103/)
 - [profile-publication-20261029/](profile-publication-20261029/)
+- [prompt-selection-20261213/](prompt-selection-20261213/)
 - [publication-20261102/](publication-20261102/)
 
 ### Q

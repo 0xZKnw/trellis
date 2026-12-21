@@ -1,0 +1,217 @@
+"""Reproduce the W0 audit and test the structured selector through a real bridge."""
+
+import argparse
+import hashlib
+import itertools
+import json
+import random
+import signal
+from pathlib import Path
+
+from tokenizers import Tokenizer
+
+from benchmarks.context_probe import structured
+from benchmarks.eval_prompt_selection import connect, lookup
+
+
+def sha(s):
+    return hashlib.sha256(s.encode()).hexdigest()
+
+
+def sources():
+    files = sorted(Path("docs/releases/desktop").glob("release-v*.md"))
+    return [p.read_text() for p in files]
+
+
+def original(path):
+    for row in json.loads(path.read_text())["cases"]:
+        docs = sources()
+        for i, s in reversed(list(enumerate(row["insertions"]))):
+            docs.insert(5 + 19 * i, s)
+        doc = "\n\n".join(docs)
+        if sha(doc) != row["source_sha256"]:
+            raise ValueError("Source drift")
+        yield row["label"], doc, row["question"], row["expected"]
+
+
+def fresh():
+    rng = random.Random(960817)
+    files = sources()
+    for family in ("name", "chain", "roster", "revision"):
+        for i, name in enumerate(
+            [
+                "Sambriole",
+                "Talsande",
+                "Veloria",
+                "Rospeline",
+                "Lunovre",
+                "Kermilis",
+                "Estrevon",
+                "Granorel",
+            ]
+        ):
+            fr = i % 2 == 0
+            ids = [f"ND{x}" for x in rng.sample(range(10000, 99999), 18)]
+            group = ids[0]
+            a = str(rng.randrange(10001, 55000))
+            if family == "name":
+                rows = [
+                    f"Le lac de {name} couvre {a} hectares."
+                    if fr
+                    else f"The {name} tunnel spans {a} feet."
+                ]
+                q = f"Superficie de {name} en ha ?" if fr else f"Length in ft at {name}?"
+            elif family == "chain":
+                nodes = ids[: i + 3]
+                rows = [f"{x} -> {y}." for x, y in itertools.pairwise(nodes)]
+                rows.append(f"{nodes[-1]} = {a}.")
+                rng.shuffle(rows)
+                q = (
+                    f"Quel est le résultat final associé à {group} ?"
+                    if fr
+                    else f"Trace the links starting with {group}. Give the terminal number."
+                )
+            elif family == "roster":
+                people = ids[1 : 6 + i]
+                rows = [
+                    f"{who} rejoint le groupe {group}." if fr else f"{who} joins group {group}."
+                    for who in people
+                ]
+                for who in people[:3]:
+                    rows.append(
+                        f"{who} quitte le groupe {group}." if fr else f"{who} leaves group {group}."
+                    )
+                again = people[i % 3]
+                rows.append(
+                    f"{again} rejoint le groupe {group}." if fr else f"{again} joins group {group}."
+                )
+                a = str(len(people) - 2)
+                q = (
+                    f"Combien de membres du groupe {group} restent inscrits ?"
+                    if fr
+                    else f"How many members are currently in {group}?"
+                )
+            else:
+                first = rng.randrange(60000, 99000)
+                rows = (
+                    [
+                        f"Devis {group} pour {name} : {first} livres.",
+                        f"Le montant de {name} est ramené à {a} livres, annulant le devis initial.",
+                    ]
+                    if fr
+                    else [
+                        f"Estimate {group} for {name} was {first} pounds.",
+                        f"{name} now costs {a} pounds in place of the previous price.",
+                    ]
+                )
+                q = (
+                    f"Quel est le prix définitif du devis {group} en livres ?"
+                    if fr
+                    else f"Give the updated price in pounds for estimate {group}."
+                )
+            q += " Chiffres seuls." if fr else " Digits only."
+            doc = files.copy()
+            positions = sorted(rng.sample(range(len(files) + 1), len(rows)))
+            for pos, row in reversed(list(zip(positions, rows, strict=True))):
+                doc.insert(pos, row)
+            yield family, "\n\n".join(doc), q, a
+
+
+def main(args):
+    with args.output.open("x"):
+        pass
+    rows: list[dict] = []
+    report = {"status": "running", "rows": rows}
+
+    def save():
+        tmp = args.output.with_suffix(".partial")
+        tmp.write_text(json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False))
+        tmp.replace(args.output)
+
+    try:
+        save()
+        tokenizer = args.model / "tokenizer.json"
+        report.update(
+            model=args.model.name,
+            binary=hashlib.sha256(args.binary.read_bytes()).hexdigest(),
+            tokenizer=hashlib.sha256(tokenizer.read_bytes()).hexdigest(),
+            selector=hashlib.sha256(Path("benchmarks/context_probe.py").read_bytes()).hexdigest(),
+        )
+        t = Tokenizer.from_file(str(tokenizer))
+        t.no_truncation()
+        t.no_padding()
+
+        def count(text):
+            return len(t.encode(text, add_special_tokens=False).ids)
+
+        def tasks():
+            return original(args.audit) if args.audit else fresh()
+
+        for kind, doc, q, a in tasks():
+            text, fallback = structured(doc, q)
+            n = count(doc)
+            m = count(text)
+            if not (131072 <= n <= 260000 and q and a and m):
+                raise ValueError("Invalid fixture")
+            rows.append(
+                {
+                    "kind": kind,
+                    "question": q,
+                    "expected": a,
+                    "source_sha256": sha(doc),
+                    "source_tokens": n,
+                    "selected_tokens": m,
+                    "prompt_sha256": sha(text),
+                    "skip": "fallback" if fallback else ("budget" if m > 4096 else None),
+                }
+            )
+        if len(rows) != (7 if args.audit else 32) or len({r["prompt_sha256"] for r in rows}) != len(
+            rows
+        ):
+            raise ValueError("Missing or indistinguishable prompts")
+        save()
+        args.timeout = 120
+        with connect(args) as client:
+            warm = lookup(12, 6)
+            if client.ask(*warm[:2], True, 24, 120)["answer"] != warm[2]:
+                raise ValueError("Warmup failed")
+            for row, (kind, doc, q, a) in zip(rows, tasks(), strict=True):
+                if (kind, sha(doc), q, a) != (
+                    row["kind"],
+                    row["source_sha256"],
+                    row["question"],
+                    row["expected"],
+                ):
+                    raise ValueError("Changed source")
+                if row["skip"]:
+                    continue
+                result = client.ask(doc, q, False, 24, 120, structured_mode=True)
+                if result["fallback"] or result["prompt_sha256"] != row["prompt_sha256"]:
+                    raise ValueError("Changed selection")
+                row.update(result=result, correct=result["answer"] == a)
+                save()
+                print(
+                    kind,
+                    a,
+                    result["answer"][:36],
+                    result["prompt_tokens"],
+                    round(result["first_text_s"], 3),
+                    flush=True,
+                )
+        if not any("result" in r for r in rows):
+            raise ValueError("No generations")
+        report["status"] = "complete"
+    except BaseException as e:
+        report.update(status="failed", error=repr(e))
+        raise
+    finally:
+        save()
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
+    p = argparse.ArgumentParser()
+    for name in ("binary", "model", "output"):
+        p.add_argument(name, type=Path)
+    p.add_argument("--audit", type=Path)
+    main(p.parse_args())

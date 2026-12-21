@@ -1,0 +1,79 @@
+"""One first-block QSA residual before RoPE, on frozen eight-token activations."""
+
+import sys
+from pathlib import Path
+
+import mlx.core as mx
+import numpy as np
+from pool import pool
+
+
+def project(fine, w):
+    v = fine.astype(mx.float32)
+    padded = mx.concatenate([mx.broadcast_to(v[:1], (3, 2048)), v])
+    y = v + w["diff"] * (v - mx.mean(v, axis=0))
+    y = y + sum(padded[i : i + 8] * w["conv"][i] for i in range(4))
+    x = (
+        y * mx.rsqrt(mx.mean(y * y, axis=-1, keepdims=True) + 1e-6) * w["norm"] + w["position"]
+    ).astype(mx.float16)
+    mid = (x @ w["in"].T).astype(mx.float32)
+    hidden = (mid * mx.sigmoid(mid)).astype(mx.float16)
+    return hidden.astype(mx.float32) @ w["out"].astype(mx.float32).T
+
+
+def oracle(fine, weights):
+    v = np.array(fine).astype(np.float64)
+    w = {k: np.array(x).astype(np.float64) for k, x in weights.items()}
+    rows = []
+    for i, x in enumerate(v):
+        local = x + w["diff"] * (x - v.mean(axis=0))
+        for tap in range(4):
+            local += v[max(0, i + tap - 3)] * w["conv"][tap]
+        norm = np.sqrt(np.dot(local, local) / 2048 + 1e-6)
+        mid = w["in"] @ (local / norm * w["norm"][i] + w["position"][i])
+        rows.append(w["out"] @ (mid / (1 + np.exp(-mid))))
+    return np.stack(rows)
+
+
+def run(root):
+    w = mx.load(str(root / "nefon-v3.safetensors"))
+    source = np.fromfile(root / "post-l2.f32", dtype="<f4").reshape(8, 4, 2048)
+    fine, coarse = pool(mx.array(source), w)
+    weights = {k[6:]: v for k, v in w.items() if k.startswith("qsa.0.")}
+    kv = root / "kv.f32"
+    if not kv.exists():
+        delta = np.array(project(fine, weights))
+        ref = oracle(fine, weights)
+        assert delta.shape == ref.shape == (8, 1152) and np.isfinite(delta).all() and np.any(delta)
+        error = np.linalg.norm(delta - ref) / np.linalg.norm(ref)
+        print("delta relative L2 vs fp64", error)
+        assert error < 0.005
+        with (root / "coarse.f32").open("xb") as file:
+            np.array(coarse).tofile(file)
+        with (root / "delta.f32").open("xb") as file:
+            delta.tofile(file)
+        return
+    values = np.fromfile(kv, dtype="<f4").astype(np.float64)
+    assert values.size == 9216 and np.isfinite(values).all()
+    residual = np.fromfile(root / "delta.f32", dtype="<f4").reshape(8, 1152)
+    for i, label in enumerate("KV"):
+        target = values[4096 * i : 4096 * (i + 1)].reshape(8, 512)
+        base = np.broadcast_to(values[8192 + i * 512 : 8192 + (i + 1) * 512], target.shape)
+        for tag, pred in (
+            ("broadcast", base),
+            ("corrected", base + residual[:, i * 512 : (i + 1) * 512]),
+        ):
+            n = np.linalg.norm(target)
+            assert n > 0 and np.isfinite(pred).all() and np.linalg.norm(pred) > 0
+            print(
+                label,
+                tag,
+                "rel L2",
+                np.linalg.norm(target - pred) / n,
+                "cos",
+                np.vdot(target, pred) / (n * np.linalg.norm(pred)),
+            )
+
+
+if __name__ == "__main__":
+    run(Path(sys.argv[1]))

@@ -1,0 +1,200 @@
+"""Reproduce the W0 audit and test the structured selector through a real bridge."""
+
+import argparse
+import hashlib
+import json
+import random
+import signal
+from pathlib import Path
+
+from tokenizers import Tokenizer
+
+from benchmarks.context_probe import structured
+from benchmarks.eval_prompt_selection import connect, lookup
+
+
+def sha(s):
+    return hashlib.sha256(s.encode()).hexdigest()
+
+
+def sources():
+    files = sorted(Path("docs/releases/desktop").glob("release-v*.md"))
+    return [p.read_text() for p in files]
+
+
+def original(path):
+    for row in json.loads(path.read_text())["cases"]:
+        docs = sources()
+        for i, s in reversed(list(enumerate(row["insertions"]))):
+            docs.insert(5 + 19 * i, s)
+        doc = "\n\n".join(docs)
+        if sha(doc) != row["source_sha256"]:
+            raise ValueError("Source drift")
+        yield row["label"], doc, row["question"], row["expected"]
+
+
+def fresh():
+    rng = random.Random(34130)
+    files = sources()
+    for kind in ("adjacent", "references", "initial", "capacity"):
+        for i in range(6):
+            en = i % 2 == 1
+            g = f"QK{6731 + i}"
+            ids = [f"UH{j}" for j in rng.sample(range(10000, 99999), 130)]
+
+            def line(key, g=g, en=en):
+                return (
+                    f"Case {key} is active in group {g}."
+                    if en
+                    else f"Le dossier {key} est actif dans le groupe {g}."
+                )
+
+            n = i + 3
+            q = (
+                f"How many cases are still active in group {g}? Digits only."
+                if en
+                else f"Combien de dossiers sont encore actifs dans le groupe {g} ? Chiffres seuls."
+            )
+            if kind == "adjacent":
+                amendments = [
+                    "Rectification : ce dossier est inactif.",
+                    "Correction: this case is now inactive.",
+                    "Celui-ci est désactivé.",
+                    "Update: it is now inactive.",
+                    "Le précédent est inactif.",
+                    "The previous case is inactive.",
+                ]
+                rows = [line(key) for key in ids[:n]]
+                rows[rng.randrange(n)] += "\n" + amendments[i]
+                answer = n - 1
+            elif kind == "references":
+                depth = [4, 5, 6, 8, 12, 16][i]
+                rows = [f"{ids[j]} → {ids[j + 1]}." for j in range(depth)]
+                answer = rng.randrange(10000, 100000)
+                rows.append(f"{ids[depth]} = {answer}.")
+                q = (
+                    f"Final value of {ids[0]}? Digits only."
+                    if en
+                    else f"Valeur finale de {ids[0]} ? Chiffres seuls."
+                )
+            elif kind == "initial":
+                rows = [line(key) for key in ids[:n]]
+                rows.extend(
+                    f"Case {key} is inactive." if en else f"Le dossier {key} est désactivé."
+                    for key in ids[:2]
+                )
+                q = (
+                    f"How many cases were initially active in group {g}? Digits only."
+                    if en
+                    else f"Combien de dossiers étaient actifs au départ dans le groupe {g} ? Chiffres seuls."
+                )
+                answer = n
+            else:
+                size = [31, 33, 40, 64, 96, 112][i]
+                rows = [line(key) for key in ids[:size]]
+                answer = size
+            doc = files.copy()
+            positions = sorted(rng.sample(range(len(files) + 1), len(rows)))
+            for pos, row in zip(reversed(positions), reversed(rows), strict=True):
+                doc.insert(pos, row)
+            yield kind, "\n\n".join(doc), q, str(answer)
+
+
+def main(args):
+    with args.output.open("x"):
+        pass
+    rows: list[dict] = []
+    report = {"status": "running", "rows": rows}
+
+    def save():
+        tmp = args.output.with_suffix(".partial")
+        tmp.write_text(json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False))
+        tmp.replace(args.output)
+
+    try:
+        save()
+        tokenizer = args.model / "tokenizer.json"
+        report.update(
+            model=args.model.name,
+            binary=hashlib.sha256(args.binary.read_bytes()).hexdigest(),
+            tokenizer=hashlib.sha256(tokenizer.read_bytes()).hexdigest(),
+            selector=hashlib.sha256(Path("benchmarks/context_probe.py").read_bytes()).hexdigest(),
+        )
+        t = Tokenizer.from_file(str(tokenizer))
+        t.no_truncation()
+        t.no_padding()
+
+        def count(text):
+            return len(t.encode(text, add_special_tokens=False).ids)
+
+        def tasks():
+            return original(args.audit) if args.audit else fresh()
+
+        for kind, doc, q, a in tasks():
+            text, fallback = structured(doc, q)
+            n = count(doc)
+            m = count(text)
+            if not (131072 <= n <= 260000 and q and a and m):
+                raise ValueError("Invalid fixture")
+            rows.append(
+                {
+                    "kind": kind,
+                    "question": q,
+                    "expected": a,
+                    "source_sha256": sha(doc),
+                    "source_tokens": n,
+                    "selected_tokens": m,
+                    "prompt_sha256": sha(text),
+                    "skip": "fallback" if fallback else ("budget" if m > 4096 else None),
+                }
+            )
+        if len(rows) != (7 if args.audit else 24) or len({r["prompt_sha256"] for r in rows}) != len(
+            rows
+        ):
+            raise ValueError("Missing or indistinguishable prompts")
+        save()
+        args.timeout = 120
+        with connect(args) as client:
+            warm = lookup(12, 6)
+            if client.ask(*warm[:2], True, 24, 120)["answer"] != warm[2]:
+                raise ValueError("Warmup failed")
+            for row, (kind, doc, q, a) in zip(rows, tasks(), strict=True):
+                if (kind, sha(doc), q, a) != (
+                    row["kind"],
+                    row["source_sha256"],
+                    row["question"],
+                    row["expected"],
+                ):
+                    raise ValueError("Changed source")
+                if row["skip"]:
+                    continue
+                result = client.ask(doc, q, False, 24, 120, structured_mode=True)
+                if result["fallback"] or result["prompt_sha256"] != row["prompt_sha256"]:
+                    raise ValueError("Changed selection")
+                row.update(result=result, correct=result["answer"] == a)
+                save()
+                print(
+                    kind,
+                    a,
+                    result["answer"][:36],
+                    result["prompt_tokens"],
+                    round(result["first_text_s"], 3),
+                    flush=True,
+                )
+        if not any("result" in r for r in rows):
+            raise ValueError("No generations")
+        report["status"] = "complete"
+    except BaseException as e:
+        report.update(status="failed", error=repr(e))
+        raise
+    finally:
+        save()
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
+    p = argparse.ArgumentParser()
+    for name in ("binary", "model", "output"):
+        p.add_argument(name, type=Path)
+    p.add_argument("--audit", type=Path)
+    main(p.parse_args())

@@ -1,6 +1,6 @@
 # Nano · portage MTP sur le moteur courant — 21 décembre 2026
 
-## NEMOCHONK-20261221-75 — en cours
+## NEMOCHONK-20261221-75 — qualité validée sur les entrées, débit non mesuré
 
 **Question.** Les contrôles de [69](../2026-12-20/nano-mtp1-hybride.md),
 [70](../2026-12-20/nano-verification-qad.md), [71](nano-mtp2-relectures.md)
@@ -97,3 +97,21 @@ et [73–74](nano-partage-k2.md) passent-ils après portage sur `main` ?
   triples dont 24/13/4 avec 0/1/2 propositions acceptées, 1 148 appels,
   23 670 banques, 6 274/6 274 prélectures utiles, capacité maximale
   de 76 au lieu des 96 du prototype. Qualification complète en cours.
+- **75c terminé** : `qual1.log` `a9c0480f…`, `qual1/status.json`
+  `1cd8c5a1…` : 33/33 processus réussis. Quatre parcours de 89 positions
+  × 262 144 logits finis identiques bit à bit à la référence individuelle,
+  états vérifiés aux frontières engagées, plans et réduction contrôlés ;
+  quatre tests bridge (récupération après erreur), 16 requêtes bridge
+  supplémentaires dont huit replis ; 20/20 CLI identiques aux oracles
+  classiques 68d et 69g en ID, octets et arrêts. Les deux modes MTP2 ont
+  les mêmes préfixes, 74 bonus pour 135 fenêtres sur le récit, contre
+  60/149 à profondeur 1 (EOS compris). `invalid1` : les deux réglages
+  invalides ont échoué avant émission, comme attendu. Batterie 48→43 %,
+  économie désactivée. Pics CLI processus 7 880 137 256, MLX
+  7 571 860 228 octets. Ces tests de correction ne mesurent aucun gain.
+  Les défauts de la référence française décrits dans [74](nano-partage-k2.md)
+  subsistent. Pas de test à 300k, ni de preuve de la génération complète.
+- **Intégration** : branche `feat/nano-qad-mtp2` poussée pour revue,
+  modes expérimentaux, aucune fusion, installation ou release. L’index
+  et les cinq fiches locales 69–74 ont été inclus avec les sources ;
+  les modèles, journaux bruts et archives privées restent locaux.

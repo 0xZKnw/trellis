@@ -1,0 +1,188 @@
+"""Frozen-selector vs the original and the complete source on moderate documents."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import signal
+import time
+from pathlib import Path
+
+import original
+from census import DATA_SHA, checksum, length, public, save, sha, tokenizer
+from duel import connect, lookup, plan, power, prepare, request, response_format, structured
+
+
+def jobs(args):
+    t = tokenizer(args.model)
+    data = json.loads(args.census.read_text())
+    if (
+        data["status"] != "complete"
+        or data["dataset"] != DATA_SHA
+        or data["tokenizer"] != checksum(args.model / "tokenizer.json")
+    ):
+        raise ValueError("Wrong census")
+    baseline = json.loads((args.baseline / "public.json").read_text())
+    if (
+        baseline["status"] != "complete"
+        or baseline["model"] != args.model.name
+        or baseline["binary"] != checksum(args.binary)
+        or baseline["tokenizer"] != data["tokenizer"]
+        or baseline["passages"] != checksum(Path(original.__file__))
+    ):
+        raise ValueError("Wrong Z baseline")
+    z = {r["id"]: r for r in baseline["rows"]}
+    for doc, info in zip(public(args.dataset), data["rows"], strict=True):
+        n = info["source_tokens"]
+        if not (16000 < n <= 18000 if args.unseen else 0 < n <= 16000):
+            continue
+        source = doc["context"]
+        q = request(doc)
+        fq = response_format(q)
+        if (
+            length(t, source) != n
+            or sha(source) != info["source_sha256"]
+            or doc["_id"] != info["id"]
+            or doc["answer"] not in list("ABCD")
+        ):
+            raise ValueError("Source drift")
+        row = dict(info, expected=doc["answer"], question_sha256=sha(q))
+        old = original.passages(source, q)
+        current, fallback = structured(source, q)
+        prompts = {
+            "full": prepare(source, fq, full=True, matched_header=True)[0],
+            "old": prepare(old, fq, full=True, matched_header=True)[0],
+            "new": current,
+        }
+        if fallback != (prompts["full"] == current) or not current.endswith("\n\nQuestion : " + fq):
+            raise ValueError("Mismatched question")
+        row["fallback"] = fallback
+        for tag, text in prompts.items():
+            size = length(t, text)
+            if not 0 < size <= 21000:
+                raise ValueError("Prompt exceeds safety bound")
+            row[tag + "_sha256"] = sha(text)
+            row[tag + "_size"] = size
+        if not args.unseen:
+            prev = z[row["id"]]
+            if any(
+                row[k] != prev[k]
+                for k in ("source_sha256", "question_sha256", "expected", "source_tokens")
+            ):
+                raise ValueError("Reference drift")
+            for tag, key in (("full", "full"), ("old", "compressed")):
+                result = prev[key]
+                if row[tag + "_sha256"] != result["prompt_sha256"] or result["correct"] != (
+                    result["answer"] == row["expected"]
+                ):
+                    raise ValueError("Different baseline")
+                row[tag] = dict(result, archived=True)
+        yield row, source, q, fq
+
+
+def ask(client, tag, row, source, q, fq):
+    selected = tag == "new"
+    started = time.perf_counter()
+    evidence = original.passages(source, q) if tag == "old" else source
+    cost = time.perf_counter() - started
+    result = client.ask(
+        evidence,
+        q if selected else fq,
+        not selected,
+        24,
+        150,
+        matched_header=True,
+        structured_mode=selected,
+    )
+    if tag == "old":
+        for k in ("first_text_s", "prepare_client_s", "total_client_s"):
+            result[k] += cost
+    if (
+        result["prompt_sha256"] != row[tag + "_sha256"]
+        or result["cached_prompt_tokens"]
+        or result["fallback"] != (selected and row["fallback"])
+        or not -2 <= result["prompt_tokens"] - row[tag + "_size"] <= 128
+    ):
+        raise ValueError("Prompt mismatch or cache hit")
+    result["correct"] = result["answer"] == row["expected"]
+    if result["answer"] not in list("ABCD"):
+        result["invalid_sha256"] = sha(result["answer"])
+        result["answer"] = None
+    return result
+
+
+def campaign(args, data):
+    data.update(
+        binary=checksum(args.binary),
+        tokenizer=checksum(args.model / "tokenizer.json"),
+        model=args.model.name,
+        passages=checksum(Path("benchmarks/context_passages.py")),
+        selector=checksum(Path("benchmarks/context_probe.py")),
+        unseen=args.unseen,
+    )
+    tasks = sorted(jobs(args), key=lambda job: job[0]["source_tokens"])
+    rows = [job[0] for job in tasks]
+    data["rows"] = rows
+    if len(rows) != (17 if args.unseen else 22) or len({r["id"] for r in rows}) != len(rows):
+        raise ValueError("Missing or duplicate cases")
+    if not args.unseen:
+        control = json.loads((args.baseline / "controls.json").read_text())
+        if control["status"] != "complete" or len(control["rows"]) != 16:
+            raise ValueError("Missing Z2")
+        for (r, *_), prev in zip(plan(args), control["rows"], strict=True):
+            if any(r[k] != prev[k] for k in ("source_sha256", "compressed_sha256", "expected")):
+                raise ValueError("Z2 regression")
+    save(args.output, data)
+    print(
+        "prepared",
+        len(rows),
+        sum(r["fallback"] for r in rows),
+        min(r["new_size"] for r in rows),
+        max(r["new_size"] for r in rows),
+        flush=True,
+    )
+    with connect(args) as client:
+        warm = lookup(12, 6)
+        if client.ask(*warm[:2], True, 24, 150)["answer"] != warm[2]:
+            raise ValueError("Warmup failed")
+        for i, (r, source, q, fq) in enumerate(tasks):
+            seq = ["old", "new", "full"]
+            order = seq[i % 3 :] + seq[: i % 3] if args.unseen else ["new"]
+            r.update(order=order, power=power())
+            for tag in order:
+                same = next(
+                    (k for k in seq if k in r and r[k + "_sha256"] == r[tag + "_sha256"]), None
+                )
+                if same:
+                    r[tag] = dict(r[same], reused=same)
+                else:
+                    r[tag] = ask(client, tag, r, source, q, fq)
+                save(args.output, data)
+            print(i, "done" if args.unseen else [r[k]["correct"] for k in seq], flush=True)
+    if not all(all(k in r for k in ["full", "old", "new"]) for r in rows):
+        raise ValueError("Incomplete trial")
+
+
+def main(args):
+    with args.output.open("x"):
+        pass
+    d = {"status": "running", "rows": []}
+    try:
+        save(args.output, d)
+        campaign(args, d)
+        d["status"] = "complete"
+    except BaseException as e:
+        d.update(status="failed", error=repr(e))
+        raise
+    finally:
+        save(args.output, d)
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
+    p = argparse.ArgumentParser()
+    for name in ("binary", "model", "dataset", "census", "baseline", "output"):
+        p.add_argument(name, type=Path)
+    p.add_argument("--unseen", action="store_true")
+    p.set_defaults(kind="controls", timeout=150)
+    main(p.parse_args())

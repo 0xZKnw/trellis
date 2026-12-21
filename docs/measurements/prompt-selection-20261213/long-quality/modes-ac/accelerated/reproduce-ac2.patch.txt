@@ -1,0 +1,342 @@
+--- a/native/src/main.rs
++++ b/native/src/main.rs
+@@ -6763,18 +6763,11 @@
+                 "photon requires a text prompt without MTP or DFlash"
+             );
+             *cache = None;
+-            // Bound retokenization. A continuation or a different boundary
+-            // merge cannot masquerade as an exact suffix (checked by plan).
+-            let tail = match rendered.rsplit_once("\n\n") {
+-                Some((_, last)) if last.len() <= 512 && tokens.len() >= 4096 => {
+-                    tokenizer.encode(last)?
+-                }
+-                _ => Vec::new(),
+-            };
+-            let (logits, early, physical) =
+-                target.prefill_photon(&tokens, mode, &tail, cancelled, report_prefill_progress)?;
++            let (logits, physical) = target.prefill_photon(&tokens, mode, cancelled, |done| {
++                report_prefill_progress(done, tokens.len())
++            })?;
+             emit_event(json!({"type":"photon_prefill", "request_id":request_id,
+-                    "input_tokens":tokens.len(), "l2_rows":early, "qsa_rows":physical}))?;
++                    "input_tokens":tokens.len(), "qsa_rows":physical}))?;
+             (logits, None, 0)
+         } else if let (Some(session), NativeChatModel::Inkling(target, Some(drafter), _)) =
+             (dspark.as_mut(), &mut *model)
+--- a/native/src/qwen4_photon.rs
++++ b/native/src/qwen4_photon.rs
+@@ -16,50 +16,33 @@
+ #[cfg(any(feature = "mlx", test, kani))]
+ const TAIL: usize = 1024 / TILE;
+ 
+-#[cfg(any(feature = "mlx", test))]
+-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+-pub(crate) enum Resolution {
+-    Exact,
+-    Pool,
+-    Skip,
+-}
+-
+ #[cfg(any(feature = "mlx", test, kani))]
+ impl PhotonMode {
+-    /// Counts of tiles to skip before embedding and to pool after L2.
+-    /// Always keep at least 32 exact tiles and at least eight pooled tiles.
+-    fn budget(self, n: usize) -> (usize, usize) {
++    fn budget(self, n: usize) -> usize {
+         if n < 4096 {
+-            return (0, 0);
++            return 0;
+         }
+         let tiles = n / TILE;
+-        let capacity = tiles - HEAD - TAIL - 8;
+-        let (skip, pool) = match self {
+-            Self::UltraQuality => (0, tiles / 4),
+-            Self::Balanced => (tiles / 2, tiles / 8),
+-            Self::Fast => (tiles * 5 / 8, tiles / 4),
++        let quarters = match self {
++            Self::UltraQuality => 1,
++            Self::Balanced => 2,
++            Self::Fast => 3,
+         };
+-        let skip = skip.min(capacity - 8);
+-        (skip, pool.min(capacity - skip))
++        (tiles * quarters / 4).min(tiles - HEAD - TAIL - 8)
+     }
+ 
+-    /// Rank by rare matches to the question (a short final paragraph or the last 192 tokens), with a bonus for
++    /// Keep rare matches to the question (the final 192 tokens), with a bonus for
+     /// adjacent matches. Score each distinct token only once per tile. Break ties
+     /// in favor of more recent tiles. A partial trailing tile is always exact.
+     #[cfg(any(feature = "mlx", test))]
+-    pub(crate) fn plan(self, tokens: &[u32], tail: &[u32]) -> Vec<Resolution> {
+-        use Resolution::*;
++    pub(crate) fn plan(self, tokens: &[u32]) -> Vec<bool> {
+         use std::collections::{HashMap, HashSet};
+-        let (skip, pool) = self.budget(tokens.len());
+-        let mut plan = vec![Exact; tokens.len().div_ceil(TILE)];
+-        if pool == 0 {
+-            return plan;
++        let count = self.budget(tokens.len());
++        let mut folded = vec![false; tokens.len().div_ceil(TILE)];
++        if count == 0 {
++            return folded;
+         }
+-        let query = if (12..=48).contains(&tail.len()) && tokens.ends_with(tail) {
+-            tail
+-        } else {
+-            &tokens[tokens.len() - 192..]
+-        };
++        let query = &tokens[tokens.len() - 192..];
+         let pairs = query.windows(2).collect::<HashSet<_>>();
+         let mut frequency = query
+             .iter()
+@@ -105,10 +88,10 @@
+             scores.push((score + bonus, index));
+         }
+         scores.sort_unstable();
+-        for (rank, (_, index)) in scores.into_iter().take(skip + pool).enumerate() {
+-            plan[index] = if rank < skip { Skip } else { Pool };
++        for (_, index) in scores.into_iter().take(count) {
++            folded[index] = true;
+         }
+-        plan
++        folded
+     }
+ }
+ 
+@@ -119,71 +102,42 @@
+     let a = PhotonMode::UltraQuality.budget(n);
+     let b = PhotonMode::Balanced.budget(n);
+     let c = PhotonMode::Fast.budget(n);
+-    assert_eq!(a.0, 0);
+-    assert!(a.0 <= b.0 && b.0 <= c.0);
+-    assert!(a.1 <= b.0 + b.1 && b.0 + b.1 <= c.0 + c.1);
++    assert!(a <= b && b <= c);
+     if n < 4096 {
+-        assert!(c.0 + c.1 == 0);
++        assert_eq!(c, 0);
+     } else {
+-        assert!(a.1 >= 8 && b.1 >= 8 && c.1 >= 8);
+-        assert!(c.0 + c.1 + 32 <= n / 64);
+-        assert!(n - c.0 * 64 - c.1 * 56 >= 2048);
++        assert!(a > 0 && c + 32 <= n / 64);
++        assert!(n - c * 56 >= 2048);
+     }
+-    kani::cover!(n == 4095 && c.0 == 0);
+-    kani::cover!(n == 4096 && c.0 == 24);
+-    kani::cover!(n == 262144 && a.0 < b.0 && b.0 < c.0);
++    kani::cover!(n == 4095 && c == 0);
++    kani::cover!(n == 4096 && c == 32);
++    kani::cover!(n == 262144 && a < b && b < c);
+ }
+ 
+ #[cfg(test)]
+ mod tests {
+-    use super::{PhotonMode::*, Resolution::*};
++    use super::PhotonMode::*;
+ 
+     #[test]
+     fn photon_modes_and_boundaries() {
+         for n in [0, 1, 4095, 4096, 4097, 4607, 8192, 262144] {
+             let tokens = vec![1; n];
+-            let mut previous = vec![Exact; n.div_ceil(64)];
+-            for mode in [UltraQuality, Balanced, Fast] {
+-                let plan = mode.plan(&tokens, &[]);
+-                assert_eq!(plan.len(), previous.len());
+-                for (i, &r) in plan.iter().enumerate() {
+-                    assert!(previous[i] == Exact || r != Exact);
+-                    assert!(previous[i] != Skip || r == Skip);
+-                    assert!(r == Exact || (n >= 4096 && i >= 8 && (i + 1) * 64 + 1024 <= n));
+-                }
+-                if n == 8192 {
+-                    let expected = match mode {
+-                        UltraQuality => (0, 32),
+-                        Balanced => (64, 16),
+-                        Fast => (80, 16),
+-                    };
+-                    assert_eq!(
+-                        (
+-                            plan.iter().filter(|&&r| r == Skip).count(),
+-                            plan.iter().filter(|&&r| r == Pool).count()
+-                        ),
+-                        expected
+-                    );
++            let mut previous = vec![false; n.div_ceil(64)];
++            for (k, mode) in [(1, UltraQuality), (2, Balanced), (3, Fast)] {
++                let plan = mode.plan(&tokens);
++                let expected = if n < 4096 {
++                    0
++                } else {
++                    (n / 64 * k / 4).min(n / 64 - 32)
++                };
++                assert_eq!(plan.iter().filter(|&&b| b).count(), expected);
++                for (i, &fold) in plan.iter().enumerate() {
++                    assert!(!previous[i] || fold);
++                    assert!(!fold || (i >= 8 && (i + 1) * 64 + 1024 <= n));
+                 }
+                 previous = plan;
+             }
+         }
+-    }
+-
+-    #[test]
+-    fn photon_short_tail_excludes_spurious_matches() {
+-        let mut tokens = vec![0; 8192];
+-        for i in 0..15 {
+-            let j = 1024 + 256 * i;
+-            tokens[j..j + 4].copy_from_slice(&[11, 12, 13, 14]);
+-        }
+-        tokens[8010..8014].copy_from_slice(&[11, 12, 13, 14]);
+-        let tail = &tokens[8176..];
+-        let plan = Fast.plan(&tokens, tail);
+-        assert_eq!(plan[16], Skip);
+-        assert_eq!(Fast.plan(&tokens, &[42; 16]), Fast.plan(&tokens, &[]));
+-        assert_eq!(Fast.plan(&tokens, &tokens[8143..]), Fast.plan(&tokens, &[]));
+-        assert_eq!(Fast.plan(&tokens, &tokens[8181..]), Fast.plan(&tokens, &[]));
+     }
+ 
+     #[test]
+@@ -196,9 +150,9 @@
+         tokens[start..start + 4].copy_from_slice(&[1, 2, 3, 4]);
+         tokens[6120..6124].copy_from_slice(&[1, 2, 3, 4]);
+         for mode in [UltraQuality, Balanced, Fast] {
+-            let plan = mode.plan(&tokens, &[]);
+-            assert!(plan[39] == Exact && plan[40] == Exact);
+-            assert!(plan[8..79].iter().filter(|&&b| b == Exact).count() >= 8);
++            let plan = mode.plan(&tokens);
++            assert!(!plan[39] && !plan[40]);
++            assert!(plan[8..79].iter().filter(|&&b| !b).count() >= 8);
+         }
+     }
+ 
+@@ -206,8 +160,8 @@
+     fn photon_protects_rare_query_pairs() {
+         let mut tokens = vec![0; 8192];
+         tokens[512..514].copy_from_slice(&[42, 43]);
+-        assert_eq!(Fast.plan(&tokens, &[])[8], Skip);
++        assert!(Fast.plan(&tokens)[8]);
+         tokens[8190..].copy_from_slice(&[42, 43]);
+-        assert_eq!(Fast.plan(&tokens, &[])[8], Exact);
++        assert!(!Fast.plan(&tokens)[8]);
+     }
+ }
+--- a/native/src/qwen4_moe/photon.rs
++++ b/native/src/qwen4_moe/photon.rs
+@@ -1,5 +1,5 @@
+ //! Mixed-resolution prefill only. PLE and the first three GDN layers read all
+-//! retained tokens. Later layers (including every QSA) share a shorter physical clock.
++//! tokens. Later layers (including every QSA) share a shorter physical clock.
+ //! This is the uniform RMS pool of the v3 adapter, without learned KV recovery.
+ use super::*;
+ use crate::qwen4_photon::{PhotonMode, TILE};
+@@ -53,16 +53,15 @@
+ }
+ 
+ impl Qwen4Moe {
+-    /// Cold prefill only. Returns last logits and physical L2 and QSA row counts. The
++    /// Cold prefill only. Returns last logits and physical QSA row count. The
+     /// context limit and position() continue to count original tokens.
+     pub fn prefill_photon(
+         &mut self,
+         tokens: &[u32],
+         mode: PhotonMode,
+-        tail: &[u32],
+         cancelled: &AtomicBool,
+-        mut progress: impl FnMut(usize, usize) -> Result<()>,
+-    ) -> Result<(Array, usize, usize)> {
++        mut progress: impl FnMut(usize) -> Result<()>,
++    ) -> Result<(Array, usize)> {
+         self.reset();
+         let result = crate::lfm2::with_mixed_gemv(|| {
+             ensure!(
+@@ -72,23 +71,10 @@
+                 "invalid Qwen4 photon prompt"
+             );
+             ensure!(!cancelled.load(Ordering::Relaxed), "generation cancelled");
+-            use crate::qwen4_photon::Resolution::{Pool, Skip};
+-            let original = tokens.len();
+-            let route = mode.plan(tokens, tail);
+-            if !route.contains(&Pool) {
+-                return Ok((self.forward_tokens(tokens)?, original, original));
++            let plan = mode.plan(tokens);
++            if !plan.contains(&true) {
++                return Ok((self.forward_tokens(tokens)?, tokens.len()));
+             }
+-            // Drop only whole tiles. Keep the final partial tile and the order
+-            // of the surviving ids, including those still destined for pooling.
+-            let mut retained = Vec::with_capacity(original);
+-            let mut plan = Vec::with_capacity(route.len());
+-            for (tile, action) in tokens.chunks(TILE).zip(route) {
+-                if action != Skip {
+-                    retained.extend_from_slice(tile);
+-                    plan.push(action == Pool);
+-                }
+-            }
+-            let tokens = retained.as_slice();
+             ensure!(
+                 self.dims.hidden == 2048
+                     && self.layers.len() == 40
+@@ -133,7 +119,7 @@
+                     physical += (end - start) as usize;
+                     last = Some(y.slice(0, end - start - 1, end - start)?);
+                 }
+-                progress(self.offset as usize, tokens.len())?;
++                progress(self.offset as usize)?;
+             }
+             ensure!(
+                 self.offset as usize == tokens.len()
+@@ -145,8 +131,7 @@
+             let logits = self.logits(&row)?;
+             self.last_hidden = Some(row);
+             self.trim_allocator(tokens.len())?;
+-            self.offset = i32::try_from(original)?;
+-            Ok((logits, tokens.len(), physical))
++            Ok((logits, physical))
+         });
+         if result.is_err() {
+             self.reset();
+--- a/native/src/qwen4_moe/tests.rs
++++ b/native/src/qwen4_moe/tests.rs
+@@ -5309,12 +5309,12 @@
+     assert!(!baseline.is_empty());
+     assert!(
+         model
+-            .prefill_photon(&[u32::MAX], Fast, &[], &cancelled, |_, _| Ok(()))
++            .prefill_photon(&[u32::MAX], Fast, &cancelled, |_| Ok(()))
+             .is_err()
+     );
+     assert!(
+         model
+-            .prefill_photon(&tokens, Fast, &[], &cancelled, |_, _| {
++            .prefill_photon(&tokens, Fast, &cancelled, |_| {
+                 cancelled.store(true, Ordering::Relaxed);
+                 Ok(())
+             })
+@@ -5322,13 +5322,11 @@
+     );
+     assert_eq!(model.position(), 0);
+     cancelled.store(false, Ordering::Relaxed);
+-    for (mode, skipped, folds) in [(UltraQuality, 0, 16), (Balanced, 24, 8), (Fast, 24, 8)] {
++    for (mode, folds) in [(UltraQuality, 16), (Balanced, 32), (Fast, 32)] {
+         let mut previous = None;
+         for _ in 0..2 {
+-            let (logits, early, rows) =
+-                model.prefill_photon(&tokens, mode, &[], &cancelled, |_, _| Ok(()))?;
+-            assert_eq!(early, 4103 - 64 * skipped);
+-            assert_eq!(rows, early - folds * 56);
++            let (logits, rows) = model.prefill_photon(&tokens, mode, &cancelled, |_| Ok(()))?;
++            assert_eq!(rows, 4103 - folds * 56);
+             assert_eq!(model.position(), 4103);
+             assert!(model.prefix_snapshot().is_err());
+             assert!(model.verify_rows(&tokens[..2]).is_err());
+@@ -5349,9 +5347,7 @@
+             }
+             previous = Some(pair);
+         }
+-        let (actual, early, n) =
+-            model.prefill_photon(short, mode, &[], &cancelled, |_, _| Ok(()))?;
+-        assert_eq!(early, n);
++        let (actual, n) = model.prefill_photon(short, mode, &cancelled, |_| Ok(()))?;
+         assert_eq!(n, short.len());
+         assert!(actual.to_bytes()? == baseline);
+         model.prefix_snapshot()?;

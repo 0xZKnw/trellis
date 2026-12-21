@@ -1,0 +1,236 @@
+"""Recompute the reported denominators and scores from complete traces only."""
+
+from __future__ import annotations
+
+import json
+import math
+import re
+import sys
+from collections import Counter
+from pathlib import Path
+from statistics import mean, median
+
+from census import DATA_SHA, public, sha
+from paired import FAMILIES, pairs
+from stress import request
+
+from benchmarks.context_probe import structured
+
+
+def load(root, name, size):
+    data = json.loads((root / (name + ".json")).read_text())
+    rows = data["rows"]
+    assert data["status"] == "complete" and len(rows) == size
+    assert len({r["id"] for r in rows}) == size
+    assert data["tokenizer"] == "acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e"
+    if name != "paired":
+        assert data["dataset"] == DATA_SHA
+    if name != "census":
+        assert data["binary"] == "ff1e8a73455151a073af1fc04f3c2934bd20ff175acf8c87f1e8954fb0ca8b9f"
+        assert (
+            data["selector"] == "0828414c64835946c72aa1c9476f876e8ce972d7cb3bda97317026baa4919d84"
+        )
+        assert data["model"] == "Qwen4-35B-A3B-EXL3-v2-12GB-0989dd0c"
+    return rows
+
+
+def bold(row, arm="selected"):
+    if arm not in row:
+        return False
+    response = row[arm]
+    wrapped = "**" + row["expected"] + "**"
+    return (
+        response["correct"]
+        or response["answer"] == wrapped
+        or response.get("invalid_sha256") == sha(wrapped)
+    )
+
+
+def right(row, arm="selected"):
+    return row.get(arm, {}).get("correct", False)
+
+
+def check(row, is_public):
+    n = row["selected_tokens"]
+    assert row["skip"] == ("fallback" if n is None else "" if 1 <= n <= 4096 else "budget")
+    assert ("selected" in row) == (row["skip"] == "")
+    has_control = not row["skip"] if is_public else int(row["pair"].split("-")[1]) % 5 == 0
+    assert ("reference" in row) == has_control
+    for arm in ("selected", "reference"):
+        if arm not in row:
+            continue
+        x = row[arm]
+        assert not x["fallback"] and not x["cached_prompt_tokens"]
+        assert (
+            x["prompt_sha256"] == row["prompt_sha256" if arm == "selected" else "reference_sha256"]
+        )
+        assert x["correct"] is (row["expected"] == x["answer"])
+        assert 0 < x["generated_tokens"] <= 24 and x["prompt_tokens"] > 0
+        assert all(math.isfinite(v) for v in x.values() if isinstance(v, float))
+        assert x["total_client_s"] >= x["first_text_s"] >= x["prepare_client_s"] > 0
+        if is_public:
+            assert x["answer"] in list("ABCD") or (
+                x["answer"] is None and len(x["invalid_sha256"]) == 64
+            )
+
+
+def describe(name, rows):
+    v = [r for r in rows if "selected" in r]
+    refs = [r for r in rows if "reference" in r]
+    m = [r for r in v if "reference" in r]
+    print(
+        name,
+        len(rows),
+        "skip",
+        dict(Counter(i["skip"] for i in rows)),
+        "selected strict/bold",
+        sum(map(right, v)),
+        sum(map(bold, v)),
+        "control n/strict/bold",
+        len(refs),
+        sum(right(i, "reference") for i in refs),
+        sum(bold(i, "reference") for i in refs),
+        "invalid",
+        sum(i["selected"]["answer"] is None for i in v),
+        sum(i["reference"]["answer"] is None for i in refs),
+        "both/win/loss/neither",
+        *[
+            sum((right(i), right(i, "reference")) == pair for i in m)
+            for pair in [(True, True), (True, False), (False, True), (False, False)]
+        ],
+    )
+    if not v:
+        return
+    if "pair" in v[0]:
+        assert len(rows) % 2 == 0
+        ps = list(zip(rows[::2], rows[1::2], strict=True))
+        served = [(a, b) for a, b in ps if "selected" in a and "selected" in b]
+        print(
+            "  pairs n/strict/bold/collisions",
+            len(served),
+            sum(right(a) and right(b) for a, b in served),
+            sum(bold(a) and bold(b) for a, b in served),
+            sum(a["prompt_sha256"] == b["prompt_sha256"] for a, b in served),
+            "literal",
+            sum(i["proof_found"] for i in v),
+        )
+    if name in ("X1", "X2", "X3", "public"):
+        fresh = [i["selected"] for i in v if not i["selected"].get("reused")]
+        print(
+            "  source min/max",
+            min(i["source_tokens"] for i in rows),
+            max(i["source_tokens"] for i in rows),
+            "fresh",
+            len(fresh),
+            "reused controls",
+            sum(bool(i["reference"].get("reused")) for i in refs),
+        )
+        for key in (
+            "first_text_s",
+            "prepare_client_s",
+            "ttft_seconds",
+            "prefill_seconds",
+            "total_client_s",
+            "prompt_tokens",
+            "mlx_peak_bytes",
+            "process_lifetime_peak_bytes",
+        ):
+            vals = [i[key] for i in fresh]
+            print(
+                " ",
+                key,
+                "min/mean/median/max",
+                *[round(x, 4) for x in (min(vals), mean(vals), median(vals), max(vals))],
+            )
+
+
+def verify_pairs(root):
+    rows = load(root, "paired", 320)
+    lengths = {r["source_sha256"]: r["source_tokens"] for r in rows}
+    assert (
+        len(lengths) == 320 and min(lengths.values()) >= 131072 and max(lengths.values()) <= 260000
+    )
+    distant: Counter[tuple[str, str]] = Counter()
+    for row, (meta, doc, q, a, ref, proof) in zip(rows, pairs(None, lengths), strict=True):
+        check(row, False)
+        assert (
+            meta.items() <= row.items()
+            and sha(q) == row["question_sha256"]
+            and a == row["expected"]
+        )
+        assert proof and all(fragment in doc for fragment in proof)
+        if ref:
+            assert all(fragment in ref for fragment in proof)
+        if row["family"] == "distant":
+            prompt, fallback = structured(doc, q)
+            assert not fallback and sha(prompt) == row["prompt_sha256"]
+            assert all(p in prompt.split("\n\nQuestion : ")[0] for p in proof)
+            (initial,) = re.findall(r"([0-9]+) euros", proof[0])
+            group = "named" if int(row["pair"].split("-")[1]) % 4 < 2 else "river"
+            ans = row["selected"]["answer"]
+            kind = "other"
+            if right(row):
+                kind = "exact"
+            elif bold(row):
+                kind = "bold"
+            elif ans == initial:
+                kind = "initial"
+            elif ans == str(int(a) + int(initial)):
+                kind = "sum"
+            distant[group, kind] += 1
+        if row["family"] == "count":
+            admitted = set(re.findall(r"(?:admits|admet) (VX\d+)", doc))
+            removed = set(re.findall(r"(VX\d+) (?:leaves|est exclu)", doc))
+            assert removed <= admitted and len(admitted - removed) == int(a)
+        else:
+            assert any(a in fragment for fragment in proof)
+        if row["variant"] == 0:
+            previous, old = row, doc.splitlines()
+        else:
+            assert (
+                previous["pair"] == row["pair"]
+                and previous["question_sha256"] == row["question_sha256"]
+            )
+            assert previous["expected"] != a
+            assert sum(x != y for x, y in zip(old, doc.splitlines(), strict=True)) == 1
+    assert len({r["pair"] for r in rows}) == 160
+    assert len({r["question_sha256"] for r in rows}) == 160
+    print("distant diagnostics", dict(distant))
+    describe("X2", rows)
+    for f in FAMILIES:
+        describe(f, [r for r in rows if r["family"] == f])
+    for lang in ("fr", "en"):
+        describe(lang, [r for r in rows if r["lang"] == lang])
+
+
+def verify_public(root, dataset):
+    census = load(root, "census", 503)
+    x1 = load(root, "public", 105)
+    x3 = load(root, "extension", 100)
+    assert all(131072 <= i["source_tokens"] <= 260000 for i in x1)
+    assert all(i["source_tokens"] > 260000 for i in x3)
+    allrows = x1 + x3
+    by_id = {r["id"]: r for r in allrows}
+    assert len(by_id) == 205
+    assert set(by_id) == {i["id"] for i in census if i["source_tokens"] >= 131072}
+    for c, doc in zip(census, public(dataset), strict=True):
+        assert c["id"] == doc["_id"] and c["source_sha256"] == sha(doc["context"])
+        if c["id"] in by_id:
+            row = by_id[c["id"]]
+            assert c.items() <= row.items() and row["expected"] == doc["answer"]
+            assert sha(request(doc)) == row["question_sha256"]
+            check(row, True)
+    describe("X1", x1)
+    describe("X3", x3)
+    describe("public", allrows)
+    print("unique", len({i["source_sha256"] for i in allrows}))
+    describe("above window", [i for i in x3 if i["source_tokens"] > 1048576])
+    for domain in sorted({i["domain"] for i in allrows}):
+        describe(domain, [i for i in allrows if i["domain"] == domain])
+
+
+if __name__ == "__main__":
+    if not __debug__:
+        raise RuntimeError("Enable assertions")
+    verify_pairs(Path(sys.argv[1]))
+    verify_public(Path(sys.argv[1]), Path(sys.argv[2]))

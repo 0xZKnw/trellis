@@ -1,0 +1,162 @@
+"""Re-run only changed prompts. Retain the complete hashes of all inputs."""
+
+import argparse
+import itertools
+import random
+import signal
+from pathlib import Path
+
+import transfer
+import wverify
+from census import checksum, length, save, sha, tokenizer
+from compare import read
+from paired import pairs
+from recheck import arm, connect, lookup, skip_reason, sources, structured
+
+
+def more():
+    rng = random.Random(861024)
+    noise = wverify.sources()
+    for i in range(12):
+        ids = [f"PL{n}" for n in rng.sample(range(10000, 99999), i + 2)]
+        a = str(rng.randrange(10001, 99999))
+        events = [f"{x} => {y}" for x, y in itertools.pairwise(ids)] + [
+            f"{ids[-1]} = {a}",
+            f"PQ12345 = {rng.randrange(10000, 99999)}",
+        ]
+        rng.shuffle(events)
+        doc = noise.copy()
+        for where, s in reversed(
+            list(zip(sorted(rng.sample(range(len(noise)), len(events))), events, strict=True))
+        ):
+            doc.insert(where, s)
+        yield (
+            "extra",
+            "\n\n".join(doc),
+            f"Follow the mapping from {ids[0]}. Return the final integer. Digits only.",
+            a,
+        )
+
+
+def run(args, data):
+    t = tokenizer(args.model)
+    data.update(
+        binary=checksum(args.binary),
+        model=args.model.name,
+        tokenizer=checksum(args.model / "tokenizer.json"),
+        selector=checksum(Path("benchmarks/context_probe.py")),
+        passages=checksum(Path("benchmarks/context_passages.py")),
+    )
+    raw = []
+
+    def add(group, key, doc, q, a, before, proof=None):
+        text, fallback = structured(doc, q)
+        n = length(t, text) if not fallback else 0
+        source = sha(doc)
+        size = before["source_tokens"] if before else length(t, doc)
+        if size < 131072 or not a or not q.strip():
+            raise ValueError("Invalid source")
+        if before and (
+            source != before["source_sha256"]
+            or sha(q)
+            != (
+                before["question_sha256"]
+                if "question_sha256" in before
+                else sha(before["question"])
+            )
+            or a != before["expected"]
+        ):
+            raise ValueError("Task changed")
+        if proof and not all(s in text.split("\n\nQuestion : ")[0] for s in proof):
+            raise ValueError("Lost proof")
+        if group == "extra" and (" = " + a not in text):
+            raise ValueError("No assignment")
+        row = {
+            "group": group,
+            "id": key,
+            "source_tokens": size,
+            "source_sha256": source,
+            "question_sha256": sha(q),
+            "expected": a,
+            "prompt_sha256": sha(text),
+            "selected_tokens": n,
+            "skip": skip_reason(fallback, n),
+        }
+        if before:
+            row["previous"] = before.get(
+                "correct", before.get("selected", {}).get("correct", False)
+            )
+            row["changed"] = row["prompt_sha256"] != before["prompt_sha256"]
+            if not row["changed"]:
+                if bool(row["skip"]) != bool(before["skip"]):
+                    raise ValueError("Budget changed")
+                row["correct"] = row["previous"]
+        if not row["skip"] and row.get("changed", True):
+            raw.append((row, doc, q))
+        data["rows"].append(row)
+
+    if args.dataset:
+        prev = {i["id"]: i for i in read(args.root, "public", 205)}
+        for m, doc, q, a, _, _ in sources(args):
+            add("public", m["id"], doc, q, a, prev[m["id"]])
+        expected = 205
+    else:
+        prev = {i["id"]: i for i in read(args.root, "paired", 320)}
+        counts = {i["source_sha256"]: i["source_tokens"] for i in prev.values()}
+        for m, doc, q, a, _, proof in pairs(t, counts):
+            add("paired", m["id"], doc, q, a, prev[m["id"]], proof)
+        for group, gen, num in (("transfer", transfer.fresh, 32), ("fresh", wverify.fresh, 24)):
+            for idx, ((kind, doc, q, a), prior) in enumerate(
+                zip(gen(), read(args.root, group, num), strict=True)
+            ):
+                add(group, f"{kind}-{idx}", doc, q, a, prior)
+        for idx, (_, doc, q, a) in enumerate(more()):
+            add("extra", str(idx), doc, q, a, None)
+        expected = 388
+    if (
+        not raw
+        or len(data["rows"]) != expected
+        or len({(i["group"], i["id"]) for i in data["rows"]}) != expected
+    ):
+        raise ValueError("Incomplete matrix")
+    if len({r["prompt_sha256"] for r in data["rows"] if r["group"] == "paired"}) not in (0, 320):
+        raise ValueError("Pair collision")
+    save(args.output, data)
+    print("changed served", len(raw), flush=True)
+    with connect(args) as client:
+        warm = lookup(12, 6)
+        if client.ask(*warm[:2], True, 24, 120)["answer"] != warm[2]:
+            raise ValueError("Warmup failed")
+        for idx, (r, doc, q) in enumerate(raw):
+            x = arm(client, doc, q, r["expected"], True, r["prompt_sha256"], bool(args.dataset))
+            r.update(selected=x, correct=x["correct"])
+            save(args.output, data)
+            print(idx, r["group"], r["correct"], flush=True)
+    if any("correct" not in i for i in data["rows"] if not i["skip"]):
+        raise ValueError("Missing answer")
+
+
+def main(args):
+    with args.output.open("x"):
+        pass
+    d = {"status": "running", "rows": []}
+    try:
+        save(args.output, d)
+        run(args, d)
+        d["status"] = "complete"
+    except BaseException as e:
+        d.update(status="failed", error=repr(e))
+        raise
+    finally:
+        save(args.output, d)
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
+    p = argparse.ArgumentParser()
+    for name in ("binary", "model", "root", "output"):
+        p.add_argument(name, type=Path)
+    p.add_argument("--dataset", type=Path)
+    p.add_argument("--census", type=Path)
+    p.set_defaults(timeout=120)
+    main(p.parse_args())

@@ -1,0 +1,244 @@
+"""Matched Qwen4 bridge runs with bounded full documents. No generation at import."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import random
+import signal
+import subprocess
+from pathlib import Path
+
+from census import DATA_SHA, checksum, length, public, save, sha, tokenizer
+from paired import FAMILIES, NAMES, corpus, fixture
+from recheck import request
+
+from benchmarks.context_probe import response_format, structured
+from benchmarks.eval_prompt_selection import connect, lookup
+from benchmarks.prompt_selection import prepare
+
+
+def eligible(tokens: int) -> bool:
+    """Bound the unabridged source.
+
+    pre: tokens >= 0
+    post: __return__ == (1 <= tokens <= 16000)
+    """
+    return 0 < tokens <= 16000
+
+
+def outcome(full: bool, compressed: bool) -> str:
+    """Label exact-match transitions, independently of answer agreement.
+
+    post: (__return__ == 'lost') == (full and not compressed)
+    post: (__return__ == 'won') == (compressed and not full)
+    post: (__return__ == 'both') == (full and compressed)
+    post: (__return__ == 'neither') == (not full and not compressed)
+    """
+    if full:
+        return "both" if compressed else "lost"
+    return "won" if compressed else "neither"
+
+
+def documents(args):
+    census = json.loads(args.census.read_text())
+    if (
+        census["status"] != "complete"
+        or census["dataset"] != DATA_SHA
+        or census["tokenizer"] != checksum(args.model / "tokenizer.json")
+        or len(census["rows"]) != 503
+    ):
+        raise ValueError("Invalid census")
+    for d, meta in zip(public(args.dataset), census["rows"], strict=True):
+        if not eligible(meta["source_tokens"]):
+            continue
+        if (
+            d["_id"] != meta["id"]
+            or d["answer"] not in list("ABCD")
+            or sha(d["context"]) != meta["source_sha256"]
+        ):
+            raise ValueError("Unpaired source")
+        yield meta, d["context"], request(d), d["answer"], []
+
+
+def controls():
+    rng = random.Random(2718281)
+    stock = corpus()
+    for i, family in enumerate(FAMILIES):
+        j = 2 + i % 2
+        key = f"QT{rng.randrange(10000, 99999)}"
+        values = list(map(str, rng.sample(range(10000, 59000), 2)))
+        start = rng.randrange(len(stock) - 12000)
+        base = stock[start : start + 12000]
+        lines, q, proof, changes, answers = fixture(family, j, key, NAMES[i], values, rng)
+        positions = [
+            base.index("\n", len(base) * (k + 1) // (len(lines) + 1)) + 1 for k in range(len(lines))
+        ]
+        if (
+            len(set(positions)) != len(lines)
+            or len(set(answers)) != 2
+            or sum(x.count("#") for x in lines) != 1
+        ):
+            raise ValueError("Broken pair")
+        for variant in rng.sample([0, 1], 2):
+            doc = base
+            for index, line in reversed(list(zip(positions, lines, strict=True))):
+                doc = doc[:index] + line.replace("#", changes[variant]) + "\n" + doc[index:]
+            meta = {"id": f"{family}-{variant}", "domain": family, "source_sha256": sha(doc)}
+            yield meta, doc, q, answers[variant], [p.replace("#", changes[variant]) for p in proof]
+
+
+def plan(args):
+    real = args.kind == "public"
+    t = tokenizer(args.model)
+    tasks = list(documents(args) if real else controls())
+    count = 22 if real else 16
+    if (
+        len(tasks) != count
+        or len({i[0]["id"] for i in tasks}) != count
+        or len({sha(i[1]) for i in tasks}) != count
+    ):
+        raise ValueError("Incomplete matrix")
+    if real:
+        tasks.sort(key=lambda i: i[0]["source_tokens"])
+    for i, (meta, doc, q, a, proof) in enumerate(tasks):
+        n = length(t, doc)
+        if (
+            not eligible(n)
+            or meta.get("source_tokens", n) != n
+            or sha(doc) != meta["source_sha256"]
+            or any(not p or p not in doc for p in proof)
+        ):
+            raise ValueError("Unverified document")
+        fq = response_format(q)
+        complete = prepare(doc, fq, full=True, matched_header=True)[0]
+        short, fallback = structured(doc, q)
+        if (
+            not short
+            or not complete
+            or not a
+            or not q
+            or doc not in complete
+            or not complete.endswith("\n\nQuestion : " + fq)
+        ):
+            raise ValueError("Missing complete input")
+        same = short.endswith("\n\nQuestion : " + fq)
+        if real and not same:
+            raise ValueError("Public question changed")
+        row = dict(
+            meta,
+            source_tokens=n,
+            expected=a,
+            question_sha256=sha(q),
+            order=["full", "compressed"] if i % 2 == 0 else ["compressed", "full"],
+            same_suffix=same,
+            fallback=fallback,
+        )
+        for tag, text in (("full", complete), ("compressed", short)):
+            size = length(t, text)
+            if not 0 < size <= 20000:
+                raise ValueError("Oversized input")
+            row[tag + "_sha256"] = sha(text)
+            row[tag + "_size"] = size
+        if proof:
+            row["proof_found"] = all(p in short.split("\n\nQuestion : ")[0] for p in proof)
+        yield row, doc, q, fq
+
+
+def power():
+    return subprocess.check_output(["pmset", "-g", "batt"], timeout=5, text=True).splitlines()[0]
+
+
+def check_pair(row):
+    x, y = row["full"], row["compressed"]
+    for tag, result in (("full", x), ("compressed", y)):
+        if (
+            result["prompt_sha256"] != row[tag + "_sha256"]
+            or result["full"] != (tag == "full")
+            or result["fallback"] != (tag == "compressed" and row["fallback"])
+            or result["cached_prompt_tokens"] != 0
+            or not 1 <= result["generated_tokens"] <= 24
+            or result["prompt_tokens"] < row[tag + "_size"] - 2
+            or result["correct"] != (result["answer"] == row["expected"])
+        ):
+            raise ValueError("Generation mismatch")
+    if not row["fallback"] and y["prompt_tokens"] >= x["prompt_tokens"]:
+        raise ValueError("Unexpected expansion")
+    row["transition"] = outcome(x["correct"], y["correct"])
+    row["same_answer"] = x.get("invalid_sha256", x["answer"]) == y.get(
+        "invalid_sha256", y["answer"]
+    )
+
+
+def evaluate(args, d):
+    d.update(
+        kind=args.kind,
+        binary=checksum(args.binary),
+        model=args.model.name,
+        tokenizer=checksum(args.model / "tokenizer.json"),
+        selector=checksum(Path("benchmarks/context_probe.py")),
+        passages=checksum(Path("benchmarks/context_passages.py")),
+    )
+    jobs = list(plan(args))
+    d["rows"] = [r for r, *_ in jobs]
+    save(args.output, d)
+    print(
+        "prepared",
+        len(jobs),
+        min(i[0]["source_tokens"] for i in jobs),
+        max(i[0]["source_tokens"] for i in jobs),
+        flush=True,
+    )
+    with connect(args) as client:
+        warm = lookup(12, 6)
+        if client.ask(*warm[:2], True, 24, args.timeout)["answer"] != warm[2]:
+            raise ValueError("Warmup failed")
+        for i, (row, doc, q, fq) in enumerate(jobs):
+            row["power"] = power()
+            for tag in row["order"]:
+                full = tag == "full"
+                result = client.ask(
+                    doc,
+                    fq if full else q,
+                    full,
+                    24,
+                    args.timeout,
+                    structured_mode=not full,
+                    matched_header=True,
+                )
+                result["correct"] = result["answer"] == row["expected"]
+                if args.kind == "public" and result["answer"] not in list("ABCD"):
+                    result["invalid_sha256"] = sha(result["answer"])
+                    result["answer"] = None
+                row[tag] = result
+                save(args.output, d)
+            check_pair(row)
+            save(args.output, d)
+            print(i + 1, row["domain"], row["transition"], row["same_answer"], flush=True)
+    if not jobs or any("transition" not in r for r in d["rows"]):
+        raise ValueError("Missing result")
+
+
+def run(args):
+    with args.output.open("x"):
+        pass
+    d = {"status": "running", "rows": []}
+    try:
+        save(args.output, d)
+        evaluate(args, d)
+        d["status"] = "complete"
+    except BaseException as e:
+        d.update(status="failed", error=repr(e))
+        raise
+    finally:
+        save(args.output, d)
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
+    p = argparse.ArgumentParser()
+    p.add_argument("kind", choices=["public", "controls"])
+    for name in ("binary", "model", "output", "dataset", "census"):
+        p.add_argument(name, type=Path)
+    p.set_defaults(timeout=150)
+    run(p.parse_args())

@@ -1,0 +1,214 @@
+"""Frozen-selector evaluation. Run from the repository root with PYTHONPATH=."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import signal
+from pathlib import Path
+
+from census import DATA_SHA, checksum, length, public, save, sha, tokenizer
+
+from benchmarks.context_probe import structured
+from benchmarks.eval_prompt_selection import connect, lookup
+from benchmarks.prompt_selection import prepare
+
+LOW, HIGH, BUDGET = 131072, 260000, 4096
+OPTIONS = "ABCD"
+
+
+def eligible(size: int) -> bool:
+    """Upper extension of X1.
+
+    pre: size >= 0
+    post: __return__ == (size > 260000)
+    """
+    return size > HIGH
+
+
+def skip_reason(fallback: bool, tokens: int) -> str:
+    """No truncation; distinguish a refusal from an oversized selection.
+
+    pre: tokens >= 0
+    post: (__return__ == "") == (not fallback and 1 <= tokens <= 4096)
+    post: (__return__ == "fallback") == fallback
+    """
+    if fallback:
+        return "fallback"
+    return "" if 0 < tokens <= BUDGET else "budget"
+
+
+def request(row):
+    return (
+        row["question"]
+        + "\n"
+        + "\n".join(f"{letter}. " + row["choice_" + letter] for letter in OPTIONS)
+        + "\nReply with only the letter of the correct option (A, B, C or D)."
+    )
+
+
+def sources(args):
+    data = json.loads(args.census.read_text())
+    if (
+        data["status"] != "complete"
+        or data["dataset"] != DATA_SHA
+        or data["tokenizer"] != checksum(args.model / "tokenizer.json")
+        or len(data["rows"]) != 503
+    ):
+        raise ValueError("Invalid source inventory")
+    for doc, info in zip(public(args.dataset), data["rows"], strict=True):
+        if not eligible(info["source_tokens"]):
+            continue
+        if doc["_id"] != info["id"] or sha(doc["context"]) != info["source_sha256"]:
+            raise ValueError("Source mismatch")
+        if doc["answer"] not in list(OPTIONS):
+            raise ValueError("Unknown gold label")
+        yield info, doc["context"], request(doc), doc["answer"], "[No document supplied.]", None
+
+
+def arm(client, doc, q, expected, selected, signature, is_public):
+    result = client.ask(
+        doc, q, not selected, 24, 120, structured_mode=selected, matched_header=True
+    )
+    if result["fallback"] or result["prompt_sha256"] != signature:
+        raise ValueError("Prompt changed between audit and inference")
+    answer = result["answer"]
+    result["correct"] = answer == expected
+    if is_public and answer not in list(OPTIONS):
+        result["invalid_sha256"] = sha(answer)
+        result["answer"] = None
+    return result
+
+
+def evaluate(args, d):
+    t = tokenizer(args.model)
+    real = args.dataset is not None
+    d.update(
+        binary=checksum(args.binary),
+        model=args.model.name,
+        tokenizer=checksum(args.model / "tokenizer.json"),
+        selector=checksum(Path("benchmarks/context_probe.py")),
+        public=real,
+    )
+    if real:
+        d["dataset"] = DATA_SHA
+
+    def tasks():
+        if real:
+            yield from sources(args)
+        else:
+            from paired import pairs
+
+            yield from pairs(t)
+
+    rows = d["rows"]
+    for i, (meta, doc, q, a, reference, proof) in enumerate(tasks()):
+        if (
+            not a
+            or not eligible(meta["source_tokens"])
+            or sha(doc) != meta["source_sha256"]
+            or not q.strip()
+        ):
+            raise ValueError("Invalid fixture")
+        text, fallback = structured(doc, q)
+        n = length(t, text) if not fallback else 0
+        row = dict(
+            meta,
+            expected=a,
+            prompt_sha256=sha(text),
+            question_sha256=sha(q),
+            selected_tokens=n or None,
+            skip=skip_reason(fallback, n),
+        )
+        if proof is not None:
+            if not all(p and p in doc for p in proof):
+                raise ValueError("Missing evidence in source")
+            row["proof_found"] = (
+                all(p in text.split("\n\nQuestion : ")[0] for p in proof) and not fallback
+            )
+        if reference is not None:
+            ref = prepare(reference, q, full=True, matched_header=True)[0]
+            row["reference_sha256"] = sha(ref)
+            row["reference_tokens"] = length(t, ref)
+            if (not real or not row["skip"]) and row["reference_tokens"] > BUDGET:
+                raise ValueError("Oversized reference")
+        rows.append(row)
+        if i % 20 == 0:
+            print("audit", i + 1, flush=True)
+            save(args.output, d)
+    if not real or len(rows) != 100 or len({r["id"] for r in rows}) != 100:
+        raise ValueError("Incomplete matrix")
+    save(args.output, d)
+    with connect(args) as client:
+        warm = lookup(12, 6)
+        if client.ask(*warm[:2], True, 24, 120)["answer"] != warm[2]:
+            raise ValueError("Warmup failed")
+        cache: dict[str, dict] = {}
+        for i, (row, (meta, doc, q, a, reference, _)) in enumerate(zip(rows, tasks(), strict=True)):
+            if (meta["id"], sha(doc), sha(q), a) != (
+                row["id"],
+                row["source_sha256"],
+                row["question_sha256"],
+                row["expected"],
+            ):
+                raise ValueError("Changed case")
+            if real or i % 2 == 0:
+                cache = {}
+            if real and row["skip"]:
+                continue
+            order = ["selected", "reference"] if i % 2 == 0 else ["reference", "selected"]
+            for name in order:
+                sel = name == "selected"
+                if (sel and row["skip"]) or (not sel and reference is None):
+                    continue
+                signature = row["prompt_sha256" if sel else "reference_sha256"]
+                if signature in cache:
+                    response = dict(cache[signature], reused=True)
+                    response["correct"] = response["answer"] == a
+                else:
+                    response = arm(client, doc if sel else reference, q, a, sel, signature, real)
+                    cache[signature] = response
+                row[name] = response
+                save(args.output, d)
+            print(
+                "done",
+                i,
+                row.get("selected", {}).get("correct"),
+                row.get("reference", {}).get("correct"),
+                flush=True,
+            )
+    for row in rows:
+        expected_ref = "reference_sha256" in row and not (real and row["skip"])
+        if ("selected" in row) != (not row["skip"]) or ("reference" in row) != expected_ref:
+            raise ValueError("Incomplete inference")
+    if not any("selected" in row for row in rows):
+        raise ValueError("No generations")
+
+
+def run(args):
+    with args.output.open("x"):
+        pass
+    d = {"status": "running", "rows": []}
+    try:
+        save(args.output, d)
+        args.timeout = 120
+        evaluate(args, d)
+        d["status"] = "complete"
+    except BaseException as e:
+        d.update(status="failed", error=repr(e))
+        raise
+    finally:
+        save(args.output, d)
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
+    p = argparse.ArgumentParser()
+    for name in ("binary", "model", "output"):
+        p.add_argument(name, type=Path)
+    p.add_argument("--dataset", type=Path)
+    p.add_argument("--census", type=Path)
+    args = p.parse_args()
+    if bool(args.dataset) != bool(args.census):
+        p.error("Both dataset and census are required")
+    run(args)

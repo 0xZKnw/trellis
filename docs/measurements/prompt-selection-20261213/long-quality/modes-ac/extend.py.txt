@@ -1,0 +1,217 @@
+"""Reproduce the four-way paired pilot. Run from the repository root."""
+
+import argparse
+import json
+import os
+import signal
+import subprocess
+from pathlib import Path
+
+from census import DATA_SHA, checksum, public, save, sha
+
+from benchmarks.context_probe import response_format
+from benchmarks.eval_prompt_selection import GREEDY, Client, lookup
+from benchmarks.prompt_selection import prepare
+
+MODES = ["full", "ultra_quality", "balanced", "fast"]
+TIMEOUT = 150
+
+
+def expected_rows(n: int, k: int) -> int:
+    """
+    pre: 0 < n <= 262144
+    pre: 0 <= k <= 3
+    post: 0 < __return__ <= n
+    post: (__return__ == n) == (k == 0 or n < 4096)
+    post: (n - __return__) % 56 == 0
+    """
+    return n if n < 4096 else n - min(n // 64 * k // 4, n // 64 - 32) * 56
+
+
+class Probe(Client):
+    mode = "full"
+    received: list[tuple[int, int]]
+
+    def event(self, deadline):
+        event = super().event(deadline)
+        # Schema rejection precedes recovery of the id. One request at a time.
+        if event["type"] == "error" and event.get("request_id") == "":
+            event["request_id"] = None
+        if event["type"] == "photon_prefill":
+            if event["request_id"] != f"q4mtp-{self.count}":
+                raise ValueError("Stale event")
+            self.received.append((event["input_tokens"], event["qsa_rows"]))
+        return event
+
+    def generate(self, *args, **kwargs):
+        self.received = []
+        if self.mode != "full":
+            kwargs["photon"] = self.mode
+        return super().generate(*args, **kwargs)
+
+    def run(self, mode, doc, question, target):
+        self.mode = mode
+        r = self.ask(doc, question, True, 24, TIMEOUT, matched_header=True)
+        n = r["prompt_tokens"]
+        physical = expected_rows(n, MODES.index(mode))
+        if self.received != ([] if mode == "full" else [(n, physical)]):
+            raise ValueError(f"Incorrect prefill: {self.received} expected {n}/{physical}")
+        return dict(r, qsa_rows=physical, correct=r["answer"] == target)
+
+
+def jobs(args):
+    meta = json.loads((args.root / "blind/census.json").read_text())
+    refs = {}
+    for part in ["dev", "unseen"]:
+        previous = json.loads((args.root / f"quality-aa/{part}.json").read_text())
+        if previous["status"] != "complete":
+            raise ValueError("Incomplete controls")
+        for r in previous["rows"]:
+            refs[r["id"]] = r["full"]["prompt_sha256"]
+    if (
+        len(refs) != 39
+        or meta["status"] != "complete"
+        or meta["dataset"] != DATA_SHA
+        or len(meta["rows"]) != 503
+        or meta["tokenizer"] != checksum(args.model / "tokenizer.json")
+    ):
+        raise ValueError("Unverified controls")
+    selected = []
+    for doc, info in zip(public(args.dataset), meta["rows"], strict=True):
+        if not 0 < info["source_tokens"] <= 18000:
+            continue
+        source = doc["context"]
+        q = response_format(
+            doc["question"]
+            + "\n"
+            + "\n".join(f"{letter}. " + doc["choice_" + letter] for letter in "ABCD")
+            + "\nReply with only the letter of the correct option (A, B, C or D)."
+        )
+        digest = sha(prepare(source, q, full=True, matched_header=True)[0])
+        if (
+            doc["_id"] != info["id"]
+            or sha(source) != info["source_sha256"]
+            or digest != refs[doc["_id"]]
+            or doc["answer"] not in list("ABCD")
+        ):
+            raise ValueError("Prompt drift")
+        selected.append((dict(info, expected=doc["answer"], digest=digest), source, q))
+    if len(selected) != 39 or len({r["id"] for r, _, _ in selected}) != 39:
+        raise ValueError("Missing or repeated controls")
+    return selected[12:39]
+
+
+def controls(p, data, warm):
+    for mode in MODES[1:]:
+        r = p.run(mode, *lookup(12, 6))
+        if r["token_hash"] != warm["token_hash"] or r["prompt_tokens"] >= 4096:
+            raise ValueError("Short path changed")
+    p.mode = "full"
+    refused = p.generate(30, 0, 2, GREEDY, photon="invalid", expect_error=True)
+    data["refusal"] = refused["message"]
+    if data["refusal"] != "invalid bridge request":
+        raise ValueError("Unexpected refusal")
+    p.mode = "fast"
+    p.generate(
+        45,
+        0,
+        3,
+        GREEDY,
+        messages=[{"role": "user", "content": lookup(320, 135)[0]}],
+        cancel_at="context_usage",
+    )
+    for index in [135, 87, 211]:
+        for mode in MODES:
+            r = p.run(mode, *lookup(320, index))
+            data["rows"].append(dict(index=index, expected=lookup(320, index)[2], mode=mode, **r))
+            if r["prompt_tokens"] < 4096:
+                raise ValueError("Fallback")
+    if p.run("full", *lookup(12, 6))["token_hash"] != warm["token_hash"]:
+        raise ValueError("State leaked")
+
+
+def pilot(p, data, tasks, out):
+    for i, (info, source, q) in enumerate(tasks + tasks[:2]):
+        j = (i if i < 27 else i - 27) % 4
+        order = MODES[j:] + MODES[:j]
+        if i >= 27:
+            order.reverse()
+        row = dict(
+            info,
+            order=order,
+            repeat=i >= 27,
+            power=subprocess.check_output(
+                ["pmset", "-g", "batt"], timeout=5, text=True
+            ).splitlines()[0],
+        )
+        data["rows"].append(row)
+        for tag in order:
+            r = p.run(tag, source, q, row["expected"])
+            row[tag] = r
+            if (
+                r["prompt_sha256"] != info["digest"]
+                or r["prompt_tokens"] < 4096
+                or r["prompt_tokens"] != row[order[0]]["prompt_tokens"]
+            ):
+                raise ValueError("Unpaired input")
+            save(out, data)
+            print(
+                i,
+                tag,
+                r["answer"],
+                row["expected"],
+                r["prompt_tokens"],
+                r["qsa_rows"],
+                round(r["first_text_s"], 3),
+                flush=True,
+            )
+
+
+def main(args):
+    with args.output.open("x"):
+        pass
+    d: dict = {"status": "running", "rows": []}
+    p = None
+    try:
+        d.update(
+            binary=checksum(args.binary),
+            model=args.model.name,
+            tokenizer=checksum(args.model / "tokenizer.json"),
+            dataset=DATA_SHA,
+            script=checksum(Path(__file__)),
+            controls=args.controls,
+        )
+        save(args.output, d)
+        tasks = jobs(args)
+        os.environ["MLXL3_QWEN4_PREFIX_STORE"] = "0"
+        p = Probe(args.binary, args.model, [])
+        p.ready(TIMEOUT)
+        warm = p.run("full", *lookup(12, 6))
+        if not warm["correct"]:
+            raise ValueError("Warmup failed")
+        if args.controls:
+            controls(p, d, warm)
+        else:
+            pilot(p, d, tasks, args.output)
+        p.close()
+        if p.process.returncode != 0:
+            raise ValueError("Abnormal exit")
+        d["status"] = "complete"
+    except BaseException as e:
+        d.update(status="failed", error=repr(e))
+        if p:
+            p.process.kill()
+            p.close()
+            d["stderr_tail"] = p.stderr[-4:]
+        raise
+    finally:
+        save(args.output, d)
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
+    parser = argparse.ArgumentParser()
+    for name in ("model", "binary", "dataset", "root", "output"):
+        parser.add_argument(name, type=Path)
+    parser.add_argument("--controls", action="store_true")
+    main(parser.parse_args())

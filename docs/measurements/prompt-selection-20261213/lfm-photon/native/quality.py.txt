@@ -1,0 +1,171 @@
+import gc
+import json
+import random
+import re
+import signal
+import sys
+from pathlib import Path
+from statistics import mean
+
+import mlx.core as mx
+import numpy as np
+import objects3
+import simple
+from census import save, sha
+from eval_lfm import encode
+from benchmarks import lfm_hierarchical as n
+from benchmarks import lfm_photon as b
+
+COLORS = "red blue black green yellow white orange pink".split()
+
+
+def questions(root):
+    for group, mod in [("color", simple), ("object", objects3)]:
+        previous = json.loads((root / (mod.__name__ + ".json")).read_text())["rows"]
+        for (kind, text, answer), old in zip(mod.task_list(), previous, strict=True):
+            assert sha(text) == old["input"] and answer == old["expected"]
+            yield group + "-" + kind, text, answer, old["base"]["ids"]
+    rng = random.Random(741)
+    names = "Alice Bob Carol Dan Eve Frank Greg Helen".split()
+    boxes = "A B C D E F G H".split()
+    for i in range(16):
+        colors = rng.sample(COLORS, 8)
+        people = rng.sample(names, 8)
+        rows = [f"Box {k} is {color}." for k, color in zip(boxes, colors, strict=True)]
+        rows += [f"{person} owns box {k}." for person, k in zip(people, boxes, strict=True)]
+        rng.shuffle(rows)
+        x, y, z, w, v = rng.sample(range(8), 5)
+        doc = "\n".join(rows) + f"\nUpdate: Box {boxes[z]} is now {colors[x]}.\n\n"
+        for kind, q, answer in [
+            ("direct", f"What color is box {boxes[x]}?", colors[x]),
+            ("linked", f"What color is the box owned by {people[y]}?", colors[y]),
+            ("revision", f"What is the latest color of box {boxes[z]}?", colors[x]),
+            (
+                "pair",
+                f"What colors are boxes {boxes[w]} and {boxes[v]}, in this order?",
+                f"{colors[w]} {colors[v]}",
+            ),
+        ]:
+            yield (
+                kind,
+                doc
+                + q
+                + (
+                    " Reply with just two colors separated by a space."
+                    if kind == "pair"
+                    else " Reply with one color only."
+                ),
+                answer,
+                None,
+            )
+
+
+def run(model, tok, ids, student):
+    if student:
+        state = n.State()
+        x = n.scores(model, ids, state)
+    else:
+        x, state = b.prefill(model, None, ids)
+    tokens = []
+    for j in range(12):
+        n.check(x)
+        t = mx.argmax(x).item()
+        if t == tok.eos_token_id:
+            break
+        tokens.append(t)
+        if j < 11:
+            step = mx.array([[t]])
+            x = n.scores(model, step, state) if student else model(step, cache=state)
+    return tokens, tok.decode(tokens).strip()
+
+
+def evaluate(source, root, folder, d, output, student, refs):
+    key = "new" if student else "base"
+    model, tok = n.load(source) if student else b.base(source)
+    raw = (folder / "sample5.txt").read_text()[100000:]
+    data = tok.encode(raw, add_special_tokens=False)
+    previous = json.loads((root / "extra.json").read_text())["rows"]
+    for k in range(32):
+        i = (k + 16) * 1024
+        ids = mx.array([[tok.bos_token_id] + data[i + 1 : i + 1024]])
+        assert ids.shape == (1, 1024)
+        h = model(ids, n.State()) if student else model.model(ids)
+        h = h[:, -33:-1]
+        scores = (
+            model.project(h)
+            if student
+            else model.model.embed_tokens.as_linear(h).astype(mx.float32)
+        )
+        logp = scores - mx.logsumexp(scores, axis=-1, keepdims=True)
+        assert logp.shape == (1, 32, 65536) and mx.all(mx.isfinite(logp)).item()
+        nll = -mx.take_along_axis(logp, ids[:, -32:, None], axis=-1).mean().item()
+        if not student:
+            assert abs(nll - previous[k]["base_nll"]) < 0.0001
+            refs.append(np.array(logp))
+            d["language"].append({"base": nll})
+        else:
+            p = mx.array(refs[k])
+            d["language"][k].update(
+                new=nll,
+                same=mx.sum(mx.argmax(p, axis=-1) == mx.argmax(logp, axis=-1)).item(),
+                kl=mx.mean(mx.sum(mx.exp(p) * (p - logp), axis=-1)).item(),
+            )
+    for i, (kind, text, answer, expected) in enumerate(questions(root)):
+        ids = encode(tok, text)
+        tokens, reply = run(model, tok, ids, student)
+        if not student:
+            assert expected is None or expected == tokens, (i, expected, tokens)
+            d["rows"].append(
+                dict(kind=kind, question=sha(text), expected=answer, length=ids.shape[1])
+            )
+        r = d["rows"][i]
+        assert r["question"] == sha(text) and r["length"] == ids.shape[1]
+        parsed = " ".join(x for x in re.findall("[a-z]+", reply.lower()) if x in COLORS)
+        r[key] = dict(text=reply, ids=tokens, correct=reply == answer, colors=parsed == answer)
+        if i % 16 == 0:
+            save(output, d)
+    assert i == 111
+    save(output, d)
+
+
+def main(base, model, root, folder, output):
+    output.touch(exist_ok=False)
+    d = dict(status="running", language=[], rows=[])
+    refs = []
+    try:
+        for student, path in [(False, base), (True, model)]:
+            evaluate(path, root, folder, d, output, student, refs)
+            gc.collect()
+            mx.clear_cache()
+        a = d["language"]
+        print(
+            "language",
+            mean(x["base"] for x in a),
+            mean(x["new"] for x in a),
+            sum(x["same"] for x in a),
+            mean(x["kl"] for x in a),
+        )
+        for kind in sorted({r["kind"] for r in d["rows"]}):
+            group = [r for r in d["rows"] if r["kind"] == kind]
+            print(
+                kind,
+                len(group),
+                *[
+                    sum(r[key][metric] for r in group)
+                    for metric in ("correct", "colors")
+                    for key in ("base", "new")
+                ],
+            )
+        d["status"] = "complete"
+    except BaseException as e:
+        d.update(status="failed", error=repr(e))
+        raise
+    finally:
+        save(output, d)
+
+
+if __name__ == "__main__":
+    mx.set_cache_limit(384 * 1024**2)
+    signal.signal(signal.SIGALRM, signal.default_int_handler)
+    signal.alarm(300)
+    main(*map(Path, sys.argv[1:]))

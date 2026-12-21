@@ -1,0 +1,153 @@
+"""Build a query index from a Qwen4 EXL3 checkpoint's unquantized token table.
+
+This is an external retrieval aid. It does not replace the language model or
+reconstruct missing PHOTON layers. The engine still receives original text.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import tempfile
+from pathlib import Path
+
+import numpy as np
+from safetensors import safe_open
+from safetensors.numpy import save_file
+
+TABLE = "model.language_model.embed_tokens.weight"
+INDEX = "model.safetensors.index.json"
+RANK = 128
+
+
+def digest(path: Path) -> str:
+    with path.open("rb") as file:
+        return hashlib.file_digest(file, "sha256").hexdigest()
+
+
+def source(model: Path) -> np.ndarray:
+    """Map only the validated BF16 tensor, without expanding the expert shards."""
+    part = json.loads((model / INDEX).read_text())["weight_map"][TABLE]
+    if Path(part).name != part or not part.endswith(".safetensors"):
+        raise ValueError("Invalid shard name")
+    path = model / part
+    with safe_open(path, framework="numpy") as shard:
+        item = shard.get_slice(TABLE)
+        shape = tuple(item.get_shape())
+        if item.get_dtype() != "BF16" or len(shape) != 2 or min(shape) < RANK:
+            raise ValueError("Expected a BF16 token matrix")
+    with path.open("rb") as file:
+        length = int.from_bytes(file.read(8), "little")
+        begin, end = json.loads(file.read(length))[TABLE]["data_offsets"]
+    if end - begin != 2 * shape[0] * shape[1] or 8 + length + end > path.stat().st_size:
+        raise ValueError("Invalid embedding extent")
+    return np.memmap(path, mode="r", dtype="<u2", offset=8 + length + begin, shape=shape)
+
+
+def floats(raw: np.ndarray) -> np.ndarray:
+    values = (raw.astype("<u4") << 16).view("<f4")
+    if not np.isfinite(values).all():
+        raise ValueError("Non-finite source")
+    return values
+
+
+def unit(x: np.ndarray) -> np.ndarray:
+    return x / np.maximum(np.linalg.norm(x, axis=-1, keepdims=True), 1e-8)
+
+
+def convert(model: Path, output: Path) -> None:
+    if output.exists():
+        raise FileExistsError(output)
+    raw = source(model)
+    n = len(raw)
+    calibration = unit(floats(raw[np.linspace(0, n - 1, min(n, 8192), dtype=int)]))
+    center = calibration.mean(axis=0)
+    calibration -= center
+    _, basis = np.linalg.eigh(calibration.T @ calibration)
+    projection = basis[:, -RANK:]
+    vectors = np.empty((n, RANK), np.float16)
+    for start in range(0, n, 2048):
+        batch = unit(floats(raw[start : start + 2048]))
+        vectors[start : start + len(batch)] = unit((batch - center) @ projection)
+    if not np.isfinite(vectors).all() or not np.any(vectors):
+        raise ValueError("Degenerate projection")
+    metadata = {
+        "index": digest(model / INDEX),
+        "tokenizer": digest(model / "tokenizer.json"),
+        "source": hashlib.sha256(raw).hexdigest(),
+        "format": "qwen4-retrieval-v1",
+    }
+    with tempfile.TemporaryDirectory(dir=output.parent) as temp:
+        path = Path(temp) / "table.safetensors"
+        save_file({"vectors": vectors}, str(path), metadata=metadata)
+        output.hardlink_to(path)
+
+
+def load_vectors(model: Path, path: Path) -> np.ndarray:
+    raw = source(model)
+    with safe_open(path, framework="numpy") as data:
+        if data.metadata() != {
+            "index": digest(model / INDEX),
+            "tokenizer": digest(model / "tokenizer.json"),
+            "source": hashlib.sha256(raw).hexdigest(),
+            "format": "qwen4-retrieval-v1",
+        }:
+            raise ValueError("This index belongs to a different checkpoint")
+        table = data.get_slice("vectors")
+        if tuple(table.get_shape()) != (len(raw), RANK) or table.get_dtype() != "F16":
+            raise ValueError("Invalid retrieval dimensions")
+        vectors = data.get_tensor("vectors")
+        if not np.isfinite(vectors).all() or not np.any(vectors):
+            raise ValueError("Invalid retrieval vectors")
+        return vectors
+
+
+def relevance(leaves: np.ndarray, query: np.ndarray) -> np.ndarray:
+    """Top-down support from groups of sixteen, groups of four and individual blocks."""
+    if leaves.ndim != 2 or not len(leaves) or query.shape != (leaves.shape[1],):
+        raise ValueError("Invalid feature shape")
+    scores = np.zeros(len(leaves), dtype=np.float32)
+    for width in (16, 4, 1):
+        pooled = np.add.reduceat(leaves, np.arange(0, len(leaves), width), axis=0)
+        cos = unit(pooled) @ unit(query)
+        scores += np.repeat(cos, width)[: len(leaves)] / np.sqrt(width)
+    if not np.isfinite(scores).all():
+        raise ValueError("Non-finite score")
+    return scores
+
+
+class Retriever:
+    def __init__(self, model: Path, path: Path):
+        from tokenizers import Tokenizer
+
+        self.vectors = load_vectors(model, path)
+        self.tokenizer = Tokenizer.from_file(str(model / "tokenizer.json"))
+        self.tokenizer.no_padding()
+        self.tokenizer.no_truncation()
+
+    def __call__(self, doc: str, question: str) -> list[int]:
+        chunks = [doc[i : i + 384] for i in range(0, len(doc), 384)]
+        enc = self.tokenizer.encode_batch_fast([*chunks, question], add_special_tokens=False)
+        ids = np.asarray([i for block in enc for i in block.ids], dtype=np.int32)
+        if not len(ids) or ids.min() < 0 or ids.max() >= len(self.vectors):
+            raise ValueError("Invalid token ID")
+        freq = np.bincount(ids)
+        features = self.vectors[ids].astype(np.float32) / np.sqrt(
+            freq[ids, None].astype(np.float32)
+        )
+        # Prefix differences also handle empty blocks without duplicating their neighbour.
+        stops = np.cumsum([len(x) for x in enc])
+        sums = np.cumsum(features, axis=0, dtype=np.float64)
+        sums = np.vstack((np.zeros((1, features.shape[1])), sums))
+        v = np.diff(sums[np.r_[0, stops]], axis=0).astype(np.float32)
+        scores = relevance(v[:-1], v[-1])
+        return [384 * int(i) for i in np.argsort(-scores, kind="stable") if scores[i] > 0]
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("model", type=Path)
+    parser.add_argument("output", type=Path)
+    args = parser.parse_args()
+    convert(args.model, args.output)

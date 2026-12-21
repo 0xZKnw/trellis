@@ -35,6 +35,13 @@ fn nano_sc_separate_ranges() {
     kani::cover!(!valid && end_scales == len + 1 && end_words <= y);
 }
 
+// Reuse recent confirmed experts across both rows. Keep the extra window
+// reserve separate: a speculative cohort never occupies a retained slot.
+pub(super) fn window_slots(limit: u64) -> Option<usize> {
+    let slots = (limit / super::decode_budget::LARGE).min(112) as usize;
+    (slots >= TOP).then_some(slots)
+}
+
 // Only uniform K2 has both the in-record scales and these exact view offsets.
 pub(super) fn contiguous(separate_scales: bool, k: i32, bytes: usize) -> bool {
     !separate_scales && k == 2 && bytes == BYTES
@@ -76,6 +83,26 @@ pub(super) fn cohort(ids: &[u32; TOP], resident: [bool; TOP]) -> Option<Cohort> 
 #[kani::proof]
 #[kani::unwind(11)]
 fn nano_sc_cohort() {
+    let limit: u64 = kani::any();
+    let old: usize = kani::any();
+    let hits: usize = kani::any();
+    let charge = super::decode_budget::LARGE;
+    if let Some(cap) = window_slots(limit) {
+        assert!((TOP..=112).contains(&cap));
+        assert!(cap as u64 * charge <= limit);
+        assert!(cap == 112 || (cap as u64 + 1) * charge > limit);
+        let kept = super::retain_experts(cap, old, hits);
+        assert_eq!(kept.is_some(), old <= cap && hits <= TOP && hits <= old);
+        if let Some(kept) = kept {
+            assert!(kept + TOP <= cap && kept + hits <= old);
+            assert!(kept + TOP == cap || kept + hits == old);
+            kani::cover!(cap == 112 && old == 112 && hits == 0 && kept == 102);
+            kani::cover!(cap == TOP && hits == TOP && kept == 0);
+        }
+    } else {
+        assert!(limit < TOP as u64 * charge);
+        kani::cover!(limit == TOP as u64 * charge - 1);
+    }
     let separate: bool = kani::any();
     let k: i32 = kani::any();
     let bytes: usize = kani::any();
@@ -123,6 +150,22 @@ fn nano_sc_cohort() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paired_capacity_tracks_the_bytes_left_after_the_window_reserve() {
+        let bytes = 1_638_400;
+        for n in 0..=125 {
+            for slack in [0, bytes - 1] {
+                let expected = match n {
+                    0..10 => None,
+                    10..=111 => Some(n as usize),
+                    _ => Some(112),
+                };
+                assert_eq!(window_slots(n * bytes + slack), expected);
+            }
+        }
+        assert_eq!(window_slots(u64::MAX), Some(112));
+    }
 
     #[test]
     fn separate_sc_ranges_require_two_complete_disjoint_records() {

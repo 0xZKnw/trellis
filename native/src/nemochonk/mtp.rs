@@ -317,6 +317,8 @@ impl Head {
 pub(super) struct State {
     kv: Option<(Array, Array)>,
     blocks: DraftBlocks,
+    pub(super) second: Option<usize>,
+    pub(super) double_drafts: usize,
 }
 
 impl State {
@@ -384,7 +386,31 @@ impl State {
         w: &Weights,
         hidden: &Array,
         next: usize,
+        remaining: usize,
     ) -> Result<usize> {
+        ensure!(self.second.is_none(), "unconsumed proposal");
+        let (id, activation) = self.propose(h, w, hidden, next)?;
+        if !w.triple.is_empty() && remaining >= 3 && id != 2 {
+            let (k, v) = self.kv.as_ref().context("missing head state")?;
+            let mut branch = State {
+                kv: Some((k.try_clone()?, v.try_clone()?)),
+                blocks: self.blocks.clone(),
+                ..State::default()
+            };
+            let (second, _) = branch.propose(h, w, &activation, id)?;
+            self.double_drafts += 1;
+            self.second = (second != 2).then_some(second);
+        }
+        Ok(id)
+    }
+
+    fn propose(
+        &mut self,
+        h: &Head,
+        w: &Weights,
+        hidden: &Array,
+        next: usize,
+    ) -> Result<(usize, Array)> {
         let (input, a) = self.append(h, w, hidden, next)?;
         let (k, v) = self.kv.as_ref().context("missing MTP KV")?;
         let shortcut = input.rms_norm(&h.shortcut, 1e-5)?;
@@ -418,13 +444,14 @@ impl State {
                 "incomplete draft logits"
             );
             let slot = verify_draft(&scores, 0).context("invalid compact draft scores")?;
-            return draft_token(blocks[slot / 128], slot).context("invalid draft token");
+            let id = draft_token(blocks[slot / 128], slot).context("invalid draft token")?;
+            return Ok((id, draft));
         }
         let scores = w.project("output", &draft)?.to_f32()?;
         let id = greedy(&scores)?;
         #[cfg(test)]
         acceptance::record(k.shape()[0], next, scores);
-        Ok(id)
+        Ok((id, draft))
     }
 }
 

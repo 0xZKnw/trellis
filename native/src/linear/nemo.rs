@@ -51,6 +51,12 @@ impl Plan {
         self.output / (self.grid / 256) / 16
     }
 
+    pub(crate) fn triple(p: &Exl3Linear) -> Result<Option<Self>> {
+        ensure!(p.cb == Codebook::Mul1, "triple requires SC");
+        let tile = crate::nemochonk::sc::geometry::triple_tile(p.rows, p.cols, p.k);
+        Self::build(p, 3, p.cols, tile)
+    }
+
     pub(crate) fn draft(p: &Exl3Linear) -> Result<Option<Self>> {
         ensure!(
             (p.rows, p.cols) == (3072, 262144)

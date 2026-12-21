@@ -1,6 +1,8 @@
 //! MCG and MUL1 K2/K2.5 decode. Keep independent immutable weight arrays so a queued MLX
 //! operation can outlive eviction without a slot overwrite or a GPU fence.
+mod shared;
 use super::pipeline::{self, Reuse};
+use super::share;
 use super::{EXPERTS, INNER, LATENT, TOP, decode_budget, experts::relu2, retain_experts};
 use crate::{
     array::{self, Array, Dtype},
@@ -685,6 +687,17 @@ fn reserve<T>(
 #[derive(Default)]
 pub(super) struct Cache {
     entries: Vec<(u32, Pair)>,
+    pub(super) window_slots: Option<usize>,
+    pub(super) hybrid: Option<Box<super::hybrid::History>>,
+    pub(super) recovered: usize,
+    pub(super) c_reads: usize,
+    pub(super) c_prefetch: usize,
+    pub(super) c_calls: usize,
+    pub(super) share: bool,
+    pub(super) shared_banks: usize,
+    pub(super) shared_jobs: usize,
+    pub(super) c_saved_a: usize,
+    pub(super) c_saved_b: usize,
     reuse: Option<Box<Reuse>>,
     prediction: Option<Prediction>,
     pub(super) prefetched: usize,
@@ -704,6 +717,12 @@ pub(super) struct Pending {
     ids: [u32; TOP],
     missing: Vec<u32>,
     loaded: Vec<Pair>,
+}
+
+struct Third<'a> {
+    ids: &'a [u32; TOP],
+    pred: Option<Prediction>,
+    held: Vec<(u32, Pair)>,
 }
 
 #[derive(Default, Clone, Copy, serde::Serialize)]
@@ -791,6 +810,7 @@ impl Cache {
         p: &str,
         ids: [u32; TOP],
         prediction: Option<Prediction>,
+        held: Vec<(u32, Pair)>,
     ) -> Result<Pending> {
         let layer = w
             .reader
@@ -799,17 +819,28 @@ impl Cache {
             .context("missing packed window layer")?;
         let hit = |id: &u32| self.entries.iter().find(|e| e.0 == *id).map(|e| &e.1);
         let missing: Vec<_> = ids.iter().copied().filter(|id| hit(id).is_none()).collect();
+        let fresh;
+        let demand = if held.is_empty() {
+            &missing
+        } else {
+            fresh = missing
+                .iter()
+                .copied()
+                .filter(|&key| !held.iter().any(|e| e.0 == key))
+                .collect::<Vec<_>>();
+            &fresh
+        };
         let loaded = if let Some(prediction) = prediction {
-            let (pairs, _, used) = prediction.fetch(layer, &missing, w.reader.split)?;
+            let (pairs, _, used) = prediction.fetch(layer, demand, w.reader.split)?;
             self.useful += used;
             pairs
         } else {
-            packed(layer, &missing, w.reader.split)?.0
+            packed(layer, demand, w.reader.split)?.0
         };
-        ensure!(
-            loaded.len() == missing.len(),
-            "incomplete speculative expert batch"
-        );
+        let n = held.len();
+        let loaded = super::hybrid::restore(&missing, held, loaded)
+            .context("incomplete speculative expert batch")?;
+        self.recovered += n;
         Ok(Pending {
             ids,
             missing,
@@ -825,30 +856,67 @@ impl Cache {
         a: [u32; TOP],
         b: [u32; TOP],
     ) -> Result<([Array; 2], Pending)> {
+        self.window_with(w, p, latent, [a, b], None, None)
+    }
+
+    fn window_with(
+        &mut self,
+        w: &super::generate::Weights,
+        p: &str,
+        latent: &Array,
+        [a, b]: [[u32; TOP]; 2],
+        mut extra: Option<&mut Third<'_>>,
+        plan: Option<&share::Plan>,
+    ) -> Result<([Array; 2], Pending)> {
         let prediction = if w.parallel_reads {
             self.read_second(&w.reader, p, &a, &b)
         } else {
             None
+        };
+        let mut held = Vec::new();
+        let single;
+        let first_latent = if plan.is_some() || w.joint_experts {
+            latent
+        } else {
+            single = latent.slice(0, 0, 1)?;
+            &single
         };
         let first = if w.joint_experts {
             self.prepare(w, p, &a, 32, None, None)?;
             None
         } else if w.parallel_reads
             && w.sc_decode().is_some()
-            && let Some((first, upload)) = self.enqueue_sc(w, p, &latent.slice(0, 0, 1)?, &a)?
+            && let Some((first, upload)) =
+                self.enqueue_sc_block(w, p, first_latent, &a, plan.map(|s| &s.blocks[0]))?
         {
             // Schedule behind the upload fence; only a completed first
             // route may affect which entries the speculative route finds.
             Array::async_eval_all(&[&first])?;
-            self.complete_sc(upload, w.layer_limit)?;
+            if let Some(c) = extra.take() {
+                c.pred = self.prefetch_third(&w.reader, p, &a, &b, c.ids);
+                let capture = Some(((&b, &mut held), Some((c.ids, &mut c.held))));
+                self.complete_with(upload, w.layer_limit, capture)?;
+            } else {
+                let capture = self.hybrid.is_some().then_some(((&b, &mut held), None));
+                self.complete_with(upload, w.layer_limit, capture)?;
+            }
             Some(first)
         } else {
-            let first = self.forward(w, p, &latent.slice(0, 0, 1)?, &a, 32)?;
+            let first = if let Some(s) = plan {
+                self.prepare(w, p, &a, 32, None, None)?;
+                let ready = self.entries[..TOP].iter().map(|e| &e.1).collect::<Vec<_>>();
+                shared::project(latent, &ready, &s.blocks[0])?
+            } else {
+                self.forward(w, p, first_latent, &a, 32)?
+            };
             Array::async_eval_all(&[&first])?;
             Some(first)
         };
         // Resolve hits *after* admitting a: this also accounts for evictions.
-        let pending = self.stage(w, p, b, prediction)?;
+        if let Some(c) = extra {
+            c.pred = self.prefetch_third(&w.reader, p, &a, &b, c.ids);
+        }
+        let pending = self.stage(w, p, b, prediction, held)?;
         let mut cold = pending.loaded.iter();
         let rows = b
             .iter()
@@ -861,7 +929,17 @@ impl Cache {
             })
             .collect::<Option<Vec<_>>>()
             .context("missing speculative expert")?;
-        let outputs = if let Some(first) = first {
+        let outputs = if let Some(s) = plan {
+            let first = first.context("missing shared A")?;
+            let b = &s.blocks[1];
+            // A fully shared B has no new work. The alias is skipped by restore.
+            let second = if b.length > 0 {
+                shared::project(latent, &rows, b)?
+            } else {
+                first.try_clone()?
+            };
+            [first, second]
+        } else if let Some(first) = first {
             [
                 first,
                 project_subset(
@@ -889,19 +967,193 @@ impl Cache {
         Ok((outputs, pending))
     }
 
+    fn prefetch_third(
+        &mut self,
+        reader: &Reader,
+        p: &str,
+        a: &[u32; TOP],
+        b: &[u32; TOP],
+        c: &[u32; TOP],
+    ) -> Option<Prediction> {
+        // Every B expert will be resident after B. Mask it with a known A hit.
+        let wanted = c.map(|id| if b.contains(&id) { a[0] } else { id });
+        let pred = self.read_second(reader, p, a, &wanted)?;
+        self.c_prefetch += pred.ids.len();
+        Some(pred)
+    }
+
+    pub(super) fn trio(
+        &mut self,
+        w: &super::generate::Weights,
+        p: &str,
+        z: &Array,
+        [a, b, c]: [[u32; TOP]; 3],
+    ) -> Result<([Array; 3], [Pending; 2])> {
+        ensure!(
+            self.hybrid.is_some() && w.parallel_reads && z.shape() == [3, LATENT as i32],
+            "invalid triple"
+        );
+        let mut third = Third {
+            ids: &c,
+            pred: None,
+            held: Vec::new(),
+        };
+        let plan = if self.share {
+            ensure!(
+                !w.joint_experts && w.expert_rotations && w.sc_decode().is_some(),
+                "shared mode"
+            );
+            let plan = share::plan([a, b, c]).context("invalid shared routes")?;
+            Some(plan)
+        } else {
+            None
+        };
+        let pair;
+        let latent = if plan.is_some() {
+            z
+        } else {
+            pair = z.slice(0, 0, 2)?;
+            &pair
+        };
+        let ([x, y], second) =
+            self.window_with(w, p, latent, [a, b], Some(&mut third), plan.as_ref())?;
+        if plan.as_ref().is_none_or(|s| s.blocks[1].length != 0) {
+            Array::async_eval_all(&[&y])?;
+        }
+        let Third { pred, held, .. } = third;
+        let history = self.hybrid.as_deref().context("missing hybrid")?;
+        ensure!(history.decoding, "third row during prefill");
+        let hits = {
+            // Before B is committed all ten of its inputs are available,
+            // either in A's live cache or in B's privately staged misses.
+            c.map(|id| {
+                self.entries
+                    .iter()
+                    .find(|e| e.0 == id)
+                    .map(|e| &e.1)
+                    .or_else(|| {
+                        second
+                            .missing
+                            .iter()
+                            .position(|&k| k == id)
+                            .and_then(|i| second.loaded.get(i))
+                    })
+            })
+        };
+        let missing: Vec<_> = c
+            .into_iter()
+            .zip(hits)
+            .filter_map(|(id, hit)| hit.is_none().then_some(id))
+            .collect();
+        let fresh;
+        let demand = if held.is_empty() {
+            &missing
+        } else {
+            fresh = missing
+                .iter()
+                .copied()
+                .filter(|id| !held.iter().any(|e| e.0 == *id))
+                .collect();
+            &fresh
+        };
+        let layer = w.reader.layers.get(p).context("missing third layer")?;
+        let loaded = if let Some(pred) = pred {
+            let (pairs, _, used) = pred.fetch(layer, demand, w.reader.split)?;
+            self.useful += used;
+            pairs
+        } else {
+            packed(layer, demand, w.reader.split)?.0
+        };
+        self.c_saved_a += held.len();
+        let loaded = super::hybrid::restore(&missing, held, loaded).context("incomplete third")?;
+        self.c_reads += demand.len();
+        self.c_calls += 1;
+        let mut cold = loaded.iter();
+        let choices = hits
+            .into_iter()
+            .map(|hit| hit.or_else(|| cold.next()))
+            .collect::<Option<Vec<_>>>()
+            .context("missing third expert")?;
+        ensure!(cold.len() == 0, "stale third batch");
+        let outputs = if let Some(plan) = plan {
+            let block = &plan.blocks[2];
+            let out = if block.length == 0 {
+                x.try_clone()?
+            } else {
+                shared::project(z, &choices, block)?
+            };
+            let restored = shared::restore(&plan, [&x, &y, &out])?;
+            for block in plan.blocks {
+                self.shared_banks += block.banks;
+                self.shared_jobs += block.jobs;
+            }
+            restored
+        } else {
+            [
+                x,
+                y,
+                project_subset(&z.slice(0, 2, 3)?, &choices, w.expert_rotations, true)?,
+            ]
+        };
+        Ok((
+            outputs,
+            [
+                second,
+                Pending {
+                    ids: c,
+                    missing,
+                    loaded,
+                },
+            ],
+        ))
+    }
+
     pub(super) fn commit(&mut self, pending: Pending, limit: u64) -> Result<()> {
-        reserve(
-            &mut self.entries,
-            &pending.ids,
-            pipeline::MAX_SLOTS,
-            |ids| {
-                ensure!(ids == pending.missing, "stale speculative cache");
-                Ok(pending.loaded)
-            },
-        )?;
+        self.commit_with(pending, limit, None)
+    }
+
+    pub(super) fn commit_prefix(
+        &mut self,
+        [b, mut c]: [Pending; 2],
+        count: usize,
+        limit: u64,
+    ) -> Result<()> {
+        ensure!(matches!(count, 1 | 2), "invalid accepted prefix");
+        if count == 1 {
+            return self.commit(b, limit);
+        }
+        let mut evicted = Vec::new();
+        let capture = Some(((&c.ids, &mut evicted), None));
+        self.commit_with(b, limit, capture)?;
+        if !evicted.is_empty() {
+            self.c_saved_b += evicted.len();
+            let now: Vec<_> = c
+                .ids
+                .iter()
+                .copied()
+                .filter(|id| !self.entries.iter().any(|e| e.0 == *id))
+                .collect();
+            c.loaded = super::hybrid::reconcile(&now, &c.missing, evicted, c.loaded)
+                .context("stale third admission")?;
+            c.missing = now;
+        }
+        self.commit(c, limit)
+    }
+
+    fn commit_with(
+        &mut self,
+        pending: Pending,
+        limit: u64,
+        capture: super::hybrid::Capture<'_, Pair>,
+    ) -> Result<()> {
+        let capacity = self.reserve_capacity();
+        reserve(&mut self.entries, &pending.ids, capacity, |ids| {
+            ensure!(ids == pending.missing, "stale speculative cache");
+            Ok(pending.loaded)
+        })?;
         self.hits += TOP - pending.missing.len();
         self.early_submissions += 1;
-        self.retain(true, limit)
+        self.retain(true, limit, capture)
     }
 
     pub(super) fn predict(&mut self, reader: &Reader, p: &str, ids: &[u32; TOP]) -> Result<()> {
@@ -926,7 +1178,23 @@ impl Cache {
     }
 
     pub(super) fn slots(&self, fixed: usize) -> usize {
-        self.reuse.as_ref().map_or(fixed, |r| r.slots)
+        self.window_slots
+            .unwrap_or_else(|| self.reuse.as_ref().map_or(fixed, |r| r.slots))
+    }
+    fn reserve_capacity(&self) -> usize {
+        // Hold the previous tail until the frequency filter chooses its victims.
+        self.window_slots.unwrap_or(pipeline::MAX_SLOTS) + TOP * usize::from(self.hybrid.is_some())
+    }
+
+    pub(super) fn resize_hybrid(&mut self, cap: usize) -> Result<()> {
+        ensure!((40..=96).contains(&cap), "hybrid budget");
+        let h = self.hybrid.as_mut().context("missing prompt history")?;
+        ensure!(!h.decoding, "repeated prompt boundary");
+        h.start();
+        self.window_slots = Some(cap);
+        self.entries.truncate(cap);
+        self.charged = self.entries.iter().map(|(_, p)| Self::charge(p)).sum();
+        Ok(())
     }
     pub(super) fn len(&self) -> usize {
         self.entries.len()
@@ -958,7 +1226,7 @@ impl Cache {
         );
         let plan = w.pipeline;
         let capacity = if plan.adaptive() {
-            pipeline::MAX_SLOTS
+            self.reserve_capacity()
         } else {
             capacity
         };
@@ -995,7 +1263,7 @@ impl Cache {
             self.hits += TOP - missing.len();
             Ok(loaded)
         })?;
-        self.retain(plan.adaptive(), limit)?;
+        self.retain(plan.adaptive(), limit, None)?;
         if let Some(t) = start {
             self.profile.cache_ns += (t.elapsed().as_nanos() as u64).saturating_sub(read_ns);
         }
@@ -1008,6 +1276,17 @@ impl Cache {
         p: &str,
         latent: &Array,
         ids: &[u32; TOP],
+    ) -> Result<Option<(Array, ScPending)>> {
+        self.enqueue_sc_block(w, p, latent, ids, None)
+    }
+
+    fn enqueue_sc_block(
+        &mut self,
+        w: &super::generate::Weights,
+        p: &str,
+        latent: &Array,
+        ids: &[u32; TOP],
+        block: Option<&share::Block>,
     ) -> Result<Option<(Array, ScPending)>> {
         use super::sc_io::{BYTES, SCALES, WORDS, cohort};
         if w.sc_decode().is_none()
@@ -1074,7 +1353,11 @@ impl Cache {
                     .context("missing SC expert")
             })
             .collect::<Result<Vec<_>>>()?;
-        let output = project_subset(latent, &active, true, true)?;
+        let output = if let Some(block) = block {
+            shared::project(latent, &active, block)?
+        } else {
+            project_subset(latent, &active, true, true)?
+        };
         let batch = Pending {
             ids: *ids,
             missing,
@@ -1092,6 +1375,14 @@ impl Cache {
     }
 
     pub(super) fn complete_sc(&mut self, item: ScPending, limit: u64) -> Result<()> {
+        self.complete_with(item, limit, None)
+    }
+    fn complete_with(
+        &mut self,
+        item: ScPending,
+        limit: u64,
+        capture: super::hybrid::Capture<'_, Pair>,
+    ) -> Result<()> {
         item.upload.finish()?;
         let batch = item.batch;
         if let Some(begin) = item.start {
@@ -1100,17 +1391,13 @@ impl Cache {
             self.profile.misses += batch.missing.len();
             self.profile.records += item.records;
         }
-        reserve(
-            &mut self.entries,
-            &batch.ids,
-            pipeline::MAX_SLOTS,
-            |missing| {
-                ensure!(missing == batch.missing, "SC resident set changed");
-                Ok(batch.loaded)
-            },
-        )?;
+        let capacity = self.reserve_capacity();
+        reserve(&mut self.entries, &batch.ids, capacity, |missing| {
+            ensure!(missing == batch.missing, "SC resident set changed");
+            Ok(batch.loaded)
+        })?;
         self.hits += TOP - batch.missing.len();
-        self.retain(true, limit)
+        self.retain(true, limit, capture)
     }
 
     pub(super) fn forward(
@@ -1173,8 +1460,21 @@ impl Cache {
         )
     }
 
-    fn retain(&mut self, adaptive: bool, limit: u64) -> Result<()> {
-        if adaptive {
+    fn retain(
+        &mut self,
+        adaptive: bool,
+        limit: u64,
+        capture: super::hybrid::Capture<'_, Pair>,
+    ) -> Result<()> {
+        // reserve() already puts the newest cohort first in router order.
+        if let Some(h) = &mut self.hybrid {
+            ensure!(adaptive, "unexpected pipeline");
+            h.update(
+                &mut self.entries,
+                self.window_slots.context("missing capacity")?,
+                capture,
+            );
+        } else if adaptive {
             self.reuse
                 .get_or_insert_with(Default::default)
                 .update(&mut self.entries);
@@ -1184,6 +1484,10 @@ impl Cache {
             .iter()
             .map(|(_, pair)| Self::charge(pair))
             .sum();
+        ensure!(
+            self.hybrid.is_none() || self.charged <= limit,
+            "hybrid exceeded budget"
+        );
         while self.charged > limit {
             let (_, evicted) = self.entries.pop().context("empty expert cache")?;
             self.charged -= Self::charge(&evicted);
@@ -1540,6 +1844,9 @@ pub(super) fn check_sc_upload(
     array::synchronize()?;
     let layout = &mut w.reader.layers.get_mut(p).unwrap()[target].words;
     (layout.file, layout.offset) = old;
+    if w.shared_k2 {
+        shared::check(w, p, latent, ids)?;
+    }
     let (actual, pending) = cache.enqueue_sc(w, p, latent, &ids)?.unwrap();
     actual.async_eval()?;
     assert!(cache.entries.is_empty());

@@ -111,7 +111,7 @@ fn turn(
     let mtp = r.mtp
         && effort == "none"
         && tools.is_empty()
-        && r.mtp_depth == 1
+        && r.mtp_depth == model.mtp_depth()
         && sampler.is_greedy()
         && model.mtp_supported()
         && n > 1
@@ -208,6 +208,7 @@ fn turn(
         "ram_budget_bytes":result["ram_budget_bytes"],"kv_bytes":result["kv_bytes"],
         "mtp_proposed":result["mtp_proposed"],"mtp_accepted":result["mtp_accepted"],
         "mtp_windows":result["mtp_windows"],"mtp_bonus":result["mtp_bonus"],
+        "mtp_triple_prefix":result["mtp_triple_prefix"],
         "mtp_prefill_pairs":result["mtp_prefill_pairs"],
         "mtp_draft_vocab":result["mtp_draft_vocab"],
         "mtp_stopped":result["mtp_stopped"],

@@ -62,6 +62,33 @@ pub(crate) fn pair_tile(input: i32, output: i32, bits: usize) -> Option<(i32, i3
     Some((2, output / 32 * 256))
 }
 
+// Three independent rows share one tile of weights (24 accumulators).
+pub(crate) fn triple_tile(input: i32, output: i32, bits: usize) -> Option<(i32, i32)> {
+    tile(input, output, bits)?;
+    Some((1, output / 16 * 256))
+}
+
+#[cfg(kani)]
+#[kani::proof]
+fn nano_triple_tile() {
+    let m: i32 = kani::any();
+    let n: i32 = kani::any();
+    let k: usize = kani::any();
+    let p = triple_tile(m, n, k);
+    assert_eq!(p.is_some(), tile(m, n, k).is_some());
+    if let Some((nt, grid)) = p {
+        assert_eq!(nt, 1);
+        assert!(grid > 0 && grid % 256 == 0 && grid / 256 * nt * 16 == n);
+        assert!(grid <= 4_194_304);
+        assert!(m > 0 && n > 0 && m % 128 == 0 && n % 128 == 0);
+        kani::cover!(k == 3 && grid == 4_194_304);
+        kani::cover!(k == 4 && n == 4096);
+        kani::cover!(k == 6 && n == 256);
+    } else {
+        kani::cover!(n == i32::MAX && k == 4);
+    }
+}
+
 /// MLX GEMV group counts, in SIMD groups along M and N respectively.
 pub(crate) fn gemv(shape: &[i32]) -> Option<(i32, i32)> {
     match shape {
@@ -168,6 +195,7 @@ mod tests {
         ] {
             assert_eq!(tile(i, o, k), Some((nt, o * 16 / nt)));
             assert_eq!(pair_tile(i, o, k), Some((2, o * 8)));
+            assert_eq!(triple_tile(i, o, k), Some((1, o * 16)));
         }
         assert_eq!(super::super::super::nemo_tile(3072, 262144, 3, false), None);
         for (i, o, k) in [
@@ -179,6 +207,7 @@ mod tests {
         ] {
             assert_eq!(tile(i, o, k), None);
             assert_eq!(pair_tile(i, o, k), None);
+            assert_eq!(triple_tile(i, o, k), None);
         }
     }
 

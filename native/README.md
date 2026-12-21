@@ -103,6 +103,35 @@ provided by these scripts.
 
 ## Acceleration and state reuse
 
+### Experimental Nano SC speculation
+
+On M5 with at least 24 GiB, the 2.12 bpw SC model with a bundled head
+(including WynnD QAD) supports these opt-in windows. Ordinary decoding
+remains the default. Set `MLXL3_NEMO_MTP_HEAD=bundled` for one proposal
+with the existing `compact-io` window, or additionally select:
+
+| `MLXL3_NEMO_MTP_WINDOW` | Bridge `mtp_depth` | Behavior |
+|---|---:|---|
+| `hybrid` | 1 | Adapt the expert cache per layer and reduce full target logits on the GPU. |
+| `mtp2` | 2 | Verify up to two proposals in a three-row pass, reusing staged expert weights. |
+| `mtp2-k2` | 2 | Also group repeated K2 expert projections across the three rows. |
+
+```sh
+MLXL3_NEMO_MTP_HEAD=bundled MLXL3_NEMO_MTP_WINDOW=mtp2-k2 \
+  ./target/release/mlxl3-rs nemo "$MODEL" -p "Explique la formation d’un arc-en-ciel." -n 128
+```
+
+Use automatic SC settings. The bridge requires `mtp: true`, matching depth,
+greedy sampling, repetition penalty 1, no tools and reasoning effort `none`.
+Requests with a different depth or a prompt plus output budget above 2,048
+tokens use ordinary decoding. The target checks proposals in order and
+discards the suffix from the first mismatch. `mtp_triple_prefix` counts
+three-row windows with zero, one or two accepted proposals. `mtp_bonus`
+can exceed the number of windows at depth two. Speed depends on the prompt
+and acceptance rate; short or unpredictable prose may slow down.
+
+### Managed heads and prefix reuse
+
 Managed MTP heads are pinned to supported Qwen targets; target weights are not
 downloaded by the head command. For example:
 

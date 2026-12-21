@@ -18,6 +18,8 @@ use std::{collections::HashMap, time::Instant};
 mod mtp;
 #[path = "sc_decode.rs"]
 mod sc_decode;
+#[path = "triple.rs"]
+mod triple;
 #[path = "window.rs"]
 mod window;
 use sc_decode::{Residual, ScDecode};
@@ -41,6 +43,9 @@ pub(super) struct Weights {
     plans: HashMap<String, Plan>,
     sc_decode: Option<ScDecode>,
     window: HashMap<String, Plan>,
+    triple: HashMap<String, Plan>,
+    hybrid: bool,
+    pub(super) shared_k2: bool,
     draft_plan: Option<Plan>,
     pub(super) parallel_reads: bool,
     pub(super) joint_experts: bool,
@@ -69,7 +74,7 @@ fn automatic_decode(mode: Mode, reader: &grouped::Reader, sc: bool) -> bool {
 }
 
 impl Weights {
-    fn load(checkpoint: Checkpoint, paired: bool) -> Result<Self> {
+    fn load(checkpoint: Checkpoint, paired: bool, depth_two: bool) -> Result<Self> {
         let sc = checkpoint.model_type == "nemochonk";
         ensure!(
             sc || checkpoint.model_type == "mistral_large5",
@@ -268,8 +273,14 @@ impl Weights {
                     .mlx_active_bytes
                     .saturating_add(memory.mlx_cache_bytes),
             );
-        // Up to 28 cold speculative top-10s plus one extra set of causal states.
-        let reserve = if paired { 512 << 20 } else { 0 };
+        // Each speculative row can stage 28 cold top-10s and a causal tail.
+        let reserve = if depth_two {
+            1024 << 20
+        } else if paired {
+            512 << 20
+        } else {
+            0
+        };
         let layer_limit = decode_budget::layer_limit(resident.saturating_add(reserve))
             .context("NemoChonk weights leave insufficient space under 12 GB")?;
         if sc && checkpoint.bits == Some(2.60) && matches!(mode, Mode::Grouped(_)) {
@@ -293,6 +304,9 @@ impl Weights {
             plans,
             sc_decode,
             window,
+            triple: HashMap::new(),
+            hybrid: false,
+            shared_k2: false,
             draft_plan: None,
             parallel_reads: false,
             joint_experts: false,
@@ -935,6 +949,40 @@ fn logits(w: &Weights, streams: &Array) -> Result<(Vec<f32>, bool, Array)> {
     anyhow::bail!("invalid NemoChonk logits after FP32 readout retry")
 }
 
+fn begin_hybrid(w: &Weights, mixers: &mut [Mixer]) -> Result<()> {
+    if !w.hybrid {
+        return Ok(());
+    }
+    for i in moe_layers() {
+        let c = &mut mixers[i].cache;
+        ensure!(c.len() == 0, "expected a fresh expert cache");
+        c.window_slots = Some(72);
+        c.hybrid = Some(Box::new(hybrid::History::new()));
+        c.share = w.shared_k2;
+    }
+    Ok(())
+}
+
+fn end_prompt(w: &Weights, mixers: &mut [Mixer]) -> Result<()> {
+    if !w.hybrid {
+        return Ok(());
+    }
+    let limit = sc_io::window_slots(w.layer_limit).context("invalid SC cache budget")?;
+    let mut diversity = [0; 28];
+    for (j, i) in moe_layers().enumerate() {
+        let h = mixers[i]
+            .cache
+            .hybrid
+            .as_ref()
+            .context("missing prompt history")?;
+        diversity[j] = h.diversity();
+    }
+    for (i, n) in moe_layers().zip(hybrid::divide(diversity)) {
+        mixers[i].cache.resize_hybrid(n.min(limit))?;
+    }
+    Ok(())
+}
+
 fn greedy(logits: &[f32]) -> Result<usize> {
     ensure!(
         logits.len() == 262144 && logits.iter().all(|v| v.is_finite()),
@@ -1054,19 +1102,22 @@ impl TextModel {
             sc::adapt(&mut checkpoint)?;
         }
         let setting = std::env::var("MLXL3_NEMO_MTP_WINDOW");
+        let hybrid = matches!(setting.as_deref(), Ok("hybrid" | "mtp2" | "mtp2-k2"));
+        let depth_two = matches!(setting.as_deref(), Ok("mtp2" | "mtp2-k2"));
         let window = match setting.as_deref() {
+            Ok(_) if hybrid && bundled => "compact-io",
             Err(std::env::VarError::NotPresent) if bundled => "compact-io",
             Ok("1") | Err(std::env::VarError::NotPresent) => "1",
             Ok(mode @ ("2" | "2-io" | "auto" | "compact" | "compact-io")) if mtp.is_some() => mode,
             _ => anyhow::bail!(
-                "MLXL3_NEMO_MTP_WINDOW expects 1, 2, 2-io, auto, compact or compact-io (paired modes require a head)"
+                "MLXL3_NEMO_MTP_WINDOW expects 1, 2, 2-io, auto, compact, compact-io, hybrid, mtp2 or mtp2-k2 (last three require bundled SC 2.12)"
             ),
         };
         ensure!(
             !bundled || matches!(window, "2" | "2-io" | "compact" | "compact-io"),
             "bundled MTP requires 2, 2-io, compact or compact-io"
         );
-        let mut weights = Weights::load(checkpoint, window != "1")?;
+        let mut weights = Weights::load(checkpoint, window != "1", depth_two)?;
         weights.parallel_reads = matches!(window, "2-io" | "compact-io");
         weights.joint_experts = match std::env::var("MLXL3_NEMO_MTP_JOINT").as_deref() {
             Ok("0") | Err(std::env::VarError::NotPresent) => false,
@@ -1082,6 +1133,26 @@ impl TextModel {
                 .context("missing draft projection")?;
             weights.draft_plan =
                 Some(Plan::draft(output)?.context("unsupported draft projection")?);
+        }
+        if hybrid {
+            ensure!(
+                weights.sc_decode().is_some()
+                    && weights.checkpoint.bits == Some(2.12)
+                    && weights.pipeline.adaptive()
+                    && weights.expert_rotations
+                    && sc_io::window_slots(weights.layer_limit).is_some_and(|n| n >= 72),
+                "hybrid MTP requires scheduled SC 2.12 and space for 72 experts per layer"
+            );
+            weights.hybrid = true;
+            weights.shared_k2 = setting.as_deref() == Ok("mtp2-k2");
+        }
+        if depth_two {
+            for (name, p) in &weights.projections {
+                weights
+                    .triple
+                    .insert(name.clone(), Plan::triple(p)?.context("triple plan")?);
+            }
+            ensure!(weights.triple.len() == 313, "incomplete triple plans");
         }
         Ok(Self {
             prefix: None,
@@ -1113,6 +1184,10 @@ impl TextModel {
 
     pub fn mtp_supported(&self) -> bool {
         self.mtp.is_some()
+    }
+
+    pub fn mtp_depth(&self) -> usize {
+        1 + usize::from(!self.weights.triple.is_empty())
     }
 
     pub fn decode_mtp(
@@ -1308,6 +1383,9 @@ impl TextModel {
         let mut bonus = None;
         let mut windows = 0usize;
         let mut bonuses = 0usize;
+        let mut bonus_id = None;
+        let mut depth = triple::Depth::default();
+        let mut reductions = 0usize;
         let mut history = DraftHistory::default();
         let (mut verified, mut accepted) = (0usize, 0usize);
         let mut paired = 0;
@@ -1315,6 +1393,7 @@ impl TextModel {
             && !w.window.is_empty()
         {
             paired = paired_prefix(ids.len());
+            begin_hybrid(w, &mut mixers)?;
             for &[next, after] in ids[1..=paired].as_chunks::<2>().0 {
                 check()?;
                 check_memory(w)?;
@@ -1349,7 +1428,11 @@ impl TextModel {
         for pos in 0..max_tokens {
             check()?;
             check_memory(w)?;
+            if pos == 1 && head.is_some() {
+                end_prompt(w, &mut mixers)?;
+            }
             let mut verified_id = None;
+            let from_bonus = bonus.is_some();
             let (values, retry, hidden) = if let Some(row) = bonus.take() {
                 bonuses += 1;
                 row
@@ -1358,9 +1441,20 @@ impl TextModel {
                 && draft != 2
                 && max_tokens - pos >= 2
             {
-                let result = window::run(w, &mut mixers, token, draft, max_tokens - pos)?;
+                let result = depth.run(
+                    w,
+                    &mut mixers,
+                    [token, draft],
+                    state.second.take(),
+                    max_tokens - pos,
+                )?;
                 windows += 1;
                 verified_id = Some(result.winner);
+                // Only a matching first proposal lets the target verify the second.
+                verified += usize::from(result.bonus.is_some() && depth.last_double);
+                accepted += usize::from(depth.third.is_some());
+                bonus_id = result.bonus_id;
+                reductions += usize::from(result.reduced);
                 bonus = result.bonus;
                 result.first
             } else {
@@ -1381,9 +1475,20 @@ impl TextModel {
                     history.record(winner == id);
                 }
                 winner
+            } else if let Some(id) = bonus_id.take() {
+                ensure!(from_bonus && head.is_some(), "unpaired bonus winner");
+                id
             } else {
                 choose(values)?
             };
+            if from_bonus && let Some((third, id)) = depth.third.take() {
+                ensure!(
+                    bonus.is_none() && bonus_id.is_none() && token != 2,
+                    "invalid third row"
+                );
+                bonus = Some(third);
+                bonus_id = Some(id);
+            }
             check()?;
             if token == 2 {
                 break;
@@ -1414,7 +1519,8 @@ impl TextModel {
                     // Advance the draft KV without another FFN or vocab read.
                     state.advance(head, w, &hidden, token)?;
                 } else {
-                    proposal = Some(state.draft(head, w, &hidden, token)?);
+                    proposal =
+                        Some(state.draft(head, w, &hidden, token, max_tokens - output.len())?);
                 }
             }
         }
@@ -1439,6 +1545,15 @@ impl TextModel {
         let kv_bytes = kv_bytes + dsa_tokens as usize * ATTENTION_PER_TOKEN as usize;
         let slots = if let Mode::Grouped(n) = w.mode { n } else { 0 };
         let layer_slots: Vec<_> = moe_layers().map(|i| mixers[i].cache.slots(slots)).collect();
+        let max_slots = if w.pipeline.adaptive() {
+            mixers
+                .iter()
+                .filter_map(|m| m.cache.window_slots)
+                .max()
+                .unwrap_or(pipeline::MAX_SLOTS)
+        } else {
+            slots
+        };
         let tile_counts =
             [1, 2, 4].map(|nt| w.window.values().filter(|p| p.tile_width() == nt).count());
         let (prefill_mode, new_rows) = nano_prefill_stats(batched, offset, paired);
@@ -1450,7 +1565,7 @@ impl TextModel {
         "mtp_draft_vocab":if head.is_none(){0}else if w.draft_plan.is_some(){DRAFT_BLOCKS*128}else{262144},
         "mtp_stopped":history.stop(),
         "readout_retries":retries,"expert_hits":mixers.iter().map(|m|m.cache.hits).sum::<usize>(),
-        "expert_slots":if w.pipeline.adaptive(){pipeline::MAX_SLOTS}else{slots},
+        "expert_slots":max_slots,
         "expert_layer_slots":layer_slots,
         "dense_plans":w.plans.len(),"fixed_coefficients":w.coefficients.len(),
         "mtp_tile_counts":tile_counts,
@@ -1471,6 +1586,23 @@ impl TextModel {
         "decode_tok_s":rate,"ids":output,"eos":token==2});
         stats["prefill_mode"] = json!(prefill_mode);
         stats["nano_new_block_tokens"] = json!(new_rows);
+        if w.hybrid && head.is_some() {
+            stats["mtp_reductions"] = json!(reductions);
+            stats["mtp_recovered"] = json!(mixers.iter().map(|m| m.cache.recovered).sum::<usize>());
+        }
+        if !w.triple.is_empty() && head.is_some() {
+            stats["mtp_triple_prefix"] = json!(depth.counts);
+            stats["mtp_double_drafts"] = json!(state.double_drafts);
+            stats["mtp_shared_banks"] =
+                json!(mixers.iter().map(|m| m.cache.shared_banks).sum::<usize>());
+            stats["mtp_third_reads"] = json!(mixers.iter().map(|m| m.cache.c_reads).sum::<usize>());
+            stats["mtp_third_reused"] = json!(
+                mixers
+                    .iter()
+                    .map(|m| m.cache.c_saved_a + m.cache.c_saved_b)
+                    .sum::<usize>()
+            );
+        }
         if let Some(slot) = &self.prefix {
             check()?;
             slot.set(pending.map(|latest| NanoSnapshots {
@@ -1500,10 +1632,12 @@ fn check_memory(w: &Weights) -> Result<()> {
         && w.checkpoint.bits == Some(2.60)
         && matches!(w.mode, Mode::Grouped(_));
     ensure!(
-        decode_budget::token_fits(current, fractional)
-            && memory
-                .process_lifetime_peak_bytes
-                .is_some_and(|peak| peak <= decode_budget::PROCESS_LIMIT),
+        decode_budget::token_fits(
+            current.saturating_add(if w.triple.is_empty() { 0 } else { 512 << 20 }),
+            fractional
+        ) && memory
+            .process_lifetime_peak_bytes
+            .is_some_and(|peak| peak <= decode_budget::PROCESS_LIMIT),
         "NemoChonk 12 GB memory budget exhausted"
     );
     Ok(())
@@ -1924,6 +2058,18 @@ fn sc_grouped_matches_individual() -> Result<()> {
             identical(&expected, &actual, &[2, p.output_dims()])?;
             assert_eq!(pair.tile_width(), 2);
             assert!(pair.forward(&x).is_err());
+            if !w.triple.is_empty() {
+                let triple = &w.triple[name];
+                let c = x.scalar_add(-0.02)?;
+                let expected = Array::concatenate(&[&expected, &project(p, &c)?], 0)?;
+                identical(
+                    &expected,
+                    &triple.forward(&Array::concatenate(&[&x, &other, &c], 0)?)?,
+                    &[3, p.output_dims()],
+                )?;
+                assert!(triple.forward(&x).is_err());
+                assert_eq!(triple.tile_width(), 1);
+            }
         }
     }
     let x = Array::from_f32(
@@ -2049,11 +2195,18 @@ fn compare_decode<const N: usize>(model: &mut TextModel, modes: [Mode; N]) -> Re
     let mut accepted = 0;
     let mut bonus = None;
     let mut committed = 0;
+    let mut depth = triple::Depth::default();
     let mut rejected = 0;
     let mut prefill_tail = None;
     let mut history = DraftHistory::default();
     let mut verified = 0;
+    if model.mtp.is_some() && !w.window.is_empty() {
+        begin_hybrid(w, &mut runs[1])?;
+    }
     for pos in 0..89 {
+        if pos == prompt.len() {
+            end_prompt(w, &mut runs[1])?;
+        }
         let mut reference: Option<(Vec<u32>, usize)> = None;
         for (index, mode) in modes.iter().enumerate() {
             w.mode = *mode;
@@ -2073,17 +2226,33 @@ fn compare_decode<const N: usize>(model: &mut TextModel, modes: [Mode; N]) -> Re
                     state.prime(model.mtp.as_ref().unwrap(), w, &streams, prompt[pos + 1])?;
                     logits(w, &streams)?
                 } else if index == 1 && bonus.is_some() {
-                    bonus.take().unwrap()
+                    let value = bonus.take().unwrap();
+                    if let Some((next, id)) = depth.third.take() {
+                        assert_eq!(greedy(&next.0)?, id);
+                        bonus = Some(next);
+                    }
+                    value
                 } else if index == 1
                     && !w.window.is_empty()
                     && pos < 88
                     && let Some(draft) = proposal
                     && draft != 2
                 {
-                    let result = window::run(w, &mut runs[index], token, draft, 89 - pos)?;
+                    let result = depth.run(
+                        w,
+                        &mut runs[index],
+                        [token, draft],
+                        state.second.take(),
+                        89 - pos,
+                    )?;
                     let keep = reference.as_ref().unwrap().1 == draft;
+                    assert_eq!(result.winner, reference.as_ref().unwrap().1);
+                    assert_eq!(result.reduced, w.hybrid);
+                    if let Some(id) = result.bonus_id {
+                        assert_eq!(greedy(&result.bonus.as_ref().unwrap().0)?, id);
+                    }
                     assert_eq!(result.bonus.is_some(), keep);
-                    committed += usize::from(keep);
+                    committed += usize::from(keep) + usize::from(depth.third.is_some());
                     rejected += usize::from(!keep);
                     bonus = result.bonus;
                     result.first
@@ -2154,7 +2323,7 @@ fn compare_decode<const N: usize>(model: &mut TextModel, modes: [Mode; N]) -> Re
                         && pos < 88
                         && (!model.adaptive_mtp || (!history.stop() && pos < 87))
                     {
-                        proposal = Some(state.draft(head, w, &hidden, winner)?);
+                        proposal = Some(state.draft(head, w, &hidden, winner, 88 - pos)?);
                     }
                 }
                 if bonus.is_none()
@@ -2204,11 +2373,40 @@ fn compare_decode<const N: usize>(model: &mut TextModel, modes: [Mode; N]) -> Re
         if !w.window.is_empty() && !model.adaptive_mtp {
             assert!(committed > 0 && rejected > 0 && bonus.is_none());
         }
+        if !w.triple.is_empty() {
+            assert!(depth.third.is_none() && depth.counts.iter().all(|n| *n > 0));
+            let calls = runs[1].iter().map(|m| m.cache.c_calls).sum::<usize>();
+            assert_eq!(calls, 28 * depth.counts.iter().sum::<usize>());
+            eprintln!("Triple prefix {:?} calls {calls}", depth.counts);
+            let rescued = runs[1].iter().map(|m| m.cache.c_saved_a).sum::<usize>();
+            let late = runs[1].iter().map(|m| m.cache.c_saved_b).sum::<usize>();
+            assert!(rescued > 0);
+            assert!(
+                runs[1]
+                    .iter()
+                    .all(|m| m.cache.c_reads == m.cache.c_prefetch)
+            );
+            eprintln!("C saved A {rescued} B {late}");
+            let banks = runs[1].iter().map(|m| m.cache.shared_banks).sum::<usize>();
+            let jobs = runs[1].iter().map(|m| m.cache.shared_jobs).sum::<usize>();
+            if w.shared_k2 {
+                assert!(banks >= TOP * calls && banks < 3 * TOP * calls);
+                assert!(jobs >= banks);
+            } else {
+                assert_eq!((banks, jobs), (0, 0));
+            }
+            eprintln!("Shared K2 banks {banks} jobs {jobs}");
+        }
     }
     if w.pipeline != Pipeline::Off {
         let caches: Vec<_> = moe_layers().map(|i| &runs[1][i].cache).collect();
         assert_eq!(caches.len(), 28);
         for c in &caches {
+            assert_eq!(c.hybrid.is_some(), w.hybrid);
+            if w.hybrid {
+                assert!(c.hybrid.as_ref().unwrap().decoding);
+                assert!((40..=96).contains(&c.window_slots.unwrap()));
+            }
             assert_eq!(
                 c.joint_batches,
                 if w.joint_experts {
@@ -2224,6 +2422,14 @@ fn compare_decode<const N: usize>(model: &mut TextModel, modes: [Mode; N]) -> Re
         }
         assert!(runs[0].iter().all(|m| m.cache.early_submissions == 0));
         let slots: Vec<_> = caches.iter().map(|c| c.slots(32)).collect();
+        if caches[0].hybrid.is_some() {
+            let cap = sc_io::window_slots(w.layer_limit).unwrap();
+            assert!(slots.iter().all(|&s| s <= cap));
+            assert!(slots.iter().sum::<usize>() <= 2016);
+            let held = caches.iter().map(|c| c.recovered).sum::<usize>();
+            assert!(held > 0);
+            eprintln!("Recovered {held} pairs");
+        }
         let total: usize = caches.iter().map(|c| c.prefetched).sum();
         let useful: usize = caches.iter().map(|c| c.useful).sum();
         let overlaps: usize = caches.iter().map(|c| c.overlaps).sum();

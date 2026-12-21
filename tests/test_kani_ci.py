@@ -254,6 +254,10 @@ def test_required_obligations_preserve_baseline_and_complete_partitions():
         ]
     )
     added = {
+        "nemochonk::hybrid::nano_evicted_owner",
+        "nemochonk::hybrid::nano_hybrid_held",
+        "nemochonk::hybrid::nano_hybrid_policy",
+        "nemochonk::hybrid::nano_hybrid_reduction",
         "nemochonk::nano_buffers_fit",
         "nemochonk::nano_prefix_bounds",
         "nemochonk::nemo_bridge_budget",
@@ -261,10 +265,13 @@ def test_required_obligations_preserve_baseline_and_complete_partitions():
         "nemochonk::nemo_expert_capacity",
         "nemochonk::nemo_mtp_verify",
         "nemochonk::nemo_mtp_window",
+        "nemochonk::nemo_verified_prefix",
         "nemochonk::nemochonk_add_slot",
         "nemochonk::nemochonk_page_bounds",
         "nemochonk::nemochonk_slot_ranges",
         "nemochonk::nemochonk_total_ram_bound",
+        "nemochonk::sc::geometry::nano_triple_tile",
+        "nemochonk::share::nano_shared_job",
         "checkpoint::qwen4_ngram_row_widths",
         "trellis::exlr8::qwen4::proofs::exlr8_grouped_routes_cover_the_tail",
         "convert_qwen_flash::ngrams::packed_rows::nf4_wire_indices_are_lossless_and_in_bounds",

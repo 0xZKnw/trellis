@@ -110,6 +110,104 @@ pub(super) struct Window {
     pub(super) first: Readout,
     pub(super) bonus: Option<Readout>,
     pub(super) winner: usize,
+    pub(super) bonus_id: Option<usize>,
+    pub(super) reduced: bool,
+}
+
+// Use integer ordering to preserve signed zero ties and subnormals under
+// Metal fast math. No invalid value can be hidden behind a block winner.
+fn block_winners(output: &Array) -> Result<[Option<usize>; 2]> {
+    winners::<2>(output)
+}
+
+pub(super) fn winners<const N: usize>(output: &Array) -> Result<[Option<usize>; N]> {
+    ensure!(
+        matches!(N, 2 | 3) && output.shape() == [N as i32, 262144] && output.dtype() == Float32,
+        "invalid reduction input"
+    );
+    let bits = output.view(Dtype::UInt32)?;
+    let result = array::metal_kernel(
+        "nemo_verify_blocks",
+        &["bits"],
+        &["out"],
+        "",
+        r#"
+        uint block = thread_position_in_grid.x / 32u;
+        uint lane = thread_index_in_simdgroup;
+        uint maxkey = 0u, best = 0u;
+        for (uint j = lane; j < 512u; j += 32u) {
+            uint x = bits[block*512u+j];
+            uint mag = x & 0x7fffffffu;
+            uint key = mag >= 0x7f800000u ? 0xffffffffu :
+                (x >> 31u ? 0x80000000u-mag : 0x80000000u+mag);
+            if (key > maxkey) { maxkey = key; best = j; }
+        }
+        uint win = simd_max(maxkey);
+        uint idx = simd_min(win == maxkey ? best : 512u);
+        if (lane == 0u) {
+            out[2u*block] = win;
+            out[2u*block+1u] = (block%512u)*512u+idx;
+        }
+        "#,
+        &[&bits],
+        &[vec![N as i32, 1024]],
+        &[Dtype::UInt32],
+        [N as i32 * 16384, 1, 1],
+        [256, 1, 1],
+    )?
+    .remove(0)
+    .to_u32()?;
+    ensure!(result.len() == N * 1024, "incomplete block reduction");
+    Ok(std::array::from_fn(|i| {
+        hybrid::reduced(&result[i * 1024..(i + 1) * 1024])
+    }))
+}
+
+#[test]
+#[ignore = "physical Apple GPU"]
+fn reduction_edges() -> Result<()> {
+    let mut x = vec![-f32::MAX; 524288];
+    for (i, j, a, b) in [
+        (0, 262143, -0.0, 0.0),
+        (31, 32, 1., 1.),
+        (511, 512, 3., 3.),
+        (1024, 262143, 0., f32::from_bits(1)),
+        (0, 262143, -f32::from_bits(1), -0.),
+        (512, 513, f32::INFINITY, 1.),
+        (262143, 0, f32::NAN, 1.),
+        (31, 32, 1., f32::NEG_INFINITY),
+    ] {
+        x.fill(-f32::MAX);
+        x[i] = a;
+        x[j] = b;
+        x[524287 - i] = a;
+        x[524287 - j] = b;
+        let expected = [greedy(&x[..262144]).ok(), greedy(&x[262144..]).ok()];
+        assert_eq!(
+            block_winners(&Array::from_f32(&x, &[2, 262144])?)?,
+            expected
+        );
+    }
+    x.fill(0.);
+    x[262144] = f32::NAN;
+    assert_eq!(
+        block_winners(&Array::from_f32(&x, &[2, 262144])?)?,
+        [Some(0), None]
+    );
+    assert!(block_winners(&Array::from_f32(&x, &[1, 524288])?).is_err());
+    x.resize(3 * 262144, -1.);
+    x[2 * 262144 + 511] = 1.;
+    x[3 * 262144 - 1] = 1.;
+    assert_eq!(
+        winners::<3>(&Array::from_f32(&x, &[3, 262144])?)?,
+        [Some(0), None, Some(511)]
+    );
+    x[3 * 262144 - 1] = f32::NEG_INFINITY;
+    assert_eq!(
+        winners::<3>(&Array::from_f32(&x, &[3, 262144])?)?,
+        [Some(0), None, None]
+    );
+    Ok(())
 }
 
 struct Pair {
@@ -216,6 +314,44 @@ pub(super) fn run(
     };
     let output = w.pair("output", &join(&hidden)?)?;
     ensure!(output.shape() == [2, 262144], "invalid paired logits");
+    let reduced = w.hybrid;
+    if reduced {
+        ensure!(proposal < 262144, "proposal outside vocabulary");
+        let ids = block_winners(&output)?;
+        let resolve = |r: usize| -> Result<(Readout, usize)> {
+            if let Some(id) = ids[r] {
+                // The physical oracle still checks the entire unmodified vector.
+                #[cfg(test)]
+                let values = {
+                    let row = output.slice(0, r as i32, r as i32 + 1)?.to_f32()?;
+                    assert_eq!(greedy(&row)?, id);
+                    row
+                };
+                #[cfg(not(test))]
+                let values = Vec::new();
+                Ok(((values, false, hidden[r].try_clone()?), id))
+            } else {
+                let row = logits(w, &streams[r])?;
+                let id = greedy(&row.0)?;
+                Ok((row, id))
+            }
+        };
+        let (first, winner) = resolve(0)?;
+        let (bonus, bonus_id) = if keep_second(remaining, proposal, winner) {
+            let (second, id) = resolve(1)?;
+            pair.commit(mixers, w.layer_limit)?;
+            (Some(second), Some(id))
+        } else {
+            (None, None)
+        };
+        return Ok(Window {
+            first,
+            bonus,
+            winner,
+            bonus_id,
+            reduced,
+        });
+    }
     let mut values = output.to_f32()?;
     ensure!(values.len() == 524288, "incomplete paired logits");
     let second = values.split_off(262144);
@@ -241,5 +377,7 @@ pub(super) fn run(
         first,
         bonus,
         winner,
+        bonus_id: None,
+        reduced,
     })
 }

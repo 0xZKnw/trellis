@@ -7,10 +7,14 @@ fn desktop_bridge_recovers_and_streams_a_text_turn() -> anyhow::Result<()> {
     use serde_json::json;
     let path = std::env::var("NEMO_TEST_SNAPSHOT")?;
     let mtp = std::env::var_os("MLXL3_NEMO_MTP_HEAD").is_some();
+    let depth = match std::env::var("MLXL3_NEMO_MTP_WINDOW").as_deref() {
+        Ok("mtp2" | "mtp2-k2") => 2,
+        _ => 1,
+    };
     let requests = [
         json!({"type":"generate","request_id":"bad","messages":[{"role":"user","content":"describe","images":["x"]}]}),
         json!({"type":"generate","request_id":"ok","max_tokens":-1,"temperature":0.0,"reasoning_effort":"none",
-            "mtp":true,"mtp_depth":1,"repetition_penalty":1.0,
+            "mtp":true,"mtp_depth":depth,"repetition_penalty":1.0,
             "messages":[{"role":"user","content":"Quelle est la capitale de la France ?"}]}),
         json!({"type":"shutdown"}),
     ];
@@ -23,7 +27,7 @@ fn desktop_bridge_recovers_and_streams_a_text_turn() -> anyhow::Result<()> {
         .find(|e| e["type"] == "generation_mode" && e["request_id"] == "ok")
         .unwrap();
     assert_eq!(mode["mtp_active"], mtp);
-    assert_eq!(mode["mtp_depth"], usize::from(mtp));
+    assert_eq!(mode["mtp_depth"], usize::from(mtp) * depth);
     assert_eq!(events[2]["type"], "error");
     assert_eq!(events[2]["request_id"], "bad");
     let answer: String = events
@@ -47,7 +51,7 @@ fn desktop_bridge_recovers_and_streams_a_text_turn() -> anyhow::Result<()> {
     let paired = default_sc
         || matches!(
             std::env::var("MLXL3_NEMO_MTP_WINDOW").as_deref(),
-            Ok("2" | "2-io" | "auto" | "compact" | "compact-io")
+            Ok("2" | "2-io" | "auto" | "compact" | "compact-io" | "hybrid" | "mtp2" | "mtp2-k2")
         );
     assert_eq!(windows > 0, paired);
     assert_eq!(
@@ -58,7 +62,7 @@ fn desktop_bridge_recovers_and_streams_a_text_turn() -> anyhow::Result<()> {
     let compact = default_sc
         || matches!(
             std::env::var("MLXL3_NEMO_MTP_WINDOW").as_deref(),
-            Ok("compact" | "compact-io")
+            Ok("compact" | "compact-io" | "hybrid" | "mtp2" | "mtp2-k2")
         );
     let vocab = if compact { 40960 } else { 262144 };
     assert_eq!(done["stats"]["mtp_draft_vocab"], vocab * usize::from(mtp));
@@ -67,7 +71,12 @@ fn desktop_bridge_recovers_and_streams_a_text_turn() -> anyhow::Result<()> {
         done["stats"]["mtp_prefill_pairs"],
         if paired { (prompt - 1) / 2 } else { 0 }
     );
-    assert!(bonus <= windows && windows <= verified && bonus <= accepted);
+    assert!(bonus <= depth as u64 * windows && windows <= verified && bonus <= accepted);
+    if depth == 2 {
+        let prefix = done["stats"]["mtp_triple_prefix"].as_array().unwrap();
+        assert_eq!(prefix.len(), 3);
+        assert!((1..=windows).contains(&prefix.iter().map(|n| n.as_u64().unwrap()).sum()));
+    }
     assert!(accepted <= verified);
     assert_eq!(verified > 0, mtp);
     assert!((1..=24).contains(&done["stats"]["generated_tokens"].as_u64().unwrap()));

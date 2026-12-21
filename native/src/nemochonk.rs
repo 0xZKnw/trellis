@@ -18,15 +18,66 @@ mod generate;
 #[cfg(all(feature = "mlx", feature = "chat"))]
 mod grouped;
 #[cfg(any(test, kani, all(feature = "mlx", feature = "chat")))]
+mod hybrid;
+#[cfg(any(test, kani, all(feature = "mlx", feature = "chat")))]
 mod pipeline;
 pub(crate) mod sc;
 #[cfg(any(test, kani, all(feature = "mlx", feature = "chat")))]
 mod sc_io;
+#[cfg(any(test, kani, all(feature = "mlx", feature = "chat")))]
+mod share;
 
 // A rejected proposal, EOS or the last available output slot ends a window.
 #[cfg(any(test, kani, all(feature = "mlx", feature = "chat")))]
 fn keep_second(remaining: usize, proposal: usize, winner: usize) -> bool {
     remaining >= 2 && proposal == winner && winner != 2
+}
+
+#[cfg(any(test, kani, all(feature = "mlx", feature = "chat")))]
+fn verified_prefix(remaining: usize, proposed: [usize; 2], actual: [usize; 2]) -> usize {
+    if !keep_second(remaining, proposed[0], actual[0]) {
+        return 0;
+    }
+    1 + usize::from(keep_second(remaining - 1, proposed[1], actual[1]))
+}
+
+#[cfg(kani)]
+#[kani::proof]
+fn nemo_verified_prefix() {
+    let remaining: usize = kani::any();
+    let d: [usize; 2] = kani::any();
+    let t: [usize; 2] = kani::any();
+    let n = verified_prefix(remaining, d, t);
+    assert!(n <= 2 && n <= remaining.saturating_sub(1));
+    assert_eq!(n > 0, remaining >= 2 && d[0] == t[0] && t[0] != 2);
+    assert_eq!(n == 2, remaining >= 3 && d == t && t[0] != 2 && t[1] != 2);
+    kani::cover!(n == 2 && remaining == 3);
+    kani::cover!(n == 1 && t[1] == 2);
+    kani::cover!(n == 0 && remaining == 3 && d[0] != t[0]);
+    kani::cover!(n == 0 && remaining == 0);
+    kani::cover!(n == 1 && remaining == 2 && d == t);
+}
+
+#[test]
+fn depth_two_accepts_only_confirmed_prefix() {
+    let ids = [0, 2, 7, 262143];
+    for left in [0, 1, 2, 3, 4, 2048, usize::MAX] {
+        for a in ids {
+            for b in ids {
+                for x in ids {
+                    for y in ids {
+                        let expected = [a, b]
+                            .into_iter()
+                            .zip([x, y])
+                            .take(left.saturating_sub(1))
+                            .take_while(|&(p, t)| p == t && t != 2)
+                            .count();
+                        assert_eq!(verified_prefix(left, [a, b], [x, y]), expected);
+                    }
+                }
+            }
+        }
+    }
 }
 
 // Leave the final prompt token for the first vocabulary projection.
@@ -49,7 +100,7 @@ fn draft_token(block: u32, slot: usize) -> Option<usize> {
 // Keep the low IDs plus the most recent distinct high blocks. Only confirmed
 // tokens are observed, including prompts and the token before a bonus.
 #[cfg(any(test, all(feature = "mlx", feature = "chat")))]
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct DraftBlocks(Vec<u32>);
 
 #[cfg(any(test, all(feature = "mlx", feature = "chat")))]

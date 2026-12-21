@@ -2,7 +2,9 @@
 short i = short(thread_position_in_threadgroup.x);
 uint row = threadgroup_position_in_grid.y;
 uint base = threadgroup_position_in_grid.x * 128u;
-#if defined(NEMO_TWO_LATENTS)
+#if defined(NEMO_SHARED)
+uint src = schedule[2u * row + 1u] * WIDTH + base;
+#elif defined(NEMO_TWO_LATENTS)
 uint src = (row / NEMO_TWO_LATENTS) * WIDTH + base;
 #else
 uint src = (x_shape[0] == 1 ? 0u : row * WIDTH) + base;

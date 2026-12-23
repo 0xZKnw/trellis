@@ -332,6 +332,9 @@ pub async fn serve(
     let shutdown = shutdown_signal()?;
     let executable = std::env::current_exe()?;
     let mut command = Command::new(executable);
+    // The Blood LFM3 bridge is text-only: keep serve/Agent tools, MCP,
+    // reasoning and structured output on the native LFM3 engine.
+    command.env("MLXL3_LFM3_BACKEND", "rust");
     if let Some(registry) = registry {
         command.arg("--registry").arg(registry);
     }

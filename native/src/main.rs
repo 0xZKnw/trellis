@@ -37,6 +37,11 @@ use std::{
 };
 
 #[cfg(all(
+    feature = "chat",
+    any(feature = "mlx", all(target_os = "macos", feature = "direct-metal"))
+))]
+mod blood_lfm3;
+#[cfg(all(
     not(feature = "mlx"),
     feature = "chat",
     target_os = "macos",
@@ -2085,7 +2090,9 @@ fn run(cli: Cli) -> Result<()> {
             ))]
             {
                 let model_path = resolve_model_path(cli.registry.as_deref(), &model)?;
-                native_chat(&model_path, prompt, max_tokens, images)?;
+                if !blood_lfm3::delegate_run(&model_path, prompt.as_deref(), max_tokens, &images)? {
+                    native_chat(&model_path, prompt, max_tokens, images)?;
+                }
             }
             #[cfg(not(all(
                 feature = "chat",
@@ -8430,6 +8437,9 @@ fn native_bridge(
         return embedding_bridge(&path, name, requested);
     }
     let checkpoint = checkpoint::inspect(&path)?;
+    if blood_lfm3::delegate_bridge(&path, name, requested, &checkpoint)? {
+        return Ok(());
+    }
     emit_event(json!({"type":"loading", "model":name}))?;
     if matches!(
         checkpoint.model_type.as_str(),

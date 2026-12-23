@@ -101,6 +101,41 @@ artifacts ad-hoc. `scripts/build-macos-dmg.sh` packages that app. Neither comman
 installs it into `/Applications`. Developer ID signing/notarization is not
 provided by these scripts.
 
+### LFM3 Blood delegation (optional sidecar)
+
+Plain LFM3 1.7B EXL3 5 bpw text checkpoints whose `config.json` matches the
+exact LFM3-1.7B geometry can delegate one-shot `run --prompt` and the text-only
+`bridge` to an optional `lfm3_blood` sidecar. Every other checkpoint
+(`lfm3_vl`, `lfm3_omni`, 8 bpw, other families), images, interactive `run`,
+`--max-tokens 0`, and the `serve`/Agent path stay on the native engine; a
+missing or unusable sidecar before `ready` also falls back natively.
+
+| Variable | Effect |
+| --- | --- |
+| `MLXL3_LFM3_BACKEND` | `auto` (default), `blood` (require the sidecar), or `rust` (disable delegation). `serve` sets `rust` for its child bridge so tools, MCP, reasoning and structured output stay native. |
+| `MLXL3_LFM3_BLOOD` | Path to the `lfm3_blood` executable. When found it takes precedence over bundled and development locations. |
+| `TRELLIS_BLOOD_DFLASH2` | Existing LFM3 DFlash2 draft directory passed to the Blood bridge as `--dflash2`. |
+| `MLXL3_LFM3_Q5_DFLASH2=1` | With an M5 GPU, allows the managed `LFM3-1.7B-DFlash2-2e542886` draft for 5 bpw checkpoints in the bridge, mirroring the native gate. |
+| `MLXL3_LFM3_DFLASH2` | Existing DFlash2 draft directory for delegated one-shot `run` (native `run` also reads it). |
+| `MLXL3_LFM3_WIDTH` | DFlash2 proposal width for Blood, 1 to 6 (default 3; larger values are clamped to 6 with a warning). |
+
+Binary discovery tries `MLXL3_LFM3_BLOOD`, then `lfm3_blood` beside the
+current executable, beside its parent directory (for example the bundled
+`Contents/Resources/runtime/mlxl3` finds `Contents/Resources/lfm3_blood`),
+two levels up, and finally `../trellis-blood/lfm3_blood` relative to the
+working directory and repository ancestors. `scripts/build-macos-app.sh` and
+`scripts/build-rune-app.sh` copy and ad-hoc sign the sidecar into
+`Contents/Resources/lfm3_blood` when `MLXL3_LFM3_BLOOD` points to it or the
+sibling checkout exists; it is deliberately kept outside the managed 4-file
+engine archive.
+
+Delegation is text-only. It rejects tools/client tools, response schemas,
+MTP, reasoning controls, non-zero frequency penalties, images and unsupported
+message layouts; DFlash2 is greedy-only with widths 1 to 6; `token_hash` is
+omitted; and native prompt-cache, memory-saver and per-request draft
+reconfiguration are not reproduced. The Blood bridge reports native-shaped
+`ready`/`generation_mode`/`complete` events with those capabilities disabled.
+
 ## Acceleration and state reuse
 
 ### Experimental Nano SC speculation

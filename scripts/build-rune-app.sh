@@ -57,6 +57,21 @@ install -m 644 "${repo_dir}/LICENSE" "${repo_dir}/THIRD_PARTY_NOTICES.md" "${app
 ditto "${repo_dir}/LICENSES" "${app_dir}/Contents/Resources/LICENSES"
 sh "${repo_dir}/scripts/copy-image21-resources.sh" "${app_dir}/Contents/Resources/Image21"
 ditto "${runtime_dist_dir}" "${app_dir}/Contents/Resources/runtime"
+# Optional Blood LFM3 sidecar, kept outside the managed 4-file engine archive.
+lfm3_blood="${MLXL3_LFM3_BLOOD:-}"
+if [[ -n "${lfm3_blood}" ]]; then
+    if [[ ! -x "${lfm3_blood}" ]]; then
+        print -u2 "MLXL3_LFM3_BLOOD must point to an executable lfm3_blood binary: ${lfm3_blood}"
+        exit 1
+    fi
+elif [[ -x "${repo_dir}/../trellis-blood/lfm3_blood" ]]; then
+    lfm3_blood="${repo_dir}/../trellis-blood/lfm3_blood"
+fi
+if [[ -n "${lfm3_blood}" ]]; then
+    install -m 755 "${lfm3_blood}" "${app_dir}/Contents/Resources/lfm3_blood"
+    lipo "${app_dir}/Contents/Resources/lfm3_blood" -verify_arch arm64
+    codesign --force --sign - "${app_dir}/Contents/Resources/lfm3_blood"
+fi
 ditto "${repo_dir}/build/pi/pi" "${app_dir}/Contents/Resources/pi"
 ditto "${repo_dir}/build/quantizer/mlxl3-quantize" "${app_dir}/Contents/Resources/quantizer"
 [[ -f "${app_dir}/Contents/Resources/quantizer/mlx.metallib" ]]

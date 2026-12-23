@@ -1031,6 +1031,18 @@ fn allocator_default_runtime_has_no_rust_panics() {
     let _ = crate::array::set_default_cache_limit(u64::from(bytes));
 }
 
+/// Whether Trellis offers the LFM3 DFlash2 drafter for this checkpoint.
+/// 8 bpw is offered directly; 5 bpw requires the Q5 opt-in and an M5 GPU.
+#[cfg(any(
+    feature = "mlx",
+    all(target_os = "macos", feature = "direct-metal"),
+    test,
+    kani
+))]
+pub fn dflash_target(lfm3: bool, bits: Option<f64>, m5: bool, allow_q5: bool) -> bool {
+    lfm3 && (bits == Some(8.) || (allow_q5 && m5 && bits == Some(5.)))
+}
+
 #[cfg(any(feature = "mlx", test, kani))]
 pub(crate) fn m5_text8(lfm3: bool, bits: Option<f64>, m5: bool) -> bool {
     lfm3 && bits == Some(8.0) && m5

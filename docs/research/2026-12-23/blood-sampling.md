@@ -298,3 +298,9 @@ le Blood du DMG. `blood test compute_graph generation jinja kv_cache lfm3 sampli
 Le clone est sous `trellis-integration/proof-public-blood`, les artefacts
 de contrôle sous `release-309/build/source-proof/`. Les tags initiaux
 restent sur `8defdde5` ; les deux notes lient les sources complémentaires.
+
+CI [51434787366](https://github.com/0xZKnw/trellis/actions/runs/51434787366) :
+intégrité réussie, compilation du shim refusée par le SDK de Xcode 26.6
+(`MTLGPUFamilyApple11` absent). Aligner `DEVELOPER_DIR` sur Xcode 27.2
+comme le workflow Rune et vérifier compilation et tests hôtes. Aucun
+changement dans les 68 fichiers, les binaires ou la cible de déploiement.

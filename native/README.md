@@ -153,10 +153,13 @@ resolve locally. The compiler, Apple SDK and model weights are external.
 The original `v3.0.9` and `engine-v3.0.6` tags predate this source import.
 Use the source revision linked in the release notes to reproduce it.
 
-On Apple Silicon, install Xcode and [Blood 0.0.19](https://github.com/anomalyco/blood/releases/tag/v0.0.19)
+On Apple Silicon, install Xcode 27.2 and [Blood 0.0.19](https://github.com/anomalyco/blood/releases/tag/v0.0.19)
 (compiler `54f5e63e`, store `c0ae8ad1`). Keep the toolchain files together
 and put `blood` on `PATH`. The [CI setup](../.github/workflows/blood.yml)
-pins the arm64 archive and its checksum. Run from the Trellis root:
+pins the arm64 archive and its checksum. The Metal shim uses `MTLGPUFamilyApple11`,
+which requires the macOS 27 SDK to build. If `xcrun --sdk macosx --show-sdk-version`
+reports 26.x, set `DEVELOPER_DIR` to the `Contents/Developer` directory of
+Xcode 27.2. Run from the Trellis root:
 
 ```sh
 (cd native/blood && shasum -a 256 -c SHA256SUMS)

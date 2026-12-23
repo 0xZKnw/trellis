@@ -21,6 +21,20 @@ if [[ "$(uname -s)" != "Darwin" || "$(uname -m)" != "arm64" ]]; then
     fail "Blood sidecar requires a macOS arm64 (Apple Silicon) host."
 fi
 
+# Preserve a compatible system linker. Older Command Line Tools lack
+# MTLGPUFamilyApple11, so try the Desktop Xcode when no override was given.
+has_metal_sdk() {
+    local sdk
+    sdk="$(xcrun --sdk macosx --show-sdk-version 2>/dev/null)" || return 1
+    [[ "${sdk}" =~ ^[0-9]+\. ]] && (( ${sdk%%.*} >= 27 ))
+}
+if ! has_metal_sdk; then
+    if [[ -z "${DEVELOPER_DIR:-}" ]]; then
+        export DEVELOPER_DIR="${MLXL3_XCODE_DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}"
+    fi
+    has_metal_sdk || fail "Blood requires macOS SDK 27 or later. Set DEVELOPER_DIR to Xcode 27's Contents/Developer."
+fi
+
 blood_bin="${BLOOD_BIN:-}"
 if [[ -z "${blood_bin}" ]]; then
     for candidate in \

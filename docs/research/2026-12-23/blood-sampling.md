@@ -304,3 +304,14 @@ intégrité réussie, compilation du shim refusée par le SDK de Xcode 26.6
 (`MTLGPUFamilyApple11` absent). Aligner `DEVELOPER_DIR` sur Xcode 27.2
 comme le workflow Rune et vérifier compilation et tests hôtes. Aucun
 changement dans les 68 fichiers, les binaires ou la cible de déploiement.
+Le premier ajustement du chemin seul (`a2c5b285`, run 51435897200 annulé)
+ne suffit pas : l'image macos-26 ne fournit pas Xcode 27. Sélectionner
+l'image dédiée `xcode-27` et vérifier localement la sélection du SDK
+avec des outils système 27, une simulation 26 et un override explicite.
+Vérifié localement : avec le SDK 27.2 du système, résultat inchangé
+`41a6d065…`. Simulation de 26.6 sans override : repli sur Xcode 27.3,
+résultat identique au build Xcode explicite. Override invalide et absence
+de SDK compatible refusés sans remplacement du binaire. Les 129 tests
+hôtes passent avec Xcode 27.3. Tests de workflows 4/4 et ShellCheck OK ;
+actionlint local ne connaît pas encore le label officiel `xcode-27`,
+seul diagnostic exclu lors de la vérification.

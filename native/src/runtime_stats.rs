@@ -26,6 +26,10 @@ pub struct FlashDraftProfile {
     pub commit_cache_seconds: f64,
     pub verified_rows: usize,
     pub drafted_rows: usize,
+    /// Two-cycle graphs submitted, second cycles consumed and certified GPU rows.
+    pub lfm3_queued_pairs: usize,
+    pub lfm3_queue_hits: usize,
+    pub lfm3_device_choices: usize,
     pub drafted_widths: [usize; 8],
     pub verified_widths: [usize; 8],
     pub expert_demand_bytes: u64,

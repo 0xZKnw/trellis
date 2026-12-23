@@ -243,6 +243,32 @@ impl Sampler {
         self.select(&mut values.into_iter().enumerate().collect())
     }
 
+    /// L1 has already excluded a tie at the penalized top-k boundary.
+    /// The other entries are -inf. Keep the full selection for nucleus
+    /// sampling, where summation order can affect the cutoff.
+    #[cfg(feature = "mlx")]
+    pub(crate) fn certified_distribution(
+        &self,
+        mut values: Vec<f32>,
+        ids: Option<Vec<u32>>,
+        history: &History,
+    ) -> Result<Distribution> {
+        if let Some(ids) = ids
+            && self.top_p == 1.
+            && !self.deterministic()
+            && self.certified_k(ids.len()).is_some()
+        {
+            self.apply_penalties(&mut values, history, &[]);
+            let mut candidates = Vec::with_capacity(ids.len());
+            for id in ids {
+                let i = id as usize;
+                candidates.push((i, *values.get(i).context("invalid L1 token")?));
+            }
+            return Ok(self.select(&mut candidates)?.canonical());
+        }
+        Ok(self.distribution(values, history, &[])?.canonical())
+    }
+
     fn prefilter_min_p(&self) -> bool {
         self.top_k == 0 && self.temperature == 1. && self.min_p >= 0.001
     }
@@ -705,13 +731,46 @@ pub fn log_prob_rows(logits: &crate::array::Array) -> Result<Vec<Vec<f32>>> {
 }
 
 /// Generated tokens visible to the penalties.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct History {
     recent: VecDeque<u32>,
     counts: HashMap<u32, usize>,
 }
 
 impl History {
+    #[cfg(feature = "mlx")]
+    pub(crate) fn tree_penalties(&self, counts: bool) -> Vec<u32> {
+        let mut words = vec![u32::MAX; REPETITION_WINDOW];
+        for (dst, &id) in words.iter_mut().zip(self.recent.iter().rev()) {
+            *dst = id;
+        }
+        if counts {
+            let mut entries: Vec<_> = self.counts.iter().collect();
+            entries.sort_unstable_by_key(|e| *e.0);
+            for (&id, &n) in entries {
+                words.extend([id, n as u32]);
+            }
+        }
+        words
+    }
+
+    #[cfg(feature = "mlx")]
+    pub(crate) fn matches_tree_path(&self, start: &Self, path: &[u32], counts: bool) -> bool {
+        if counts {
+            let mut expected = start.clone();
+            for &id in path {
+                expected.push(id);
+            }
+            self == &expected
+        } else {
+            self.recent.iter().rev().eq(path
+                .iter()
+                .rev()
+                .chain(start.recent.iter().rev())
+                .take(REPETITION_WINDOW))
+        }
+    }
+
     pub fn from_tokens(tokens: &[u32]) -> Self {
         let mut history = Self::default();
         tokens.iter().for_each(|&token| history.push(token));
@@ -765,11 +824,64 @@ pub fn seeded_state(seed: u64) -> u64 {
     (z ^ (z >> 31)) | 1
 }
 
-fn xorshift(random: &mut u64) -> u64 {
+pub(crate) fn xorshift(random: &mut u64) -> u64 {
     *random ^= *random << 13;
     *random ^= *random >> 7;
     *random ^= *random << 17;
     *random
+}
+
+/// Commit one weighted draw, correcting both ID and state on oracle failure.
+#[cfg(any(feature = "mlx", kani))]
+pub(crate) fn commit_draw(
+    random: &mut u64,
+    draw: (u32, u64),
+    oracle: Option<(u32, u64)>,
+) -> (u32, bool) {
+    let checked = oracle.unwrap_or(draw);
+    *random = checked.1;
+    (checked.0, checked != draw)
+}
+
+#[cfg(kani)]
+#[kani::proof]
+fn ar11_commit_rng() {
+    let mut state: u64 = kani::any();
+    let mut preview = state;
+    let draw = (kani::any(), xorshift(&mut preview));
+    let oracle: Option<(u32, u64)> = kani::any();
+    let mut expected = state;
+    xorshift(&mut expected);
+    let (id, mismatch) = commit_draw(&mut state, draw, oracle);
+    if let Some(reference) = oracle {
+        assert_eq!((id, state), reference);
+        assert_eq!(mismatch, reference.0 != draw.0 || reference.1 != expected);
+        kani::cover!(mismatch && id == draw.0);
+        kani::cover!(!mismatch);
+    } else {
+        assert_eq!((id, state), (draw.0, expected));
+        assert!(!mismatch);
+        kani::cover!(state != 0);
+    }
+}
+
+#[cfg(kani)]
+#[kani::proof]
+fn ar9_preview_rng() {
+    let before: u64 = kani::any();
+    let accept: bool = kani::any();
+    let mut preview = before;
+    let raw = xorshift(&mut preview);
+    let mut real = before;
+    if accept {
+        real = preview;
+    } else {
+        xorshift(&mut real);
+    }
+    assert_eq!(real, raw);
+    assert_eq!(real == 0, before == 0);
+    kani::cover!(accept && raw > 0);
+    kani::cover!(!accept && raw > 0);
 }
 
 /// Uniform in [0, 1) from the top 53 bits.

@@ -200,8 +200,11 @@ pub fn toolbar_controls(s: &State, p: &Palette) -> Vec<El> {
     }
     if s.dflash_available() {
         let on = a.dflash_enabled || a.dflash_downloading;
+        let count = a.dflash_mode.to_string();
         let value = if a.dflash_error.is_some() {
             "!"
+        } else if on && s.lfm3_dflash_width() {
+            &count
         } else if on {
             "On"
         } else {
@@ -327,7 +330,7 @@ pub fn popovers(s: &State, p: &Palette) -> Vec<El> {
     ]
 }
 
-/// The inspector's acceleration cards, after « Échantillonnage ».
+/// The inspector's acceleration cards.
 pub fn inspector_cards(s: &State, p: &Palette, k: &Kit) -> Vec<El> {
     let a = &s.accel;
     let mut out = Vec::new();
@@ -708,11 +711,21 @@ fn dflash_settings(s: &State, p: &Palette, k: &Kit) -> El {
     let ready = matches!(s.engine, crate::EngineState::Ready { .. });
     let available = s.dflash_available();
     let on = a.dflash_enabled || a.dflash_downloading;
-    let mut c = col().w_full().gap(12.0)
-        .child(toggle("dflash-switch", l("Activer DFlash2", "Enable DFlash2"), on, s.generating() || (!on && (!available || !ready)),
-            l("Choix mémorisé. DFlash2 utilise le décodage déterministe et vérifie chaque proposition avec le modèle cible.",
-                "Remembered. DFlash2 uses deterministic decoding and verifies every proposal with the target model."),
-            |s, on| s.set_dflash_enabled(on, false), (p, k)))
+    let mut c = col()
+        .w_full()
+        .gap(12.0)
+        .child(toggle(
+            "dflash-switch",
+            l("Activer DFlash2", "Enable DFlash2"),
+            on,
+            s.generating() || (!on && (!available || !ready)),
+            l(
+                "Le modèle cible vérifie chaque proposition. Le choix est mémorisé.",
+                "The target model verifies every proposal. Your choice is saved.",
+            ),
+            |s, on| s.set_dflash_enabled(on, false),
+            (p, k),
+        ))
         .child(status("dflash-state", s.dflash_status(), p));
     if a.dflash_downloading {
         c = c
@@ -746,6 +759,27 @@ fn dflash_settings(s: &State, p: &Palette, k: &Kit) -> El {
                 .on_press(|s: &mut State| s.set_dflash_enabled(true, false)),
             );
         }
+    }
+    if s.lfm3_dflash() {
+        if !s.lfm3_dflash_width() {
+            return c;
+        }
+        let label = l("Tokens proposés par tour", "Proposals per round");
+        let slider = rune_kit::Slider::new("lfm3-dflash-width", a.dflash_mode as f32)
+            .range(1.0..=15.0)
+            .step(1.0)
+            .label(label)
+            .hide_label()
+            .fill()
+            .on_change(|s: &mut State, v, _| s.set_dflash_mode(v.round() as i64))
+            .build(k);
+        return c.child(divider(p))
+            .child(row().w_full().child(text(label).font(style(12., 500.)).color(p.secondary()))
+                .child(el().grow(1.0))
+                .child(text(format!("{} / 15", a.dflash_mode)).font(style(12., 600.)).color(p.tint)))
+            .child(dim(slider, !ready || s.generating() || a.dflash_downloading))
+            .child(small(l("LFM3 garde tes réglages d’échantillonnage. Si peu de tokens sont acceptés, réduis le nombre proposé.",
+                "LFM3 keeps your sampling settings. If few tokens are accepted, try fewer proposals.").into(), 11., p.secondary()));
     }
     c = c
         .child(divider(p).key("dflash-divider"))

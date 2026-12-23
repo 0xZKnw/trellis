@@ -955,95 +955,26 @@ impl DFlashWeights {
         }
     }
 
-    /// Selector lattice (stages 1-2): candidates [p, 16], unary [p, 16], edges [p, 16, 16].
-    fn lattice(
+    fn selector(&self) -> Result<DraftSelector<'_>> {
+        Ok(DraftSelector {
+            predecessor: &self.predecessor_codebook,
+            successor: &self.successor_codebook,
+            vocabulary: VOCABULARY as i32,
+            edge: edge_scale()?,
+        })
+    }
+
+    pub fn select_greedy(
         &self,
         logits: &crate::array::Array,
         selector: &crate::array::Array,
         anchor: u32,
-    ) -> Result<(
-        crate::array::Array,
-        crate::array::Array,
-        crate::array::Array,
-        String,
-    )> {
-        use crate::array::{self, Array, Dtype};
-
+    ) -> Result<Vec<u32>> {
         ensure!(
-            logits.shape().len() == 2
-                && (1..=7).contains(&logits.shape()[0])
-                && logits.shape()[1] == VOCABULARY as i32
-                && selector.shape() == [8, SELECTOR as i32]
-                && anchor < VOCABULARY as u32,
-            "invalid DFlash selector input"
+            selector.shape() == [8, SELECTOR as i32],
+            "invalid DFlash selector"
         );
-        let positions = logits.shape()[0];
-        let edge = edge_scale()?;
-        let logits = logits.astype(Dtype::BFloat16)?;
-        let selector = selector
-            .slice(0, 1, positions + 1)?
-            .astype(Dtype::BFloat16)?;
-        let header = format!(
-            "#define DFLASH_VOCABULARY {}u\n#define DFLASH_POSITIONS {positions}u\n#define DFLASH_EDGE_SCALE {edge:?}f\n{}",
-            VOCABULARY,
-            include_str!("../shaders/dflash_select.h")
-        );
-        let stage = |value| format!("#define DFLASH_STAGE {value}\n{header}");
-        let mut partial = array::metal_kernel(
-            &format!(
-                "mlxl3_dflash_select_top16_p{positions}_v2_e{}",
-                edge.to_bits()
-            ),
-            &["logits"],
-            &["partial_ids", "partial_values"],
-            &stage(1),
-            include_str!("../shaders/dflash_select.metal"),
-            &[&logits],
-            &[vec![positions * 8, 16], vec![positions * 8, 16]],
-            &[Dtype::UInt32, Dtype::Float32],
-            [positions * 8 * 256, 1, 1],
-            [256, 1, 1],
-        )?;
-        let partial_values = partial.pop().expect("two selector outputs");
-        let partial_ids = partial.pop().expect("two selector outputs");
-        let anchor = Array::from_u32(&[anchor], &[1])?;
-        let mut scored = array::metal_kernel(
-            &format!(
-                "mlxl3_dflash_select_edges_p{positions}_v2_e{}",
-                edge.to_bits()
-            ),
-            &[
-                "partial_ids",
-                "partial_values",
-                "selector",
-                "predecessor",
-                "successor",
-                "anchor",
-            ],
-            &["candidates", "unary", "edges"],
-            &stage(2),
-            include_str!("../shaders/dflash_select.metal"),
-            &[
-                &partial_ids,
-                &partial_values,
-                &selector,
-                &self.predecessor_codebook,
-                &self.successor_codebook,
-                &anchor,
-            ],
-            &[
-                vec![positions, 16],
-                vec![positions, 16],
-                vec![positions, 16, 16],
-            ],
-            &[Dtype::UInt32, Dtype::BFloat16, Dtype::Float32],
-            [positions * 256, 1, 1],
-            [256, 1, 1],
-        )?;
-        let edges = scored.pop().expect("three selector outputs");
-        let unary = scored.pop().expect("three selector outputs");
-        let candidates = scored.pop().expect("three selector outputs");
-        Ok((candidates, unary, edges, stage(3)))
+        self.selector()?.select_greedy(logits, selector, anchor)
     }
 
     /// Q27D-36: the selector lattice read back (candidates, unary, edges) for offline trees.
@@ -1053,12 +984,190 @@ impl DFlashWeights {
         selector: &crate::array::Array,
         anchor: u32,
     ) -> Result<(Vec<u32>, Vec<f32>, Vec<f32>)> {
-        let (candidates, unary, edges, _) = self.lattice(logits, selector, anchor)?;
+        ensure!(
+            selector.shape() == [8, SELECTOR as i32],
+            "invalid DFlash selector"
+        );
+        let lattice = self
+            .selector()?
+            .lattice(logits, selector, anchor, None, None, false)?;
         Ok((
-            candidates.to_u32()?,
-            unary.astype(crate::array::Dtype::Float32)?.to_f32()?,
-            edges.to_f32()?,
+            lattice.ids.to_u32()?,
+            lattice
+                .unary
+                .astype(crate::array::Dtype::Float32)?
+                .to_f32()?,
+            lattice.edges.to_f32()?,
         ))
+    }
+}
+
+#[cfg(feature = "mlx")]
+pub(crate) struct DraftSelector<'a> {
+    pub predecessor: &'a crate::array::Array,
+    pub successor: &'a crate::array::Array,
+    pub vocabulary: i32,
+    pub edge: f32,
+}
+
+#[cfg(feature = "mlx")]
+pub(crate) struct DraftLattice {
+    pub ids: crate::array::Array,
+    pub unary: crate::array::Array,
+    pub edges: crate::array::Array,
+    pub mass: Option<crate::array::Array>,
+    header: String,
+}
+
+#[cfg(feature = "mlx")]
+impl DraftSelector<'_> {
+    /// Selector lattice (stages 1-2): candidates [p, 16], unary [p, 16], edges [p, 16, 16].
+    pub(crate) fn lattice(
+        &self,
+        logits: &crate::array::Array,
+        selector: &crate::array::Array,
+        anchor: u32,
+        shortlist: Option<&crate::array::Array>,
+        device_anchor: Option<&crate::array::Array>,
+        fused_mass: bool,
+    ) -> Result<DraftLattice> {
+        use crate::array::{self, Array, Dtype};
+
+        let columns = shortlist.map_or(self.vocabulary, |_| 49152);
+        ensure!(!fused_mass || (shortlist.is_some() && columns == 49152));
+        let fuse = u8::from(fused_mass);
+        ensure!(
+            shortlist.is_none_or(|ids| self.vocabulary == 128000
+                && ids.shape() == [columns]
+                && ids.dtype() == Dtype::UInt32),
+            "invalid DFlash shortlist"
+        );
+        ensure!(
+            logits.shape().len() == 2
+                && (1..=if self.vocabulary == 128000 { 15 } else { 7 })
+                    .contains(&logits.shape()[0])
+                && logits.shape()[1] == columns
+                && matches!(self.vocabulary, 128000 | 248320)
+                && selector.shape().len() == 2
+                && selector.shape()[0] > logits.shape()[0]
+                && selector.shape()[1] == SELECTOR as i32
+                && [self.predecessor, self.successor]
+                    .iter()
+                    .all(|w| w.shape() == [self.vocabulary, SELECTOR as i32]
+                        && w.dtype() == Dtype::BFloat16)
+                && anchor < self.vocabulary as u32,
+            "invalid DFlash selector input"
+        );
+        let positions = logits.shape()[0];
+        let edge = self.edge;
+        let logits = logits.astype(Dtype::BFloat16)?;
+        let selector = selector
+            .slice(0, 1, positions + 1)?
+            .astype(Dtype::BFloat16)?;
+        let stage = |value, vocabulary| {
+            format!(
+                "#define DFLASH_MASS {fuse}\n#define DFLASH_STAGE {value}\n#define DFLASH_VOCABULARY {vocabulary}u\n#define DFLASH_POSITIONS {positions}u\n#define DFLASH_EDGE_SCALE {edge:?}f\n{}",
+                include_str!("../shaders/dflash_select.h")
+            )
+        };
+        let mut names = vec!["partial_ids", "partial_values"];
+        let mut shapes = vec![vec![positions * 8, 16], vec![positions * 8, 16]];
+        let mut types = vec![Dtype::UInt32, Dtype::Float32];
+        if fused_mass {
+            names.push("partitions");
+            shapes.push(vec![positions, 64, 2]);
+            types.push(Dtype::Float32);
+        }
+        let mut partial = array::metal_kernel(
+            &format!(
+                "mlxl3_dflash_select_top16_p{positions}_m{fuse}_v{}_e{}",
+                columns,
+                edge.to_bits()
+            ),
+            &["logits"],
+            &names,
+            &stage(1, columns),
+            include_str!("../shaders/dflash_select.metal"),
+            &[&logits],
+            &shapes,
+            &types,
+            [positions * 8 * 256, 1, 1],
+            [256, 1, 1],
+        )?;
+        let partitions = fused_mass.then(|| partial.pop().expect("mass partitions"));
+        let partial_values = partial.pop().expect("two selector outputs");
+        let partial_ids = partial.pop().expect("two selector outputs");
+        // Only the projection and top-16 scan use compact IDs. The anchor
+        // and both transition codebooks always use the full vocabulary.
+        let partial_ids = if let Some(ids) = shortlist {
+            let last = Array::from_u32(&[(columns - 1) as u32], &[1])?;
+            ids.take(&partial_ids.minimum(&last)?, 0)?
+        } else {
+            partial_ids
+        };
+        let anchor = if let Some(id) = device_anchor {
+            ensure!(id.shape() == [1] && id.dtype() == Dtype::UInt32);
+            id.minimum(&Array::from_u32(&[(self.vocabulary - 1) as u32], &[1])?)?
+        } else {
+            Array::from_u32(&[anchor], &[1])?
+        };
+        let mut inputs = vec![
+            &partial_ids,
+            &partial_values,
+            &selector,
+            self.predecessor,
+            self.successor,
+            &anchor,
+        ];
+        let mut input_names = vec![
+            "partial_ids",
+            "partial_values",
+            "selector",
+            "predecessor",
+            "successor",
+            "anchor",
+        ];
+        let mut outputs = vec!["candidates", "unary", "edges"];
+        let mut shapes = vec![
+            vec![positions, 16],
+            vec![positions, 16],
+            vec![positions, 16, 16],
+        ];
+        let mut types = vec![Dtype::UInt32, Dtype::BFloat16, Dtype::Float32];
+        if let Some(parts) = &partitions {
+            inputs.push(parts);
+            input_names.push("partitions");
+            outputs.push("log_mass");
+            shapes.push(vec![positions]);
+            types.push(Dtype::Float32);
+        }
+        let mut scored = array::metal_kernel(
+            &format!(
+                "mlxl3_dflash_select_edges_p{positions}_m{fuse}_v{}_e{}",
+                self.vocabulary,
+                edge.to_bits()
+            ),
+            &input_names,
+            &outputs,
+            &stage(2, self.vocabulary),
+            include_str!("../shaders/dflash_select.metal"),
+            &inputs,
+            &shapes,
+            &types,
+            [positions * 256, 1, 1],
+            [256, 1, 1],
+        )?;
+        let mass = fused_mass.then(|| scored.pop().expect("log mass"));
+        let edges = scored.pop().expect("three selector outputs");
+        let unary = scored.pop().expect("three selector outputs");
+        let candidates = scored.pop().expect("three selector outputs");
+        Ok(DraftLattice {
+            ids: candidates,
+            unary,
+            edges,
+            mass,
+            header: stage(3, self.vocabulary),
+        })
     }
 
     pub fn select_greedy(
@@ -1069,12 +1178,19 @@ impl DFlashWeights {
     ) -> Result<Vec<u32>> {
         use crate::array::{self, Dtype};
 
+        let DraftLattice {
+            ids: candidates,
+            unary,
+            edges,
+            header,
+            ..
+        } = self.lattice(logits, selector, anchor, None, None, false)?;
         let positions = logits.shape()[0];
-        let edge = edge_scale()?;
-        let (candidates, unary, edges, header) = self.lattice(logits, selector, anchor)?;
+        let edge = self.edge;
         let tokens = array::metal_kernel(
             &format!(
-                "mlxl3_dflash_select_greedy_p{positions}_v2_e{}",
+                "mlxl3_dflash_select_greedy_p{positions}_v{}_e{}",
+                self.vocabulary,
                 edge.to_bits()
             ),
             &["candidates", "unary", "edges"],

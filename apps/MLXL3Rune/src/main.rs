@@ -3282,6 +3282,31 @@ fn scene_accel_dflash(s: &mut State) {
     s.accel.dflash_progress = (1.4e9, 3.2e9);
     s.accel.open = Some(accel::Popover::DFlash);
 }
+/// Agent ready on LFM3 with its managed DFlash2, generation inspector open.
+fn scene_agent_lfm3_dflash(s: &mut State) {
+    scene_chat(s);
+    let name = "LFM3-1.7B-EXL3-8bpw".to_owned();
+    s.models[0].name = name.clone();
+    s.models[0].path = "/m/LFM3-1.7B-EXL3-8bpw".into();
+    s.models[0].bits = Some(8.);
+    s.ws.model = Some(name.clone());
+    if let EngineState::Ready { model, .. } = &mut s.engine {
+        *model = name;
+    }
+    s.models[0].model_type = "lfm3".into();
+    s.pi.active = true;
+    s.accel.caps = pi::ready_info(
+        &serde_json::json!({"bridge":{"lfm3_dflash":true,"dflash_sampling_supported":true}}),
+        None,
+    )
+    .1
+    .accel;
+    s.accel.dflash_enabled = true;
+    s.accel.dflash_mode = 3;
+    s.page = Page::Agent;
+    s.mode = Page::Agent;
+    s.inspector = true;
+}
 fn scene_accel_inspector(s: &mut State) {
     scene_inspector(s);
     s.accel.mtp_head_path = "/heads/qwen3.6-35b-mtp".into();
@@ -4402,6 +4427,7 @@ fn main() {
             ("tune", scene_tune),
             ("tune-popover", scene_tune_popover),
             ("accel-dflash", scene_accel_dflash),
+            ("agent-lfm3-dflash", scene_agent_lfm3_dflash),
             ("accel-inspector", scene_accel_inspector),
             ("projects", scene_projects),
             ("projects-documents", scene_projects_documents),
@@ -5362,6 +5388,104 @@ mod tests {
             s.accel.mtp_error.as_deref(),
             Some("Choisis la tête MTP de ce modèle.")
         );
+        let _ = std::fs::remove_file(file);
+    }
+
+    #[test]
+    fn lfm3_dflash_pi_prefers_the_saved_width_without_a_bridge() {
+        let scratch = Scratch::new("lfm3-agent");
+        let mut s = ready();
+        s.defaults = Some(scratch.handle());
+        s.models[0].model_type = "lfm3".into();
+        s.pi.active = true;
+        let (_, info, _) = pi::ready_info(
+            &serde_json::json!({"bridge":{
+                "lfm3_dflash":true,"dflash_sampling_supported":true
+            }}),
+            None,
+        );
+        s.accel_ready(info.accel.clone());
+        assert!(s.lfm3_dflash() && !s.dflash_applicable());
+        s.set_dflash_enabled(true, false);
+        s.set_dflash_mode(15);
+        s.accel_model_load();
+        s.accel_ready(info.accel);
+        assert!(s.dflash_applicable() && !s.sampling_locked());
+        assert_eq!(s.accel.dflash_mode, 15);
+        assert!(s.accel.commands.is_empty());
+        s.set_dflash_enabled(false, false);
+        assert!(!s.dflash_applicable());
+    }
+
+    #[test]
+    fn lfm3_greedy_fixed_width_capabilities_keep_dflash_without_width_control() {
+        let scratch = Scratch::new("lfm3-fixed");
+        let mut s = ready();
+        s.defaults = Some(scratch.handle());
+        s.models[0].model_type = "lfm3".into();
+        let caps = accel::Caps::parse(&serde_json::json!({
+            "dflash_family":"lfm3", "dflash_supported":true, "dflash_sampling_supported":false,
+            "dflash_configure_supported":true, "dflash_draft_path":"/drafts/lfm3"
+        }));
+        s.accel_ready(caps);
+        assert!(s.lfm3_dflash() && !s.lfm3_dflash_width() && s.dflash_available());
+        assert_eq!(s.accel.dflash_mode, 3);
+        s.set_dflash_mode(7);
+        assert_eq!(s.accel.dflash_mode, 3);
+        s.set_dflash_mode(2);
+        assert_eq!(s.accel.dflash_mode, 2);
+    }
+
+    #[test]
+    fn lfm3_dflash_width_round_trip() {
+        let scratch = Scratch::new("lfm3-dflash");
+        let mut s = ready();
+        s.defaults = Some(scratch.handle());
+        s.models[0].model_type = "lfm3".into();
+        let (file, _inbox) = recorder(&mut s);
+        let caps = accel::Caps::parse(&serde_json::json!({
+            "dflash_family":"lfm3", "dflash_supported":true, "dflash_sampling_supported":true,
+            "dflash_configure_supported":true, "dflash_draft_path":"/drafts/lfm3"
+        }));
+        s.accel_ready(caps.clone());
+        assert!(s.lfm3_dflash() && !s.dflash_applicable());
+        assert_eq!(s.accel.dflash_mode, 3);
+        for width in 1..=15 {
+            s.set_dflash_mode(width);
+            assert_eq!(s.accel.dflash_mode, width);
+        }
+        s.set_dflash_mode(16);
+        s.set_dflash_mode(0);
+        s.set_dflash_enabled(true, false);
+        let configure = &sent_count(&file, 1)[0];
+        assert_eq!(configure["dflash_mode"], 15);
+        assert_eq!(configure["dflash_draft_path"], "/drafts/lfm3");
+        s.apply(Event::DFlashStatus {
+            request_id: s.accel.dflash_op.clone(),
+            active: Some(true),
+        });
+        assert!(s.dflash_applicable() && !s.sampling_locked());
+        let mut r = serde_json::json!({"temperature":0.1,"top_k":50,"repetition_penalty":1.1});
+        s.apply_acceleration(&mut r);
+        assert_eq!(r["dflash2"], true);
+        assert_eq!(r["dflash_mode"], 15);
+        assert_eq!(r["temperature"], 0.1);
+        assert_eq!(r["top_k"], 50);
+        assert_eq!(r["repetition_penalty"], 1.1);
+        assert!(!scratch.handle().flag("studio.dflash2Enabled"));
+        s.accel_model_load();
+        s.accel_ready(caps.clone());
+        assert_eq!(s.accel.dflash_mode, 15);
+        assert_eq!(sent_count(&file, 2)[1]["enabled"], true);
+        s.set_dflash_enabled(false, false);
+        s.accel_model_load();
+        s.accel_ready(caps.clone());
+        assert!(!s.dflash_applicable());
+        assert_eq!(s.accel.dflash_mode, 15);
+        s.models[0].path = "/other".into();
+        s.accel_model_load();
+        s.accel_ready(caps);
+        assert_eq!(s.accel.dflash_mode, 3);
         let _ = std::fs::remove_file(file);
     }
 

@@ -23,6 +23,33 @@ pub fn builtin_mtp(model_type: &str, reported: bool, agent: bool, supported: Opt
         || (model_type == "qwen4_moe" && (agent || supported.is_none()))
 }
 
+pub const LFM3_Q5_DFLASH2_VARIABLE: &str = "MLXL3_LFM3_Q5_DFLASH2";
+
+/// Let the Agent server detect the draft on M5. Preserve explicit overrides.
+pub fn lfm3_q5_dflash_env(
+    inherited: Option<&std::ffi::OsStr>,
+) -> Option<(&'static str, &'static str)> {
+    inherited
+        .is_none()
+        .then_some((LFM3_Q5_DFLASH2_VARIABLE, "1"))
+}
+
+/// Omitting the field turns the draft off on the next Agent request.
+pub fn agent_dflash_width(
+    supported: bool,
+    enabled: bool,
+    width: i64,
+    fixed: Option<i64>,
+) -> Option<i64> {
+    if !supported || !enabled {
+        return None;
+    }
+    match fixed {
+        Some(w) => (1..=6).contains(&w).then_some(w),
+        None => (1..=15).contains(&width).then_some(width),
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Unload {
     Hidden,
@@ -79,6 +106,36 @@ impl ComposerAction {
 #[kani::proof]
 #[kani::unwind(16)]
 fn agent_model_controls() {
+    let inherited: bool = kani::any();
+    let env = lfm3_q5_dflash_env(inherited.then_some(std::ffi::OsStr::new("0")));
+    assert_eq!(env.is_none(), inherited);
+    kani::cover!(env.is_none());
+    kani::cover!(env.is_some());
+    let (capable, enabled, width) = kani::any();
+    let sent = agent_dflash_width(capable, enabled, width, None);
+    let fixed: i64 = kani::any();
+    let blood = agent_dflash_width(capable, enabled, width, Some(fixed));
+    assert_eq!(
+        blood.is_some(),
+        capable && enabled && fixed > 0 && fixed <= 6
+    );
+    if let Some(w) = blood {
+        assert_eq!(w, fixed);
+    }
+    kani::cover!(blood == Some(3) && width == 15);
+    kani::cover!(blood == Some(6));
+    kani::cover!(capable && enabled && fixed == 7 && blood.is_none());
+    assert_eq!(
+        sent.is_some(),
+        capable && enabled && width > 0 && width < 16
+    );
+    if let Some(sent) = sent {
+        assert_eq!(sent, width);
+    }
+    kani::cover!(sent == Some(15));
+    kani::cover!(sent == Some(1));
+    kani::cover!(capable && !enabled && width == 3 && sent.is_none());
+    kani::cover!(!capable && enabled && width == 3 && sent.is_none());
     let (loaded, busy, server) = (kani::any(), kani::any(), kani::any());
     let unload = Unload::control(loaded, busy, server);
     assert_eq!(unload == Unload::Hidden, !loaded);

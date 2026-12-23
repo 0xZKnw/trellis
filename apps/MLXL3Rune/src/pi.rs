@@ -71,6 +71,7 @@ pub fn free_loopback_port() -> Option<u16> {
 /// `PiModelConfiguration`: one Agent session's settings in pi's private configuration folder.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Configuration {
+    pub lfm3_dflash_width: Option<i64>,
     pub port: u16,
     pub model_name: String,
     pub context_window: i64,
@@ -105,6 +106,9 @@ impl Configuration {
             })
             .collect();
         let mut sampling = Map::new();
+        if let Some(width) = self.lfm3_dflash_width {
+            sampling.insert("lfm3_dflash_width".into(), json!(width));
+        }
         if let Some(t) = self.temperature {
             sampling.insert("temperature".into(), json!(t));
         }
@@ -664,6 +668,15 @@ impl Translator {
         });
         if engine.is_some() {
             stats["end_to_end_ttft_seconds"] = json!(client);
+            for key in ["dflash_proposed_tokens", "dflash_accepted_tokens"] {
+                if let Some(total) = self
+                    .timings
+                    .iter()
+                    .try_fold(0u64, |sum, t| sum.checked_add(t[key].as_u64()?))
+                {
+                    stats[key] = json!(total);
+                }
+            }
         }
         if let Some(first) = self.calls.first() {
             stats["first_prompt_tokens"] = json!(first.prompt());
@@ -1134,7 +1147,15 @@ pub fn ready_info(
         .collect();
     let mtp_served = boolean(api.get("mtp")) == Some(true);
     let s = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
+    // Only the Agent server's explicit capability permits a per-turn width.
+    let lfm3_dflash = boolean(bridge.get("lfm3_dflash")) == Some(true)
+        && boolean(bridge.get("dflash_sampling_supported")) == Some(true);
     let accel = crate::accel::Caps {
+        lfm3_fixed_width: bridge["lfm3_fixed_width"]
+            .as_i64()
+            .filter(|w| (1..=6).contains(w)),
+        dflash_supported: lfm3_dflash.then_some(true),
+        dflash_sampling_supported: boolean(bridge.get("dflash_sampling_supported")),
         mtp_supported: boolean(bridge.get("mtp_supported")),
         mtp_builtin: boolean(bridge.get("mtp_builtin")) == Some(true),
         mtp_sampling_supported: boolean(bridge.get("mtp_sampling_supported")),
@@ -1599,6 +1620,12 @@ impl State {
         };
         let s = &self.sampling;
         let configuration = Configuration {
+            lfm3_dflash_width: crate::model_controls::agent_dflash_width(
+                self.lfm3_dflash() && self.accel.caps.dflash_sampling_supported == Some(true),
+                self.dflash_applicable(),
+                self.accel.dflash_mode,
+                self.accel.caps.lfm3_fixed_width,
+            ),
             port,
             model_name: model,
             context_window: self

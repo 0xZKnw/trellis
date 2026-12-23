@@ -986,3 +986,93 @@ fn summary_handoff_is_reviewed_and_preserves_history() {
     assert_eq!(ui.state.ws.conversations.len(), before);
     assert_eq!(ui.state.draft.text, "Confirmed decisions");
 }
+
+#[test]
+fn agent_lfm3_dflash_control_is_reachable_before_and_after_loading() {
+    for width in [820., 1280.] {
+        let mut ui = window(scene_chat, width);
+        ui.update(|s, _| {
+            let name = "LFM3-1.7B-EXL3-8bpw".to_string();
+            s.models[0].name = name.clone();
+            s.models[0].path = "/models/LFM3-1.7B-EXL3-8bpw".into();
+            s.models[0].model_type = "lfm3".into();
+            s.ws.model = Some(name.clone());
+            s.page = Page::Agent;
+            s.mode = Page::Agent;
+            s.pi.active = true;
+            s.engine = crate::EngineState::Loading(name);
+            s.accel.caps = crate::accel::Caps::default();
+            s.accel.dflash_enabled = false;
+        });
+        ui.frame(0.1);
+        ui.click("generation");
+        ui.frame(0.2);
+        assert!(
+            ui.state.inspector,
+            "generation inspector opens on the Agent page"
+        );
+        assert!(
+            ui.find("dflash-switch").is_none(),
+            "no DFlash2 control before the Agent server reports its capabilities"
+        );
+        let (_, info, _) = crate::pi::ready_info(
+            &serde_json::json!({"bridge":{
+                "lfm3_dflash":true, "dflash_sampling_supported":true,
+                "backend":"mlx", "model_context_limit":32768
+            }}),
+            Some("1.8.0"),
+        );
+        let caps = info.accel.clone();
+        ui.update(move |s, _| {
+            s.engine = crate::EngineState::Ready {
+                model: s.ws.model.clone().unwrap_or_default(),
+                context_limit: Some(32768),
+                info: Box::new(info),
+            };
+            s.accel_ready(caps);
+        });
+        ui.frame(0.3);
+        assert!(ui.state.lfm3_dflash() && ui.state.lfm3_dflash_width());
+        assert!(ui.state.dflash_available() && !ui.state.sampling_locked());
+        assert!(
+            ui.find("dflash-switch").is_some(),
+            "DFlash2 switch is rendered after ready"
+        );
+        if width >= 1280. {
+            assert!(
+                ui.find("toolbar.dflash").is_some(),
+                "wide Agent shows the toolbar badge"
+            );
+        }
+        ui.click("dflash-switch");
+        ui.frame(0.4);
+        assert!(ui.state.accel.dflash_enabled && ui.state.dflash_applicable());
+        assert_eq!(ui.state.accel.dflash_mode, 3);
+        assert!(ui.find("lfm3-dflash-width").is_some());
+        ui.click("dflash-switch");
+        ui.frame(0.5);
+        assert!(!ui.state.accel.dflash_enabled && !ui.state.dflash_applicable());
+        assert!(!ui.state.sampling_locked());
+    }
+}
+
+#[test]
+fn agent_lfm3_fixed_width_engine_hides_the_width_slider() {
+    let mut ui = window(crate::scene_agent_lfm3_dflash, 1280.);
+    ui.update(|s, _| {
+        s.accel.caps.dflash_sampling_supported = Some(false);
+    });
+    ui.frame(0.2);
+    assert!(ui.state.lfm3_dflash() && !ui.state.lfm3_dflash_width());
+    assert!(ui.find("dflash-switch").is_some());
+    assert!(ui.find("lfm3-dflash-width").is_none());
+    assert!(ui.state.sampling_locked());
+    ui.update(|s, _| {
+        s.accel.caps.lfm3_fixed_width = Some(3);
+        s.accel.caps.dflash_sampling_supported = Some(true);
+    });
+    ui.frame(0.3);
+    assert!(ui.find("dflash-switch").is_some());
+    assert!(ui.find("lfm3-dflash-width").is_none());
+    assert!(!ui.state.sampling_locked());
+}

@@ -241,8 +241,28 @@ fn deltas_join_by_request_and_phase_and_keep_their_order() {
 }
 
 #[test]
+fn ready_info_reads_the_lfm3_dflash_contract() {
+    let (_, info, _) = ready_info(
+        &json!({"bridge":{"lfm3_dflash":true,"dflash_sampling_supported":true}}),
+        None,
+    );
+    assert_eq!(info.accel.dflash_supported, Some(true));
+    assert_eq!(info.accel.dflash_sampling_supported, Some(true));
+    for bridge in [
+        json!({"lfm3_dflash": true, "dflash_sampling_supported": false}),
+        json!({"lfm3_dflash": true}),
+        json!({"dflash_supported": true}),
+        json!({"dflash_family": "lfm3", "dflash_supported": true, "dflash_sampling_supported": true}),
+    ] {
+        let (_, info, _) = ready_info(&json!({"bridge": bridge}), None);
+        assert_eq!(info.accel.dflash_supported, None);
+    }
+}
+
+#[test]
 fn the_session_configuration_is_the_apps() {
     let c = Configuration {
+        lfm3_dflash_width: None,
         port: 51234,
         model_name: "Qwen".into(),
         context_window: 40_000,
@@ -256,6 +276,14 @@ fn the_session_configuration_is_the_apps() {
         repetition_penalty: Some(1.05),
     };
     let m = c.models_json();
+    let liquid = Configuration {
+        lfm3_dflash_width: Some(15),
+        ..c.clone()
+    };
+    assert_eq!(
+        liquid.models_json()["providers"]["mlxl3"]["models"][0]["samplingParams"]["lfm3_dflash_width"],
+        15
+    );
     let model = &m["providers"]["mlxl3"]["models"][0];
     assert_eq!(
         m["providers"]["mlxl3"]["baseUrl"],
@@ -403,6 +431,8 @@ const ENGINE: &str = r#"#!/bin/sh
 read key
 echo "$@" >> "$DIR/engine-args"
 echo "$MLXL3_NATIVE_QWEN_PROFILE" > "$DIR/engine-profile"
+printenv MLXL3_LFM3_Q5_DFLASH2 > "$DIR/engine-q5"
+printenv MLXL3_LFM3_AGENT > "$DIR/engine-blood-agent"
 case "$*" in *--mtp-head*) [ -f "$DIR/has-head" ] || { echo 'no head' >&2; exit 3; };; esac
 port=$(echo "$@" | sed 's/.*--port \([0-9]*\).*/\1/')
 echo '{"type":"ready","port":'$port'}'
@@ -506,6 +536,22 @@ fn send(f: &mut Fixture, text: &str) {
 }
 
 #[test]
+fn agent_server_supplies_q5_only_when_absent() {
+    use std::ffi::OsStr;
+    assert_eq!(
+        crate::model_controls::lfm3_q5_dflash_env(None),
+        Some(("MLXL3_LFM3_Q5_DFLASH2", "1"))
+    );
+    for inherited in ["0", "1", "", "auto", " 1 "] {
+        assert_eq!(
+            crate::model_controls::lfm3_q5_dflash_env(Some(OsStr::new(inherited))),
+            None,
+            "{inherited:?}"
+        );
+    }
+}
+
+#[test]
 fn an_agent_turn_runs_in_pi_against_the_served_model() {
     let mut f = fixture();
     assert!(f.s.uses_pi());
@@ -559,6 +605,13 @@ fn an_agent_turn_runs_in_pi_against_the_served_model() {
     if std::env::var_os(crate::engine::QWEN_PROFILE_VARIABLE).is_none() {
         assert_eq!(read(&f, "engine-profile"), "reference\n")
     }
+    let q5 = std::env::var_os("MLXL3_LFM3_Q5_DFLASH2");
+    let expected_q5 = q5
+        .as_deref()
+        .map(|value| format!("{}\n", value.to_string_lossy()))
+        .unwrap_or_else(|| "1\n".into());
+    assert_eq!(read(&f, "engine-q5"), expected_q5);
+    assert_eq!(read(&f, "engine-blood-agent"), "1\n");
     let config: Value = serde_json::from_str(
         &std::fs::read_to_string(f.dir.join("history/pi/agent/models.json")).unwrap(),
     )
@@ -776,6 +829,137 @@ fn check_nano_agent(family: &str) {
     assert!(saw_thinking, "no thinking delta reached the Agent UI");
     f.s.eject();
     pump(&mut f.s, |s| s.pi_gone());
+}
+
+#[test]
+#[ignore = "Apple GPU, packaged pi, LFM3 EXL3 and the managed DFlash2 draft"]
+fn packaged_lfm3_dflash_agent_switches_width_between_turns() {
+    let app = PathBuf::from(std::env::var_os("MLXL3_TEST_DESKTOP_APP").unwrap());
+    let model = std::env::var("MLXL3_TEST_CHECKPOINT").unwrap();
+    let blood = std::env::var("MLXL3_TEST_EXPECT_BLOOD").as_deref() == Ok("1");
+    let mut f = fixture();
+    f.s.pi.fetch_override = None;
+    f.s.bridge_executable = Some(app.join("Contents/Resources/runtime/mlxl3"));
+    f.s.pi.executable_override = Some(app.join("Contents/Resources/pi/pi"));
+    f.s.models[0].model_type = "lfm3".into();
+    f.s.models[0].path = model.clone();
+    f.s.models[0].name = model.clone();
+    f.s.ws.model = Some(model);
+    f.s.refresh_reasoning();
+    f.s.sampling.temperature = 0.2;
+    f.s.sampling.top_k = 80;
+    f.s.sampling.repetition_penalty = 1.05;
+    let start = Instant::now();
+    let wait = |s: &mut State, until: fn(&State) -> bool| {
+        while !until(s) {
+            assert!(start.elapsed() < Duration::from_secs(150), "Agent timeout");
+            s.clock = start.elapsed().as_secs_f64();
+            for e in s.inbox.as_ref().unwrap().drain() {
+                s.apply(e);
+            }
+            s.pi_tick();
+            assert!(
+                !matches!(s.engine, EngineState::Failed(_)),
+                "{:?}",
+                s.engine
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    assert!(f.s.load_model());
+    wait(&mut f.s, |s| matches!(s.engine, EngineState::Ready { .. }));
+    assert!(f.s.pi_agent_active() && f.s.lfm3_dflash() && !f.s.dflash_applicable());
+    let fixed = f.s.accel.caps.lfm3_fixed_width;
+    eprintln!(
+        "runtime={} fixed={fixed:?}",
+        f.s.ready_info().unwrap().runtime
+    );
+    assert_eq!(fixed, blood.then_some(3));
+    assert_eq!(f.s.lfm3_dflash_width(), !blood);
+    // Keep the task snapshot separate from the history and its temporary
+    // files, which the app can rename while the checkpoint is scanning.
+    let task = f.dir.join("task");
+    std::fs::create_dir(&task).unwrap();
+    std::fs::write(task.join("code.txt"), "POMME-3519").unwrap();
+    f.s.new_task_in(Some(task.to_string_lossy().into_owned()));
+    let port = f.s.pi.server.port.unwrap();
+    for (width, tool, prompt) in [
+        (
+            15,
+            "read",
+            "Utilise read pour lire code.txt et réponds avec son contenu.",
+        ),
+        (
+            7,
+            "write",
+            "Fais-moi un petit code en Python. Utilise write pour créer hello.py contenant uniquement print(42) puis confirme brièvement.",
+        ),
+        (
+            0,
+            "write",
+            "Utilise write avec le chemin exact `autre.py` (garde ce nom en français sans le traduire) et le contenu `print(73)`. Confirme brièvement.",
+        ),
+    ] {
+        f.s.set_dflash_enabled(width != 0, false);
+        if width != 0 && !blood {
+            f.s.set_dflash_mode(width);
+        }
+        assert!(!f.s.sampling_locked());
+        let expected = (width != 0).then_some(fixed.unwrap_or(width));
+        send(&mut f, prompt);
+        wait(&mut f.s, |s| s.active.is_none());
+        let reply = f.s.conversation().unwrap().messages.last().unwrap();
+        eprintln!(
+            "width={expected:?} answer={:?} stats={:?}",
+            reply.content, reply.stats
+        );
+        assert!(reply.error.is_none(), "{:?}", reply.error);
+        assert!(!reply.user() && !reply.content.trim().is_empty());
+        assert!(!reply.content.contains("<tool_call>") && !reply.content.contains("<function="));
+        assert!(
+            reply.extra["toolActivities"]
+                .as_array()
+                .is_some_and(|calls| calls
+                    .iter()
+                    .any(|a| a["toolName"] == tool && a["state"] == "complete")),
+            "expected completed {tool}"
+        );
+        if width == 15 {
+            assert!(reply.content.contains("POMME-3519"));
+        } else {
+            let (path, code) = if width == 7 {
+                ("hello.py", "print(42)")
+            } else {
+                ("autre.py", "print(73)")
+            };
+            assert_eq!(
+                std::fs::read_to_string(task.join(path)).unwrap().trim(),
+                code
+            );
+            eprintln!("{tool} verified {path}: {code}");
+        }
+        assert_eq!(f.s.pi.server.port, Some(port));
+        let cfg: Value = serde_json::from_slice(
+            &std::fs::read(f.dir.join("history/pi/agent/models.json")).unwrap(),
+        )
+        .unwrap();
+        let sampling = &cfg["providers"]["mlxl3"]["models"][0]["samplingParams"];
+        assert_eq!(sampling["lfm3_dflash_width"].as_i64(), expected);
+        assert_eq!(sampling["temperature"], 0.2);
+        assert_eq!(sampling["top_k"], 80);
+        assert_eq!(sampling["repetition_penalty"], 1.05);
+        if blood {
+            let stats = reply.stats.as_ref().unwrap();
+            assert_eq!(stats["agent_timing"], "engine");
+            let proposed = stats["dflash_proposed_tokens"].as_u64().unwrap();
+            let accepted = stats["dflash_accepted_tokens"].as_u64().unwrap();
+            assert_eq!(proposed > 0, expected.is_some());
+            assert_eq!(accepted > 0, expected.is_some());
+            assert!(accepted <= proposed);
+        }
+    }
+    f.s.eject();
+    wait(&mut f.s, |s| s.pi_gone());
 }
 
 #[test]
@@ -1042,6 +1226,7 @@ fn swift_oracle() {
             "config" => {
                 let x = &c["config"];
                 let cfg = Configuration {
+                    lfm3_dflash_width: None,
                     port: x["port"].as_u64().unwrap() as u16,
                     model_name: x["model"].as_str().unwrap().into(),
                     context_window: x["context"].as_i64().unwrap(),
@@ -1407,8 +1592,10 @@ fn buffered_tool_and_text_use_matching_engine_clocks_or_client_fallback() {
         t.translate(&end(input, cached, output, "stop"), time + 3.);
     }
     t.timings = vec![
-        json!({"prompt":300,"cached":0,"output":31,"ttft":1.1,"prefill":1.,"decode":0.8}),
-        json!({"prompt":320,"cached":300,"output":11,"ttft":0.7,"prefill":0.6,"decode":0.2}),
+        json!({"prompt":300,"cached":0,"output":31,"ttft":1.1,"prefill":1.,"decode":0.8,
+               "dflash_proposed_tokens":33,"dflash_accepted_tokens":19}),
+        json!({"prompt":320,"cached":300,"output":11,"ttft":0.7,"prefill":0.6,"decode":0.2,
+               "dflash_proposed_tokens":12,"dflash_accepted_tokens":6}),
     ];
     let result = t.completion(12.);
     let s = &result["stats"];
@@ -1420,7 +1607,14 @@ fn buffered_tool_and_text_use_matching_engine_clocks_or_client_fallback() {
     assert_eq!(s["decode_tps"], 40.);
     assert_eq!(s["prefill_tps"], 200.);
     assert_eq!(s["first_prompt_tokens"], 300);
+    assert_eq!(s["dflash_proposed_tokens"], 45);
+    assert_eq!(s["dflash_accepted_tokens"], 25);
     t.timings.swap(0, 1);
+    assert!(
+        t.completion(12.)["stats"]
+            .get("dflash_proposed_tokens")
+            .is_none()
+    );
     assert_eq!(t.completion(12.)["stats"]["agent_timing"], "client");
     t.timings.clear();
     assert_eq!(t.completion(12.)["stats"]["prefill_tps"], 80.);

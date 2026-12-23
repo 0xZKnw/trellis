@@ -92,6 +92,20 @@ pub struct RowCandidates {
 }
 
 impl RowCandidates {
+    /// An uncertified cached row goes through the normal single-row path,
+    /// which accounts for the fallback or certificate there.
+    pub(crate) fn cached_distribution(
+        &self,
+        sampler: &Sampler,
+        history: &History,
+    ) -> Result<Option<Distribution>> {
+        let law = self.distribution(sampler, history, &[])?;
+        if law.is_some() {
+            CERTIFIED.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(law)
+    }
+
     /// Decodes `[count, threshold, nan, 0, (id, f32 bits)…]`.
     pub fn parse(words: &[u32], vocab: usize) -> Result<Self> {
         ensure!(words.len() == HEADER + 2 * CAPACITY, "invalid top-k row");
@@ -133,6 +147,14 @@ impl RowCandidates {
 /// Kernel output `[rows, 4 + 2·CAPACITY]` (UInt32) for `log_probs`
 /// `[…, vocab]` of any floating dtype; `rank` is the threshold tile rank.
 pub fn top_rows(log_probs: &Array, rank: usize) -> Result<Array> {
+    tagged_rows(log_probs, rank, None)
+}
+
+fn tagged_rows(
+    log_probs: &Array,
+    rank: usize,
+    tree: Option<&crate::speculative::DraftTree>,
+) -> Result<Array> {
     let shape = log_probs.shape();
     let vocab = usize::try_from(*shape.last().context("log probs without shape")?)?;
     let rows = shape[..shape.len() - 1].iter().product::<i32>();
@@ -142,6 +164,27 @@ pub fn top_rows(log_probs: &Array, rank: usize) -> Result<Array> {
         "invalid top-k readback request"
     );
     let padded = tiles.next_power_of_two().max(1024);
+    let mut tag = String::new();
+    let mut edges = None;
+    if let Some(tree) = tree {
+        ensure!(
+            tree.is_valid()
+                && tree.rows() == rows as usize
+                && (2..=16).contains(&rows)
+                && vocab == 128000,
+            "invalid top-k tree"
+        );
+        let pairs = tree
+            .tokens
+            .iter()
+            .zip(&tree.parents)
+            .flat_map(|(&t, &p)| [t, p as u32])
+            .collect::<Vec<_>>();
+        edges = Some(Array::from_u32(&pairs, &[rows, 2])?);
+        tag = format!(
+            "for(uint j=row+1;j<{rows}u;++j) if(edges[2*j]==i && edges[2*j+1]==row) token|=j<<24;"
+        );
+    }
     let dtype = match log_probs.dtype() {
         Dtype::Float16 => "f16",
         Dtype::BFloat16 => "bf16",
@@ -212,7 +255,9 @@ pub fn top_rows(log_probs: &Array, rank: usize) -> Result<Array> {
                 if (v >= limit) {{
                     uint slot = atomic_fetch_add_explicit(&counter, 1u, memory_order_relaxed);
                     if (slot < CAP) {{
-                        o[4u + 2u * slot] = i;
+                        uint token=i;
+                        {tag}
+                        o[4u + 2u * slot] = token;
                         o[5u + 2u * slot] = as_type<uint>(v);
                     }}
                 }}
@@ -229,19 +274,76 @@ pub fn top_rows(log_probs: &Array, rank: usize) -> Result<Array> {
         words = HEADER + 2 * CAPACITY,
         index = rank - 1,
     );
+    let mut names = vec!["lp"];
+    let mut inputs = vec![log_probs];
+    let mut key = format!("mlxl3_topk_rows_{dtype}_{vocab}_{rank}_v1");
+    if let Some(e) = &edges {
+        names.push("edges");
+        inputs.push(e);
+        key.push_str(&format!("_tree{rows}"));
+    }
     Ok(array::metal_kernel(
-        &format!("mlxl3_topk_rows_{dtype}_{vocab}_{rank}_v1"),
-        &["lp"],
+        &key,
+        &names,
         &["out"],
         "",
         &source,
-        &[log_probs],
+        &inputs,
         &[vec![rows, i32::try_from(HEADER + 2 * CAPACITY)?]],
         &[Dtype::UInt32],
         [1024 * rows, 1, 1],
         [1024, 1, 1],
     )?
     .remove(0))
+}
+
+pub(crate) struct TreeCandidates {
+    pub row: RowCandidates,
+    pub transitions: Vec<(u32, usize)>,
+}
+
+pub(crate) fn tree_candidates(
+    logits: &Array,
+    sampler: &Sampler,
+    history: &History,
+    tree: &crate::speculative::DraftTree,
+) -> Result<Vec<TreeCandidates>> {
+    let Some(k) = sampler.certified_k(crate::sampling::SPARSE_MAX_K) else {
+        return Ok(vec![]);
+    };
+    let rank = tile_rank(
+        k,
+        sampler.penalty_span(history, &tree.tokens[1..]),
+        tiles(128000).unwrap(),
+    );
+    let mut words = tagged_rows(&logits.log_probs()?, rank, Some(tree))?.to_u32()?;
+    let stride = HEADER + 2 * CAPACITY;
+    ensure!(words.len() == stride * tree.rows(), "short tree readback");
+    words
+        .chunks_exact_mut(stride)
+        .enumerate()
+        .map(|(r, w)| {
+            let mut transitions = vec![];
+            let count = w[0] as usize;
+            if count <= CAPACITY {
+                for pair in w[HEADER..HEADER + 2 * count].as_chunks_mut::<2>().0 {
+                    let next = (pair[0] >> 24) as usize;
+                    pair[0] &= 0xffffff;
+                    if next != 0 {
+                        ensure!(
+                            tree.tokens.get(next) == Some(&pair[0]) && tree.parents[next] == r,
+                            "invalid tree transition"
+                        );
+                        transitions.push((pair[0], next));
+                    }
+                }
+            }
+            Ok(TreeCandidates {
+                row: RowCandidates::parse(w, 128000)?,
+                transitions,
+            })
+        })
+        .collect()
 }
 
 /// Target distributions of the rows of `logits` for one sampled step or

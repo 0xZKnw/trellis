@@ -166,11 +166,17 @@ fn obligations() {
         .lines()
         .map(str::to_owned)
         .collect();
+    let lfm3: Names = text("tests/fixtures/kani-added-lfm3.txt")
+        .lines()
+        .map(str::to_owned)
+        .collect();
     assert_eq!(&baseline() - &required, removed);
     assert_eq!(frozen.len(), 322);
     assert_eq!(added.len(), 229);
+    assert_eq!(lfm3.len(), 26);
+    assert!(added.is_disjoint(&lfm3));
     assert!((&frozen - &retired).is_subset(&required) && required.is_disjoint(&retired));
-    assert_eq!(&required - &frozen, added);
+    assert_eq!(&required - &frozen, &added | &lfm3);
     assert!(grid.is_subset(&required));
     let mut cases = vec![Value::Null];
     cases.extend(required.iter().map(|s| json!(s)));

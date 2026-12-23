@@ -271,6 +271,10 @@ fn desktop(root: &Path, dest: &Path) -> Result<()> {
     if let Some(tag) = tag {
         engine["release_tag"] = json!(tag)
     }
+    let blood = dest.with_file_name("lfm3_blood");
+    if blood.is_file() {
+        engine["lfm3_blood_sha256"] = json!(sha256(&blood)?);
+    }
     let plist = plist::Value::from_file(root.join("apps/MLXL3Studio/Resources/Info.plist"))?;
     let field = |k: &str| plist.as_dictionary()?.get(k)?.as_string();
     let sdk = match ["MLXL3_MACOS_SDK", "MLXL3_DESKTOP_SDK"]

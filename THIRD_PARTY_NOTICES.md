@@ -362,6 +362,44 @@ Apache License 2.0). Model weights remain subject to the separate LFM Open
 License v1.0 distributed with each checkpoint. The EXL3 loading conventions also
 follow [ExLlamaV3](https://github.com/turboderp-org/exllamav3) (MIT).
 
+## LFM3 Blood sidecar (lfm3_blood)
+
+Trellis Desktop 3.0.8 and later bundle the separate `lfm3_blood` executable
+at `Contents/Resources/lfm3_blood` as an optional text-only LFM3 sidecar. It is
+an independent Blood program built from 13 packages (`lfm3`, `metal`,
+`nn_metal`, `attention`, `sampling_metal`, `exl3`, `generation`, `jinja`,
+`kv_cache`, `compute_graph`, `tokenizers`, `safetensors` and `sampling`) with
+the Blood 0.0.19 toolchain on macOS arm64. The following notices apply to
+components of that executable:
+
+- `blood-metal` (`metal`), `blood-nn-metal` (`nn_metal`), `blood-attention`
+  (`attention`), `blood-sampling-metal` (`sampling_metal`), `blood-generation`
+  (`generation`), `blood-jinja` (`jinja`), `blood-kv-cache` (`kv_cache`) and
+  `blood-compute-graph` (`compute_graph`) each carry an MIT License with
+  Copyright (c) 2026, held respectively by `blood-metal contributors`,
+  `blood-nn-metal contributors`, `blood-attention contributors`,
+  `blood-sampling-metal contributors`, `blood-generation contributors`,
+  `blood-jinja contributors`, `blood-kv-cache contributors` and
+  `blood-compute-graph contributors`. Their complete texts are in
+  `LICENSES/Blood-MIT.txt`.
+- `exl3` includes a notice stating that the EXL3 format, codebooks and tile
+  permutation follow ExLlamaV3, Copyright (c) 2025 Turboderp, under the MIT
+  License. See `LICENSES/Blood-EXL3-NOTICE.txt`.
+- `tokenizers/unicode.blood` is generated from Unicode 17.0.0 character data,
+  Copyright © 1991-2026 Unicode, Inc., under the Unicode License V3. The
+  official license text as published by Unicode, Inc. is in
+  `LICENSES/Unicode-V3.txt`.
+- `lfm3_blood` embeds compiled Blood 0.0.19 runtime and standard-library code.
+  Blood is MIT-licensed, Copyright (c) 2026 Anomaly; the complete license is in
+  `LICENSES/Blood-Toolchain-MIT.txt`. The toolchain's third-party notices are
+  reproduced verbatim in `LICENSES/Blood-Toolchain-THIRD-PARTY-NOTICES.txt`.
+  That upstream file covers optional Blood modules and components, not all of
+  which are linked into this executable; the Unicode data used by the sidecar
+  is also covered by the Unicode License V3 above.
+
+The executable otherwise links only Apple system libraries and frameworks;
+Apple SDK components are host dependencies and are not redistributed.
+
 ## Rune
 
 The macOS desktop interface uses [Rune](https://github.com/anomalyco/rune/tree/6365b8198c58fc295ca0a532d671b5c98f9c8cb3), including Rune Kit and Rune Notify, under the MIT License. The distributed application includes Anomaly's copyright and the [license text](LICENSES/Rune-MIT.txt).

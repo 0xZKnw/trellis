@@ -6009,6 +6009,8 @@ struct NativeStats {
     dflash_lookup_blocks: Option<usize>,
     dflash_block_seconds: f64,
     dflash_profile: Option<mlxl3_native::runtime_stats::FlashDraftProfile>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lfm3_dflash_tree: Option<bool>,
     mtp_proposed_tokens: Option<usize>,
     mtp_accepted_tokens: Option<usize>,
     mtp_blocks: Option<usize>,
@@ -6097,6 +6099,7 @@ impl NativeStats {
         self.context_limit = round.context_limit;
         self.round_count += round.round_count;
         self.dflash_block_seconds += round.dflash_block_seconds;
+        self.lfm3_dflash_tree = round.lfm3_dflash_tree.or(self.lfm3_dflash_tree);
         if let Some(profile) = round.dflash_profile {
             let sum = self.dflash_profile.get_or_insert_with(Default::default);
             sum.draft_seconds += profile.draft_seconds;
@@ -6104,6 +6107,9 @@ impl NativeStats {
             sum.commit_cache_seconds += profile.commit_cache_seconds;
             sum.verified_rows += profile.verified_rows;
             sum.drafted_rows += profile.drafted_rows;
+            sum.lfm3_queued_pairs += profile.lfm3_queued_pairs;
+            sum.lfm3_queue_hits += profile.lfm3_queue_hits;
+            sum.lfm3_device_choices += profile.lfm3_device_choices;
             for (sum, value) in sum.drafted_widths.iter_mut().zip(profile.drafted_widths) {
                 *sum += value;
             }
@@ -6887,7 +6893,9 @@ fn bridge_generate_round(
     #[cfg(feature = "mlx")]
     let lookup_flag = std::env::var("MLXL3_LFM3_LOOKUP").ok();
     #[cfg(feature = "mlx")]
-    let plain_lfm3 = matches!(model, NativeChatModel::Lfm3(_)) && mtp.is_none() && draft.is_none();
+    let plain_lfm3 = matches!(model, NativeChatModel::Lfm3(target) if !target.dflash2_active())
+        && mtp.is_none()
+        && draft.is_none();
     #[cfg(feature = "mlx")]
     let mut lfm3_lookup =
         lfm3_lookup_enabled(lookup_flag.as_deref(), plain_lfm3, sampler.is_greedy())
@@ -6919,6 +6927,22 @@ fn bridge_generate_round(
     #[cfg(feature = "mlx")]
     let mut lfm3_sample = false;
     #[cfg(feature = "mlx")]
+    let tree_screen = if let NativeChatModel::Lfm3(target) = &mut *model
+        && target.dflash2_profile().is_some_and(|(tree, _)| tree)
+        && (sampler.is_greedy()
+            || matches!(
+                std::env::var("MLXL3_LFM3_TREE_HEAD").as_deref(),
+                Ok("1" | "shared4" | "union4")
+            ))
+        && matches!(
+            std::env::var("MLXL3_LFM3_CERT_HEAD").ok().as_deref(),
+            None | Some("1")
+        ) {
+        target.enable_certified_head()?
+    } else {
+        false
+    };
+    #[cfg(feature = "mlx")]
     let lfm3_check = std::env::var("MLXL3_LFM3_CERT_CHECK").as_deref() == Ok("1");
     // Q1: process-wide counters, reported as this round's difference for
     // rounds that may read back rows (greedy rounds never do).
@@ -6935,7 +6959,7 @@ fn bridge_generate_round(
     #[cfg(feature = "mlx")]
     if lfm3_cert_enabled(
         std::env::var("MLXL3_LFM3_CERT_HEAD").ok().as_deref(),
-        matches!(model, NativeChatModel::Lfm3(_)) && mtp.is_none() && draft.is_none(),
+        plain_lfm3,
         lfm3_lookup.is_some(),
         sampler.is_greedy(),
     ) && let NativeChatModel::Lfm3(target) = &mut *model
@@ -6946,7 +6970,7 @@ fn bridge_generate_round(
         lfm3_cert = Some([0usize; 3]);
     } else if lfm3_cert_sample_enabled(
         std::env::var("MLXL3_LFM3_CERT_SAMPLE").ok().as_deref(),
-        matches!(model, NativeChatModel::Lfm3(_)) && mtp.is_none() && draft.is_none(),
+        plain_lfm3,
         lfm3_lookup.is_some(),
         sampler.is_greedy(),
         sampler
@@ -7030,24 +7054,12 @@ fn bridge_generate_round(
         && messages.last().is_some_and(|message| {
             mlxl3_native::agent_loop::is_summary_request(&message["content"])
         });
-    // The prompt says which call format the model will use: Inkling 2 declares its tools
-    // in a `tool_declare` system message, and may write text before a call.
-    let inkling_tools = rendered.contains("<|message_system|>tool_declare<|content_xml|>");
-    // MiniCPM5 writes its tool guidelines in the system prompt and may write text before a call.
-    let minicpm_tools = rendered.contains(mlxl3_native::tool_call::MINICPM_TOOL_GUIDE);
-    // Qwen4 writes its text, then its calls right after it.
-    let qwen4_tools = rendered.contains(mlxl3_native::tool_call::QWEN4_TOOL_GUIDE);
-    let mut filter = (!tools.is_empty()).then(|| {
-        if inkling_tools {
-            StreamFilter::inkling()
-        } else if minicpm_tools {
-            StreamFilter::minicpm()
-        } else if qwen4_tools {
-            StreamFilter::qwen4()
-        } else {
-            StreamFilter::new()
-        }
-    });
+    // LFM3 emits XML immediately after prose without Qwen4's system guidelines.
+    #[cfg(feature = "mlx")]
+    let lfm3 = matches!(model, NativeChatModel::Lfm3(_));
+    #[cfg(not(feature = "mlx"))]
+    let lfm3 = false;
+    let mut filter = StreamFilter::for_prompt(!tools.is_empty(), lfm3, &rendered);
     // A round with no tools: a tool-call block Inkling 2 writes anyway is shown as a fenced code
     // block, or as written under a note, instead of raw markup (MLXL3_INKLING_STRAY_CALLS=0: off).
     #[cfg(feature = "mlx")]
@@ -7069,6 +7081,29 @@ fn bridge_generate_round(
     let mut first_token = None;
     let mut first_visible_text = None;
     let mut dflash_next = None;
+    #[cfg(feature = "mlx")]
+    let adaptive_lfm3 = if let NativeChatModel::Lfm3(target) = &mut *model
+        && target.dflash2_active()
+        && matches!(
+            std::env::var("MLXL3_LFM3_ADAPTIVE").as_deref(),
+            Ok("1" | "short")
+        )
+        && lfm3_cert_sample_enabled(
+            std::env::var("MLXL3_LFM3_CERT_SAMPLE").ok().as_deref(),
+            true,
+            lfm3_lookup.is_some(),
+            sampler.is_greedy(),
+            sampler
+                .certified_k(mlxl3_native::lfm2::CERT_SAMPLE_MAX_K)
+                .is_some(),
+        )
+        && target.begin_adaptive_dflash2()?
+    {
+        lfm3_cert = Some([0usize; 3]);
+        true
+    } else {
+        false
+    };
     #[cfg(not(feature = "mlx"))]
     let mut device_greedy_next = None;
     #[cfg(not(feature = "mlx"))]
@@ -7098,6 +7133,10 @@ fn bridge_generate_round(
             {
                 // the step consuming this token runs when one more token will be delivered
                 decode.next_token(target, generated.len() + 1 < budget)?
+            } else if let NativeChatModel::Lfm3(target) = &*model
+                && let Some(id) = target.dflash2_pick(&sampler, &history, random)?
+            {
+                id
             } else {
                 select_token(&logits, &history, &sampler, random)?
             };
@@ -7225,7 +7264,7 @@ fn bridge_generate_round(
                 "text":format!("Preparing tool call · {} tokens", generated.len())
             });
             // AGENT-2026-12-05-PI-TOOLCALL-TIMEOUT: the server announces the call by this name
-            if let Some(name) = mlxl3_native::tool_call::preparing_call_name(&tool_text) {
+            if let Some(name) = filter.as_ref().and_then(|f| f.preparing_name(&tool_text)) {
                 status["tool_name"] = json!(name);
             }
             emit_event(status)?;
@@ -7363,6 +7402,27 @@ fn bridge_generate_round(
                     && target.dflash2_active()
                 {
                     dflash_next = Some(target.advance_dflash2(next, budget - generated.len())?);
+                } else if let NativeChatModel::Lfm3(target) = &mut *model
+                    && target.dflash2_active()
+                {
+                    if adaptive_lfm3
+                        && let Some(step) = target
+                            .adaptive_dflash2_draw(next, &sampler, &history, lfm3_check, random)?
+                    {
+                        let counts = lfm3_cert.as_mut().context("missing adaptive AR counters")?;
+                        counts[usize::from(!step.certified)] += 1;
+                        counts[2] += usize::from(step.mismatch);
+                        dflash_next = Some(step.id);
+                        continue;
+                    }
+                    logits = target.decode_dflash2_stream(
+                        next,
+                        budget - generated.len(),
+                        &sampler,
+                        &history,
+                        tree_screen,
+                        *random,
+                    )?;
                 } else if let (Some((session, lines)), NativeChatModel::Lfm3(target)) =
                     (lfm3_lookup.as_mut(), &mut *model)
                 {
@@ -7383,24 +7443,17 @@ fn bridge_generate_round(
                 } else if let (Some(counts), NativeChatModel::Lfm3(target), true) =
                     (lfm3_cert.as_mut(), &mut *model, lfm3_sample)
                 {
-                    let step =
-                        target.forward_sampled_certified(next, &sampler, &history, lfm3_check)?;
+                    let step = target
+                        .forward_sampled_draw(next, &sampler, &history, lfm3_check, random)?;
                     counts[usize::from(!step.certified)] += 1;
-                    let mut distribution = sampler
-                        .distribution(step.values, &history, &[])?
-                        .canonical();
-                    if let Some(reference) = step.reference {
-                        let expected = sampler.distribution(reference, &history, &[])?.canonical();
-                        if expected != distribution {
-                            counts[2] += 1;
-                            eprintln!(
-                                "MLXL3_LFM3_CERT_CHECK: sampled distribution mismatch at token {}",
-                                generated.len()
-                            );
-                            distribution = expected;
-                        }
+                    if step.mismatch {
+                        counts[2] += 1;
+                        eprintln!(
+                            "MLXL3_LFM3_CERT_CHECK: sampled distribution mismatch at token {}",
+                            generated.len()
+                        );
                     }
-                    dflash_next = Some(distribution.sample(random));
+                    dflash_next = Some(step.id);
                 } else if let (Some(counts), NativeChatModel::Lfm3(target)) =
                     (lfm3_cert.as_mut(), &mut *model)
                 {
@@ -7535,7 +7588,7 @@ fn bridge_generate_round(
         }
     }
     if let Some(filter) = &mut filter {
-        for text in filter.finish() {
+        for text in filter.finish_answer(&mut tool_text) {
             if !text.is_empty() {
                 first_visible_text.get_or_insert_with(|| started.elapsed().as_secs_f64());
             }
@@ -7720,6 +7773,19 @@ fn bridge_generate_round(
     #[cfg(feature = "mlx")]
     let mut stats = stats;
     #[cfg(feature = "mlx")]
+    if let NativeChatModel::Lfm3(target) = &mut *model
+        && let Some((proposed, accepted, blocks, seconds)) = target.finish_dflash2()?
+    {
+        if let Some((tree, profile)) = target.dflash2_profile() {
+            stats.lfm3_dflash_tree = Some(tree);
+            stats.dflash_profile = Some(profile);
+        }
+        stats.dflash_proposed_tokens = Some(proposed);
+        stats.dflash_accepted_tokens = Some(accepted);
+        stats.dflash_blocks = Some(blocks);
+        stats.dflash_block_seconds = seconds;
+    }
+    #[cfg(feature = "mlx")]
     if let NativeChatModel::Flash(target) = &*model
         && let Some((proposed, accepted, blocks, seconds)) = target.dflash2_stats()
     {
@@ -7730,12 +7796,6 @@ fn bridge_generate_round(
         stats.dflash_block_seconds = seconds;
         stats.dflash_profile = target.dflash2_profile();
     }
-    // Qwen4: only the calls are parsed; the text before them is the answer.
-    let tool_text = if qwen4_tools && !tools.is_empty() {
-        mlxl3_native::tool_call::qwen4_calls(&tool_text).to_owned()
-    } else {
-        tool_text
-    };
     Ok(RoundOutput {
         tool_text,
         stop_reason: mlxl3_native::GenerationStopReason::from_round(
@@ -8456,6 +8516,17 @@ fn native_bridge(
     });
     let resident_gb = checkpoint.size_bytes as f64 / 1e9;
     let module_count = checkpoint.modules.len();
+    let q5_draft = std::env::var("MLXL3_LFM3_Q5_DFLASH2").as_deref() == Ok("1");
+    let lfm3_draft = mlxl3_native::lfm3::dflash_target(
+        checkpoint.model_type == "lfm3",
+        checkpoint.bits,
+        q5_draft && checkpoint.bits == Some(5.) && mlxl3_native::array::is_m5_gpu()?,
+        q5_draft,
+    )
+    .then(mlxl3_native::hub::managed_drafts_path)
+    .transpose()?
+    .map(|dir| dir.join("LFM3-1.7B-DFlash2-2e542886"))
+    .filter(|dir| dir.join("model.safetensors").is_file() && dir.join("config.json").is_file());
     let mut model = NativeChatModel::from_checkpoint(checkpoint)?;
     if converted_embedding && std::env::var("MLXL3_RETAIN_LOAD_CACHE").as_deref() != Ok("1") {
         mlxl3_native::array::clear_cache()?;
@@ -8552,6 +8623,12 @@ fn native_bridge(
         NativeChatModel::Flash(target) => target.supports_agent_live_cache(),
         _ => false,
     });
+    if let Some(path) = &lfm3_draft {
+        ready["dflash_supported"] = json!(true);
+        ready["dflash_sampling_supported"] = json!(true);
+        ready["dflash_draft_path"] = json!(path);
+        ready["dflash_family"] = json!("lfm3");
+    }
     // Of `reasoning_effort_levels`, the ones a probe of this model's chat template does not
     // reject.
     if let Some(levels) = tokenizer.reasoning_efforts_rendered() {
@@ -8670,6 +8747,26 @@ fn native_bridge(
                 prompt_cache = None;
                 model.reset();
                 let result = (|| -> Result<()> {
+                    if let NativeChatModel::Lfm3(target) = &mut model {
+                        anyhow::ensure!(
+                            request.kind == "set_dflash",
+                            "Set the LFM3 proposal count manually"
+                        );
+                        let path = if request.enabled {
+                            Some(
+                                lfm3_draft
+                                    .as_deref()
+                                    .context("missing LFM3 DFlash2 draft")?,
+                            )
+                        } else {
+                            None
+                        };
+                        target.configure_dflash2(path, request.dflash_mode)?;
+                        return emit_event(
+                            json!({"type":"dflash_status","request_id":request.request_id,
+                            "dflash_active":target.dflash2_active(), "memory":mlxl3_native::array::memory_stats(false)?}),
+                        );
+                    }
                     if let NativeChatModel::Flash(target) = &mut model {
                         anyhow::ensure!(
                             request.kind != "tune_dflash",
@@ -8883,7 +8980,27 @@ fn native_bridge(
                         mtp_head = None;
                         mtp_head_revision = None;
                     }
-                    if request.dflash2 {
+                    let lfm3_dflash = if let NativeChatModel::Lfm3(target) = &mut model {
+                        if request.dflash2 {
+                            let path = lfm3_draft
+                                .as_deref()
+                                .context("missing LFM3 DFlash2 draft")?;
+                            anyhow::ensure!(
+                                request.dflash_draft_path.is_empty()
+                                    || std::path::Path::new(&request.dflash_draft_path) == path,
+                                "unexpected LFM3 draft path"
+                            );
+                            let started = Instant::now();
+                            target.configure_dflash2(Some(path), request.dflash_mode)?;
+                            draft_load_seconds = started.elapsed().as_secs_f64();
+                        } else if target.dflash2_active() {
+                            target.configure_dflash2(None, 0)?;
+                        }
+                        target.dflash2_active()
+                    } else {
+                        false
+                    };
+                    if request.dflash2 && !lfm3_dflash {
                         anyhow::ensure!(
                             (1..=3).contains(&request.dflash_mode),
                             "DFlash mode must be 1, 2 or 3"
@@ -8922,8 +9039,10 @@ fn native_bridge(
                     }
                     let flash_dflash =
                         matches!(&model, NativeChatModel::Flash(target) if target.dflash2_active());
-                    let dflash_active = dflash_weights.is_some() || flash_dflash;
-                    let proposals = if let NativeChatModel::Flash(target) = &model {
+                    let dflash_active = dflash_weights.is_some() || flash_dflash || lfm3_dflash;
+                    let proposals = if lfm3_dflash {
+                        request.dflash_mode
+                    } else if let NativeChatModel::Flash(target) = &model {
                         target.dflash2_proposals().unwrap_or(0)
                     } else if dflash_active {
                         match request.dflash_mode {
@@ -8934,7 +9053,9 @@ fn native_bridge(
                     } else {
                         0
                     };
-                    let draft_path = if flash_dflash {
+                    let draft_path = if lfm3_dflash {
+                        lfm3_draft.as_ref().map(|p| p.display().to_string())
+                    } else if flash_dflash {
                         Some(request.dflash_draft_path.clone())
                     } else {
                         dflash_weights
@@ -9736,6 +9857,9 @@ mod tests {
                 commit_cache_seconds: 0.125,
                 verified_rows: 12,
                 drafted_rows: 16,
+                lfm3_queued_pairs: 2,
+                lfm3_queue_hits: 1,
+                lfm3_device_choices: 9,
                 drafted_widths: [1, 2, 3, 4, 5, 6, 7, 8],
                 verified_widths: [1, 2, 3, 4, 5, 6, 7, 8],
                 expert_demand_bytes: 1_248_012,
@@ -9765,6 +9889,9 @@ mod tests {
                 commit_cache_seconds: 0.125,
                 verified_rows: 48,
                 drafted_rows: 64,
+                lfm3_queued_pairs: 3,
+                lfm3_queue_hits: 2,
+                lfm3_device_choices: 7,
                 drafted_widths: [8, 7, 6, 5, 4, 3, 2, 1],
                 verified_widths: [8, 7, 6, 5, 4, 3, 2, 1],
                 expert_demand_bytes: 2_496_024,
@@ -9810,6 +9937,14 @@ mod tests {
         assert_eq!(encoded["dflash_profile"]["verification_seconds"], 1.5);
         assert_eq!(profile.ssd_prefetch, [9; 8]);
         assert_eq!(profile.drafted_rows, 80);
+        assert_eq!(
+            (
+                profile.lfm3_queued_pairs,
+                profile.lfm3_queue_hits,
+                profile.lfm3_device_choices
+            ),
+            (5, 3, 16)
+        );
         assert_eq!(profile.drafted_widths, [9; 8]);
         assert_eq!(profile.verified_widths, [9; 8]);
         assert_eq!(

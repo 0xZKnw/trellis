@@ -12,6 +12,9 @@ use crate::lfm3_cert_head::{
 use crate::sampling::{History, Sampler};
 use anyhow::{Context, Result, ensure};
 
+#[path = "lfm3_ar9_tests.rs"]
+mod ar9_tests;
+
 fn f16_bits(array: &Array) -> Result<Vec<u16>> {
     array.eval()?;
     ensure!(array.dtype() == Dtype::Float16, "expected F16 values");
@@ -31,7 +34,7 @@ fn greedy(logits: &Array) -> Result<u32> {
 /// One decode step through the production layers, keeping the normed hidden
 /// state and the production logits of that step.
 fn step(lm: &mut Lfm2, token: u32) -> Result<(Array, Array)> {
-    lm.forward_with(&[token], None, |model, hidden, time| {
+    lm.forward_with(&[token], None, None, false, |model, hidden, time| {
         let head = model.head.as_ref().context("dense head")?;
         let logits = head.forward(hidden)?.slice(1, time - 1, time)?;
         hidden.eval()?;
@@ -458,6 +461,90 @@ fn samplers() -> Vec<Sampler> {
     .collect()
 }
 
+#[test]
+fn ar11_draw_guard() -> Result<()> {
+    use crate::sampling::{commit_draw, seeded_state};
+    let preset = samplers()[1];
+    let history = History::default();
+    let mut rows = crate::lfm3_cert_head::SampledRows {
+        ids: (0..64).collect(),
+        logits: vec![0; 64],
+        lse: 10.,
+        threshold: -1.,
+        overflow: false,
+    };
+    rows.logits[32] = half::f16::from_f32(10.).to_bits();
+    ensure!(certified_values(&rows, 128000, &preset, &history).is_none());
+    let state = seeded_state(411);
+    let draw = rows
+        .dominant_draw(&preset, &history, state)
+        .context("dominant")?;
+    let mut full = vec![-12.; 128000];
+    full[32] = -1.;
+    let mut rng = state;
+    let id = preset
+        .distribution(full, &history, &[])?
+        .canonical()
+        .sample(&mut rng);
+    ensure!(draw == (id, rng) && id == 32);
+    let mut actual = state;
+    ensure!(commit_draw(&mut actual, (33, 0), Some(draw)) == (32, true) && actual == rng);
+    ensure!(rows.dominant_draw(&preset, &history, 0).is_none());
+    ensure!(
+        rows.dominant_draw(&samplers()[0], &history, state)
+            .is_none()
+    );
+    let mut contested = rows.clone();
+    contested.logits[3] = half::f16::from_f32(9.).to_bits();
+    ensure!(contested.dominant_draw(&preset, &history, state).is_some());
+    ensure!(
+        contested
+            .dominant_draw(&preset, &History::from_tokens(&[32; 32]), state)
+            .is_none()
+    );
+    for case in 0..7 {
+        let mut bad = rows.clone();
+        match case {
+            0 => bad.ids[1] = 0,
+            1 => bad.logits[3] = bad.logits[32],
+            2 => bad.overflow = true,
+            3 => bad.threshold = 10.,
+            4 => bad.ids[2] = 128000,
+            5 => bad.lse = f32::NAN,
+            _ => bad.logits[1] = half::f16::NAN.to_bits(),
+        }
+        ensure!(bad.dominant_draw(&preset, &history, state).is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn ar10_compact_law() -> Result<()> {
+    let mut values = vec![f32::NEG_INFINITY; 8192];
+    let ids: Vec<u32> = (0..350).rev().map(|i| 11 * i + 3).collect();
+    for &id in &ids {
+        values[id as usize] = -(id as f32) / 1024.;
+    }
+    let history = History::from_tokens(&[3, 3, 14, 25, 25]);
+    for s in samplers() {
+        let normal = s.distribution(values.clone(), &history, &[])?.canonical();
+        let short = s.certified_distribution(values.clone(), Some(ids.clone()), &history)?;
+        ensure!(normal == short);
+        let mut bad = ids.clone();
+        bad.pop();
+        let modified = s.certified_distribution(values.clone(), Some(bad), &history)?;
+        ensure!((modified != normal) == (s.top_p == 1.));
+    }
+    let mut invalid = ids;
+    invalid[0] = u32::MAX;
+    ensure!(
+        samplers()[1]
+            .certified_distribution(values, Some(invalid), &history)
+            .is_err()
+    );
+    Ok(())
+}
+
 /// L1 oracle on real decode states: every candidate logit is bit-identical
 /// to the production head, the unpenalized top-k are candidates, and an
 /// accepted row gives the canonical distribution of the production
@@ -478,6 +565,7 @@ fn sampled_head_matches_full_distribution() -> Result<()> {
     let vocab = usize::try_from(weight.shape()[0])?;
     let (mut accepted, mut rejected, mut steps) = (vec![0usize; 4], vec![0usize; 4], 0);
     let mut overflow = vec![0usize; 4];
+    let mut draw_hits = [0usize; 2];
     let (mut candidates, mut mutation_caught, mut mutation_accepted) = (Vec::new(), 0, 0);
     for (name, prompt) in fixtures() {
         let states = collect(lm, &prompt, 40)?;
@@ -490,7 +578,8 @@ fn sampled_head_matches_full_distribution() -> Result<()> {
             steps += 1;
             for (index, sampler) in samplers.iter().enumerate() {
                 let k = sampler.certified_k(SAMPLE_MAX_K).context("certified k")?;
-                let rows = certified.sample(&weight, &x, k)?;
+                let (rows, safe) =
+                    certified.sample_checked(&weight, &x, k, lm.ar.compact && !lm.ar.nt2)?;
                 ensure!(rows.lse.is_finite(), "{name}: lse not finite");
                 for (&id, &bits) in rows.ids.iter().zip(&rows.logits) {
                     ensure!(
@@ -521,6 +610,24 @@ fn sampled_head_matches_full_distribution() -> Result<()> {
                 let expected = sampler
                     .distribution(full.clone(), &history, &[])?
                     .canonical();
+                if index == 1 {
+                    let fallback =
+                        !safe || certified_values(&rows, vocab, sampler, &history).is_none();
+                    for seed in 411..475 {
+                        let mut rng = crate::sampling::seeded_state(seed);
+                        if let Some(draw) = rows.dominant_draw(sampler, &history, rng) {
+                            ensure!(
+                                draw == (expected.sample(&mut rng), rng),
+                                "draw or RNG mismatch"
+                            );
+                            draw_hits[usize::from(fallback)] += 1;
+                        }
+                    }
+                }
+                if !safe {
+                    rejected[index] += 1;
+                    continue;
+                }
                 match certified_values(&rows, vocab, sampler, &history) {
                     Some(values) => {
                         accepted[index] += 1;
@@ -534,6 +641,12 @@ fn sampled_head_matches_full_distribution() -> Result<()> {
                             .distribution(values.clone(), &history, &[])?
                             .canonical();
                         ensure!(got == expected, "{name}: certified distribution differs");
+                        let compact = sampler.certified_distribution(
+                            values.clone(),
+                            Some(rows.ids.clone()),
+                            &history,
+                        )?;
+                        ensure!(compact == expected, "{name}: compact L1 law differs");
                         // Mutation: drop the best candidate.
                         let best = (0..rows.ids.len())
                             .max_by(|&a, &b| {
@@ -557,6 +670,8 @@ fn sampled_head_matches_full_distribution() -> Result<()> {
         }
     }
     candidates.sort_unstable();
+    eprintln!("AR11 draw hits L1/rejected={draw_hits:?}");
+    ensure!(draw_hits[1] > 0, "no draw rescued");
     eprintln!(
         "L1_ORACLE steps={steps} accepted={accepted:?} rejected={rejected:?} overflow={overflow:?} \
          candidates_median={} p90={} max={} mutation_accepted={mutation_accepted} \
@@ -595,7 +710,7 @@ fn prefill(model: &mut crate::lfm3::Lfm3, prompt: &[u32]) -> Result<Array> {
 }
 
 /// L1 session oracle: with the same seed, sampled decoding through
-/// `forward_sampled_certified` draws the IDs of the full head (both sides in
+/// `forward_sampled_draw` draws the IDs of the full head (both sides in
 /// canonical order) and leaves bit-identical caches; the check oracle of the
 /// bridge reports no mismatch.
 #[test]
@@ -609,6 +724,7 @@ fn sampled_decode_matches_full_head_and_cache() -> Result<()> {
             for budget in [1usize, 7, 48] {
                 let mut ids = [Vec::new(), Vec::new()];
                 let mut states = [Vec::new(), Vec::new()];
+                let mut rngs = [0; 2];
                 for mode in 0..2 {
                     let logits = prefill(&mut model, &prompt)?;
                     let mut random = 0x5eed_u64 + budget as u64;
@@ -623,30 +739,32 @@ fn sampled_decode_matches_full_head_and_cache() -> Result<()> {
                         if ids[mode].len() == budget {
                             break;
                         }
-                        let values = if mode == 0 {
-                            model.forward(&[next])?.log_probs()?.to_f32()?
+                        next = if mode == 0 {
+                            sampler
+                                .distribution(
+                                    model.forward(&[next])?.log_probs()?.to_f32()?,
+                                    &history,
+                                    &[],
+                                )?
+                                .canonical()
+                                .sample(&mut random)
                         } else {
-                            let step =
-                                model.forward_sampled_certified(next, sampler, &history, true)?;
+                            let step = model.forward_sampled_draw(
+                                next,
+                                sampler,
+                                &history,
+                                true,
+                                &mut random,
+                            )?;
                             total[usize::from(!step.certified)] += 1;
-                            if let Some(reference) = step.reference {
-                                ensure!(
-                                    sampler.distribution(reference, &history, &[])?.canonical()
-                                        == sampler
-                                            .distribution(step.values.clone(), &history, &[])?
-                                            .canonical(),
-                                    "{name}: check oracle mismatch"
-                                );
-                            }
-                            step.values
+                            ensure!(!step.mismatch, "{name}: check oracle mismatch");
+                            step.id
                         };
-                        next = sampler
-                            .distribution(values, &history, &[])?
-                            .canonical()
-                            .sample(&mut random);
                     }
+                    rngs[mode] = random;
                     states[mode] = state_bits(&model.language)?;
                 }
+                ensure!(rngs[0] == rngs[1], "{name}: RNG differs");
                 ensure!(ids[0] == ids[1], "{name} budget {budget}: IDs differ");
                 ensure!(
                     states[0] == states[1] && !states[0].is_empty(),

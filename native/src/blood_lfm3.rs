@@ -9,6 +9,9 @@
 #![cfg_attr(not(feature = "mlx"), allow(dead_code))]
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
+use mlxl3_native::streaming::{Channel, ThinkingSplitter};
+use mlxl3_native::tokenizer::ChatTokenizer;
+use mlxl3_native::tool_call::{self, StreamFilter};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
@@ -30,6 +33,7 @@ const ENV_DFLASH2: &str = "TRELLIS_BLOOD_DFLASH2";
 const ENV_Q5_DFLASH2: &str = "MLXL3_LFM3_Q5_DFLASH2";
 const ENV_CLI_DFLASH2: &str = "MLXL3_LFM3_DFLASH2";
 const ENV_WIDTH: &str = "MLXL3_LFM3_WIDTH";
+const ENV_AGENT: &str = "MLXL3_LFM3_AGENT";
 
 const LFM3_CONFIG_LIMIT: u64 = 1024 * 1024;
 const LFM3_MAX_CONTEXT: u64 = 262_144;
@@ -38,6 +42,40 @@ const LFM3_MAX_WIDTH: usize = 6;
 const LFM3_MANAGED_DRAFT_DIR: &str = "LFM3-1.7B-DFlash2-2e542886";
 const LFM3_EOS_ID: f64 = 124900.0;
 const LFM3_BOS_ID: f64 = 124894.0;
+const TOOL_PROGRESS_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Reserved fields are always rebuilt by the proxy: a client-supplied
+/// `rendered_prompt`, DFlash width/path or tool transport never reaches the
+/// child unchanged.
+const RESERVED_EXTERNAL_KEYS: &[&str] = &[
+    "rendered_prompt",
+    "rendered_prompt_supported",
+    "dflash_sampling_supported",
+    "lfm3_fixed_width",
+    "lfm3_dflash_width",
+    "dflash_draft_path",
+    "dflash_mode",
+    "client_tools",
+    "parallel_tool_calls",
+    "tools",
+    "response_schema",
+    "reasoning_effort",
+    "preserve_thinking",
+    "conversation_id",
+    "reuse_prompt_cache",
+    "memory_saver",
+    "mcp_enabled",
+    "allowed_tools",
+    "tool_rounds",
+    "reasoning_budget",
+    "agent_status",
+    "mtp",
+    "mtp_head_path",
+    "mtp_depth",
+    "dspark",
+    "lookup",
+    "live_prompt_cache",
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum BackendMode {
@@ -306,6 +344,84 @@ fn width_from_value(value: Option<&str>) -> Result<usize, String> {
     Ok(parsed)
 }
 
+fn fixed_width_capability(draft_loaded: bool, width: usize) -> Option<usize> {
+    (draft_loaded && (1..=LFM3_MAX_WIDTH).contains(&width)).then_some(width)
+}
+
+fn dflash_active(
+    draft_loaded: bool,
+    draft_enabled: bool,
+    requested: bool,
+    greedy: bool,
+    sampling_supported: bool,
+) -> bool {
+    draft_loaded && draft_enabled && requested && (greedy || sampling_supported)
+}
+
+fn valid_max_tokens(max_tokens: i64) -> bool {
+    max_tokens == -1 || max_tokens > 0
+}
+
+#[cfg(kani)]
+#[kani::proof]
+fn blood_fixed_width_capability_is_bounded() {
+    let draft_loaded: bool = kani::any();
+    let width: usize = kani::any();
+    let capability = fixed_width_capability(draft_loaded, width);
+    assert_eq!(
+        capability.is_some(),
+        draft_loaded && width >= 1 && width <= LFM3_MAX_WIDTH
+    );
+    if let Some(width) = capability {
+        assert!(width >= 1 && width <= LFM3_MAX_WIDTH);
+    }
+    kani::cover!(capability == Some(3));
+    kani::cover!(draft_loaded && capability.is_none());
+    kani::cover!(!draft_loaded);
+}
+
+#[cfg(kani)]
+#[kani::proof]
+fn blood_dflash_activation_respects_sampling_support() {
+    let draft_loaded: bool = kani::any();
+    let draft_enabled: bool = kani::any();
+    let requested: bool = kani::any();
+    let greedy: bool = kani::any();
+    let sampling_supported: bool = kani::any();
+    let active = dflash_active(
+        draft_loaded,
+        draft_enabled,
+        requested,
+        greedy,
+        sampling_supported,
+    );
+    assert_eq!(
+        active,
+        draft_loaded && draft_enabled && requested && (greedy || sampling_supported)
+    );
+    if active && !greedy {
+        assert!(sampling_supported);
+    }
+    kani::cover!(active && greedy && !sampling_supported);
+    kani::cover!(active && !greedy && sampling_supported);
+    kani::cover!(requested && draft_loaded && !active);
+}
+
+#[cfg(kani)]
+#[kani::proof]
+fn blood_max_tokens_accepts_minus_one_or_positive() {
+    let max_tokens: i64 = kani::any();
+    assert_eq!(
+        valid_max_tokens(max_tokens),
+        max_tokens == -1 || max_tokens > 0
+    );
+    kani::cover!(max_tokens == -1);
+    kani::cover!(max_tokens == 0);
+    kani::cover!(max_tokens == 1);
+    kani::cover!(max_tokens == i64::MIN);
+    kani::cover!(max_tokens == i64::MAX);
+}
+
 fn resolve_cli_draft(env_value: Option<&OsStr>) -> Result<Option<PathBuf>, String> {
     let Some(raw) = env_value.filter(|value| !value.is_empty() && *value != "0") else {
         return Ok(None);
@@ -522,6 +638,7 @@ pub(crate) fn delegate_run(
     Ok(true)
 }
 
+#[derive(Clone)]
 struct ProxyConfig {
     model_name: String,
     modules: usize,
@@ -530,6 +647,175 @@ struct ProxyConfig {
     draft_loaded: bool,
     draft_path: Option<String>,
     draft_width: usize,
+    /// The child advertised sampled DFlash2 verification (new sidecars only).
+    dflash_sampling: bool,
+    /// The proxy rendered the prompt and advertised `rendered_prompt_supported`.
+    rendered_prompt: bool,
+}
+
+struct AgentRuntime {
+    tokenizer: ChatTokenizer,
+}
+
+struct StreamInit {
+    client_turn: bool,
+    offered: Vec<String>,
+    rendered_prompt: String,
+}
+
+struct RequestStream {
+    client_turn: bool,
+    offered: Vec<String>,
+    splitter: ThinkingSplitter,
+    filter: Option<StreamFilter>,
+    raw_seen: String,
+    tool_text: String,
+    answer: String,
+    last_tool_progress: Option<Instant>,
+    last_tool_name: Option<String>,
+}
+
+impl RequestStream {
+    fn new(init: StreamInit) -> Self {
+        let filter = StreamFilter::for_prompt(init.client_turn, true, &init.rendered_prompt);
+        Self {
+            client_turn: init.client_turn,
+            offered: init.offered,
+            splitter: ThinkingSplitter::new(&init.rendered_prompt),
+            filter,
+            raw_seen: String::new(),
+            tool_text: String::new(),
+            answer: String::new(),
+            last_tool_progress: None,
+            last_tool_name: None,
+        }
+    }
+
+    fn emit_visible(&mut self, request_id: &str, text: String, lines: &mut Vec<Value>) {
+        if text.is_empty() {
+            return;
+        }
+        self.answer.push_str(&text);
+        lines.push(json!({
+            "type":"delta", "request_id":request_id, "phase":"answer", "text":text
+        }));
+    }
+
+    fn handle_fragment(
+        &mut self,
+        fragment: mlxl3_native::streaming::Fragment,
+        request_id: &str,
+        lines: &mut Vec<Value>,
+    ) {
+        match fragment.channel {
+            Channel::Thinking => {
+                if !fragment.text.is_empty() {
+                    lines.push(json!({
+                        "type":"delta", "request_id":request_id,
+                        "phase":"thinking", "text":fragment.text
+                    }));
+                }
+            }
+            Channel::Answer => {
+                self.tool_text.push_str(&fragment.text);
+                let visible = if let Some(filter) = &mut self.filter {
+                    filter.feed(&fragment.text)
+                } else {
+                    vec![fragment.text]
+                };
+                for text in visible {
+                    self.emit_visible(request_id, text, lines);
+                }
+                self.emit_tool_progress(request_id, lines);
+            }
+        }
+    }
+
+    fn emit_tool_progress(&mut self, request_id: &str, lines: &mut Vec<Value>) {
+        let Some(filter) = &self.filter else {
+            return;
+        };
+        if !filter.is_preparing_tool() {
+            return;
+        }
+        let name = filter.preparing_name(&self.tool_text).map(str::to_owned);
+        let now = Instant::now();
+        let due = self
+            .last_tool_progress
+            .is_none_or(|last| now.saturating_duration_since(last) >= TOOL_PROGRESS_INTERVAL);
+        let new_name = name.is_some() && name != self.last_tool_name;
+        if !due && !new_name {
+            return;
+        }
+        let mut status = json!({
+            "type":"generation_status", "request_id":request_id,
+            "phase":"tool_preparation", "text":"Preparing tool call"
+        });
+        if let Some(name) = &name {
+            status["tool_name"] = json!(name);
+        }
+        lines.push(status);
+        self.last_tool_progress = Some(now);
+        self.last_tool_name = name;
+    }
+
+    fn feed_raw(&mut self, text: &str, request_id: &str, lines: &mut Vec<Value>) {
+        if text.is_empty() {
+            return;
+        }
+        self.raw_seen.push_str(text);
+        // Blood streams decoded text without token ids: split literal
+        // thinking markers while holding partial markers across chunks.
+        let fragments = self.splitter.feed(text);
+        for fragment in fragments {
+            self.handle_fragment(fragment, request_id, lines);
+        }
+    }
+
+    fn finish(
+        &mut self,
+        complete_text: Option<&str>,
+        request_id: &str,
+        lines: &mut Vec<Value>,
+    ) -> Vec<Value> {
+        let tail = match complete_text {
+            Some(text) if self.raw_seen.is_empty() && !text.is_empty() => Some(text.to_owned()),
+            Some(text) => text
+                .strip_prefix(self.raw_seen.as_str())
+                .filter(|tail| !tail.is_empty())
+                .map(str::to_owned),
+            None => None,
+        };
+        if let Some(tail) = tail {
+            self.feed_raw(&tail, request_id, lines);
+        }
+        for fragment in self.splitter.finish() {
+            self.handle_fragment(fragment, request_id, lines);
+        }
+        let visible_tail = match &mut self.filter {
+            Some(filter) => filter.finish_answer(&mut self.tool_text),
+            None => Vec::new(),
+        };
+        for text in visible_tail {
+            self.emit_visible(request_id, text, lines);
+        }
+        if !self.client_turn {
+            return Vec::new();
+        }
+        let offered: Vec<&str> = self.offered.iter().map(String::as_str).collect();
+        match tool_call::parse_answer(&self.tool_text) {
+            Ok(calls) => calls
+                .into_iter()
+                .map(|mut call| {
+                    if let Some(full) = tool_call::offered_name(&call.name, &offered) {
+                        call.name = full.to_owned();
+                    }
+                    json!({"name": call.name, "arguments": call.arguments})
+                })
+                .collect(),
+            Err(_) => Vec::new(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -544,6 +830,7 @@ struct ProxyState {
     draft_enabled: bool,
     metas: HashMap<String, RequestMeta>,
     mode_sent: HashSet<String>,
+    streams: HashMap<String, RequestStream>,
 }
 
 impl ProxyState {
@@ -552,6 +839,7 @@ impl ProxyState {
             draft_enabled: config.draft_loaded,
             metas: HashMap::new(),
             mode_sent: HashSet::new(),
+            streams: HashMap::new(),
         }
     }
 }
@@ -663,6 +951,17 @@ fn rewrite_ready(mut value: Value, config: &ProxyConfig) -> Value {
     if !object.contains_key("dflash_active") {
         object.insert("dflash_active".to_owned(), json!(config.draft_loaded));
     }
+    object.insert(
+        "rendered_prompt_supported".to_owned(),
+        json!(config.rendered_prompt),
+    );
+    object.insert(
+        "lfm3_fixed_width".to_owned(),
+        json!(fixed_width_capability(
+            config.draft_loaded,
+            config.draft_width
+        )),
+    );
 
     if config.draft_loaded {
         object.insert("dflash_supported".to_owned(), json!(true));
@@ -673,7 +972,10 @@ fn rewrite_ready(mut value: Value, config: &ProxyConfig) -> Value {
         );
         object.insert("dflash_configure_supported".to_owned(), json!(true));
         object.insert("dflash_tune_supported".to_owned(), json!(false));
-        object.insert("dflash_sampling_supported".to_owned(), json!(false));
+        object.insert(
+            "dflash_sampling_supported".to_owned(),
+            json!(config.dflash_sampling),
+        );
     } else {
         object.insert("dflash_supported".to_owned(), json!(false));
         object.insert("dflash_family".to_owned(), Value::Null);
@@ -694,7 +996,13 @@ fn request_id_of(value: &Value) -> String {
 }
 
 fn synthetic_generation_mode(request_id: &str, meta: &RequestMeta, config: &ProxyConfig) -> Value {
-    let active = config.draft_loaded && meta.draft_enabled && meta.dflash_requested && meta.greedy;
+    let active = dflash_active(
+        config.draft_loaded,
+        meta.draft_enabled,
+        meta.dflash_requested,
+        meta.greedy,
+        config.dflash_sampling,
+    );
     let width = if active { meta.width } else { 0 };
     json!({
         "type":"generation_mode",
@@ -854,19 +1162,58 @@ fn rewrite_child_event(
             lines.push(value);
             RewrittenEvent::Lines(lines)
         }
-        "delta" => RewrittenEvent::Lines(vec![value]),
+        "delta" => {
+            let request_id = request_id_of(&value);
+            if let Some(stream) = state.streams.get_mut(&request_id) {
+                let mut lines = Vec::new();
+                let text = value
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                stream.feed_raw(&text, &request_id, &mut lines);
+                RewrittenEvent::Lines(lines)
+            } else {
+                RewrittenEvent::Lines(vec![value])
+            }
+        }
         "cancelled" => {
             let request_id = request_id_of(&value);
             state.metas.remove(&request_id);
             state.mode_sent.remove(&request_id);
+            state.streams.remove(&request_id);
             RewrittenEvent::Lines(vec![value])
         }
         "complete" => {
             let request_id = request_id_of(&value);
-            let rewritten = rewrite_complete(value, config);
-            state.metas.remove(&request_id);
-            state.mode_sent.remove(&request_id);
-            RewrittenEvent::Lines(vec![rewritten])
+            if let Some(mut stream) = state.streams.remove(&request_id) {
+                let mut lines = Vec::new();
+                let raw_complete = value
+                    .get("assistant_context")
+                    .and_then(Value::as_str)
+                    .or_else(|| value.get("cache_context").and_then(Value::as_str))
+                    .map(str::to_owned);
+                let calls = stream.finish(raw_complete.as_deref(), &request_id, &mut lines);
+                let answer = stream.answer.clone();
+                let mut rewritten = rewrite_complete(value, config);
+                if let Some(object) = rewritten.as_object_mut() {
+                    object.insert("assistant_context".to_owned(), json!(answer));
+                    object.insert("cache_context".to_owned(), json!(answer));
+                    object.insert("tool_calls".to_owned(), Value::Array(calls.clone()));
+                    if !calls.is_empty() {
+                        object.insert("stop_reason".to_owned(), json!("tool_calls"));
+                    }
+                }
+                state.metas.remove(&request_id);
+                state.mode_sent.remove(&request_id);
+                lines.push(rewritten);
+                RewrittenEvent::Lines(lines)
+            } else {
+                let rewritten = rewrite_complete(value, config);
+                state.metas.remove(&request_id);
+                state.mode_sent.remove(&request_id);
+                RewrittenEvent::Lines(vec![rewritten])
+            }
         }
         "error" => {
             let value = ensure_error_request_id(value);
@@ -874,6 +1221,7 @@ fn rewrite_child_event(
             if !request_id.is_empty() {
                 state.metas.remove(&request_id);
                 state.mode_sent.remove(&request_id);
+                state.streams.remove(&request_id);
             }
             RewrittenEvent::Lines(vec![value])
         }
@@ -930,12 +1278,132 @@ struct GenerateOutgoing {
     request_id: String,
     line: String,
     meta: RequestMeta,
+    stream: Option<StreamInit>,
 }
 
+/// The bridge's own validation of `messages` (tool history, roles, content),
+/// mirroring `validated_bridge_messages` in main.rs before rendering.
+fn expand_bridge_messages(messages: &[Value]) -> Result<Vec<Value>> {
+    let mut output = Vec::new();
+    for message in messages {
+        let mut message = message.clone();
+        let object = message
+            .as_object_mut()
+            .context("each message must be an object")?;
+        let role = object
+            .get("role")
+            .and_then(Value::as_str)
+            .context("message requires a role")?
+            .to_owned();
+        ensure!(
+            matches!(role.as_str(), "system" | "user" | "assistant" | "tool"),
+            "invalid message role"
+        );
+        let turn = object.remove("turn_context");
+        mlxl3_native::vision_input::validate_content(&message)?;
+        if let Some(turn) = turn {
+            ensure!(
+                role == "assistant",
+                "only assistant messages can contain tool history"
+            );
+            let encoded = turn.as_str().context("turn_context must be a string")?;
+            let expanded: Vec<Value> =
+                serde_json::from_str(encoded).context("invalid tool history")?;
+            let expanded = expand_bridge_messages(&expanded)?;
+            ensure!(
+                expanded
+                    .iter()
+                    .all(|value| matches!(value["role"].as_str(), Some("assistant" | "tool"))),
+                "tool history contains an invalid role"
+            );
+            output.extend(expanded);
+        } else {
+            output.push(message);
+        }
+    }
+    ensure!(!output.is_empty(), "messages cannot be empty");
+    Ok(output)
+}
+
+/// Renders the Agent prompt exactly as the native Trellis bridge does: the
+/// model's real tokenizer and chat template, literal message/tool markers,
+/// tool declarations and history, and the request's thinking settings.
+fn render_agent_prompt(
+    agent: &AgentRuntime,
+    object: &Map<String, Value>,
+    tools: &[Value],
+) -> Result<String> {
+    let messages = object
+        .get("messages")
+        .and_then(Value::as_array)
+        .context("messages must be an array")?;
+    ensure!(!messages.is_empty(), "messages cannot be empty");
+    let expanded = expand_bridge_messages(messages)?;
+    let preserve_thinking = match object.get("preserve_thinking") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(value)) => Some(*value),
+        Some(_) => bail!("preserve_thinking must be a boolean"),
+    };
+    let effort = match object.get("reasoning_effort") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(level)) => {
+            ensure!(
+                mlxl3_native::tokenizer::accepts_reasoning_effort(level),
+                "unsupported reasoning effort {level:?}"
+            );
+            Some(level.as_str())
+        }
+        Some(_) => bail!("reasoning_effort must be a string"),
+    };
+    let (literal, literal_tools) = agent.tokenizer.literal_messages(&expanded, tools)?;
+    let (prepared, images) = mlxl3_native::vision_input::prepare_messages_as(&literal, None)?;
+    ensure!(
+        images.is_empty(),
+        "images are not supported by the Blood LFM3 engine"
+    );
+    agent
+        .tokenizer
+        .render_values_with_template_options(
+            &Value::Array(prepared),
+            Some(literal_tools.as_slice()),
+            effort,
+            mlxl3_native::tokenizer::resolve_preserve_thinking(preserve_thinking),
+        )
+        .context("rendering chat template")
+}
+
+fn parse_client_tools(
+    object: &Map<String, Value>,
+    config: &ProxyConfig,
+    agent: Option<&AgentRuntime>,
+) -> Result<Vec<Value>, String> {
+    match object.get("client_tools") {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(items)) if items.is_empty() => Ok(Vec::new()),
+        Some(Value::Array(items)) => {
+            if agent.is_none() || !config.rendered_prompt {
+                return Err("client_tools are not supported by the Blood LFM3 engine".to_owned());
+            }
+            tool_call::client_tools(items).map_err(|error| error.to_string())
+        }
+        Some(_) => Err("client_tools are not supported by the Blood LFM3 engine".to_owned()),
+    }
+}
+
+#[cfg(test)]
 fn sanitize_generate(
     value: &Value,
     config: &ProxyConfig,
     draft_enabled: bool,
+) -> Result<GenerateOutgoing, String> {
+    sanitize_generate_with(value, config, draft_enabled, None)
+}
+
+fn sanitize_generate_with(
+    value: &Value,
+    config: &ProxyConfig,
+    draft_enabled: bool,
+    agent: Option<&AgentRuntime>,
 ) -> Result<GenerateOutgoing, String> {
     let object = config_object(value, "generate request")?;
     let fields: GenerateFields = serde_json::from_value(value.clone())
@@ -949,9 +1417,10 @@ fn sanitize_generate(
     if !tools_empty(object.get("tools")) {
         return Err("tools are not supported by the Blood LFM3 engine".to_owned());
     }
-    if !tools_empty(object.get("client_tools")) {
-        return Err("client_tools are not supported by the Blood LFM3 engine".to_owned());
+    if agent.is_some() && !config.rendered_prompt {
+        return Err("Agent mode requires rendered prompt support from lfm3_blood".to_owned());
     }
+    let client_tools = parse_client_tools(object, config, agent)?;
     if object
         .get("response_schema")
         .is_some_and(|schema| !schema.is_null())
@@ -964,7 +1433,7 @@ fn sanitize_generate(
     if fields.frequency_penalty != 0.0 {
         return Err("frequency_penalty is not supported by the Blood LFM3 engine".to_owned());
     }
-    if fields.max_tokens == 0 || fields.max_tokens < -1 {
+    if !valid_max_tokens(fields.max_tokens) {
         return Err("max_tokens must be positive, or -1".to_owned());
     }
     let requested = fields.dflash2.unwrap_or(false);
@@ -976,9 +1445,39 @@ fn sanitize_generate(
             return Err("DFlash2 is disabled".to_owned());
         }
     }
+    let mut stream = None;
+    let rendered_prompt = if let Some(agent) = agent.filter(|_| config.rendered_prompt) {
+        let rendered = render_agent_prompt(agent, object, &client_tools)
+            .map_err(|error| format!("{error:#}"))?;
+        let offered: Vec<String> = client_tools
+            .iter()
+            .filter_map(|tool| {
+                tool.pointer("/function/name")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .collect();
+        stream = Some(StreamInit {
+            client_turn: !client_tools.is_empty(),
+            offered,
+            rendered_prompt: rendered.clone(),
+        });
+        Some(rendered)
+    } else {
+        None
+    };
     let mut outgoing = value.clone();
     if let Some(outgoing_object) = outgoing.as_object_mut() {
+        for key in RESERVED_EXTERNAL_KEYS {
+            outgoing_object.remove(*key);
+        }
+        if let Some(prompt) = rendered_prompt {
+            outgoing_object.insert("rendered_prompt".to_owned(), json!(prompt));
+        }
         outgoing_object.insert("dflash2".to_owned(), json!(requested));
+        if config.draft_loaded {
+            outgoing_object.insert("dflash_mode".to_owned(), json!(config.draft_width));
+        }
     }
     let line = serde_json::to_string(&outgoing)
         .map_err(|error| format!("cannot serialize generate request: {error}"))?;
@@ -992,6 +1491,7 @@ fn sanitize_generate(
             greedy,
             width: config.draft_width,
         },
+        stream,
     })
 }
 
@@ -1006,6 +1506,7 @@ fn handle_request_line(
     state: &Arc<Mutex<ProxyState>>,
     writer: &SharedWriter,
     child_stdin: &mut Option<ChildStdin>,
+    agent: Option<&AgentRuntime>,
 ) -> Result<RequestAction> {
     let trimmed = line.trim();
     if trimmed.is_empty() {
@@ -1129,7 +1630,7 @@ fn handle_request_line(
                 let guard = state.lock().unwrap_or_else(|error| error.into_inner());
                 guard.draft_enabled
             };
-            let outgoing = match sanitize_generate(&value, config, draft_enabled) {
+            let outgoing = match sanitize_generate_with(&value, config, draft_enabled, agent) {
                 Ok(outgoing) => outgoing,
                 Err(message) => {
                     write_value(
@@ -1139,13 +1640,26 @@ fn handle_request_line(
                     return Ok(RequestAction::Continue);
                 }
             };
+            let GenerateOutgoing {
+                request_id: outgoing_id,
+                line,
+                meta,
+                stream,
+            } = outgoing;
             {
                 let mut guard = state.lock().unwrap_or_else(|error| error.into_inner());
-                guard
-                    .metas
-                    .insert(outgoing.request_id.clone(), outgoing.meta.clone());
+                guard.metas.insert(outgoing_id.clone(), meta);
+                if let Some(init) = stream {
+                    guard
+                        .streams
+                        .insert(outgoing_id.clone(), RequestStream::new(init));
+                }
             }
             let Some(stdin) = child_stdin.as_mut() else {
+                let mut guard = state.lock().unwrap_or_else(|error| error.into_inner());
+                guard.metas.remove(&outgoing_id);
+                guard.streams.remove(&outgoing_id);
+                drop(guard);
                 write_value(
                     writer,
                     &json!({
@@ -1155,7 +1669,7 @@ fn handle_request_line(
                 )?;
                 return Ok(RequestAction::Continue);
             };
-            stdin.write_all(outgoing.line.as_bytes())?;
+            stdin.write_all(line.as_bytes())?;
             stdin.write_all(b"\n")?;
             stdin.flush()?;
             Ok(RequestAction::Continue)
@@ -1309,6 +1823,7 @@ enum LoopEvent {
 enum ProxyOutcome {
     Served,
     NotReady(String),
+    AgentUnsupported(String),
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1321,6 +1836,7 @@ fn session_proxy(
     config: &ProxyConfig,
     input: Box<dyn BufRead + Send>,
     forward_signals: bool,
+    agent: Option<&AgentRuntime>,
 ) -> Result<ProxyOutcome> {
     let (sender, receiver) = mpsc::channel::<LoopEvent>();
     let mut signals = if forward_signals {
@@ -1368,15 +1884,7 @@ fn session_proxy(
     let relay_sender = sender.clone();
     let relay_writer = Arc::clone(&writer);
     let relay_state = Arc::clone(&state);
-    let relay_config = ProxyConfig {
-        model_name: config.model_name.clone(),
-        modules: config.modules,
-        resident_gb: config.resident_gb,
-        model_size_gb: config.model_size_gb,
-        draft_loaded: config.draft_loaded,
-        draft_path: config.draft_path.clone(),
-        draft_width: config.draft_width,
-    };
+    let relay_config = config.clone();
     let relay_join = std::thread::spawn(move || {
         let mut reader = reader;
         let mut line = String::new();
@@ -1445,7 +1953,7 @@ fn session_proxy(
         };
         match event {
             LoopEvent::Line(line) => {
-                match handle_request_line(&line, config, &state, &writer, &mut stdin) {
+                match handle_request_line(&line, config, &state, &writer, &mut stdin, agent) {
                     Ok(RequestAction::Continue) => {}
                     Ok(RequestAction::Shutdown) => break Ok(ProxyOutcome::Served),
                     Err(error) => break Err(error),
@@ -1503,6 +2011,7 @@ fn startup_event(value: Value, config: &ProxyConfig) -> Value {
     }
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn run_proxy_core(
     binary: &Path,
@@ -1513,6 +2022,31 @@ fn run_proxy_core(
     input: Box<dyn BufRead + Send>,
     writer: SharedWriter,
     forward_signals: bool,
+) -> Result<ProxyOutcome> {
+    run_proxy_core_with_agent(
+        binary,
+        model_path,
+        requested,
+        config,
+        draft,
+        input,
+        writer,
+        forward_signals,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_proxy_core_with_agent(
+    binary: &Path,
+    model_path: &Path,
+    requested: i32,
+    config: &ProxyConfig,
+    draft: Option<&Path>,
+    input: Box<dyn BufRead + Send>,
+    writer: SharedWriter,
+    forward_signals: bool,
+    agent: Option<&AgentRuntime>,
 ) -> Result<ProxyOutcome> {
     let args = bridge_args(model_path, requested, draft, config.draft_width);
     let mut command = Command::new(binary);
@@ -1561,8 +2095,28 @@ fn run_proxy_core(
                     continue;
                 };
                 let is_ready = value.get("type").and_then(Value::as_str) == Some("ready");
-                buffered.push(value);
                 if is_ready {
+                    let child_rendered = value
+                        .get("rendered_prompt_supported")
+                        .and_then(Value::as_bool)
+                        == Some(true);
+                    let child_sampling = value
+                        .get("dflash_sampling_supported")
+                        .and_then(Value::as_bool)
+                        == Some(true);
+                    if agent.is_some() && !child_rendered {
+                        drop(stdin.take());
+                        let status = wait_child(&mut child, Duration::from_millis(200));
+                        return Ok(ProxyOutcome::AgentUnsupported(format!(
+                            "lfm3_blood sidecar does not advertise rendered_prompt_supported ({})",
+                            status_label(status)
+                        )));
+                    }
+                    buffered.push(value);
+                    let mut runtime_config = config.clone();
+                    runtime_config.dflash_sampling = config.draft_loaded && child_sampling;
+                    runtime_config.rendered_prompt = agent.is_some() && child_rendered;
+                    let config = &runtime_config;
                     let mut guard = ChildGuard::new(child);
                     let outcome = (|| -> Result<ProxyOutcome> {
                         for event in buffered {
@@ -1579,10 +2133,12 @@ fn run_proxy_core(
                             config,
                             input,
                             forward_signals,
+                            agent,
                         )
                     })();
                     return outcome;
                 }
+                buffered.push(value);
                 if buffered.len() > 256 {
                     drop(stdin.take());
                     let status = wait_child(&mut child, Duration::from_millis(500));
@@ -1635,6 +2191,20 @@ pub(crate) fn delegate_bridge(
     let draft = resolve_bridge_draft(checkpoint.bits);
     let width = width_from_value(std::env::var(ENV_WIDTH).ok().as_deref())
         .map_err(|reason| anyhow!(reason))?;
+    let agent_enabled = std::env::var(ENV_AGENT).as_deref() == Ok("1");
+    let agent = if agent_enabled {
+        match ChatTokenizer::load(path) {
+            Ok(tokenizer) => Some(AgentRuntime { tokenizer }),
+            Err(error) => {
+                eprintln!(
+                    "lfm3_blood Agent skipped: cannot load the model chat template: {error:#}"
+                );
+                return Ok(false);
+            }
+        }
+    } else {
+        None
+    };
     let resident_gb = checkpoint.size_bytes as f64 / 1e9;
     let config = ProxyConfig {
         model_name: name.to_owned(),
@@ -1646,10 +2216,12 @@ pub(crate) fn delegate_bridge(
             .as_ref()
             .map(|path| path.to_string_lossy().into_owned()),
         draft_width: width,
+        dflash_sampling: false,
+        rendered_prompt: false,
     };
     let input = Box::new(io::BufReader::new(io::stdin()));
     let writer: SharedWriter = Arc::new(Mutex::new(Box::new(io::stdout())));
-    let outcome = run_proxy_core(
+    let outcome = run_proxy_core_with_agent(
         &binary,
         path,
         requested,
@@ -1658,9 +2230,14 @@ pub(crate) fn delegate_bridge(
         input,
         writer,
         true,
+        agent.as_ref(),
     )?;
     match outcome {
         ProxyOutcome::Served => Ok(true),
+        ProxyOutcome::AgentUnsupported(reason) => {
+            eprintln!("lfm3_blood Agent unsupported ({reason}); falling back to the native engine");
+            Ok(false)
+        }
         ProxyOutcome::NotReady(reason) if strict => Err(anyhow!(reason)),
         ProxyOutcome::NotReady(reason) => {
             eprintln!(
@@ -1749,8 +2326,59 @@ mod tests {
             draft_loaded: draft.is_some(),
             draft_path: draft.map(|path| path.to_string_lossy().into_owned()),
             draft_width: width,
+            dflash_sampling: false,
+            rendered_prompt: false,
         }
     }
+
+    fn proxy_config_with(
+        draft: Option<&Path>,
+        width: usize,
+        model_size_gb: f64,
+        dflash_sampling: bool,
+        rendered_prompt: bool,
+    ) -> ProxyConfig {
+        ProxyConfig {
+            dflash_sampling,
+            rendered_prompt,
+            ..proxy_config(draft, width, model_size_gb)
+        }
+    }
+
+    fn agent_runtime(template: &str) -> (tempfile::TempDir, AgentRuntime) {
+        let root = tempdir().unwrap();
+        let tokenizer = json!({
+            "version":"1.0","truncation":null,"padding":null,
+            "added_tokens":[
+                {"id":0,"content":"<bos>","special":true,"single_word":false,"lstrip":false,"rstrip":false,"normalized":false},
+                {"id":1,"content":"<eos>","special":true,"single_word":false,"lstrip":false,"rstrip":false,"normalized":false}
+            ],
+            "normalizer":null,"pre_tokenizer":{"type":"WhitespaceSplit"},
+            "post_processor":null,"decoder":null,
+            "model":{"type":"WordLevel","vocab":{"<bos>":0,"<eos>":1,"<unk>":2,"hello":3},"unk_token":"<unk>"}
+        });
+        std::fs::write(root.path().join("tokenizer.json"), tokenizer.to_string()).unwrap();
+        std::fs::write(
+            root.path().join("tokenizer_config.json"),
+            json!({"bos_token":{"content":"<bos>"},"eos_token":"<eos>","chat_template":template})
+                .to_string(),
+        )
+        .unwrap();
+        let tokenizer = ChatTokenizer::load(root.path()).unwrap();
+        (root, AgentRuntime { tokenizer })
+    }
+
+    const AGENT_TEMPLATE: &str = concat!(
+        "<|startoftext|>",
+        "{% if enable_thinking is defined and not enable_thinking %}THINK_OFF{% else %}THINK_ON{% endif %}",
+        "|PRESERVE={{ preserve_thinking }}|TOOLS=",
+        "{% for t in tools %}{{ t.function.name }},{% endfor %}|",
+        "{% for m in messages %}[{{ m.role }}:{{ m.content }}",
+        "{% if m.reasoning_content %}:R={{ m.reasoning_content }}{% endif %}",
+        "{% if m.tool_calls %}:CALLS={% for c in m.tool_calls %}{{ c.function.name }}={{ c.function.arguments | tojson }}{% endfor %}{% endif %}",
+        "]{% endfor %}",
+        "<|im_start|>assistant\n{% if enable_thinking is defined and not enable_thinking %}{% else %}<think>{% endif %}"
+    );
 
     #[derive(Clone)]
     struct BufferWriter(Arc<Mutex<Vec<u8>>>);
@@ -2668,5 +3296,368 @@ printf 'exited\n' > "$0.exited"
         let events = buffer_lines(&buffer);
         assert_eq!(find_event(&events, "complete", "r1").len(), 1);
         assert_eq!(find_event(&events, "error", "").len(), 0);
+    }
+
+    fn agent_bridge_script() -> &'static str {
+        r#"#!/bin/sh
+printf '%s\n' "$@" > "$0.args"
+dflash=false
+for arg in "$@"; do
+  if [ "$arg" = "--dflash2" ]; then dflash=true; fi
+done
+printf '%s\n' '{"type":"loading","model":"child-name"}'
+printf '%s\n' "{\"type\":\"ready\",\"model\":\"child-name\",\"bridge_protocol\":1,\"dflash_active\":$dflash,\"context_limit\":4096,\"model_context_limit\":262144,\"runtime_version\":\"lfm3-blood\",\"backend\":\"metal\",\"load_seconds\":0.1,\"rendered_prompt_supported\":true,\"dflash_sampling_supported\":true}"
+while IFS= read -r line; do
+  case "$line" in
+    *'"type":"generate"'*)
+      printf '%s\n' "$line" >> "$0.requests"
+      id=$(printf '%s' "$line" | sed -nE 's/.*"request_id"[[:space:]]*:[[:space:]]*"([^"]*)".*/\1/p')
+      printf '%s\n' "{\"type\":\"context_usage\",\"request_id\":\"$id\",\"used_tokens\":10,\"context_limit\":4096}"
+      printf '%s\n' "{\"type\":\"delta\",\"request_id\":\"$id\",\"phase\":\"answer\",\"text\":\"Plan.\"}"
+      printf '%s\n' "{\"type\":\"delta\",\"request_id\":\"$id\",\"phase\":\"answer\",\"text\":\"</think>Let me check.\"}"
+      printf '%s\n' "{\"type\":\"delta\",\"request_id\":\"$id\",\"phase\":\"answer\",\"text\":\"<tool_call><function=read><parameter=path>code.txt</parameter></function></tool_call>\"}"
+      printf '%s\n' "{\"type\":\"complete\",\"request_id\":\"$id\",\"assistant_context\":\"Plan.</think>Let me check.<tool_call><function=read><parameter=path>code.txt</parameter></function></tool_call>\",\"cache_context\":\"Plan.</think>Let me check.<tool_call><function=read><parameter=path>code.txt</parameter></function></tool_call>\",\"context_full\":false,\"stop_reason\":\"stop\",\"stats\":{\"prompt_tokens\":10,\"cached_prompt_tokens\":0,\"evaluated_prompt_tokens\":10,\"generated_tokens\":6,\"context_used\":16,\"context_limit\":4096,\"ttft_seconds\":0.5,\"elapsed_seconds\":1.25,\"prefill_tps\":20.0,\"decode_tps\":4.0,\"dflash_blocks\":0,\"dflash_proposed\":0,\"dflash_accepted\":0}}"
+      ;;
+  esac
+done
+printf 'exited\n' > "$0.exited"
+"#
+    }
+
+    fn old_sidecar_script() -> &'static str {
+        r#"#!/bin/sh
+printf '%s\n' "$@" > "$0.args"
+printf '%s\n' '{"type":"loading","model":"child-name"}'
+printf '%s\n' '{"type":"ready","model":"child-name","bridge_protocol":1,"dflash_active":false,"context_limit":4096,"model_context_limit":262144,"runtime_version":"lfm3-blood","backend":"metal","load_seconds":0.1}'
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$0.received"
+done
+"#
+    }
+
+    #[test]
+    fn ready_advertises_fixed_width_and_honest_dflash_sampling() {
+        let draft = PathBuf::from("/drafts/lfm3");
+        let old = proxy_config(Some(draft.as_path()), 4, 2.5);
+        let ready = rewrite_ready(json!({"type":"ready","model":"child"}), &old);
+        assert_eq!(ready["dflash_supported"], json!(true));
+        assert_eq!(ready["dflash_family"], json!("lfm3"));
+        assert_eq!(ready["dflash_configure_supported"], json!(true));
+        assert_eq!(ready["lfm3_fixed_width"], json!(4));
+        assert_eq!(ready["dflash_sampling_supported"], json!(false));
+        assert_eq!(ready["rendered_prompt_supported"], json!(false));
+        let sampled = RequestMeta {
+            dflash_requested: true,
+            draft_enabled: true,
+            greedy: false,
+            width: 4,
+        };
+        let mode = synthetic_generation_mode("old-sampled", &sampled, &old);
+        assert_eq!(mode["dflash_active"], json!(false));
+        assert_eq!(mode["dflash_proposals"], json!(0));
+
+        let new = proxy_config_with(Some(draft.as_path()), 4, 2.5, true, true);
+        let ready = rewrite_ready(json!({"type":"ready","model":"child"}), &new);
+        assert_eq!(ready["dflash_sampling_supported"], json!(true));
+        assert_eq!(ready["lfm3_fixed_width"], json!(4));
+        assert_eq!(ready["rendered_prompt_supported"], json!(true));
+        let mode = synthetic_generation_mode("new-sampled", &sampled, &new);
+        assert_eq!(mode["dflash_active"], json!(true));
+        assert_eq!(mode["dflash_proposals"], json!(4));
+        assert_eq!(mode["dflash_mode"], json!(4));
+        let greedy = RequestMeta {
+            greedy: true,
+            ..sampled
+        };
+        let mode = synthetic_generation_mode("new-greedy", &greedy, &new);
+        assert_eq!(mode["dflash_active"], json!(true));
+
+        let no_draft = proxy_config_with(None, 4, 2.5, true, true);
+        let ready = rewrite_ready(json!({"type":"ready","model":"child"}), &no_draft);
+        assert_eq!(ready["dflash_supported"], json!(false));
+        assert_eq!(ready["dflash_sampling_supported"], json!(false));
+        assert_eq!(ready["lfm3_fixed_width"], Value::Null);
+        let mode = synthetic_generation_mode("none", &sampled, &no_draft);
+        assert_eq!(mode["dflash_active"], json!(false));
+    }
+
+    #[test]
+    fn agent_prompt_renders_tools_history_thinking_and_strips_reserved_keys() {
+        let (_root, agent) = agent_runtime(AGENT_TEMPLATE);
+        let draft = PathBuf::from("/drafts/lfm3");
+        let config = proxy_config_with(Some(draft.as_path()), 3, 2.5, true, true);
+        let request = json!({
+            "type":"generate","request_id":"a1",
+            "messages":[
+                {"role":"system","content":"Be brief."},
+                {"role":"user","content":"read code.txt"},
+                {"role":"assistant","content":"","reasoning_content":"need read","tool_calls":[{"type":"function","function":{"name":"read","arguments":{"path":"code.txt"}}}]},
+                {"role":"tool","tool_call_id":"c1","name":"read","content":"POMME"},
+                {"role":"user","content":"what is in it?"}
+            ],
+            "max_tokens":-1,"temperature":0.7,"top_k":20,
+            "dflash2":true,"dflash_mode":15,
+            "client_tools":[{"type":"function","function":{"name":"read","description":"Read a file","parameters":{"type":"object"}}}],
+            "parallel_tool_calls":true,
+            "seed":18446744073709551615u64,
+            "reasoning_effort":"none","preserve_thinking":false,
+            "rendered_prompt":"EXTERNAL",
+            "rendered_prompt_supported":true,"lfm3_fixed_width":6,
+            "lfm3_dflash_width":15,"tools":[],"response_schema":null
+        });
+        let outgoing = sanitize_generate_with(&request, &config, true, Some(&agent)).unwrap();
+        assert_eq!(outgoing.request_id, "a1");
+        assert!(outgoing.stream.is_some());
+        let line: Value = serde_json::from_str(&outgoing.line).unwrap();
+        assert_eq!(line["seed"].as_u64(), Some(u64::MAX));
+        assert_eq!(line["max_tokens"], json!(-1));
+        assert_eq!(line["dflash2"], json!(true));
+        assert_eq!(line["dflash_mode"], json!(3));
+        assert_eq!(line["temperature"], json!(0.7));
+        assert_eq!(line["top_k"], json!(20));
+        assert!(line.get("client_tools").is_none());
+        assert!(line.get("parallel_tool_calls").is_none());
+        assert!(line.get("rendered_prompt_supported").is_none());
+        assert!(line.get("lfm3_fixed_width").is_none());
+        assert!(line.get("lfm3_dflash_width").is_none());
+        assert!(line.get("tools").is_none());
+        assert!(line.get("reasoning_effort").is_none());
+        assert!(line.get("preserve_thinking").is_none());
+        let rendered = line["rendered_prompt"].as_str().unwrap();
+        assert_ne!(rendered, "EXTERNAL");
+        assert!(rendered.contains("THINK_OFF"), "{rendered}");
+        assert!(rendered.contains("PRESERVE=False"), "{rendered}");
+        assert!(rendered.contains("TOOLS=read,"), "{rendered}");
+        assert!(rendered.contains("[system:Be brief.]"), "{rendered}");
+        assert!(rendered.contains("[user:read code.txt]"), "{rendered}");
+        assert!(rendered.contains("CALLS=read={"), "{rendered}");
+        assert!(rendered.contains("\"path\""), "{rendered}");
+        assert!(rendered.contains("[tool:POMME]"), "{rendered}");
+        assert!(rendered.contains("[user:what is in it?]"), "{rendered}");
+        assert_eq!(line["messages"].as_array().unwrap().len(), 5);
+
+        let mut default_thinking = request.clone();
+        default_thinking
+            .as_object_mut()
+            .unwrap()
+            .remove("reasoning_effort");
+        default_thinking
+            .as_object_mut()
+            .unwrap()
+            .remove("preserve_thinking");
+        let outgoing =
+            sanitize_generate_with(&default_thinking, &config, true, Some(&agent)).unwrap();
+        let line: Value = serde_json::from_str(&outgoing.line).unwrap();
+        let rendered = line["rendered_prompt"].as_str().unwrap();
+        assert!(rendered.contains("THINK_ON"), "{rendered}");
+        assert!(rendered.contains("PRESERVE=True"), "{rendered}");
+        assert!(
+            rendered.trim_end().ends_with("<think>"),
+            "the fixture appends the literal open-thinking marker for default thinking: {rendered:?}"
+        );
+
+        for (field, value) in [
+            ("reasoning_effort", json!("bogus")),
+            ("reasoning_effort", json!(3)),
+            ("preserve_thinking", json!("yes")),
+            ("client_tools", json!([{"type":"function"}])),
+        ] {
+            let mut invalid = request.clone();
+            invalid[field] = value;
+            assert!(
+                sanitize_generate_with(&invalid, &config, true, Some(&agent)).is_err(),
+                "{field}"
+            );
+        }
+        // Without the Agent runtime, tools and rendered prompts stay unavailable.
+        assert!(sanitize_generate(&request, &config, true).is_err());
+        let mut plain = request.clone();
+        plain.as_object_mut().unwrap().remove("client_tools");
+        let outgoing = sanitize_generate(&plain, &config, true).unwrap();
+        assert!(outgoing.stream.is_none());
+        let line: Value = serde_json::from_str(&outgoing.line).unwrap();
+        assert!(line.get("rendered_prompt").is_none());
+        assert!(line.get("client_tools").is_none());
+    }
+
+    #[test]
+    fn agent_end_to_end_splits_thinking_filters_tool_calls_and_preserves_fixed_width() {
+        let temp = tempdir().unwrap();
+        let (_root, agent) = agent_runtime(AGENT_TEMPLATE);
+        let script = temp.path().join("agent_blood.sh");
+        write_executable(&script, agent_bridge_script());
+        let model = temp.path().join("model");
+        std::fs::create_dir_all(&model).unwrap();
+        let draft = temp.path().join("draft");
+        std::fs::create_dir_all(&draft).unwrap();
+        let config = proxy_config(Some(draft.as_path()), 3, 2.5);
+        let (writer, buffer) = shared_buffer();
+        let request = json!({
+            "type":"generate","request_id":"a1",
+            "messages":[{"role":"user","content":"read code.txt"}],
+            "max_tokens":-1,"temperature":0.7,"top_k":20,
+            "dflash2":true,"dflash_mode":15,
+            "client_tools":[{"type":"function","function":{"name":"read","description":"Read a file","parameters":{"type":"object"}}}],
+            "parallel_tool_calls":true,
+            "seed":18446744073709551615u64,
+            "rendered_prompt":"EXTERNAL"
+        });
+        let lines = [
+            request.to_string(),
+            r#"{"type":"shutdown","request_id":"s1"}"#.to_owned(),
+        ];
+        let input = proxy_input(&lines.iter().map(String::as_str).collect::<Vec<_>>());
+        let outcome = run_proxy_core_with_agent(
+            &script,
+            &model,
+            4096,
+            &config,
+            Some(draft.as_path()),
+            input,
+            writer,
+            false,
+            Some(&agent),
+        )
+        .unwrap();
+        assert!(matches!(outcome, ProxyOutcome::Served), "{outcome:?}");
+        let events = buffer_lines(&buffer);
+        let ready = find_event(&events, "ready", "")[0];
+        assert_eq!(ready["dflash_supported"], json!(true));
+        assert_eq!(ready["dflash_family"], json!("lfm3"));
+        assert_eq!(ready["dflash_sampling_supported"], json!(true));
+        assert_eq!(ready["rendered_prompt_supported"], json!(true));
+        assert_eq!(ready["lfm3_fixed_width"], json!(3));
+
+        let mode = find_event(&events, "generation_mode", "a1")[0];
+        assert_eq!(mode["dflash_requested"], json!(true));
+        assert_eq!(mode["dflash_active"], json!(true));
+        assert_eq!(mode["dflash_proposals"], json!(3));
+        assert_eq!(mode["dflash_mode"], json!(3));
+
+        let deltas: Vec<&Value> = events
+            .iter()
+            .filter(|event| event["type"] == "delta" && event["request_id"] == "a1")
+            .collect();
+        let thinking: String = deltas
+            .iter()
+            .filter(|event| event["phase"] == "thinking")
+            .map(|event| event["text"].as_str().unwrap())
+            .collect();
+        let answer: String = deltas
+            .iter()
+            .filter(|event| event["phase"] == "answer")
+            .map(|event| event["text"].as_str().unwrap())
+            .collect();
+        assert_eq!(thinking, "Plan.");
+        assert_eq!(answer, "Let me check.");
+        assert!(deltas.iter().all(|event| {
+            let text = event["text"].as_str().unwrap();
+            !text.contains("<tool_call>")
+                && !text.contains("<function=")
+                && !text.contains("</function>")
+                && !text.contains("</think>")
+        }));
+
+        let preparation: Vec<&Value> = events
+            .iter()
+            .filter(|event| {
+                event["type"] == "generation_status" && event["phase"] == "tool_preparation"
+            })
+            .collect();
+        assert!(!preparation.is_empty(), "{events:?}");
+        assert!(
+            preparation
+                .iter()
+                .any(|event| event["tool_name"] == json!("read")),
+            "{preparation:?}"
+        );
+
+        let complete = find_event(&events, "complete", "a1")[0];
+        assert_eq!(complete["stop_reason"], json!("tool_calls"));
+        assert_eq!(
+            complete["tool_calls"],
+            json!([{"name":"read","arguments":{"path":"code.txt"}}])
+        );
+        assert_eq!(complete["assistant_context"], json!("Let me check."));
+        assert_eq!(complete["cache_context"], json!("Let me check."));
+        assert_eq!(complete["tool_rounds"], json!(0));
+        assert_eq!(complete["turn_context"], Value::Null);
+        assert!(!complete.to_string().contains("<tool_call>"));
+        assert!(!complete.to_string().contains("<function="));
+        // DFlash sampling counters and mapped stop reason still flow through.
+        assert_eq!(complete["stats"]["dflash_proposed_tokens"], json!(0));
+        assert_eq!(complete["stats"]["round_count"], json!(1));
+
+        let logged = std::fs::read_to_string(format!("{}.requests", script.display())).unwrap();
+        let logged: Vec<&str> = logged.lines().collect();
+        assert_eq!(logged.len(), 1);
+        let request: Value = serde_json::from_str(logged[0]).unwrap();
+        assert_eq!(request["seed"].as_u64(), Some(u64::MAX));
+        assert_eq!(request["max_tokens"], json!(-1));
+        assert_eq!(request["dflash2"], json!(true));
+        assert_eq!(request["dflash_mode"], json!(3));
+        assert_eq!(request["temperature"], json!(0.7));
+        assert_eq!(request["top_k"], json!(20));
+        assert!(request.get("client_tools").is_none());
+        assert!(request.get("parallel_tool_calls").is_none());
+        assert!(request.get("lfm3_fixed_width").is_none());
+        assert!(request.get("rendered_prompt_supported").is_none());
+        let rendered = request["rendered_prompt"].as_str().unwrap();
+        assert_ne!(rendered, "EXTERNAL");
+        assert!(rendered.contains("TOOLS=read,"), "{rendered}");
+        assert!(rendered.contains("[user:read code.txt]"), "{rendered}");
+        assert!(rendered.trim_end().ends_with("<think>"), "{rendered:?}");
+        let args: Vec<String> = std::fs::read_to_string(format!("{}.args", script.display()))
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(args.iter().position(|arg| arg == "--draft-width"), Some(6));
+        assert_eq!(args[7], "3");
+    }
+
+    #[test]
+    fn agent_never_reaches_an_old_sidecar_and_falls_back_before_ready() {
+        let temp = tempdir().unwrap();
+        let (_root, agent) = agent_runtime(AGENT_TEMPLATE);
+        let script = temp.path().join("old_blood.sh");
+        write_executable(&script, old_sidecar_script());
+        let model = temp.path().join("model");
+        std::fs::create_dir_all(&model).unwrap();
+        let config = proxy_config(None, 3, 2.5);
+        let (writer, buffer) = shared_buffer();
+        let input = proxy_input(&[
+            r#"{"type":"generate","request_id":"a1","messages":[{"role":"user","content":"hi"}],"max_tokens":4}"#,
+        ]);
+        let outcome = run_proxy_core_with_agent(
+            &script,
+            &model,
+            4096,
+            &config,
+            None,
+            input,
+            writer,
+            false,
+            Some(&agent),
+        )
+        .unwrap();
+        match outcome {
+            ProxyOutcome::AgentUnsupported(reason) => {
+                assert!(reason.contains("rendered_prompt_supported"), "{reason}")
+            }
+            other => panic!("expected AgentUnsupported, got {other:?}"),
+        }
+        assert!(
+            buffer.lock().unwrap().is_empty(),
+            "no loading/ready event may reach the caller before fallback"
+        );
+        assert!(
+            !temp.path().join("old_blood.sh.received").exists(),
+            "the old sidecar received an Agent request"
+        );
+        assert!(
+            temp.path().join("old_blood.sh.args").exists(),
+            "the sidecar was probed before ready"
+        );
     }
 }

@@ -2933,4 +2933,18 @@ fn desktop_timings_are_scalar_and_separate_from_openai_usage() {
         "output":3,"ttft":0.2,"prefill":0.1,"decode":0.5})
     );
     assert!(usage(&u).get("ttft").is_none());
+    for (proposed, accepted, valid) in [(0, 0, true), (8, 3, true), (1, 2, false), (-1, 0, false)] {
+        let timing = u.desktop_timing(&json!({
+            "dflash_proposed_tokens":proposed,"dflash_accepted_tokens":accepted
+        }));
+        assert_eq!(
+            timing.get("dflash_proposed_tokens"),
+            valid.then_some(&json!(proposed))
+        );
+        assert_eq!(
+            timing.get("dflash_accepted_tokens"),
+            valid.then_some(&json!(accepted))
+        );
+    }
+    assert!(usage(&u).get("dflash_proposed_tokens").is_none());
 }

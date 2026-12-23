@@ -175,6 +175,13 @@ impl LocalServer {
             // The Agent's server runs the app's engine as the bridge does (`QwenRuntimeProfile`).
             if self.which == Which::Pi {
                 command.env("MLXL3_DESKTOP_PROGRESS", "1");
+                command.env("MLXL3_LFM3_AGENT", "1");
+                use crate::model_controls::{LFM3_Q5_DFLASH2_VARIABLE, lfm3_q5_dflash_env};
+                if let Some((key, value)) =
+                    lfm3_q5_dflash_env(std::env::var_os(LFM3_Q5_DFLASH2_VARIABLE).as_deref())
+                {
+                    command.env(key, value);
+                }
                 crate::engine::with_qwen_profile(&mut command);
             }
             let mut child = command

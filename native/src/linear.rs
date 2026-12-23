@@ -238,6 +238,349 @@ fn lane_order_indices(
 
 thread_local! {
     static VERIFY_MB3: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static LFM3_VERIFY_MB: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
+    #[cfg(test)]
+    static LFM3_T16: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn probe_lfm3_t16<T>(run: impl FnOnce() -> T) -> (T, usize) {
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            LFM3_T16.set(None);
+        }
+    }
+    let _reset = Restore;
+    LFM3_T16.set(Some(0));
+    (run(), LFM3_T16.get().unwrap())
+}
+
+#[cfg(test)]
+pub(crate) static LFM3_T16_CALLS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+fn lfm3_tensor_rows(rows: i32, bits: usize, cb: Codebook, supported: bool) -> bool {
+    #[cfg(test)]
+    if rows == 16
+        && let Some(n) = LFM3_T16.get()
+    {
+        LFM3_T16.set(Some(n + 1));
+        return true;
+    }
+    let selected = lfm3_group_tensor(rows, bits, cb, supported)
+        || crate::lfm3::tensor_tree(
+            rows,
+            LFM3_VERIFY_MB.get() == -16 && bits == 8 && cb == Codebook::Mcg,
+            supported,
+        );
+    #[cfg(test)]
+    if selected {
+        LFM3_T16_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    selected
+}
+
+fn lfm3_group_tensor(rows: i32, bits: usize, cb: Codebook, supported: bool) -> bool {
+    #[cfg(test)]
+    if LFM3_T16.get().is_some() {
+        return false;
+    }
+    supported
+        && bits == 8
+        && cb == Codebook::Mcg
+        && matches!((LFM3_VERIFY_MB.get(), rows), (-116, 16) | (-108, 8))
+}
+
+// A distinct mode from MB4: split columns, with MB2 for short tails.
+use crate::lfm3::SPLIT_FOUR as LFM3_SPLIT_FOUR;
+const Q5_FOUR: i32 = -54;
+
+// DF20. Keep the original queue, preview and host-pruned modes disjoint.
+pub(crate) fn wide_queue() -> Option<bool> {
+    static MODE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        if std::env::var("MLXL3_LFM3_AHEAD").as_deref() != Ok("2")
+            || std::env::var("MLXL3_LFM3_VERIFY_MB").as_deref() != Ok("q5e4")
+            || !matches!(
+                std::env::var("MLXL3_LFM3_VERIFY_ROWS").as_deref(),
+                Ok("8" | "16")
+            )
+            || matches!(
+                std::env::var("MLXL3_LFM3_TREE_BUDGET").as_deref(),
+                Ok("light" | "balanced" | "strict" | "elastic")
+            )
+            || std::env::var("MLXL3_LFM3_TREE_RANK").as_deref() == Ok("cost")
+        {
+            return None;
+        }
+        match std::env::var("MLXL3_LFM3_DEVICE").as_deref() {
+            Ok("fixed") => Some(false),
+            Ok("auto") => Some(true),
+            _ => None,
+        }
+    })
+}
+
+pub(crate) fn mixed_tree_cap() -> usize {
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        if wide_queue().is_none()
+            && matches!(std::env::var("MLXL3_LFM3_AHEAD").as_deref(), Ok("1" | "2"))
+        {
+            return 4;
+        }
+        match std::env::var("MLXL3_LFM3_VERIFY_ROWS").as_deref() {
+            Ok("8") => 8,
+            Ok("16") => 16,
+            _ => 4,
+        }
+    })
+}
+
+pub(crate) fn mixed_rows(rows: i32) -> bool {
+    LFM3_VERIFY_MB.get() == Q5_FOUR && crate::lfm3::mixed_verify_rows(rows, mixed_tree_cap())
+}
+
+#[cfg(test)]
+pub(crate) static DF14_PAIRS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static DF14_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(crate) static DF14_MODES: std::cell::Cell<Option<[bool;3]>> = const { std::cell::Cell::new(None) };
+    pub(crate) static DF14_SEVEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static DF16_COLUMNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static DF22_BANKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static DF26_PROJECTIONS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct VerifyOptions {
+    pub pair: bool,
+    pub seven: bool,
+    pub pipe: bool,
+}
+
+pub(crate) fn lfm3_verify_options() -> VerifyOptions {
+    if LFM3_VERIFY_MB.get() != Q5_FOUR {
+        return VerifyOptions::default();
+    }
+    #[cfg(test)]
+    if let Some([pair, seven, pipe]) = DF14_MODES.get() {
+        return VerifyOptions { pair, seven, pipe };
+    }
+    static ON: std::sync::OnceLock<VerifyOptions> = std::sync::OnceLock::new();
+    let options = *ON.get_or_init(|| VerifyOptions {
+        pair: std::env::var("MLXL3_LFM3_VERIFY_PAIR").as_deref() == Ok("1"),
+        seven: std::env::var("MLXL3_LFM3_VERIFY_K7").as_deref() == Ok("1"),
+        pipe: std::env::var("MLXL3_LFM3_VERIFY_PIPE").as_deref() == Ok("4")
+            && !matches!(std::env::var("MLXL3_LFM3_AHEAD").as_deref(), Ok("1" | "2")),
+    });
+    #[cfg(test)]
+    if DF14_OFF.get() {
+        return VerifyOptions {
+            pair: false,
+            ..options
+        };
+    }
+    options
+}
+
+/// Restrict this layout to construction of LFM3 verification graphs. MLX
+/// compiles each (rows, mb, nt) separately, including partial last groups.
+pub(crate) fn with_lfm3_verify<T>(run: impl FnOnce() -> T) -> T {
+    struct Restore(i32);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            LFM3_VERIFY_MB.set(self.0);
+        }
+    }
+    static CAP: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    let cap = *CAP.get_or_init(|| match std::env::var("MLXL3_LFM3_VERIFY_MB").as_deref() {
+        Ok("16" | "mpp16") => 16,
+        Ok("t16") => -16,
+        Ok("t16g") => -116,
+        Ok("t8g") => -108,
+        Ok("e4") => LFM3_SPLIT_FOUR,
+        Ok("q5e4") => Q5_FOUR,
+        Ok("8") => 8,
+        Ok("4") => 4,
+        Ok("0") => 0,
+        _ => 2,
+    });
+    let _restore = Restore(LFM3_VERIFY_MB.replace(cap));
+    run()
+}
+
+fn lfm3_batch(rows: i32, k: usize, cb: Codebook, sg: i32) -> Option<(i32, i32)> {
+    if LFM3_VERIFY_MB.get() == Q5_FOUR {
+        return (mixed_rows(rows) && (4..=6).contains(&k) && cb == Codebook::Mcg && sg == 8)
+            .then_some((2, rows / 2));
+    }
+    if k == 8 && cb == Codebook::Mcg && sg == 8 {
+        let cap = lfm3_tail_cap();
+        crate::lfm3::verify_layout(rows, crate::lfm3::fallback_cap(cap))
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+pub(crate) static LFM3_P16_CALLS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+fn lfm3_tail_cap() -> i32 {
+    match LFM3_VERIFY_MB.get() {
+        -16 | -116 | -108 | Q5_FOUR => LFM3_SPLIT_FOUR,
+        cap => cap,
+    }
+}
+
+fn lfm3_split_columns(rows: i32) -> bool {
+    mixed_rows(rows) || crate::lfm3::split_columns(rows, lfm3_tail_cap())
+}
+
+#[cfg(test)]
+pub(crate) static LFM3_E4_CALLS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+pub(crate) static DF25_PACKS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+fn projection_pack(rows: i32, input: i32, widths: &[i32], bits: usize) -> Option<[i32; 4]> {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ENABLED.get_or_init(|| {
+        std::env::var("MLXL3_LFM3_VERIFY_PROJ").as_deref() == Ok("packed")
+            && std::env::var("MLXL3_LFM3_VERIFY_OUTER").as_deref() != Ok("1")
+    }) {
+        crate::lfm3::projection_pack_shape(rows, input, widths, bits)
+    } else {
+        None
+    }
+}
+
+// Only within an LFM3 verification graph. Include the physical tile
+// width in the MLX cache key: a Q5 model mixes rates at the same shape.
+fn lfm3_column_projection(
+    x: &Array,
+    words: &Array,
+    groups: Option<&Array>,
+    header: &str,
+    tiles: i32,
+    splits: i32,
+    (rows, bits, pack): (i32, usize, Option<[i32; 4]>),
+) -> Result<Array> {
+    let sub = groups.unwrap_or(words);
+    let header = if groups.is_none() {
+        format!("{header}\n#define GROUPS 1\n")
+    } else {
+        header.to_owned()
+    };
+    ensure!(
+        groups.is_none_or(|g| g.shape() == [tiles])
+            && sub.dtype() == Dtype::UInt32
+            && x.dtype() == Dtype::Float16,
+        "invalid split-column EXL3 projection"
+    );
+    let outer = (rows == 16
+        && bits == 8
+        && std::env::var("MLXL3_LFM3_VERIFY_MB").as_deref() == Ok("mpp16"))
+        || (matches!(rows, 8 | 16)
+            && mixed_rows(rows)
+            && (4..=6).contains(&bits)
+            && std::env::var("MLXL3_LFM3_VERIFY_OUTER").as_deref() == Ok("1"));
+    if outer && tiles % 2 == 0 && array::supports_exl3_tensor_ops()? {
+        #[cfg(test)]
+        LFM3_P16_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let header = format!(
+            "#include <metal_tensor>\n#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\nusing namespace mpp;\n{header}"
+        );
+        return Ok(array::metal_kernel(
+            &format!(
+                "lfm3_outer_r{rows}_k{bits}_{}_{}_{}_{}",
+                x.shape().iter().product::<i32>(),
+                tiles,
+                splits,
+                groups.is_some() as u8
+            ),
+            &["xhat", "trellis", "tile_sub"],
+            &["yhat"],
+            &header,
+            include_str!("../shaders/lfm3_verify_outer.metal"),
+            &[x, words, sub],
+            &[vec![rows, splits, tiles * 16]],
+            &[Dtype::Float32],
+            [tiles / 2 * 256, 1, splits],
+            [256, 1, 1],
+        )?
+        .remove(0));
+    }
+    #[cfg(test)]
+    if rows == 4 {
+        LFM3_E4_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    #[cfg(test)]
+    if rows > 4 && mixed_rows(rows) {
+        DF16_COLUMNS.set(DF16_COLUMNS.get() + 1);
+    }
+    let elements = x.shape().iter().product::<i32>();
+    static BANK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let bank = groups.is_none()
+        && mixed_rows(rows)
+        && crate::lfm3::ffn_bank4(rows, bits, elements, tiles)
+        && *BANK.get_or_init(|| std::env::var("MLXL3_LFM3_VERIFY_FFN").as_deref() == Ok("bank4"));
+    #[cfg(test)]
+    if bank {
+        DF22_BANKS.set(DF22_BANKS.get() + 1);
+    }
+    let (header, threads, suffix) = if bank {
+        (header + "\n#define DF22_BANK 1\n", 256, "_bank4")
+    } else if pack.is_some() {
+        #[cfg(test)]
+        if groups.is_none() && (tiles == 480 || elements == rows * 7680) {
+            DF25_PACKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        } else {
+            let (single, grouped) = DF26_PROJECTIONS.get();
+            DF26_PROJECTIONS.set((
+                single + usize::from(groups.is_none()),
+                grouped + usize::from(groups.is_some()),
+            ));
+        }
+        (header, 512, "_packed")
+    } else {
+        (header, 512, "")
+    };
+    let packed;
+    let x = if let Some(shape) = pack {
+        packed = x
+            .reshape(&shape)?
+            .transpose(&[0, 2, 1, 3])?
+            .reshape(&[rows, -1])?;
+        &packed
+    } else {
+        x
+    };
+    Ok(array::metal_kernel(
+        &format!(
+            "lfm3_e{rows}_{elements}_{}_{}_{}_k{bits}{suffix}",
+            tiles,
+            splits,
+            groups.is_some() as u8
+        ),
+        &["xhat", "trellis", "tile_sub"],
+        &["yhat"],
+        &header,
+        include_str!("../shaders/lfm3_verify_e16.metal"),
+        &[x, words, sub],
+        &[vec![rows, splits, tiles * 16]],
+        &[Dtype::Float32],
+        [tiles * 512, 1, splits],
+        [threads, 1, 1],
+    )?
+    .remove(0))
 }
 
 /// SPEED-2026-12-06-QWEN4-VERIFY-MB: runs `run` with the stock 3-row batch QMV decoding each
@@ -604,6 +947,94 @@ pub struct Exl3Linear {
 }
 
 impl Exl3Linear {
+    fn verify_seven(&self, x: &Array, cols: i32, rows: i32) -> Result<Array> {
+        let xhat = glue_prologue(x, &self.suh, rows, rows, 2048, false, 1)?;
+        static INVERSE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        let inverse = INVERSE.get_or_init(|| {
+            codec::permutation_inverse()
+                .map(|v| v.to_string())
+                .join(",")
+        });
+        let header = codebook_header(self.cb)
+            + &format!(
+                "\nconstant ushort mlxl3_perm_inv[256] = {{{inverse}}};\n#define TILES_N {}u\n#define QUERIES {rows}u\n",
+                cols / 16
+            );
+        let raw = array::metal_kernel(
+            &format!("lfm3_verify_k7_{cols}_{rows}"),
+            &["xhat", "words"],
+            &["yhat"],
+            &header,
+            include_str!("../shaders/lfm3_verify_k7.metal"),
+            &[&xhat, &self.prefetch_words()?],
+            &[vec![rows, 1, cols]],
+            &[Dtype::Float32],
+            [cols * 128, 1, 1],
+            [128, 1, 1],
+        )?
+        .remove(0);
+        #[cfg(test)]
+        DF14_SEVEN.set(DF14_SEVEN.get() + 1);
+        let mut shape = x.shape().to_vec();
+        *shape.last_mut().context("missing K7 width")? = cols;
+        glue_epilogue(&raw, &self.svh, 1, rows, rows, cols, x.dtype(), true)?.reshape(&shape)
+    }
+
+    /// DF14: share the four-row dispatch without repacking w1 and w3.
+    /// The two scale arrays are small; the large trellises remain views.
+    pub(crate) fn verify_ffn_pair(&self, other: &Self, x: &Array) -> Result<Option<Vec<Array>>> {
+        if x.shape() != [1, 4, 2048]
+            || x.dtype() != Dtype::Float16
+            || ![self, other].iter().all(|l| {
+                crate::lfm3::verify_pair_shape(
+                    l.rows,
+                    l.cols,
+                    l.k,
+                    l.simdgroups,
+                    l.cb == Codebook::Mcg,
+                    l.splits(l.rows / 16, l.cols / 16),
+                ) && !l.reference_accumulation
+                    && !l.mtp_hidden_batch
+                    && !l.flash_batch
+                    && l.bias.is_none()
+                    && l.trellis.shape() == [128, 480, 16 * l.k as i32]
+                    && l.suh.shape() == [2048]
+                    && l.svh.shape() == [7680]
+            })
+        {
+            return Ok(None);
+        }
+        let scale_in = Array::concatenate(&[&self.suh, &other.suh], 0)?;
+        let scale_out = Array::concatenate(&[&self.svh, &other.svh], 0)?;
+        let xhat = glue_prologue(x, &scale_in, 4, 4, 2048, true, 2)?;
+        let header = codebook_header(self.cb)
+            + &format!(
+                "\n#define MLXL3_MATRIX_ROWS 4\n#define GROUPS 2\n#define MLXL3_QMV_LANE_ORDER 1\n#define INPUT_DIMS 2048\n#define TILES_K 128\n#define TILES_N 960\n#define N_SPLITS 1\n#define K {}\n#define PAIR_K {}\n",
+                self.k, other.k
+            );
+        let partials = array::metal_kernel(
+            &format!("lfm3_e4_pair_{}_{}", self.k, other.k),
+            &["xhat", "trellis", "second"],
+            &["yhat"],
+            &header,
+            include_str!("../shaders/lfm3_verify_e16.metal"),
+            &[&xhat, &self.prefetch_words()?, &other.prefetch_words()?],
+            &[vec![4, 1, 15360]],
+            &[Dtype::Float32],
+            [960 * 512, 1, 1],
+            [512, 1, 1],
+        )?
+        .remove(0);
+        let output = glue_epilogue(&partials, &scale_out, 1, 4, 4, 15360, x.dtype(), true)?
+            .reshape(&[1, 4, 15360])?;
+        #[cfg(test)]
+        DF14_PAIRS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(Some(vec![
+            output.slice(2, 0, 7680)?,
+            output.slice(2, 7680, 15360)?,
+        ]))
+    }
+
     #[cfg(feature = "chat")]
     pub(crate) fn into_nano_weights(self) -> Result<[Array; 3]> {
         ensure!(
@@ -611,6 +1042,10 @@ impl Exl3Linear {
             "invalid Nano expert"
         );
         Ok([self.trellis, self.suh, self.svh])
+    }
+
+    pub(crate) fn prefetch_words(&self) -> Result<Array> {
+        self.trellis.reshape(&[-1])?.view(Dtype::UInt32)
     }
 
     pub(crate) fn weight_arrays(&self) -> impl Iterator<Item = &Array> {
@@ -1001,7 +1436,10 @@ impl Exl3Linear {
             *shape.last_mut().context("empty EXL3 input shape")? = self.cols;
             return Array::concatenate(&rows.iter().collect::<Vec<_>>(), 0)?.reshape(&shape);
         }
-        if crate::contracts::use_tensor_ops(matrix_rows, array::supports_exl3_tensor_ops()?) {
+        let supported = array::supports_exl3_tensor_ops()?;
+        if lfm3_tensor_rows(matrix_rows, self.k, self.cb, supported)
+            || crate::contracts::use_tensor_ops(matrix_rows, supported)
+        {
             if self.lfm3_prefill[0]
                 && x.dtype() == Dtype::Float16
                 && x.shape() == [1, matrix_rows, self.rows]
@@ -1013,6 +1451,24 @@ impl Exl3Linear {
                 )
             {
                 return lfm3_prefill::reconstruct_mm(self, x);
+            }
+            if lfm3_group_tensor(matrix_rows, self.k, self.cb, supported) {
+                let y = verify_tensor_product(
+                    x,
+                    &self.trellis,
+                    &self.suh,
+                    &self.svh,
+                    matrix_rows,
+                    self.rows,
+                    &[self.cols],
+                )?;
+                let mut shape = x.shape().to_vec();
+                *shape.last_mut().context("missing EXL3 dimension")? = self.cols;
+                let y = y.reshape(&shape)?;
+                return match &self.bias {
+                    Some(bias) => y.add(bias),
+                    None => Ok(y),
+                };
             }
             return self.forward_qmm_tensor(x);
         }
@@ -1074,6 +1530,22 @@ impl Exl3Linear {
             }
             if self.k != 7 {
                 return self.forward_qmv_batch(x, matrix_rows);
+            }
+            if let Some(cols) = crate::lfm3::verify_seven_width(
+                matrix_rows,
+                self.rows,
+                self.cols,
+                self.k,
+                mixed_rows(matrix_rows)
+                    && lfm3_verify_options().seven
+                    && self.cb == Codebook::Mcg
+                    && self.simdgroups == 8
+                    && self.bias.is_none()
+                    && !self.reference_accumulation
+                    && !self.flash_batch
+                    && x.dtype() == Dtype::Float16,
+            ) {
+                return self.verify_seven(x, cols, matrix_rows);
             }
             let matrix = x.reshape(&[matrix_rows, self.rows])?;
             let rows = (0..matrix_rows)
@@ -1197,6 +1669,7 @@ impl Exl3Linear {
                 .with(std::cell::Cell::get)
                 .filter(|value| !self.reference_accumulation && output_tiles % value == 0)
                 .unwrap_or(nt);
+            let nt = lfm3_ar_tile(nt, output_tiles, self.k, self.cb, self.simdgroups, false);
             header += &format!(
                 "\n#define MLXL3_QMV_NT {nt}u\n#define MLXL3_QMV_MB 1u\n#define MLXL3_MATRIX_ROWS 1u\n#define MLXL3_QMV_SG {}u\n#define MLXL3_K_BITS {}u\n#define MLXL3_FUSE_OUTPUT 0\n#define K {}\n#define CB {}\n#define PACKED_U32 {}\n#define INPUT_DIMS {}\n#define TILES_K {input_tiles}\n#define TILES_N {output_tiles}\n#define N_SPLITS {splits}\n#define OUTPUT_DIMS {}\n",
                 self.simdgroups,
@@ -1384,6 +1857,8 @@ impl Exl3Linear {
                     && crate::contracts::flash_reference_mb34_shape(self.rows, self.cols),
             )
             .context("unsupported Flash reference batch")?
+        } else if let Some(layout) = lfm3_batch(matrix_rows, self.k, self.cb, self.simdgroups) {
+            layout
         } else if let Some((mb, groups, head_nt)) = head_lane {
             nt = head_nt;
             (mb, groups)
@@ -1414,13 +1889,34 @@ impl Exl3Linear {
                 counts.set(next);
             });
         }
+        let columns = lfm3_split_columns(matrix_rows)
+            && lfm3_batch(matrix_rows, self.k, self.cb, self.simdgroups).is_some();
+        static PACK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let pack = if columns && mixed_rows(matrix_rows) && !lane_order {
+            let ffn = *PACK.get_or_init(|| {
+                std::env::var("MLXL3_LFM3_VERIFY_FFN").as_deref() == Ok("packed")
+                    && std::env::var("MLXL3_LFM3_VERIFY_OUTER").as_deref() != Ok("1")
+            });
+            projection_pack(matrix_rows, self.rows, &[self.cols], self.k).or_else(|| {
+                if ffn {
+                    crate::lfm3::ffn_pack_shape(matrix_rows, self.rows, self.cols, self.k)
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
         let header = codebook_header(self.cb)
             + reference_reduction_header(self.reference_accumulation)
             + &format!(
                 "\n#define MLXL3_REFERENCE_MTP_BATCH {}\n",
                 u8::from(self.mtp_hidden_batch)
             )
-            + &format!("\n#define MLXL3_QMV_LANE_ORDER {}\n", u8::from(lane_order))
+            + &format!(
+                "\n#define MLXL3_QMV_LANE_ORDER {}\n",
+                u8::from(lane_order || pack.is_some())
+            )
             + &format!(
                 "\n#define MLXL3_QMV_NT {nt}u\n#define MLXL3_QMV_MB {mb}u\n#define MLXL3_MATRIX_ROWS {matrix_rows}u\n#define MLXL3_QMV_SG {}u\n#define MLXL3_K_BITS {}u\n#define MLXL3_FUSE_OUTPUT 0\n#define K {}\n#define CB {}\n#define PACKED_U32 {}\n#define INPUT_DIMS {input}\n#define TILES_K {input_tiles}\n#define TILES_N {output_tiles}\n#define N_SPLITS {splits}\n#define OUTPUT_DIMS {output}\n",
                 self.simdgroups,
@@ -1435,49 +1931,58 @@ impl Exl3Linear {
         if let Some(output) = self.try_dec_one(x, &xhat, &words, matrix_rows, &header)? {
             return Ok(output);
         }
-        let partials =
-            if let Some(raw) = self.mia_hc_up(&xhat, &words, matrix_rows, splits, lane_order)? {
-                raw
-            } else {
-                array::metal_kernel(
-                    &format!(
-                        "mlxl3_rs_tile_batch_{}_{}_{}_{}_{}_{}_{}_{}_{}{}",
-                        self.rows,
-                        self.cols,
-                        self.k,
-                        self.cb as u32,
-                        matrix_rows,
-                        nt,
-                        mb,
-                        self.simdgroups,
-                        splits,
-                        // MLX caches libraries by name; the lane header must not reuse a stock one.
-                        if head_lane.is_some() {
-                            "_q36lane"
-                        } else if shared {
-                            "_shared"
-                        } else {
-                            ""
-                        }
-                    ),
-                    &["xhat", "trellis", "svh"],
-                    &["yhat"],
-                    &header,
-                    include_str!("../shaders/_qmv_tile_kernel.metal"),
-                    &[&xhat, &words, &self.svh],
-                    &[vec![matrix_rows, splits, self.cols]],
-                    &[Dtype::Float32],
-                    [
-                        (output_tiles / nt)
-                            .checked_mul(self.simdgroups * 32)
-                            .context("QMV grid overflow")?,
-                        batch_groups,
-                        splits,
-                    ],
-                    [self.simdgroups * 32, 1, 1],
-                )?
-                .remove(0)
-            };
+        let partials = if columns {
+            lfm3_column_projection(
+                &xhat,
+                &words,
+                None,
+                &header,
+                output_tiles,
+                splits,
+                (matrix_rows, self.k, pack),
+            )?
+        } else if let Some(raw) = self.mia_hc_up(&xhat, &words, matrix_rows, splits, lane_order)? {
+            raw
+        } else {
+            array::metal_kernel(
+                &format!(
+                    "mlxl3_rs_tile_batch_{}_{}_{}_{}_{}_{}_{}_{}_{}{}",
+                    self.rows,
+                    self.cols,
+                    self.k,
+                    self.cb as u32,
+                    matrix_rows,
+                    nt,
+                    mb,
+                    self.simdgroups,
+                    splits,
+                    // MLX caches libraries by name; the lane header must not reuse a stock one.
+                    if head_lane.is_some() {
+                        "_q36lane"
+                    } else if shared {
+                        "_shared"
+                    } else {
+                        ""
+                    }
+                ),
+                &["xhat", "trellis", "svh"],
+                &["yhat"],
+                &header,
+                include_str!("../shaders/_qmv_tile_kernel.metal"),
+                &[&xhat, &words, &self.svh],
+                &[vec![matrix_rows, splits, self.cols]],
+                &[Dtype::Float32],
+                [
+                    (output_tiles / nt)
+                        .checked_mul(self.simdgroups * 32)
+                        .context("QMV grid overflow")?,
+                    batch_groups,
+                    splits,
+                ],
+                [self.simdgroups * 32, 1, 1],
+            )?
+            .remove(0)
+        };
         if let Some(output) = self.try_dense_epilogue(x, &partials, matrix_rows, splits)? {
             return Ok(output);
         }
@@ -1773,7 +2278,7 @@ pub(crate) fn glue_prologue(
             && matrix_rows >= 1
             && padded_rows >= matrix_rows
             && (1..=8).contains(&groups)
-            && (groups == 1 || padded_rows == matrix_rows)
+            && padded_rows.checked_mul(groups).is_some()
             && suh_elements == i64::from(groups) * i64::from(input_dims),
         "invalid fused prologue geometry"
     );
@@ -2618,6 +3123,61 @@ pub(crate) fn with_dense_prefill_shared<T>(value: i32, run: impl FnOnce() -> T) 
     run()
 }
 
+// Each output block belongs to exactly one projection. The prologue lays
+// out its independent input scale at [row, group, channel], including the
+// padded rows of an eight-row tree. Only live rows reach the epilogue.
+fn verify_tensor_product(
+    x: &Array,
+    trellis: &Array,
+    suh: &Array,
+    svh: &Array,
+    rows: i32,
+    input: i32,
+    widths: &[i32],
+) -> Result<Array> {
+    ensure!(matches!(rows, 8 | 16) && (1..=3).contains(&widths.len()));
+    ensure!(input > 0 && input % 128 == 0 && widths.iter().all(|&w| w > 0 && w % 128 == 0));
+    let groups = widths.len() as i32;
+    let output = widths
+        .iter()
+        .try_fold(0i32, |total, &w| total.checked_add(w))
+        .context("EXL3 width overflow")?;
+    let elements = input.checked_mul(output).context("EXL3 weight overflow")?;
+    let words = trellis.reshape(&[-1])?.view(Dtype::UInt32)?;
+    ensure!(words.shape() == [elements / 4] && svh.shape() == [output]);
+    let xhat = glue_prologue(x, suh, rows, 16, input, false, groups)?;
+    let end0 = widths[0] / 32;
+    let end1 = if groups == 3 {
+        (widths[0] + widths[1]) / 32
+    } else {
+        output / 32
+    };
+    static INVERSE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let inverse = INVERSE.get_or_init(|| {
+        codec::permutation_inverse()
+            .map(|v| v.to_string())
+            .join(",")
+    });
+    let header = format!(
+        "#include <metal_tensor>\n#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\nusing namespace metal;\nusing namespace mpp;\n{}constant ushort mlxl3_perm_inv[256] = {{{inverse}}};\n#define INPUT_DIMS {input}u\n#define OUTPUT_DIMS {output}u\n#define GROUPS {groups}u\n#define END0 {end0}u\n#define END1 {end1}u\n",
+        codebook_header(Codebook::Mcg)
+    );
+    let raw = array::metal_kernel(
+        &format!("lfm3_verify_mcg8_{input}_{output}_{groups}_{end0}_{end1}"),
+        &["xhat", "trellis"],
+        &["yhat"],
+        &header,
+        include_str!("../shaders/lfm3_verify_mcg8.metal"),
+        &[&xhat, &words],
+        &[vec![1, 16, output]],
+        &[Dtype::Float16],
+        [output, 1, 1],
+        [32, 1, 1],
+    )?
+    .remove(0);
+    glue_epilogue(&raw, svh, 1, rows, 16, output, x.dtype(), false)
+}
+
 /// Ragged projections with independent input scales, packed once at load time.
 pub struct Exl3Group {
     trellis: Array,
@@ -2805,7 +3365,9 @@ impl Exl3Group {
         );
         let matrix_rows = i32::try_from(elements / i64::from(self.rows))?;
         ensure!(matrix_rows > 0, "grouped EXL3 input cannot be empty");
-        if crate::contracts::use_tensor_ops(matrix_rows, array::supports_exl3_tensor_ops()?)
+        let supported = array::supports_exl3_tensor_ops()?;
+        if lfm3_tensor_rows(matrix_rows, self.k, self.cb, supported)
+            || crate::contracts::use_tensor_ops(matrix_rows, supported)
             || crate::contracts::dense_tensor_rows(
                 matrix_rows,
                 self.shared_rows_ready(),
@@ -2820,6 +3382,18 @@ impl Exl3Group {
                     .is_some()
             {
                 return lfm3_prefill::grouped_qmm(self, x);
+            }
+            if lfm3_group_tensor(matrix_rows, self.k, self.cb, supported) {
+                let output = verify_tensor_product(
+                    x,
+                    &self.trellis,
+                    &self.suh,
+                    &self.svh,
+                    matrix_rows,
+                    self.rows,
+                    &self.widths,
+                )?;
+                return self.split_batch_output(x, &output);
             }
             let mut tile_cursor = 0;
             let mut scale_cursor = 0;
@@ -2948,6 +3522,7 @@ impl Exl3Group {
         } else {
             1
         };
+        let nt = lfm3_ar_tile(nt, tiles, self.k, self.cb, self.simdgroups, true);
         let header = codebook_header(self.cb)
             + &format!("\n#define MLXL3_QMV_LANE_ORDER {}\n", u8::from(lane_order))
             + &format!(
@@ -3092,6 +3667,14 @@ impl Exl3Group {
         );
         let groups = i32::try_from(self.widths.len())?;
         let (xhat, lane_order) = self.small_batch_input(x, matrix_rows, groups)?;
+        let columns = lfm3_split_columns(matrix_rows)
+            && lfm3_batch(matrix_rows, self.k, self.cb, self.simdgroups).is_some();
+        let pack = if columns && mixed_rows(matrix_rows) && !lane_order {
+            projection_pack(matrix_rows, self.rows, &self.widths, self.k)
+        } else {
+            None
+        };
+        let lane_order = lane_order || pack.is_some();
         let tiles = self.cols / 16;
         let splits = split_count(self.rows / 16, tiles);
         let mut nt = if tiles >= 1024 {
@@ -3117,11 +3700,14 @@ impl Exl3Group {
         let shared = lane_order
             && self.shared_rows_ready()
             && crate::contracts::dense_shared_rows(matrix_rows, true, dense_shared_enabled());
-        let (mb, batch_groups) = if shared {
-            (matrix_rows, 1)
-        } else {
-            small_mb_override(matrix_rows).unwrap_or((mb, batch_groups))
-        };
+        let (mb, batch_groups) =
+            if let Some(layout) = lfm3_batch(matrix_rows, self.k, self.cb, self.simdgroups) {
+                layout
+            } else if shared {
+                (matrix_rows, 1)
+            } else {
+                small_mb_override(matrix_rows).unwrap_or((mb, batch_groups))
+            };
         if mb == 2 {
             nt = nt.min(2);
         }
@@ -3141,37 +3727,57 @@ impl Exl3Group {
                 cols = self.cols,
             );
         let words = self.trellis.reshape(&[-1])?.view(Dtype::UInt32)?;
-        let partials = array::metal_kernel(
-            &format!(
-                "mlxl3_rs_grouped_batch_{}_{}_{}_{}_{}_{}_{}_{}{}",
-                self.rows,
-                self.cols,
-                self.k,
-                self.cb as u32,
-                nt,
-                mb,
-                self.simdgroups,
+        let partials = if columns {
+            ensure!(
+                self.widths.iter().all(|w| w % 32 == 0)
+                    || (std::env::var("MLXL3_LFM3_VERIFY_MB").as_deref() != Ok("mpp16")
+                        && !(mixed_rows(matrix_rows)
+                            && matrix_rows > 4
+                            && std::env::var("MLXL3_LFM3_VERIFY_OUTER").as_deref() == Ok("1"))),
+                "unaligned MPP projection group"
+            );
+            lfm3_column_projection(
+                &xhat,
+                &words,
+                Some(&self.tile_sub),
+                &header,
+                tiles,
                 splits,
-                // MLX caches libraries by name; the lane header must not reuse a stock one.
-                if shared { "_shared" } else { "" },
-            ),
-            &["xhat", "trellis", "tile_map", "tile_sub"],
-            &["yhat"],
-            &header,
-            include_str!("../shaders/_qmv_mapped_tile_kernel.metal"),
-            &[&xhat, &words, &self.identity, &self.tile_sub],
-            &[vec![matrix_rows, splits, self.cols]],
-            &[Dtype::Float32],
-            [
-                (tiles / nt)
-                    .checked_mul(self.simdgroups * 32)
-                    .context("grouped batch grid overflow")?,
-                batch_groups,
-                splits,
-            ],
-            [self.simdgroups * 32, 1, 1],
-        )?
-        .remove(0);
+                (matrix_rows, self.k, pack),
+            )?
+        } else {
+            array::metal_kernel(
+                &format!(
+                    "mlxl3_rs_grouped_batch_{}_{}_{}_{}_{}_{}_{}_{}{}_r{matrix_rows}",
+                    self.rows,
+                    self.cols,
+                    self.k,
+                    self.cb as u32,
+                    nt,
+                    mb,
+                    self.simdgroups,
+                    splits,
+                    // MLX caches libraries by name; the lane header must not reuse a stock one.
+                    if shared { "_shared" } else { "" },
+                ),
+                &["xhat", "trellis", "tile_map", "tile_sub"],
+                &["yhat"],
+                &header,
+                include_str!("../shaders/_qmv_mapped_tile_kernel.metal"),
+                &[&xhat, &words, &self.identity, &self.tile_sub],
+                &[vec![matrix_rows, splits, self.cols]],
+                &[Dtype::Float32],
+                [
+                    (tiles / nt)
+                        .checked_mul(self.simdgroups * 32)
+                        .context("grouped batch grid overflow")?,
+                    batch_groups,
+                    splits,
+                ],
+                [self.simdgroups * 32, 1, 1],
+            )?
+            .remove(0)
+        };
         let output = if qmv_fused_glue(x.dtype()) && groups <= 8 {
             glue_epilogue(
                 &partials,
@@ -3196,6 +3802,10 @@ impl Exl3Group {
                 .mul(&self.svh.astype(Dtype::Float16)?)?
                 .astype(x.dtype())?
         };
+        self.split_batch_output(x, &output)
+    }
+
+    fn split_batch_output(&self, x: &Array, output: &Array) -> Result<Vec<Array>> {
         let mut begin = 0;
         let mut outputs = Vec::with_capacity(self.widths.len());
         for (width, bias) in self.widths.iter().zip(&self.biases) {
@@ -3691,6 +4301,48 @@ struct GroupedRoutes {
 thread_local! {
     /// SPEED-2026-12-06-QWEN4-MIA-HC-NT bench: forces NT of the single-row tile kernel.
     static QMV_NT_TEST: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
+    static AR9_TILES: std::cell::Cell<(usize,[usize;2])> = const { std::cell::Cell::new((0,[0;2])) };
+}
+
+thread_local! {
+    static LFM3_AR_NT2: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(crate) fn with_lfm3_nt2<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            LFM3_AR_NT2.set(self.0);
+        }
+    }
+    let _restore = Restore(LFM3_AR_NT2.replace(true));
+    f()
+}
+
+fn lfm3_ar_tile(nt: i32, tiles: i32, k: usize, cb: Codebook, sg: i32, _grouped: bool) -> i32 {
+    let enabled = LFM3_AR_NT2.get();
+    #[cfg(test)]
+    let enabled = enabled || AR9_TILES.get().0 & (1 << usize::from(_grouped)) != 0;
+    let selected = crate::lfm3::ar_tile(nt, tiles, k, cb == Codebook::Mcg, sg, enabled);
+    #[cfg(test)]
+    if selected != nt {
+        let (mode, mut hits) = AR9_TILES.get();
+        hits[usize::from(_grouped)] += 1;
+        AR9_TILES.set((mode, hits));
+    }
+    selected
+}
+
+#[cfg(test)]
+pub(crate) fn ar9_tiles<T>(mode: usize, f: impl FnOnce() -> T) -> (T, [usize; 2]) {
+    struct Restore((usize, [usize; 2]));
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            AR9_TILES.set(self.0);
+        }
+    }
+    let _restore = Restore(AR9_TILES.replace((mode, [0; 2])));
+    (with_qmv_fused_glue(mode & 4 != 0, f), AR9_TILES.get().1)
 }
 
 /// HC-NT bench: runs `run` with NT of the single-row tile kernel forced to `nt` where it divides

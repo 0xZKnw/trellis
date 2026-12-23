@@ -1,9 +1,1256 @@
 //! LFM3 contracts and shared rotary layout, following LiquidAI's reference.
+#[cfg(feature = "mlx")]
+pub(crate) const DRAFT_LAYERS: [usize; 5] = [2, 6, 10, 18, 22];
+
+#[cfg(feature = "mlx")]
+#[path = "lfm3_dflash.rs"]
+mod dflash;
+
+#[cfg(any(feature = "mlx", kani))]
+fn draft_residual_grid(rows: i32) -> Option<i32> {
+    (1..=16).contains(&rows).then(|| rows * 2048)
+}
+
+#[cfg(kani)]
+#[kani::proof]
+fn df15_residual_bounds() {
+    let (n, i): (i32, i32) = kani::any();
+    let grid = draft_residual_grid(n);
+    assert_eq!(grid.is_some(), (1..=16).contains(&n));
+    if let Some(size) = grid
+        && (0..size).contains(&i)
+    {
+        let d = i % 2048;
+        let c = i / 2048 * 512 + 256 + d / 16;
+        let b = 4096 + d;
+        assert!(size == n * 2048 && size % 256 == 0 && size <= 32768);
+        assert!(c >= 256 && c + 128 < n * 512 && b + 2048 < 8192);
+        assert!(i < 2048 || (0..size).contains(&(i - 2048)));
+        kani::cover!(n == 1 && i == 0);
+        kani::cover!(n == 16 && c + 128 == 8191 && b + 2048 == 8191);
+    }
+}
+#[cfg(all(feature = "mlx", test))]
+pub(crate) use dflash::measure_draft_head;
+
+#[cfg(any(feature = "mlx", test, kani))]
+pub(crate) const SPLIT_FOUR: i32 = -4;
+
+/// Follow at most four ancestors of the last consumed node. Sibling
+/// indices in a best-first tree are not a measure of accepted depth.
+#[cfg(any(feature = "mlx", test, kani))]
+fn projected_width(width: usize, cap: usize, nodes: &[(u32, usize)], mut tip: usize) -> usize {
+    if width < 7 {
+        return width.min(3);
+    }
+    if width < 15 || cap != 16 || nodes.len() > 16 {
+        return 7;
+    }
+    for _ in 0..4 {
+        let Some(&(_, parent)) = nodes.get(tip) else {
+            return 7;
+        };
+        if parent >= tip {
+            return 7;
+        }
+        tip = parent;
+    }
+    15
+}
+
+#[cfg(kani)]
+#[kani::proof]
+#[kani::unwind(18)]
+fn df18_projection_bounds() {
+    let mut nodes = [(0u32, 0usize); 16];
+    for node in &mut nodes {
+        *node = kani::any();
+    }
+    let (tip, n, cap, left, room, selected): (usize, usize, usize, usize, usize, usize) =
+        kani::any();
+    if n <= 16 {
+        let w = draft_width(left, room, selected);
+        let k = projected_width(w, cap, &nodes[..n], tip);
+        assert!(k <= w && k <= selected && matches!(k, 0..=3 | 7 | 15));
+        assert!(k == 0 || (k < left && k < room));
+        if k == 15 {
+            assert!(cap == 16 && tip >= 4 && tip < n);
+            let a = nodes[tip].1;
+            let b = nodes[a].1;
+            let c = nodes[b].1;
+            assert!(tip > a && a > b && b > c && c > nodes[c].1);
+        }
+        kani::cover!(tip == 4 && n == 5 && k == 15);
+        kani::cover!(w == 15 && cap == 16 && tip == 15 && n == 16 && k == 7);
+        kani::cover!(w == 6 && k == 3);
+        kani::cover!(room == 1 && k == 0);
+    }
+}
+
+#[test]
+fn df18_projection_edges() {
+    let chain = [(0, 0), (0, 0), (0, 1), (0, 2), (0, 3)];
+    for w in 0..=15 {
+        let small = if w < 7 { w.min(3) } else { 7 };
+        assert_eq!(projected_width(w, 16, &chain, 3), small);
+        assert_eq!(projected_width(w, 16, &[(0, 0); 16], 15), small);
+        assert_eq!(projected_width(w, 8, &chain, 4), small);
+        assert_eq!(
+            projected_width(w, 16, &chain, 4),
+            if w == 15 { 15 } else { small }
+        );
+        assert_eq!(projected_width(w, 16, &[], 0), small);
+    }
+    assert_eq!(projected_width(15, 16, &[(0, 0), (0, 1)], 1), 7);
+}
+
+/// The first four rows share a fixed cost. Compare expected path lengths
+/// per cost unit using integers; ties stay with the smaller prefix.
+#[cfg(any(feature = "mlx", test, kani))]
+fn budget_rows(groups: &[u32], cap: usize, penalty: u32) -> Option<usize> {
+    if !(2..=16).contains(&groups.len()) || !matches!(cap, 8 | 16) || !matches!(penalty, 3 | 6 | 10)
+    {
+        return None;
+    }
+    let limit = groups.len().min(cap);
+    let mut best = limit.min(4);
+    let mut mass = 4095u32;
+    let mut best_mass = 0;
+    let mut best_cost = 100;
+    let mut i = 1;
+    while i < limit {
+        // Four one-based 5-bit indices occupy the low bits.
+        mass += groups[i] >> 20;
+        i += 1;
+        if matches!(i, 4 | 8 | 16) {
+            let cost = 100 + penalty * (i as u32 - 4);
+            if mass * best_cost > best_mass * cost {
+                best = i;
+                best_cost = cost;
+                best_mass = mass;
+            }
+        }
+    }
+    Some(best)
+}
+
+#[cfg(kani)]
+#[kani::proof]
+#[kani::unwind(17)]
+fn df17_budget_bounds() {
+    let words: [u32; 16] = kani::any();
+    let (n, cap, p): (usize, usize, u32) = kani::any();
+    if n <= 16 {
+        let result = budget_rows(&words[..n], cap, p);
+        assert_eq!(
+            result.is_some(),
+            n >= 2 && matches!(cap, 8 | 16) && matches!(p, 3 | 6 | 10)
+        );
+        if let Some(r) = result {
+            assert!(r <= n && r <= cap && r >= n.min(4));
+            assert!(r == n.min(4) || r == 8 || r == 16);
+            assert_eq!(mixed_tree_limit(cap, 0, r - 1).min(r), r);
+            kani::cover!(n == 16 && r == 4);
+            kani::cover!(n == 16 && r == 8 && cap == 16);
+            kani::cover!(r == 16);
+            kani::cover!(n == 3 && r == 3);
+        }
+    }
+}
+
+#[test]
+fn df17_budget_edges() {
+    let mut g = [0xfffff; 16];
+    for n in 2..=16 {
+        assert_eq!(budget_rows(&g[..n], 16, 3), Some(n.min(4)));
+    }
+    g.fill(u32::MAX);
+    for (n, want) in [(2, 2), (5, 4), (7, 4), (8, 8), (15, 8), (16, 16)] {
+        assert_eq!(budget_rows(&g[..n], 16, 10), Some(want));
+    }
+    assert_eq!(budget_rows(&g, 8, 6), Some(8));
+    assert_eq!(budget_rows(&g, 4, 6), None);
+    assert_eq!(budget_rows(&g, 16, u32::MAX), None);
+    assert_eq!(budget_rows(&[0; 17], 16, 6), None);
+    assert_eq!(budget_rows(&[], 16, 6), None);
+    g[4..].fill(0);
+    // Spread the exact break-even mass over four 12-bit entries.
+    g[4..8].fill(1638 << 20);
+    assert_eq!(budget_rows(&g, 16, 10), Some(4));
+    g[7] += 1 << 20;
+    assert_eq!(budget_rows(&g, 16, 10), Some(8));
+}
+
+#[cfg(any(feature = "mlx", test, kani))]
+pub(crate) fn mixed_tree_limit(cap: usize, root: usize, width: usize) -> usize {
+    match (cap, root, width) {
+        (16, 0, 15) => 16,
+        (8 | 16, 0, 7..=15) => 8,
+        _ => 4,
+    }
+}
+
+#[cfg(any(feature = "mlx", test, kani))]
+pub(crate) fn mixed_verify_rows(rows: i32, cap: usize) -> bool {
+    rows == 4 || (rows == 8 && matches!(cap, 8 | 16)) || (rows == 16 && cap == 16)
+}
+
+#[cfg(kani)]
+#[kani::proof]
+fn df16_layout() {
+    let (cap, root, width, rows): (usize, usize, usize, i32) = kani::any();
+    let limit = mixed_tree_limit(cap, root, width);
+    assert!(mixed_verify_rows(limit as i32, cap));
+    if limit > 4 {
+        assert!(root == 0 && limit <= cap && width <= 15 && limit <= width + 1);
+    }
+    if mixed_verify_rows(rows, cap) {
+        assert!(matches!(rows, 4 | 8 | 16));
+        let (r, lane, sg): (i32, i32, i32) = kani::any();
+        if (0..rows).contains(&r) && (0..32).contains(&lane) && (0..16).contains(&sg) {
+            let col = r * 16 + sg / 8 * 8 + lane / 4;
+            assert!((0..rows * 16).contains(&col) && col < 512);
+            assert!((sg % 8) * rows * 16 + col < 8 * rows * 16);
+            assert!((r + 1) * 2048 <= 32768);
+            kani::cover!(rows == 16 && col == 255 && sg == 15);
+            kani::cover!(rows == 8 && cap == 8 && col == 127);
+        }
+    }
+    kani::cover!(limit == 4 && root == 1 && width == 15 && cap == 16);
+    kani::cover!(limit == 8 && cap == 16 && width == 14);
+    kani::cover!(limit == 16);
+}
+
+#[test]
+fn df16_group_limits() {
+    for cap in [0, 4, 8, 15, 16, 17] {
+        for width in 0..=15 {
+            assert_eq!(mixed_tree_limit(cap, 1, width), 4);
+            let n = mixed_tree_limit(cap, 0, width);
+            assert!(mixed_verify_rows(n as i32, cap));
+            assert_eq!(
+                n,
+                if cap == 16 && width == 15 {
+                    16
+                } else if matches!(cap, 8 | 16) && width >= 7 {
+                    8
+                } else {
+                    4
+                }
+            );
+        }
+    }
+}
+
+#[cfg(any(feature = "mlx", test, kani))]
+pub(crate) fn mixed_four(rows: i32, bits: usize, mcg: bool, sg: i32, enabled: bool) -> bool {
+    enabled && rows == 4 && (4..=6).contains(&bits) && mcg && sg == 8
+}
+
+/// DF22: one eight-column bank per workgroup, two workgroups per tile.
+/// Only single FFN matrices use this layout; grouped projections and the
+/// paired gate/up shader have different input addressing.
+#[cfg(any(feature = "mlx", test, kani))]
+pub(crate) fn ffn_bank4(rows: i32, bits: usize, elements: i32, tiles: i32) -> bool {
+    rows == 4 && (4..=6).contains(&bits) && matches!((elements, tiles), (8192, 480) | (30720, 128))
+}
+
+/// Each FFN lane reads pairs at 2*j and 2*j+8 in a 16-element tile.
+/// Swapping the middle axes stores those pairs as one contiguous half4.
+#[cfg(any(feature = "mlx", test, kani))]
+pub(crate) fn ffn_pack_shape(rows: i32, input: i32, output: i32, bits: usize) -> Option<[i32; 4]> {
+    if matches!(rows, 8 | 16)
+        && matches!((input, output), (2048, 7680) | (7680, 2048))
+        && (4..=6).contains(&bits)
+    {
+        Some([rows * input / 16, 2, 4, 2])
+    } else {
+        None
+    }
+}
+
+/// QKV has one Hadamard input per group. Keep each (row, group)
+/// independent: each contains exactly 128 consecutive 16-value tiles.
+#[cfg(any(feature = "mlx", test, kani))]
+pub(crate) fn projection_pack_shape(
+    rows: i32,
+    input: i32,
+    widths: &[i32],
+    bits: usize,
+) -> Option<[i32; 4]> {
+    if input != 2048 || !matches!(rows, 8 | 16) || !(4..=6).contains(&bits) {
+        return None;
+    }
+    let groups = match widths {
+        [512 | 2048 | 6144] => 1,
+        [2048, 512, 512] => 3,
+        _ => return None,
+    };
+    Some([rows * groups * 128, 2, 4, 2])
+}
+
+#[test]
+fn df26_projection_shapes() {
+    for rows in 1..=24 {
+        for bits in 3..=8 {
+            for widths in [&[512][..], &[2048], &[6144], &[2048, 512, 512]] {
+                let tiles = rows * widths.len() as i32 * 128;
+                assert_eq!(
+                    projection_pack_shape(rows, 2048, widths, bits),
+                    (matches!(rows, 8 | 16) && (4..=6).contains(&bits)).then_some([tiles, 2, 4, 2])
+                );
+            }
+        }
+    }
+    for widths in [&[][..], &[7680], &[3072], &[512, 2048, 512], &[2048, 512]] {
+        assert_eq!(projection_pack_shape(16, 2048, widths, 5), None);
+    }
+    assert_eq!(projection_pack_shape(16, 7680, &[2048], 5), None);
+}
+
+#[cfg(kani)]
+#[kani::proof]
+fn df26_projection_layout() {
+    let (rows, input, bits, widths): (i32, i32, usize, [i32; 3]) = kani::any();
+    let n: usize = if kani::any() { 1 } else { 3 };
+    if let Some([tiles, halves, lanes, pair]) =
+        projection_pack_shape(rows, input, &widths[..n], bits)
+    {
+        assert!(input == 2048 && matches!(rows, 8 | 16) && (4..=6).contains(&bits));
+        assert!(if n == 1 {
+            matches!(widths[0], 512 | 2048 | 6144)
+        } else {
+            widths == [2048, 512, 512]
+        });
+        assert_eq!(tiles * halves * lanes * pair, rows * n as i32 * input);
+        let (t, l, j): (i32, i32, i32) = kani::any();
+        if (0..tiles).contains(&t) && (0..lanes).contains(&l) && (0..4).contains(&j) {
+            let src = ((t * halves + j / pair) * lanes + l) * pair + j % pair;
+            let dst = ((t * lanes + l) * halves + j / pair) * pair + j % pair;
+            assert!(src / input == dst / input && src / input == t / 128);
+            assert!(src == t * 16 + l * 2 + (j / 2) * 8 + j % 2);
+            assert!(dst == t * 16 + l * 4 + j && dst < rows * n as i32 * input);
+            kani::cover!(n == 3 && rows == 16 && dst == 98303);
+            kani::cover!(n == 1 && rows == 8 && dst == 16383);
+        }
+    }
+}
+
+#[cfg(kani)]
+#[kani::proof]
+fn df25_pack_layout() {
+    let (rows, input, output, bits) = kani::any();
+    if let Some([tiles, halves, lanes, pair]) = ffn_pack_shape(rows, input, output, bits) {
+        assert!(rows == 8 || rows == 16);
+        assert!(bits >= 4 && bits <= 6);
+        assert!(tiles * halves * lanes * pair == rows * input);
+        let (tile, lane, j): (i32, i32, i32) = kani::any();
+        if (0..tiles).contains(&tile) && (0..lanes).contains(&lane) && (0..4).contains(&j) {
+            let src = ((tile * halves + j / pair) * lanes + lane) * pair + j % pair;
+            let dst = ((tile * lanes + lane) * halves + j / pair) * pair + j % pair;
+            assert!(src == tile * 16 + 2 * lane + (j / 2) * 8 + j % 2);
+            assert!(dst == tile * 16 + 4 * lane + j);
+            assert!(src / input == dst / input && src < rows * input && dst < rows * input);
+            kani::cover!(rows == 16 && input == 7680 && dst == rows * input - 1);
+            kani::cover!(rows == 8 && input == 2048 && lane == 3 && j == 2);
+        }
+    }
+}
+
+#[test]
+fn df25_pack_shapes() {
+    for (input, output) in [(2048, 7680), (7680, 2048)] {
+        for rows in 1..=16 {
+            for bits in 3..=8 {
+                let expected = matches!(rows, 8 | 16) && (4..=6).contains(&bits);
+                assert_eq!(
+                    ffn_pack_shape(rows, input, output, bits),
+                    expected.then_some([rows * (input / 16), 2, 4, 2])
+                );
+            }
+        }
+    }
+    assert_eq!(ffn_pack_shape(16, 2048, 2048, 5), None);
+    assert_eq!(ffn_pack_shape(8, 2048, 15360, 6), None);
+}
+
+/// Each half keeps its own 16x16 trellis stride. The output concatenation
+/// must not change the reduction split of either projection.
+#[cfg(any(feature = "mlx", kani))]
+pub(crate) fn verify_pair_shape(
+    input: i32,
+    output: i32,
+    bits: usize,
+    sg: i32,
+    mcg: bool,
+    splits: i32,
+) -> bool {
+    input == 2048 && output == 7680 && splits == 1 && mixed_four(4, bits, mcg, sg, true)
+}
+
+#[cfg(kani)]
+#[kani::proof]
+fn df14_seven() {
+    let (rows, input, output, k, enabled) = kani::any();
+    let Some(cols) = verify_seven_width(rows, input, output, k, enabled) else {
+        return;
+    };
+    assert!(enabled && matches!(rows, 4 | 8 | 16) && input == 2048 && k == 7 && cols == output);
+    assert!(cols == 512 || cols == 2048);
+    let (t, n, i): (usize, i32, i32) = kani::any();
+    if t < 256 && (0..cols).contains(&n) && (0..input).contains(&i) {
+        let base = ((i / 16) * (cols / 16) + n / 16) * 56;
+        let end = (t + 1) * 7;
+        let last = (end - 1) / 32;
+        let shift = 32 * (last + 1) - end;
+        let prev = if last == 0 { 55 } else { last - 1 };
+        assert!(base >= 0 && base + 55 < 128 * (cols / 16) * 56 && last < 56 && prev < 56);
+        assert!(
+            shift < 32
+                && (rows - 1) * input + i < rows * input
+                && (rows - 1) * cols + n < rows * cols
+        );
+        kani::cover!(cols == 512 && t == 0 && prev == 55);
+        kani::cover!(cols == 2048 && i == 2047 && n == 2047 && last == 55);
+    }
+}
+
+#[cfg(any(feature = "mlx", kani))]
+pub(crate) fn verify_seven_width(
+    rows: i32,
+    input: i32,
+    output: i32,
+    k: usize,
+    enabled: bool,
+) -> Option<i32> {
+    (enabled
+        && matches!(rows, 4 | 8 | 16)
+        && input == 2048
+        && matches!(output, 512 | 2048)
+        && k == 7)
+        .then_some(output)
+}
+
+#[cfg(kani)]
+#[kani::proof]
+fn df14_pair() {
+    let (input, output, k, sg, mcg, splits) = kani::any();
+    let ok = verify_pair_shape(input, output, k, sg, mcg, splits);
+    assert_eq!(
+        ok,
+        input == 2048 && output == 7680 && (4..=6).contains(&k) && sg == 8 && mcg && splits == 1
+    );
+    let (tile, shard, word): (usize, usize, usize) = kani::any();
+    if ok && tile < 960 && shard < 128 && word < 64 {
+        let end = (word + 1) * 4 * k;
+        let last = (end - 1) / 32;
+        let prev = if last == 0 { 8 * k - 1 } else { last - 1 };
+        let shift = (last + 1) * 32 - end;
+        let base = (shard * 480 + tile % 480) * 8 * k;
+        assert!(base + last < 128 * 480 * 8 * k && base + prev < 128 * 480 * 8 * k);
+        assert!(shift + 3 * k + 16 <= 64);
+        assert!(tile * 16 + 15 < 2 * output as usize);
+        kani::cover!(tile == 479 && k == 4 && last == 0);
+        kani::cover!(tile == 480 && k == 5 && shift > 0);
+        kani::cover!(tile == 959 && k == 6 && shard == 127 && word == 63);
+    }
+}
+
+#[cfg(kani)]
+#[kani::proof]
+fn df12_scope() {
+    let (lfm3, bpw, m5, enabled): (bool, Option<f64>, bool, bool) = kani::any();
+    let offered = dflash_target(lfm3, bpw, m5, enabled);
+    if offered && bpw != Some(8.) {
+        assert!(lfm3 && bpw == Some(5.) && m5 && enabled);
+    }
+    if lfm3 && bpw == Some(8.) {
+        assert!(offered);
+    }
+    let (rows, bits, mcg, sg): (i32, usize, bool, i32) = kani::any();
+    if mixed_four(rows, bits, mcg, sg, enabled) {
+        assert!(enabled && mcg && sg == 8 && rows == 4 && matches!(bits, 4..=6));
+        assert!(8 * bits <= 48 && 256 * bits == 32 * (8 * bits));
+        kani::cover!(bits == 5 && offered && bpw == Some(5.));
+        kani::cover!(bits == 6);
+    }
+    kani::cover!(!offered && lfm3 && bpw == Some(5.) && !enabled && m5);
+}
+
+#[test]
+fn df12_exact_overrides() {
+    for flag in [false, true] {
+        assert!(dflash_target(true, Some(8.), false, flag));
+        assert_eq!(dflash_target(true, Some(5.), true, flag), flag);
+        assert!(!dflash_target(false, Some(5.), true, flag));
+        assert!(!dflash_target(true, Some(5.), false, flag));
+        assert!(!dflash_target(true, None, true, flag));
+        for k in 1..=8 {
+            for n in 1..=16 {
+                assert_eq!(
+                    mixed_four(n, k, true, 8, flag),
+                    flag && n == 4 && matches!(k, 4..=6)
+                );
+                assert!(!mixed_four(n, k, false, 8, flag));
+                assert!(!mixed_four(n, k, true, 4, flag));
+            }
+        }
+    }
+}
+
+// The tensor path changes the reduction order. Restrict it to full trees;
+// tails keep the exact E4/MB2 implementation.
+#[cfg(any(feature = "mlx", test, kani))]
+pub(crate) fn tensor_tree(rows: i32, enabled: bool, supported: bool) -> bool {
+    rows == 16 && enabled && supported
+}
+
+// Extra attention groups each read 1024 uint4s. The grid is rectangular:
+// truncate the stripe to a multiple of the row count, never round it up.
+#[cfg(any(feature = "mlx", test, kani))]
+pub(crate) fn prefetch_groups(rows: i32, words: i32) -> i32 {
+    if !(1..=16).contains(&rows) || words < 4096 {
+        return 0;
+    }
+    (words / 4096).min(256) / rows
+}
+
+#[cfg(kani)]
+#[kani::proof]
+fn lfm3_v6_verify_and_prefetch_bounds() {
+    let rows: i32 = kani::any();
+    let words: i32 = kani::any();
+    let enabled: bool = kani::any();
+    let supported: bool = kani::any();
+    let n = prefetch_groups(rows, words);
+    assert!((0..=256).contains(&n));
+    if n != 0 {
+        assert!((1..=16).contains(&rows));
+        assert!(n * rows * 4096 <= words && n * rows <= 256);
+        assert!((16 + n) * 1024 <= 278528);
+    }
+    let t = tensor_tree(rows, enabled, supported);
+    assert_eq!(t, (rows, enabled, supported) == (16, true, true));
+    kani::cover!(n == 0 && words == 4095);
+    kani::cover!(rows == 4 && n == 64);
+    kani::cover!(t && n == 16);
+    kani::cover!(rows == 16 && enabled && !t);
+}
+
+#[test]
+fn lfm3_v6_grid_edges() {
+    for rows in 1..=16 {
+        assert_eq!(prefetch_groups(rows, rows * 4096 - 1), 0);
+        assert_eq!(prefetch_groups(rows, rows * 4096), 1);
+        assert_eq!(prefetch_groups(rows, i32::MAX), 256 / rows);
+        assert_eq!(tensor_tree(rows, true, true), rows == 16);
+        assert!(!tensor_tree(rows, false, true));
+        assert!(!tensor_tree(rows, true, false));
+    }
+    for rows in [i32::MIN, 0, 17, i32::MAX] {
+        assert_eq!(prefetch_groups(rows, i32::MAX), 0);
+    }
+}
+
+#[cfg(any(feature = "mlx", test, kani))]
+pub(crate) fn split_columns(rows: i32, cap: i32) -> bool {
+    (rows == 16 && cap == 16) || (rows == 4 && cap == SPLIT_FOUR)
+}
+
+#[cfg(any(feature = "mlx", test, kani))]
+pub(crate) fn fallback_cap(cap: i32) -> i32 {
+    match cap {
+        16 | SPLIT_FOUR => 2,
+        other => other,
+    }
+}
+
+/// One M5 threadgroup has 256 threads. With one output tile per group
+/// each of the at most eight rows needs 16 threads for the final reduction.
+#[cfg(any(feature = "mlx", test, kani))]
+pub(crate) fn verify_layout(rows: i32, cap: i32) -> Option<(i32, i32)> {
+    if !(2..=16).contains(&rows) || !matches!(cap, 2 | 4 | 8) {
+        return None;
+    }
+    let groups = (rows + cap - 1) / cap;
+    Some(((rows + groups - 1) / groups, groups))
+}
+
+#[cfg(kani)]
+#[kani::proof]
+fn lfm3_verify_groups_cover_each_row() {
+    let rows: i32 = kani::any();
+    let cap: i32 = kani::any();
+    let split = split_columns(rows, cap);
+    if split {
+        assert!(rows == 4 || rows == 16);
+        assert!(rows * 16 <= 512 && rows * 16 * 8 * 4 <= 32768);
+        assert!(fallback_cap(cap) == 2);
+    }
+    if cap == SPLIT_FOUR {
+        assert!(split == (rows == 4));
+        if (2..=16).contains(&rows) && !split {
+            assert!(verify_layout(rows, fallback_cap(cap)) == Some((2, (rows + 1) / 2)));
+        }
+    }
+    kani::cover!(cap == SPLIT_FOUR && split);
+    kani::cover!(cap == SPLIT_FOUR && rows == 3 && !split);
+    if let Some((mb, groups)) = verify_layout(rows, cap) {
+        assert!(mb >= 2 && mb <= cap && groups >= 1 && groups <= 8);
+        assert!(16 * mb <= 256 && mb * groups >= rows && mb * (groups - 1) < rows);
+        kani::cover!(groups == 2 && mb == 8);
+        kani::cover!(groups * mb > rows);
+    } else {
+        assert!(!(2..=16).contains(&rows) || !matches!(cap, 2 | 4 | 8));
+    }
+}
+
+#[test]
+fn lfm3_verify_layout_checks_tails() {
+    for rows in 1..=17 {
+        assert_eq!(split_columns(rows, SPLIT_FOUR), rows == 4);
+        assert_eq!(split_columns(rows, 16), rows == 16);
+        assert!(!split_columns(rows, 4));
+        assert_eq!(
+            verify_layout(rows, fallback_cap(SPLIT_FOUR)),
+            verify_layout(rows, 2)
+        );
+    }
+    for cap in [2, 4, 8] {
+        for rows in 2..=16 {
+            let (mb, groups) = verify_layout(rows, cap).unwrap();
+            assert!((2..=cap).contains(&mb));
+            assert_eq!(
+                (0..groups)
+                    .flat_map(|g| g * mb..((g + 1) * mb).min(rows))
+                    .collect::<Vec<_>>(),
+                (0..rows).collect::<Vec<_>>()
+            );
+        }
+    }
+    for (rows, cap) in [(i32::MAX, 8), (1, 4), (5, 0), (9, 16), (2, i32::MIN)] {
+        assert!(verify_layout(rows, cap).is_none());
+    }
+}
+
+#[cfg(any(feature = "mlx", test, kani))]
+pub(crate) fn path_mask(path: &[i32]) -> Option<u32> {
+    if path.is_empty() || path.len() > 16 || path[0] != 0 {
+        return None;
+    }
+    let mut mask = 0u32;
+    for &r in path {
+        if !(0..16).contains(&r) || (1u32 << r) <= mask {
+            return None;
+        }
+        mask |= 1u32 << r;
+    }
+    Some(mask)
+}
+
+#[cfg(kani)]
+#[kani::proof]
+#[kani::unwind(18)]
+fn lfm3_dflash_mask_bounds() {
+    let p: [i32; 16] = kani::any();
+    let n: usize = kani::any();
+    kani::assume(n <= 16);
+    if let Some(mask) = path_mask(&p[..n]) {
+        assert!(mask <= 65535 && mask & 1 == 1 && mask.count_ones() as usize == n);
+        for &r in &p[..n] {
+            assert!(r >= 0 && r < 16 && mask & (1 << r) != 0);
+        }
+        kani::cover!(n == 16);
+        kani::cover!(mask == 32769);
+    }
+}
+
+#[test]
+fn lfm3_dflash_mask_rejects_bad_order() {
+    assert_eq!(path_mask(&[0, 2, 15]), Some(32773));
+    for p in [&[][..], &[0, 1, 1], &[0, 2, 1], &[1], &[0, -1], &[0, 16]] {
+        assert_eq!(path_mask(p), None);
+    }
+}
+
+/// Validate a parent chain before using its indices in cache gathers.
+#[cfg(any(feature = "mlx", test, kani))]
+pub(crate) fn tree_path(parents: &[usize], mut row: usize) -> Option<Vec<i32>> {
+    if parents.len() > 16 || row >= parents.len() || parents[0] != 0 {
+        return None;
+    }
+    let mut path = vec![row as i32];
+    while row != 0 {
+        let parent = parents[row];
+        if parent >= row {
+            return None;
+        }
+        row = parent;
+        path.push(row as i32);
+    }
+    path.reverse();
+    Some(path)
+}
+
+#[cfg(kani)]
+#[kani::proof]
+#[kani::unwind(18)]
+fn lfm3_dflash_path_bounds() {
+    let parents: [u8; 16] = kani::any();
+    let row: u8 = kani::any();
+    if let Some(path) = tree_path(&parents.map(usize::from), row as usize) {
+        assert!(path.len() <= 16 && path[0] == 0);
+        assert_eq!(path.last(), Some(&i32::from(row)));
+        for i in 1..path.len() {
+            assert!(path[i] > path[i - 1] && path[i] < 16);
+            assert_eq!(parents[path[i] as usize], path[i - 1] as u8);
+        }
+        kani::cover!(path.len() == 16);
+        kani::cover!(path.len() == 2 && row == 15);
+    }
+}
+
+#[test]
+fn lfm3_dflash_tree_path_checks_ancestry() {
+    assert_eq!(tree_path(&[0, 0, 0, 1, 2], 4), Some(vec![0, 2, 4]));
+    for (parents, row) in [
+        (&[][..], 0),
+        (&[1], 0),
+        (&[0, 1], 1),
+        (&[0, 2, 1], 2),
+        (&[0], 1),
+        (&[0; 17], 1),
+    ] {
+        assert!(tree_path(parents, row).is_none());
+    }
+}
+
+/// A block consumes its anchor and at most fifteen proposals. Reserve one
+/// output draw per row, including the bonus draw after a complete match.
+#[cfg(any(feature = "mlx", test, kani))]
+fn draft_width(remaining: usize, room: usize, selected: usize) -> usize {
+    remaining.min(room).saturating_sub(1).min(selected).min(15)
+}
+
+#[cfg(any(feature = "mlx", test, kani))]
+fn draft_capacity(start: i32, rows: i32) -> Option<i32> {
+    let end = start.checked_add(rows)?;
+    (start >= 0 && rows > 0 && end <= 32768).then(|| (end + 255) & !255)
+}
+
+// Each sample covers a complete GPU pair, including a wasted second
+// cycle if its certificate failed. No timing state crosses a reset.
+#[cfg(any(feature = "mlx", test, kani))]
+#[derive(Default)]
+struct PairCosts {
+    seen: [u32; 3],
+    ns: [u64; 3],
+    positions: [u64; 3],
+    pending: Option<(usize, i32, u64)>,
+}
+
+#[cfg(any(feature = "mlx", test, kani))]
+impl PairCosts {
+    fn finish(&mut self, end: i32) {
+        let Some((width, start, ns)) = self.pending.take() else {
+            return;
+        };
+        let i = match width {
+            3 => 0,
+            7 => 1,
+            15 => 2,
+            _ => return,
+        };
+        let delta = i64::from(end) - i64::from(start);
+        if !(1..=2 * (width as i64 + 1)).contains(&delta) || ns == 0 {
+            return;
+        }
+        if self.seen[i] != 0 {
+            self.ns[i] = self.ns[i].saturating_add(ns);
+            self.positions[i] = self.positions[i].saturating_add(delta as u64);
+        }
+        self.seen[i] = self.seen[i].saturating_add(1);
+    }
+
+    fn choose(&self, max_width: usize) -> usize {
+        let count = match max_width {
+            0..=2 => return max_width,
+            3..=6 => return 3,
+            7..=14 => 2,
+            _ => 3,
+        };
+        let widths = [3, 7, 15];
+        let mut best = 0;
+        let mut total = 0u64;
+        for (i, &width) in widths.iter().enumerate().take(count) {
+            if self.seen[i] < 2 {
+                return width;
+            }
+            total += u64::from(self.seen[i]);
+            if u128::from(self.ns[i]) * u128::from(self.positions[best])
+                < u128::from(self.ns[best]) * u128::from(self.positions[i])
+            {
+                best = i;
+            }
+        }
+        if total.is_multiple_of(12) {
+            best = (total / 12) as usize % count;
+        }
+        widths[best]
+    }
+}
+
+#[cfg(kani)]
+#[kani::proof]
+#[kani::unwind(5)]
+fn df20_bounds() {
+    let (start, rows, end, width, ns) = kani::any();
+    if let Some(cap) = draft_capacity(start, rows) {
+        assert!(start >= 0 && rows > 0 && start + rows <= cap && cap <= 32768);
+        assert!(cap % 256 == 0 && cap - (start + rows) < 256);
+        kani::cover!(start == 32752 && rows == 16);
+    }
+    let mut costs = PairCosts {
+        seen: kani::any(),
+        pending: Some((width, start, ns)),
+        ..Default::default()
+    };
+    costs.finish(end);
+    assert!(costs.pending.is_none());
+    kani::cover!(costs.positions[2] == 32);
+    let selected = costs.choose(width);
+    assert!(selected <= width && selected <= 15);
+    kani::cover!(selected == 7);
+    kani::cover!(selected == 15);
+}
+
+#[test]
+fn df20_policy() {
+    assert_eq!(draft_capacity(i32::MAX, 1), None);
+    assert_eq!(draft_capacity(0, 0), None);
+    assert_eq!(draft_capacity(-1, 10), None);
+    assert_eq!(draft_capacity(32768, 1), None);
+    assert_eq!(draft_capacity(256, 1), Some(512));
+    let mut c = PairCosts::default();
+    for (width, positions, ns) in [(3, 2, 20), (7, 8, 24), (15, 10, 50)] {
+        for time in [u64::MAX, ns] {
+            assert_eq!(c.choose(15), width);
+            c.pending = Some((width, 12, time));
+            c.finish(12 + positions);
+        }
+    }
+    assert_eq!(c.ns, [20, 24, 50]);
+    assert_eq!(c.choose(15), 7);
+    assert_eq!(c.choose(6), 3);
+    c.pending = Some((3, 50, 1));
+    c.finish(59);
+    assert_eq!(c.seen, [2; 3]);
+    c.seen = [8; 3];
+    assert_eq!(c.choose(15), 15);
+}
+
+/// Number of accepted proposals, excluding the anchor, across twelve
+/// completed trees. A four-row Q5 verifier plus draft costs about two AR
+/// steps. Wider trees need extra groups, so require sustained saturation.
+#[cfg(any(feature = "mlx", test, kani))]
+#[derive(Clone, Copy, Debug, Default)]
+struct DraftBudget {
+    wide: bool,
+    blocks: u8,
+    hits: u8,
+    pause: u8,
+}
+
+#[cfg(any(feature = "mlx", test, kani))]
+impl DraftBudget {
+    const MAX_PAUSE: u8 = 96;
+
+    // DF22: sample only short blocks. Seven matches in eight blocks
+    // yield 1.875 tokens/block, close to the observed break-even point.
+    // Keep borderline windows active to avoid paying for frequent resumes.
+    fn observe_short(&mut self, accepted: usize) {
+        self.wide = false;
+        self.hits = self.hits.saturating_add(accepted.min(3) as u8);
+        self.blocks = self.blocks.saturating_add(1);
+        if self.blocks >= 8 {
+            self.pause = 16 * 7u8.saturating_sub(self.hits).min(4);
+            self.blocks = 0;
+            self.hits = 0;
+        }
+    }
+
+    fn observe(&mut self, accepted: usize) {
+        self.hits = self.hits.saturating_add(accepted.min(7) as u8);
+        self.blocks = self.blocks.saturating_add(1);
+        if self.blocks >= 12 {
+            if self.wide {
+                self.wide = self.hits >= 21;
+            } else if self.hits < 11 {
+                // A small deficit warrants an early probe. With repeated
+                // misses amortize the next probe over a longer AR interval.
+                self.pause = 24 * (11 - self.hits).min(Self::MAX_PAUSE / 24);
+            } else {
+                self.wide = self.hits >= 24;
+            }
+            self.hits = 0;
+            self.blocks = 0;
+        }
+    }
+
+    fn select(&mut self, cap: usize) -> usize {
+        if self.pause > 0 {
+            self.pause -= 1;
+            return 0;
+        }
+        cap.min(if self.wide { 7 } else { 3 })
+    }
+}
+
+#[cfg(kani)]
+#[kani::proof]
+fn df22_short_budget() {
+    let mut budget = DraftBudget {
+        blocks: kani::any(),
+        hits: kani::any(),
+        ..Default::default()
+    };
+    let accepted: usize = kani::any();
+    let cap: usize = kani::any();
+    kani::assume(budget.blocks < 8 && budget.hits <= 3 * budget.blocks);
+    kani::assume(accepted <= 3 && (3..=15).contains(&cap));
+    let old = budget;
+    budget.observe_short(accepted);
+    assert!(budget.blocks < 8 && budget.hits <= 3 * budget.blocks);
+    assert!(budget.pause <= 64 && budget.pause <= DraftBudget::MAX_PAUSE);
+    let pause = budget.pause;
+    let width = budget.select(cap);
+    if old.blocks == 7 && usize::from(old.hits) + accepted < 7 {
+        assert!(width == 0 && budget.pause + 1 == pause);
+    } else {
+        assert!(width == 3 && pause == 0);
+    }
+    kani::cover!(pause == 64);
+    kani::cover!(pause == 16);
+    kani::cover!(old.blocks == 7 && width == 3);
+}
+
+#[cfg(kani)]
+#[kani::proof]
+fn df22_bank_layout() {
+    let (rows, bits, elements, tiles) = kani::any();
+    if !ffn_bank4(rows, bits, elements, tiles) {
+        return;
+    }
+    assert!(rows == 4 && (4..=6).contains(&bits));
+    let (group, lane): (i32, i32) = kani::any();
+    if (0..tiles * 2).contains(&group) && (0..32).contains(&lane) {
+        let word = lane * 2 + group % 2;
+        let output = (group / 2) * 16 + (group % 2) * 8 + lane / 4;
+        assert!((0..64).contains(&word) && (0..tiles * 16).contains(&output));
+        assert!(output == group * 8 + lane / 4);
+        let end = (word as usize + 1) * 4 * bits;
+        let last = (end - 1) / 32;
+        let shift = 32 * (last + 1) - end;
+        assert!(last < 8 * bits && shift <= 28 && 3 * bits < 32);
+        kani::cover!(group == 959 && word == 63);
+        kani::cover!(tiles == 128 && shift == 28);
+    }
+}
+
+#[test]
+fn df22_short_windows() {
+    for total in 0..=24 {
+        let mut b = DraftBudget::default();
+        for i in 0..8 {
+            assert_eq!(b.select(15), 3);
+            b.observe_short((total + 7 - i) / 8);
+        }
+        let pause = match total {
+            0..=3 => 64,
+            4 => 48,
+            5 => 32,
+            6 => 16,
+            _ => 0,
+        };
+        for _ in 0..pause {
+            assert_eq!(b.select(3), 0);
+        }
+        assert_eq!((b.select(15), b.blocks, b.hits), (3, 0, 0));
+    }
+}
+
+#[test]
+fn df22_bank_shapes() {
+    for (input, output) in [(2048, 7680), (7680, 2048)] {
+        for k in 4..=6 {
+            assert!(ffn_bank4(4, k, input * 4, output / 16));
+        }
+        assert!(!ffn_bank4(4, 7, input * 4, output / 16));
+        assert!(!ffn_bank4(8, 5, input * 4, output / 16));
+        assert!(!ffn_bank4(4, 5, input * 4, output / 8));
+    }
+}
+
+#[cfg(kani)]
+#[kani::proof]
+fn df13_policy() {
+    let mut b = DraftBudget {
+        wide: kani::any(),
+        blocks: kani::any(),
+        hits: kani::any(),
+        pause: 0,
+    };
+    let old = b;
+    let (hits, cap, remaining, room): (usize, usize, usize, usize) = kani::any();
+    b.observe(hits);
+    assert!(b.blocks < 12 && b.pause <= DraftBudget::MAX_PAUSE);
+    if old.blocks == 11 && !old.wide {
+        let total = usize::from(old.hits) + hits.min(7);
+        assert_eq!(
+            b.pause,
+            match total {
+                0..=7 => 96,
+                8 => 72,
+                9 => 48,
+                10 => 24,
+                _ => 0,
+            }
+        );
+    }
+    let selected = b.select(cap);
+    let width = draft_width(remaining, room, selected);
+    assert!(selected <= 7 && selected <= cap && width <= selected);
+    if width > 0 {
+        assert!(width < remaining && width < room);
+    }
+    if old.blocks == 11 && !old.wide && cap >= 7 {
+        let total = usize::from(old.hits) + hits.min(7);
+        assert_eq!(
+            selected,
+            if total < 11 {
+                0
+            } else if total >= 24 {
+                7
+            } else {
+                3
+            }
+        );
+    }
+    kani::cover!(old.blocks == 11 && selected == 7 && width == 7 && !old.wide);
+    kani::cover!(old.blocks == 11 && b.pause == 23);
+    kani::cover!(old.blocks == 11 && b.pause == 95);
+    kani::cover!(old.blocks == 11 && old.wide && width == 3 && !b.wide);
+    b.pause = kani::any();
+    let pause = b.pause;
+    let next = b.select(cap);
+    if pause > 0 {
+        assert!(next == 0 && b.pause == pause - 1);
+    }
+    kani::cover!(pause == 1 && b.pause == 0);
+}
+
+#[test]
+fn df13_thresholds() {
+    for total in 0..=36 {
+        let mut b = DraftBudget::default();
+        for i in 0..12 {
+            assert_eq!(b.select(15), 3);
+            b.observe((total + 11 - i) / 12);
+        }
+        let duration = match total {
+            0..=7 => 96,
+            8 => 72,
+            9 => 48,
+            10 => 24,
+            _ => 0,
+        };
+        for _ in 0..duration {
+            assert_eq!(b.select(15), 0);
+        }
+        for cap in 1..=15 {
+            assert_eq!(b.select(cap), cap.min(if total >= 24 { 7 } else { 3 }));
+        }
+        for _ in 0..12 {
+            b.observe(1);
+        }
+        assert_eq!(b.select(15), 3);
+    }
+}
+
+#[cfg(any(feature = "mlx", test, kani))]
+fn pair_fits(remaining: usize, room: usize, width: usize, rows: usize) -> bool {
+    (1..=15).contains(&width)
+        && (2..=width + 1).contains(&rows)
+        && remaining > width + rows
+        && room >= 16 + rows
+}
+
+#[cfg(kani)]
+#[kani::proof]
+fn lfm3_dflash_pair_budget() {
+    let remaining = kani::any();
+    let room = kani::any();
+    let width = kani::any();
+    let rows = kani::any();
+    let used: usize = kani::any();
+    if pair_fits(remaining, room, width, rows) && used > 0 && used <= rows {
+        assert!(used + 16 <= room && rows * 2 <= 32 && used + width < remaining);
+        assert_eq!(draft_width(remaining - used, room - used, width), width);
+        kani::cover!(rows == 16 && used == 16 && room == 32);
+        kani::cover!(rows == 2 && remaining == 4);
+    }
+}
+
+#[test]
+fn lfm3_dflash_pair_limits() {
+    for w in 1..=15 {
+        for n in 2..=w + 1 {
+            assert!(pair_fits(w + n + 1, n + 16, w, n));
+            assert!(!pair_fits(w + n, n + 16, w, n));
+            assert!(!pair_fits(w + n + 1, n + 15, w, n));
+        }
+    }
+    assert!(!pair_fits(usize::MAX, usize::MAX, usize::MAX, 16));
+}
+
+#[cfg(kani)]
+#[kani::proof]
+fn lfm3_dflash_width_never_overruns() {
+    let remaining: usize = kani::any();
+    let room: usize = kani::any();
+    let selected: usize = kani::any();
+    let width = draft_width(remaining, room, selected);
+    assert!(width <= 15 && width <= selected);
+    if width > 0 {
+        assert!(width + 1 <= remaining && width + 1 <= room);
+    }
+    assert_eq!(width == 0, selected == 0 || remaining < 2 || room < 2);
+    kani::cover!(width == 15);
+    kani::cover!(width == 0 && remaining == usize::MAX);
+}
+
+#[test]
+fn lfm3_dflash_width_respects_both_budgets() {
+    for a in (0..18).chain([usize::MAX]) {
+        for b in (0..18).chain([usize::MAX]) {
+            for w in 1..=15 {
+                assert_eq!(
+                    draft_width(a, b, w),
+                    (2..=w + 1).filter(|&n| n <= a && n <= b).count()
+                );
+            }
+        }
+    }
+}
 // Reference: LiquidAI/LFM3-1.7B and LFM3-VL-2B (Apache-2.0 model code).
 
 /// The sliding window counts the query itself. Subtract only after ordering.
 pub fn window_contains(query: u32, key: u32, window: u32) -> bool {
     key <= query && query - key < window
+}
+
+#[cfg(any(feature = "mlx", test, kani))]
+pub(crate) fn unmasked_step(time: i32, keys: i32, window: i32) -> bool {
+    time == 1 && keys > 0 && keys <= window
+}
+
+/// Submit the first layer immediately, then each full block before the last layer.
+#[cfg(any(feature = "mlx", test, kani))]
+pub(crate) fn ar_submit(index: usize, layers: usize, stride: usize) -> bool {
+    matches!(stride, 4 | 8)
+        && index < layers
+        && index + 1 < layers
+        && (index == 0 || (index + 1).is_multiple_of(stride))
+}
+
+#[cfg(any(feature = "mlx", test, kani))]
+pub(crate) fn ar_tile(nt: i32, tiles: i32, bits: usize, mcg: bool, sg: i32, enabled: bool) -> i32 {
+    if enabled && nt == 4 && tiles > 0 && tiles % 4 == 0 && bits == 8 && mcg && sg == 8 {
+        2
+    } else {
+        nt
+    }
+}
+
+#[cfg(kani)]
+#[kani::proof]
+fn lfm3_ar_tile_bounds() {
+    let (nt, tiles, bits, mcg, sg, enabled): (i32, i32, usize, bool, i32, bool) = kani::any();
+    let selected = ar_tile(nt, tiles, bits, mcg, sg, enabled);
+    if selected != nt {
+        assert!(enabled && mcg && bits == 8 && sg == 8 && nt == 4 && selected == 2);
+        assert!(tiles > 0 && tiles / selected * selected == tiles);
+        assert_eq!(tiles / selected, (tiles / nt) * 2);
+        kani::cover!(tiles == 960);
+        kani::cover!(tiles == 128);
+    }
+    kani::cover!(!enabled && nt == 4 && selected == 4);
+}
+
+#[test]
+fn ar_tile_only_halves_full_mcg8_groups() {
+    for tiles in [-4, 0, 1, 2, 3, 4, 128, 960, i32::MAX] {
+        let expected = if matches!(tiles, 4 | 128 | 960) { 2 } else { 4 };
+        assert_eq!(ar_tile(4, tiles, 8, true, 8, true), expected);
+        assert_eq!(ar_tile(4, tiles, 8, true, 8, false), 4);
+        assert_eq!(ar_tile(4, tiles, 8, false, 8, true), 4);
+        assert_eq!(ar_tile(4, tiles, 4, true, 8, true), 4);
+        assert_eq!(ar_tile(1, tiles, 8, true, 8, true), 1);
+    }
+}
+
+#[cfg(kani)]
+#[kani::proof]
+fn lfm3_ar_submission_bounds() {
+    let (index, layers, stride): (usize, usize, usize) = kani::any();
+    let submit = ar_submit(index, layers, stride);
+    if submit {
+        assert!(index < layers && layers - index > 1);
+        assert!(stride == 4 || stride == 8);
+        assert!(index == 0 || (index & (stride - 1)) == stride - 1);
+    }
+    kani::cover!(submit && index == 0 && stride == 4);
+    kani::cover!(submit && index == 15 && stride == 8);
+    kani::cover!(!submit && index == 23 && layers == 24 && stride == 4);
+}
+
+#[test]
+fn ar_submission_schedule() {
+    let indices = |stride| {
+        (0..26)
+            .filter(|&i| ar_submit(i, 24, stride))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(indices(4), [0, 3, 7, 11, 15, 19]);
+    assert_eq!(indices(8), [0, 7, 15]);
+    assert!(indices(0).is_empty() && indices(3).is_empty());
+    assert!(!ar_submit(usize::MAX, usize::MAX, 4));
+}
+
+#[cfg(kani)]
+#[kani::proof]
+fn lfm3_ar_window_covers_all_keys() {
+    let (time, keys, window, key): (i32, i32, i32, u32) = kani::any();
+    if unmasked_step(time, keys, window) {
+        assert!(time == 1 && keys > 0 && window > 0);
+        if key < keys as u32 {
+            assert!(window_contains((keys - 1) as u32, key, window as u32));
+            kani::cover!(keys == 256 && window == 256 && key == 0);
+        }
+    }
+    kani::cover!(time == 1 && keys == 257 && window == 256 && !unmasked_step(time, keys, window));
+}
+
+#[test]
+fn ar_mask_only_skips_all_visible_rows() {
+    for keys in [1, 2, 255, 256, 257, 512] {
+        for time in [1, 2, 24] {
+            let all = time == 1 && (0..keys).all(|k| window_contains(keys - 1, k, 256));
+            assert_eq!(unmasked_step(time, keys as i32, 256), all);
+        }
+    }
+    assert!(!unmasked_step(1, 0, 256));
+    assert!(!unmasked_step(1, 1, 0));
 }
 
 #[cfg(any(feature = "mlx", test, kani))]
@@ -227,6 +1474,34 @@ mod runtime {
         inverse: Vec<f32>,
         dim: i32,
     }
+
+    // Scoped to a single host tree or decode step, fixing offset and depths.
+    // Sliding and full attention may use different frequency tables.
+    #[derive(Default)]
+    pub(crate) struct TreeRotations(std::cell::RefCell<Vec<(Vec<f32>, Array, Array)>>);
+
+    impl TreeRotations {
+        pub(crate) fn apply(
+            &self,
+            rope: &Rope,
+            q: &Array,
+            k: &Array,
+            offset: i32,
+            depths: &[usize],
+        ) -> Result<(Array, Array)> {
+            ensure!(rope.dim == 128 && depths.len() == q.shape()[1] as usize);
+            let mut tables = self.0.borrow_mut();
+            if let Some((_, cos, sin)) = tables.iter().find(|(freq, _, _)| *freq == rope.inverse) {
+                return crate::lfm3_kernels::tree_rope(q, k, cos, sin);
+            }
+            let angles = rope.depth_angles(offset, depths);
+            ensure!(angles.iter().all(|v| v.is_finite()));
+            let (cos, sin) = rotation(&angles, depths.len() as i32, 128)?;
+            let pair = crate::lfm3_kernels::tree_rope(q, k, &cos, &sin)?;
+            tables.push((rope.inverse.clone(), cos, sin));
+            Ok(pair)
+        }
+    }
     impl Rope {
         pub(crate) fn from_config(value: &Value, kind: &str, dim: i32) -> Result<Self> {
             let params = &value[kind];
@@ -268,6 +1543,39 @@ mod runtime {
                 .flat_map(|t| self.inverse.iter().map(move |f| (offset + t) as f32 * f))
                 .collect::<Vec<_>>();
             rotate(x, &angles, self.dim)
+        }
+
+        pub(crate) fn apply_device_depths(
+            &self,
+            x: &Array,
+            offset: i32,
+            indices: &Array,
+        ) -> Result<Array> {
+            let angles = (0..32)
+                .flat_map(|t| self.inverse.iter().map(move |f| (offset + t) as f32 * f))
+                .collect::<Vec<_>>();
+            let (cos, sin) = rotation(&angles, 32, self.dim)?;
+            rotate_with(x, &cos.take(indices, 2)?, &sin.take(indices, 2)?, self.dim)
+        }
+
+        pub(crate) fn apply_depths(
+            &self,
+            x: &Array,
+            offset: i32,
+            depths: &[usize],
+        ) -> Result<Array> {
+            rotate(x, &self.depth_angles(offset, depths), self.dim)
+        }
+
+        fn depth_angles(&self, offset: i32, depths: &[usize]) -> Vec<f32> {
+            depths
+                .iter()
+                .flat_map(|&t| {
+                    self.inverse
+                        .iter()
+                        .map(move |f| (offset + t as i32) as f32 * f)
+                })
+                .collect()
         }
     }
 
@@ -512,6 +1820,7 @@ mod runtime {
 
     pub struct Lfm3 {
         pub(crate) language: Lfm2,
+        pub(super) draft: Option<Box<super::dflash::Draft>>,
         vision: Option<Vision>,
         audio: Option<crate::lfm3_audio::AudioEncoder>,
         images: Vec<(usize, Array)>,
@@ -556,6 +1865,7 @@ mod runtime {
             };
             Ok(Self {
                 language,
+                draft: None,
                 vision,
                 audio,
                 images: Vec::new(),
@@ -654,7 +1964,12 @@ mod runtime {
         }
         pub fn forward(&mut self, tokens: &[u32]) -> Result<Array> {
             let hidden = self.embedded(tokens)?;
-            match self.language.forward_embedded(tokens, Some(hidden)) {
+            let result = if let Some(draft) = &mut self.draft {
+                draft.prefill(&mut self.language, tokens, hidden)
+            } else {
+                self.language.forward_embedded(tokens, Some(hidden))
+            };
+            match result {
                 Ok(logits) => Ok(logits),
                 Err(error) => {
                     self.reset();
@@ -731,6 +2046,96 @@ mod runtime {
             history: &crate::sampling::History,
             check: bool,
         ) -> Result<crate::lfm2::SampledStep> {
+            Ok(self
+                .sampled_row(token, sampler, history, check, None, None)?
+                .row()?
+                .0)
+        }
+
+        pub fn forward_sampled_law(
+            &mut self,
+            token: u32,
+            sampler: &crate::sampling::Sampler,
+            history: &crate::sampling::History,
+            check: bool,
+        ) -> Result<crate::lfm2::SampledLaw> {
+            let (step, ids) = self
+                .sampled_row(token, sampler, history, check, None, None)?
+                .row()?;
+            Ok(crate::lfm2::SampledLaw {
+                distribution: sampler.certified_distribution(step.values, ids, history)?,
+                certified: step.certified,
+                reference: step.reference,
+            })
+        }
+
+        /// A draw certificate applies only to this state, never to the whole law.
+        pub fn forward_sampled_draw(
+            &mut self,
+            token: u32,
+            sampler: &crate::sampling::Sampler,
+            history: &crate::sampling::History,
+            check: bool,
+            random: &mut u64,
+        ) -> Result<crate::lfm2::CertifiedStep> {
+            self.draw_with_capture(token, sampler, history, check, random, None)
+        }
+
+        pub(super) fn draw_with_capture(
+            &mut self,
+            token: u32,
+            sampler: &crate::sampling::Sampler,
+            history: &crate::sampling::History,
+            check: bool,
+            random: &mut u64,
+            taps: Option<&mut Vec<Array>>,
+        ) -> Result<crate::lfm2::CertifiedStep> {
+            use crate::lfm2::{CertifiedStep, SampleOutput};
+            let oracle = |row| -> Result<crate::sampling::Distribution> {
+                Ok(sampler.distribution(row, history, &[])?.canonical())
+            };
+            match self.sampled_row(token, sampler, history, check, Some(*random), taps)? {
+                SampleOutput::Draw(draw, reference) => {
+                    let mut state = *random;
+                    let expected = reference
+                        .map(oracle)
+                        .transpose()?
+                        .map(|law| (law.sample(&mut state), state));
+                    let (id, mismatch) = crate::sampling::commit_draw(random, draw, expected);
+                    Ok(CertifiedStep {
+                        id,
+                        certified: true,
+                        mismatch,
+                    })
+                }
+                SampleOutput::Row(step, ids) => {
+                    let mut law = sampler.certified_distribution(step.values, ids, history)?;
+                    let mut mismatch = false;
+                    if let Some(row) = step.reference {
+                        let expected = oracle(row)?;
+                        if expected != law {
+                            mismatch = true;
+                            law = expected;
+                        }
+                    }
+                    Ok(CertifiedStep {
+                        id: law.sample(random),
+                        certified: step.certified,
+                        mismatch,
+                    })
+                }
+            }
+        }
+
+        fn sampled_row(
+            &mut self,
+            token: u32,
+            sampler: &crate::sampling::Sampler,
+            history: &crate::sampling::History,
+            check: bool,
+            rng: Option<u64>,
+            taps: Option<&mut Vec<Array>>,
+        ) -> Result<crate::lfm2::SampleOutput> {
             let tokens = [token];
             let hidden = self.embedded(&tokens)?;
             match self.language.forward_sampled_embedded(
@@ -738,7 +2143,8 @@ mod runtime {
                 Some(hidden),
                 sampler,
                 history,
-                check,
+                (check, rng),
+                taps,
             ) {
                 Ok(value) => Ok(value),
                 Err(error) => {
@@ -782,7 +2188,7 @@ mod runtime {
                 "LFM3 verification cannot cover image positions"
             );
             self.language
-                .verify_rows(tokens, self.language.embed_tokens(tokens)?)
+                .verify_rows(tokens, self.language.embed_tokens(tokens)?, None)
         }
         /// Commits the first `accepted` verified rows; resets on failure.
         pub fn commit_verified(
@@ -798,6 +2204,9 @@ mod runtime {
         }
         pub fn reset(&mut self) {
             self.language.reset();
+            if let Some(draft) = &mut self.draft {
+                draft.reset();
+            }
             self.images.clear();
         }
         pub fn context_limit(&self) -> i32 {
@@ -820,7 +2229,7 @@ pub use runtime::Lfm3;
 #[cfg(feature = "mlx")]
 pub use runtime::PromptLookup;
 #[cfg(feature = "mlx")]
-pub(crate) use runtime::{Rope, rotate, rotation, sliding_mask};
+pub(crate) use runtime::{Rope, TreeRotations, rotate, rotation, sliding_mask};
 
 #[cfg(test)]
 mod tests {
@@ -1049,6 +2458,29 @@ pub(crate) fn m5_text8(lfm3: bool, bits: Option<f64>, m5: bool) -> bool {
 }
 
 #[cfg(any(feature = "mlx", test, kani))]
+pub(crate) fn ar_model(lfm3: bool, bits: Option<f64>, m5: bool, q5: bool) -> bool {
+    if q5 {
+        lfm3 && m5 && bits == Some(5.)
+    } else {
+        m5_text8(lfm3, bits, m5)
+    }
+}
+
+#[cfg(kani)]
+#[kani::proof]
+fn ar11_model_scope() {
+    let (lfm3, bits, m5, q5): (bool, Option<f64>, bool, bool) = kani::any();
+    let enabled = ar_model(lfm3, bits, m5, q5);
+    assert_eq!(
+        enabled,
+        lfm3 && m5 && bits == Some(if q5 { 5. } else { 8. })
+    );
+    kani::cover!(enabled && q5);
+    kani::cover!(enabled && !q5);
+    kani::cover!(!enabled && q5 && bits == Some(8.) && lfm3 && m5);
+}
+
+#[cfg(any(feature = "mlx", test, kani))]
 pub(crate) fn prefill_selected(qualified: bool, setting: Option<&str>) -> bool {
     qualified && matches!(setting, None | Some("1"))
 }
@@ -1075,6 +2507,19 @@ fn prefill_defaults_and_overrides_keep_unqualified_models_off() {
     assert!(!m5_text8(false, Some(8.), true));
     assert!(!m5_text8(true, Some(4.), true));
     assert!(!m5_text8(true, Some(8.), false));
+    for bits in [
+        None,
+        Some(4.),
+        Some(5.),
+        Some(5.01),
+        Some(8.),
+        Some(f64::NAN),
+    ] {
+        assert_eq!(ar_model(true, bits, true, true), bits == Some(5.));
+        assert_eq!(ar_model(true, bits, true, false), bits == Some(8.));
+        assert!(!ar_model(false, bits, true, true));
+        assert!(!ar_model(true, bits, false, true));
+    }
 }
 
 #[cfg(kani)]

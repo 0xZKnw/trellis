@@ -107,12 +107,17 @@ Plain LFM3 1.7B EXL3 5 bpw text checkpoints whose `config.json` matches the
 exact LFM3-1.7B geometry can delegate one-shot `run --prompt` and the text-only
 `bridge` to an optional `lfm3_blood` sidecar. Every other checkpoint
 (`lfm3_vl`, `lfm3_omni`, 8 bpw, other families), images, interactive `run`,
-`--max-tokens 0`, and the `serve`/Agent path stay on the native engine; a
-missing or unusable sidecar before `ready` also falls back natively.
+`--max-tokens 0`, and the general-purpose API server stay on the native
+engine. In automatic mode an unavailable sidecar falls back to MLX before
+`ready`. Desktop's private Pi server can delegate Agent turns to a sidecar
+that advertises rendered prompt support. The Rust host renders the checkpoint
+template with Pi's tool definitions and history, filters streamed tool calls
+and returns structured calls to Pi. Pi continues to execute the tools.
 
 | Variable | Effect |
 | --- | --- |
-| `MLXL3_LFM3_BACKEND` | `auto` (default), `blood` (require the sidecar), or `rust` (disable delegation). `serve` sets `rust` for its child bridge so tools, MCP, reasoning and structured output stay native. |
+| `MLXL3_LFM3_BACKEND` | `auto` (default), `blood` (require the sidecar), or `rust` (disable delegation). General-purpose `serve` sets `rust` for its child bridge. |
+| `MLXL3_LFM3_AGENT` | Private Desktop switch set to `1` for the Pi server. Leave unset for the public API. Older sidecars without rendered prompt support fall back to MLX for Pi. |
 | `MLXL3_LFM3_BLOOD` | Path to the `lfm3_blood` executable. When found it takes precedence over bundled and development locations. |
 | `TRELLIS_BLOOD_DFLASH2` | Existing LFM3 DFlash2 draft directory passed to the Blood bridge as `--dflash2`. |
 | `MLXL3_LFM3_Q5_DFLASH2=1` | With an M5 GPU, allows the managed `LFM3-1.7B-DFlash2-2e542886` draft for 5 bpw checkpoints in the bridge, mirroring the native gate. |
@@ -129,12 +134,17 @@ working directory and repository ancestors. `scripts/build-macos-app.sh` and
 sibling checkout exists; it is deliberately kept outside the managed 4-file
 engine archive.
 
-Delegation is text-only. It rejects tools/client tools, response schemas,
-MTP, reasoning controls, non-zero frequency penalties, images and unsupported
-message layouts; DFlash2 is greedy-only with widths 1 to 6; `token_hash` is
-omitted; and native prompt-cache, memory-saver and per-request draft
-reconfiguration are not reproduced. The Blood bridge reports native-shaped
-`ready`/`generation_mode`/`complete` events with those capabilities disabled.
+The bundled bridge supports greedy and sampled DFlash2. For `top_k` 1–128
+it ranks penalized target scores on Metal; other supported values use the
+full vocabulary. The draft can propose up to the 32,768-token boundary.
+`ready` reports `dflash_sampling_supported` and `lfm3_fixed_width` when
+a compatible draft is loaded. Pi can switch DFlash2 on or off between
+turns. Changing the Blood width requires a reload.
+
+The plain bridge does not accept tools. Agent supports client tools via
+the private adapter. Images, response schemas, nonzero frequency penalties,
+MTP and native memory-saver controls remain outside Blood's scope. Blood
+uses its own prefix cache and omits `token_hash`.
 
 ## Acceleration and state reuse
 

@@ -26,11 +26,31 @@ use anyhow::{Context, Result, ensure};
 
 use crate::array::{self, Array, Dtype};
 
+// Inspect the most recent diagnostic projection on this test thread only.
+// Retain the lazy arrays so no readback is introduced between queued cycles.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TREE_STAGES: std::cell::RefCell<Option<[Array; 3]>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// Rows screened per simdgroup and simdgroups per threadgroup.
 const SCREEN_ROWS: i32 = 8;
 const SCREEN_SIMDGROUPS: i32 = 8;
 /// Rows of one screening threadgroup.
 pub(crate) const SCREEN_TILE: i32 = SCREEN_ROWS * SCREEN_SIMDGROUPS;
+
+pub(crate) fn shared_tree_head(rows: i32) -> bool {
+    (2..=4).contains(&rows)
+        && (std::env::var("MLXL3_LFM3_TREE_HEAD").as_deref() == Ok("shared4") || union_head())
+        && array::base_m5_attention()
+}
+
+pub(crate) fn union_head() -> bool {
+    std::env::var("MLXL3_LFM3_TREE_HEAD").as_deref() == Ok("union4")
+        && std::env::var("MLXL3_LFM3_VERIFY_MB").as_deref() == Ok("q5e4")
+}
+
 /// `2^-5` certification margin plus slack for the f32 subtraction.
 const MARGIN: &str = "0.031494140625f";
 
@@ -203,6 +223,304 @@ impl CertifiedHead {
             self.dims
         );
         Ok(())
+    }
+
+    fn tensor_screen(&self, x: &Array, n: i32) -> Result<Vec<Array>> {
+        let bm = if n <= 8 { 8 } else { 16 };
+        let padded = if n == bm {
+            x.try_clone()?
+        } else {
+            Array::concatenate(
+                &[x, &Array::zeros_dtype(&[bm - n, 2048], Dtype::Float16)?],
+                0,
+            )?
+        };
+        let header = format!(
+            "#include <metal_tensor>\n#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\nusing namespace metal;\nusing namespace mpp;\n#define BM {bm}u\n#define BATCH {n}u\n"
+        );
+        let scores = array::metal_kernel(
+            &format!("lfm3_screen_tensor_{n}"),
+            &["x", "q", "scale"],
+            &["scores"],
+            &header,
+            include_str!("../shaders/lfm3_verify_tensor.metal"),
+            &[&padded, &self.q, &self.scale],
+            &[vec![n, 128000]],
+            &[Dtype::Float32],
+            [4000 * 32, 1, 1],
+            [32, 1, 1],
+        )?
+        .remove(0);
+        array::metal_kernel(
+            "lfm3_screen_bounds",
+            &["x", "scores", "bound"],
+            &["upper", "partial", "norms"],
+            "",
+            r#"
+                uint b=threadgroup_position_in_grid.y;
+                uint tile=threadgroup_position_in_grid.x;
+                uint lane=thread_index_in_simdgroup;
+                float squares=0;
+                for(uint it=0;it<4;++it)
+                    for(uint j=0;j<16;++j){
+                        float v=x[b*2048+it*512+lane*16+j];
+                        squares=fma(v,v,squares);
+                    }
+                float norm=metal::precise::sqrt(simd_sum(squares))*1.0009765625f;
+                float lo=-INFINITY;
+                for(uint i=0;i<2;++i){
+                    uint col=tile*64+i*32+lane, idx=b*128000+col;
+                    float s=scores[idx], e=bound[col]*norm;
+                    upper[idx]=s+e;
+                    lo=max(lo,s-e);
+                }
+                lo=simd_max(lo);
+                if(!lane) {
+                    partial[b*2000+tile]=lo;
+                    if(!tile) norms[b]=norm;
+                }
+            "#,
+            &[x, &scores, &self.bound],
+            &[vec![n, 128000], vec![n, 2000], vec![n]],
+            &[Dtype::Float32; 3],
+            [2000 * 32, n, 1],
+            [32, 1, 1],
+        )
+    }
+
+    // Both passes use the same T1 arithmetic. The first takes bounds
+    // and limits, the second takes candidates and row validity markers.
+    fn shared_projection(
+        weight: &Array,
+        x: &Array,
+        first: &Array,
+        control: &Array,
+        complete: bool,
+        union: bool,
+    ) -> Result<Array> {
+        let n = x.shape()[0];
+        let valid_pass = if complete {
+            control.shape() == [n, 128000] && first.dtype() == Dtype::Float16
+        } else {
+            control.shape() == [n] && first.dtype() == Dtype::Float32
+        };
+        ensure!(
+            (2..=4).contains(&n)
+                && x.shape() == [n, 2048]
+                && weight.shape() == [128000, 2048]
+                && x.dtype() == Dtype::Float16
+                && weight.dtype() == Dtype::Float16
+                && first.shape() == [n, 128000]
+                && first.dtype() == control.dtype()
+                && valid_pass,
+            "invalid shared LFM3 head inputs"
+        );
+        let pass = u8::from(complete);
+        let union = u8::from(union);
+        Ok(array::metal_kernel(
+            &format!("lfm3_head_shared_{n}_{pass}_{union}"),
+            &["weight", "x", "first", "control"],
+            &["out"],
+            &format!("#define BATCH {n}u\n#define COMPLETE {pass}\n#define UNION_HEAD {union}\n"),
+            include_str!("../shaders/lfm3_head_shared.metal"),
+            &[weight, x, first, control],
+            &[vec![n, 128000]],
+            &[Dtype::Float16],
+            [32000 * 128, 1, 1],
+            [128, 1, 1],
+        )?
+        .remove(0))
+    }
+
+    fn shared_limits(screen: &[Array], n: i32, sampled: bool) -> Result<Array> {
+        ensure!(
+            (2..=4).contains(&n)
+                && screen.len() == 3
+                && screen[0].shape() == [n, 128000]
+                && screen[1].shape() == [n, 2000]
+                && screen[2].shape() == [n]
+                && screen.iter().all(|a| a.dtype() == Dtype::Float32)
+        );
+        let mode = u8::from(sampled);
+        Ok(array::metal_kernel(
+            &format!("lfm3_head_limits_{mode}"),
+            &["upper", "partial"],
+            &["limits"],
+            &format!("#define SAMPLED {mode}\n"),
+            include_str!("../shaders/lfm3_head_limits.metal"),
+            &[&screen[0], &screen[1]],
+            &[vec![n]],
+            &[Dtype::Float32],
+            // The kernel uses threadgroup_position_in_grid.x as the row.
+            [256 * n, 1, 1],
+            [256, 1, 1],
+        )?
+        .remove(0))
+    }
+
+    fn shared_candidates(
+        weight: &Array,
+        x: &Array,
+        screen: &[Array],
+        sampled: bool,
+    ) -> Result<(Array, Array)> {
+        // DF22: skip the full-vocabulary cutoff histogram. The cutoff
+        // estimates work only. The interval and exact retry still decide
+        // whether each row may use the sparse probabilities.
+        let union = sampled && union_head();
+        let limits = if union {
+            Self::shared_limits(screen, x.shape()[0], false)?.scalar_add(-14.)?
+        } else {
+            Self::shared_limits(screen, x.shape()[0], sampled)?
+        };
+        let exact = Self::shared_projection(weight, x, &screen[0], &limits, false, union)?;
+        Ok((exact, limits))
+    }
+
+    // Keep an interval for the missing mass. Use the sparse result only
+    // when the entire padded interval rounds to one F16 normalizer.
+    pub(crate) fn tree_probabilities(&self, weight: &Array, x: &Array) -> Result<Array> {
+        let n = x.shape()[0];
+        ensure!(
+            self.rows == 128000
+                && self.dims == 2048
+                && (2..=16).contains(&n)
+                && x.shape() == [n, 2048]
+                && x.dtype() == Dtype::Float16
+                && array::supports_exl3_tensor_ops()?
+        );
+        let screen = self.tensor_screen(x, n)?;
+        let shared = shared_tree_head(n);
+        let y = if shared {
+            Self::shared_candidates(weight, x, &screen, true)?.0
+        } else {
+            let mut exact = vec![];
+            for r in 0..n {
+                let threshold = self
+                    .threshold(&screen[1].slice(0, r, r + 1)?)?
+                    .scalar_add(-16.)?;
+                exact.push(self.exact(
+                    weight,
+                    &x.slice(0, r, r + 1)?,
+                    &screen[0].slice(0, r, r + 1)?,
+                    &threshold,
+                )?);
+            }
+            Array::concatenate(&exact.iter().collect::<Vec<_>>(), 0)?.reshape(&[n, self.rows])?
+        };
+        let sparse = Self::tree_interval(&y, &screen[0], shared)?;
+        // The normalizer may be ambiguous even when the top-k set is
+        // known. Complete only the missing groups for those rows on GPU.
+        let complete = if shared {
+            Self::shared_projection(weight, x, &y, &sparse, true, false)?
+        } else {
+            array::metal_kernel(
+                "lfm3_tree_head_complete",
+                &["x", "weight", "y", "sparse"],
+                &["out"],
+                "",
+                include_str!("../shaders/lfm3_tree_complete.metal"),
+                &[x, weight, &y, &sparse],
+                &[vec![n, self.rows]],
+                &[Dtype::Float16],
+                [8000 * 128, n, 1],
+                [128, 1, 1],
+            )?
+            .remove(0)
+        };
+        #[cfg(test)]
+        if n == 16 || shared {
+            TREE_STAGES.with(|cell| cell.replace(Some([y, sparse.clone(), complete.clone()])));
+        }
+        Ok(array::metal_kernel(
+            "lfm3_tree_head_select",
+            &["sparse", "full"],
+            &["out"],
+            "",
+            r#"
+                uint i=thread_position_in_grid.x;
+                out[i]=isfinite(sparse[(i/128000)*128000])?sparse[i]:full[i];
+            "#,
+            &[&sparse, &complete.log_probs()?],
+            &[vec![n, self.rows]],
+            &[Dtype::Float16],
+            [n * self.rows, 1, 1],
+            [256, 1, 1],
+        )?
+        .remove(0))
+    }
+
+    fn tree_interval(y: &Array, upper: &Array, shared: bool) -> Result<Array> {
+        let n = y.shape()[0];
+        ensure!(
+            (2..=16).contains(&n)
+                && y.shape() == [n, 128000]
+                && upper.shape() == y.shape()
+                && y.dtype() == Dtype::Float16
+                && upper.dtype() == Dtype::Float32
+        );
+        let mode = u8::from(shared);
+        Ok(array::metal_kernel(
+            &format!("lfm3_tree_head_interval_{mode}"),
+            &["y", "upper"],
+            &["probs"],
+            &format!("#define SHARED_HEAD {mode}\n"),
+            include_str!("../shaders/lfm3_tree_head.metal"),
+            &[y, upper],
+            &[vec![n, 128000]],
+            &[Dtype::Float16],
+            [1024 * n, 1, 1],
+            [1024, 1, 1],
+        )?
+        .remove(0))
+    }
+
+    /// Return [ID, certificate] pairs, still on device, for one verification.
+    pub(crate) fn verify_greedy(&self, weight: &Array, x: &Array) -> Result<Array> {
+        let n = x.shape()[0];
+        ensure!(
+            self.rows == 128000
+                && self.dims == 2048
+                && (2..=16).contains(&n)
+                && x.shape() == [n, 2048]
+                && x.dtype() == Dtype::Float16,
+            "invalid LFM3 screen batch"
+        );
+        let buffers = if array::supports_exl3_tensor_ops()? {
+            self.tensor_screen(x, n)?
+        } else {
+            ensure!(n <= 4, "non-TensorOps screen supports at most four rows");
+            array::metal_kernel(
+                &format!("mlxl3_lfm3_verify_screen_{n}"),
+                &["x", "q", "scale", "bound"],
+                &["upper", "partial", "norms"],
+                &format!("#define BATCH {n}u\n"),
+                include_str!("../shaders/lfm3_verify_screen.metal"),
+                &[x, &self.q, &self.scale, &self.bound],
+                &[vec![n, 128000], vec![n, 2000], vec![n]],
+                &[Dtype::Float32; 3],
+                [2000 * 256, 1, 1],
+                [256, 1, 1],
+            )?
+        };
+        let shared = if shared_tree_head(n) {
+            Some(Self::shared_candidates(weight, x, &buffers, false)?)
+        } else {
+            None
+        };
+        let mut results = Vec::new();
+        for i in 0..n {
+            let row = |a: &Array| a.slice(0, i, i + 1);
+            let (exact, threshold) = if let Some((exact, limits)) = &shared {
+                (row(exact)?, row(limits)?)
+            } else {
+                let threshold = self.threshold(&row(&buffers[1])?)?;
+                let exact = self.exact(weight, &row(x)?, &row(&buffers[0])?, &threshold)?;
+                (exact, threshold)
+            };
+            results.push(self.certify(&exact, &threshold, &row(&buffers[2])?)?);
+        }
+        Array::concatenate(&results.iter().collect::<Vec<_>>(), 0)
     }
 
     /// Kernel 1: `[upper [rows], partial maxima of lower [rows/64], |x| [1]]`.
@@ -571,10 +889,22 @@ impl CertifiedHead {
         threshold: &Array,
         norm: &Array,
     ) -> Result<Array> {
+        self.gather_impl(y, upper, threshold, norm, false)
+    }
+
+    fn gather_impl(
+        &self,
+        y: &Array,
+        upper: &Array,
+        threshold: &Array,
+        norm: &Array,
+        bounded: bool,
+    ) -> Result<Array> {
         let source = format!(
             r#"
                 constexpr uint V = {rows}u;
                 constexpr uint CAP = {cap}u;
+                constexpr bool BOUNDED = {bounded};
                 uint tid = thread_position_in_threadgroup.x;
                 threadgroup atomic_uint counter;
                 if (tid == 0u) {{
@@ -583,10 +913,15 @@ impl CertifiedHead {
                 threadgroup_barrier(mem_flags::mem_threadgroup);
                 float limit = threshold[0];
                 float scale = norm[0];
+                float tail = 0.0f;
                 float m = -INFINITY;
                 float s = 0.0f;
                 for (uint i = tid; i < V; i += 1024u) {{
                     bool candidate = upper[i] >= limit;
+                    if (BOUNDED && !candidate) {{
+                        float hi = upper[i] + abs(upper[i]) * 0.0009765625f + 0.000001f;
+                        tail += metal::precise::exp(hi - limit);
+                    }}
                     half h = y[i];
                     float v = candidate ? float(h) : upper[i] - scale * bound[i];
                     if (isfinite(v)) {{
@@ -607,11 +942,14 @@ impl CertifiedHead {
                 }}
                 threadgroup float maxima[1024];
                 threadgroup float sums[1024];
+                threadgroup float tails[BOUNDED ? 1024 : 1];
+                if (BOUNDED) tails[tid] = tail;
                 maxima[tid] = m;
                 sums[tid] = s;
                 for (uint stride = 512u; stride >= 1u; stride >>= 1u) {{
                     threadgroup_barrier(mem_flags::mem_threadgroup);
                     if (tid < stride) {{
+                        if (BOUNDED) tails[tid] += tails[tid + stride];
                         float ma = maxima[tid];
                         float mb = maxima[tid + stride];
                         float top = max(ma, mb);
@@ -631,16 +969,19 @@ impl CertifiedHead {
                     out[0] = atomic_load_explicit(&counter, memory_order_relaxed);
                     out[1] = as_type<uint>(maxima[0] + metal::precise::log(sums[0]));
                     out[2] = as_type<uint>(limit);
-                    out[3] = as_type<uint>(scale);
+                    out[3] = as_type<uint>(BOUNDED ? tails[0] : scale);
                 }}
             "#,
             rows = self.rows,
             cap = SAMPLE_CAPACITY,
+            bounded = bounded,
         );
         Ok(array::metal_kernel(
             &format!(
-                "mlxl3_lfm3_cert_gather_{}_{}_v1",
-                self.rows, SAMPLE_CAPACITY
+                "mlxl3_lfm3_cert_gather_{}_{}_v2_{}",
+                self.rows,
+                SAMPLE_CAPACITY,
+                u8::from(bounded)
             ),
             &["y", "upper", "bound", "threshold", "norm"],
             &["out"],
@@ -658,13 +999,31 @@ impl CertifiedHead {
     /// L1: exact F16 logits of every row that may belong to the top-`k`,
     /// with the threshold and a log-sum-exp estimate; one host read.
     pub(crate) fn sample(&self, weight: &Array, x: &Array, k: usize) -> Result<SampledRows> {
+        Ok(self.sample_checked(weight, x, k, false)?.0)
+    }
+
+    pub(crate) fn sample_checked(
+        &self,
+        weight: &Array,
+        x: &Array,
+        k: usize,
+        bounded: bool,
+    ) -> Result<(SampledRows, bool)> {
         let mut screened = self.screen(x)?;
         let norm = screened.pop().context("missing norm")?;
         let partial = screened.pop().context("missing partial maxima")?;
         let upper = screened.pop().context("missing upper bounds")?;
         let threshold = self.kth_threshold(&partial, k)?;
         let y = self.exact(weight, x, &upper, &threshold)?;
-        SampledRows::parse(&self.gather(&y, &upper, &threshold, &norm)?.to_u32()?)
+        let out = if bounded {
+            self.gather_impl(&y, &upper, &threshold, &norm, true)?
+        } else {
+            self.gather(&y, &upper, &threshold, &norm)?
+        }
+        .to_u32()?;
+        let rows = SampledRows::parse(&out)?;
+        let safe = !bounded || rows.rounds_uniquely(f32::from_bits(out[3]));
+        Ok((rows, safe))
     }
 }
 
@@ -706,6 +1065,116 @@ pub(crate) struct SampledRows {
 }
 
 impl SampledRows {
+    /// Tail is an upper bound in units of exp(threshold). The lower
+    /// bound drops it entirely. The slack for MLX's reduction is empirical.
+    fn rounds_uniquely(&self, tail: f32) -> bool {
+        if self.overflow
+            || !tail.is_finite()
+            || tail < 0.
+            || !self.lse.is_finite()
+            || !self.threshold.is_finite()
+            || self.logits.is_empty()
+        {
+            return false;
+        }
+        let center = f64::from(self.lse);
+        let known = self
+            .logits
+            .iter()
+            .map(|&bits| (half::f16::from_bits(bits).to_f64() - center).exp())
+            .sum::<f64>();
+        let extra = f64::from(tail) * 1.0001 * (f64::from(self.threshold) - center).exp();
+        let lo = half::f16::from_f64(center + known.ln() - 0.0001);
+        let hi = half::f16::from_f64(center + (known + extra).ln() + 0.0001);
+        lo.is_finite() && lo == hi && lo == half::f16::from_f32(self.lse)
+    }
+
+    /// AR11: after a failed L1 law, certify only the current draw. This
+    /// does not use the estimated LSE as the exact normalization constant.
+    pub(crate) fn dominant_draw(
+        &self,
+        sampler: &crate::sampling::Sampler,
+        history: &crate::sampling::History,
+        mut rng: u64,
+    ) -> Option<(u32, u64)> {
+        if sampler.temperature != 0.1
+            || sampler.top_k != 50
+            || sampler.top_p != 1.
+            || sampler.min_p != 0.
+            || sampler.repetition_penalty != 1.1
+            || sampler.presence_penalty != 0.
+            || sampler.frequency_penalty != 0.
+            || self.overflow
+            || !self.lse.is_finite()
+            || !self.threshold.is_finite()
+            || self.ids.len() != self.logits.len()
+            || self.ids.len() < 50
+            || self.ids.len() > SAMPLE_CAPACITY as usize
+        {
+            return None;
+        }
+        let mut seen = std::collections::HashSet::with_capacity(self.ids.len());
+        let mut best = (0, f64::NEG_INFINITY);
+        for (&id, &bits) in self.ids.iter().zip(&self.logits) {
+            let v = half::f16::from_bits(bits).to_f64();
+            if id >= 128000 || !seen.insert(id) || !v.is_finite() || v.abs() > 256. {
+                return None;
+            }
+            if v > best.1 {
+                best = (id, v);
+            }
+        }
+        let (winner, top) = best;
+        // Bound the missing F16 logits by rounding the screening threshold
+        // upwards. Include *every* omitted row when bounding the LSE.
+        let limit = f64::from(self.threshold) + f64::from(self.threshold).abs() / 1024. + 1e-6;
+        if limit >= top {
+            return None;
+        }
+        let repeats = history
+            .tree_penalties(false)
+            .iter()
+            .filter(|&&id| id == winner)
+            .count();
+        if repeats > 20 {
+            return None;
+        }
+        let loss = if repeats == 0 {
+            0.
+        } else {
+            let sum = self
+                .logits
+                .iter()
+                .map(|&bits| (half::f16::from_bits(bits).to_f64() - top).exp())
+                .sum::<f64>()
+                + (128000 - self.ids.len()) as f64 * (limit - top).exp();
+            // F16 normalization near |logit|=256 and |log p|<13;
+            // include slack for the F32 penalty multiplications.
+            (sum.ln() + 0.25) * (1.100_001_f64.powi(repeats as i32) - 1.)
+        };
+        // Cap the gap at 16: more distant logits can only reduce the
+        // ratio. Near the maximum both log probabilities are within 32
+        // of zero, so 1/32 covers both F16 subtractions and F32 scaling.
+        let ratio = |v: f64| {
+            let gap = (top - v).min(16.) - loss - 0.03125;
+            if gap <= 0. {
+                1.
+            } else {
+                (-gap / 0.100_001).exp()
+            }
+        };
+        // At most 49 unknown IDs on either side in canonical order.
+        // Sum *all* known competitors, even those outside top-k.
+        let mut mass = [49. * ratio(limit) + 1e-10; 2];
+        for (&id, &bits) in self.ids.iter().zip(&self.logits) {
+            if id != winner {
+                mass[usize::from(id > winner)] += ratio(half::f16::from_bits(bits).to_f64());
+            }
+        }
+        let u = crate::sampling::xorshift(&mut rng) as f64 / u64::MAX as f64;
+        (u > mass[0] && u < 1. - mass[1]).then_some((winner, rng))
+    }
+
     pub(crate) fn parse(out: &[u32]) -> Result<Self> {
         let capacity = usize::try_from(SAMPLE_CAPACITY)?;
         ensure!(
@@ -1172,8 +1641,117 @@ impl Int4Head {
 }
 
 #[cfg(test)]
+#[path = "lfm3_ar9_bounds.rs"]
+mod ar9_bounds;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "physical Apple GPU, independent thresholds for every V5 row"]
+    fn lfm3_dflash_shared_limits() -> Result<()> {
+        let peaks = [16f32, 32., 48., 64.];
+        // The first three tails each exceed the budget until the first
+        // cutoff past their gap. The last tail fits even at cutoff 8.
+        let gaps = [9., 11., 17., 21.];
+        for n in 2..=4 {
+            let mut upper = vec![0f32; n * 128000];
+            let mut partial = vec![-100f32; n * 2000];
+            for r in 0..n {
+                let start = r * 128000;
+                upper[start..start + 128000].fill(peaks[r] - gaps[r]);
+                upper[start + r * 64] = peaks[r];
+                partial[r * 2000 + r] = peaks[r];
+            }
+            let rows = n as i32;
+            let screen = [
+                Array::from_f32(&upper, &[rows, 128000])?,
+                Array::from_f32(&partial, &[rows, 2000])?,
+                Array::zeros_dtype(&[rows], Dtype::Float32)?,
+            ];
+            for (sampled, expected) in [(false, peaks), (true, [6., 20., 30., 56.])] {
+                let got = CertifiedHead::shared_limits(&screen, rows, sampled)?.to_f32()?;
+                assert_eq!(got, expected[..n], "rows={n} sampled={sampled}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "physical Apple GPU, V5 top-256 boundary and missing mass"]
+    fn lfm3_dflash_shared_interval() -> Result<()> {
+        // The first row clears the cutoff, the second is one short, and
+        // the third has 256 candidates but an ambiguous normalizer.
+        let mut y = vec![f32::NEG_INFINITY; 3 * 128000];
+        let mut upper = vec![-32f32; y.len()];
+        for (r, count) in [256, 255, 256].into_iter().enumerate() {
+            let start = r * 128000;
+            y[start..start + count].fill(32.);
+            upper[start..start + count].fill(32.);
+        }
+        upper[2 * 128000 + 256..].fill(31.);
+        let y = Array::from_f32(&y, &[3, 128000])?.astype(Dtype::Float16)?;
+        let upper = Array::from_f32(&upper, &[3, 128000])?;
+        let values = CertifiedHead::tree_interval(&y, &upper, true)?.to_f32()?;
+        ensure!(values.len() == 3 * 128000);
+        ensure!(values[..128000].iter().all(|v| v.is_finite()));
+        ensure!(values[255] > values[256]);
+        ensure!(values[128000..].iter().all(|&v| v == f32::NEG_INFINITY));
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "physical Apple GPU, force mixed sparse and complete V5 rows"]
+    fn lfm3_dflash_shared_completion() -> Result<()> {
+        let weight = Array::zeros_dtype(&[128000, 2048], Dtype::Float16)?
+            .scalar_add(1.)?
+            .astype(Dtype::Float16)?;
+        for n in 2..=4 {
+            let mut input = vec![0f32; n as usize * 2048];
+            let mut bounds = vec![-1f32; n as usize * 128000];
+            let mut markers = vec![f32::NEG_INFINITY; bounds.len()];
+            for r in 0..n as usize {
+                input[r * 2048 + 2047] = (r + 1) as f32;
+                for j in (r..128000).step_by(7) {
+                    bounds[128000 * r + j] = 0.;
+                }
+                if r % 2 == 0 {
+                    markers[r * 128000] = 0.;
+                }
+            }
+            let x = Array::from_f32(&input, &[n, 2048])?.astype(Dtype::Float16)?;
+            let bounds = Array::from_f32(&bounds, &[n, 128000])?;
+            let threshold = Array::zeros_dtype(&[n], Dtype::Float32)?;
+            let union = super::union_head();
+            let first =
+                CertifiedHead::shared_projection(&weight, &x, &bounds, &threshold, false, union)?;
+            let markers = Array::from_f32(&markers, &[n, 128000])?.astype(Dtype::Float16)?;
+            let completed =
+                CertifiedHead::shared_projection(&weight, &x, &first, &markers, true, false)?;
+            let values = first.to_f32()?;
+            let completed = completed.to_f32()?;
+            ensure!(values.len() == n as usize * 128000 && completed.len() == values.len());
+            for (r, row) in values.as_chunks::<128000>().0.iter().enumerate() {
+                let dot = (r + 1) as f32;
+                let filled = if r % 2 == 0 { 0. } else { dot };
+                for (j, &v) in row.iter().enumerate() {
+                    let active = if union {
+                        j % 7 < n as usize
+                    } else {
+                        j % 7 == r
+                    };
+                    let want = if active { dot } else { f32::NEG_INFINITY };
+                    ensure!(v == want, "shared mask {n}/{r}/{j}");
+                    ensure!(
+                        completed[r * 128000 + j] == filled,
+                        "shared retry {n}/{r}/{j}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
 
     fn rows(seed: u64, rows: usize, dims: usize) -> Vec<u16> {
         let mut state = seed;

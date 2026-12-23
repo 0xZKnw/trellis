@@ -146,6 +146,14 @@ fn reproducible_publication_and_bundle_check() {
     let info: Value = serde_json::from_slice(&fs::read(&dest).unwrap()).unwrap();
     assert_eq!(info["swift_sdk_version"], "27.1");
     assert_eq!(info["engine"]["release_tag"], "engine-v2.0.2-beta.1");
+    assert!(info["engine"].get("lfm3_blood_sha256").is_none());
+    fs::write(root.join("lfm3_blood"), "blood sidecar").unwrap();
+    assert!(desktop());
+    let updated: Value = serde_json::from_slice(&fs::read(&dest).unwrap()).unwrap();
+    assert_eq!(
+        updated["engine"]["lfm3_blood_sha256"],
+        format!("{:x}", Sha256::digest("blood sidecar"))
+    );
     assert_eq!(
         info["engine"]["sha256"],
         format!("{:x}", Sha256::digest("mlxl3"))

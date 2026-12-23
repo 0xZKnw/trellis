@@ -3957,15 +3957,22 @@ fn inspector_panel(s: &State, p: &Palette, overlay: bool) -> El {
         .px(16.0)
         .pb(20.0)
         .gap(24.0)
-        .child(context_settings(s, p, &k))
-        .child(setting_card(
-            p,
-            l("Échantillonnage", "Sampling"),
-            icon::DIAL,
-            sampling_controls(s, p, &k),
-        ));
-    for card in crate::accel_view::inspector_cards(s, p, &k) {
-        body = body.child(card)
+        .child(context_settings(s, p, &k));
+    // Compact windows have no toolbar badge. Keep the LFM3 switch in view.
+    let mut cards = crate::accel_view::inspector_cards(s, p, &k);
+    let sampling = setting_card(
+        p,
+        l("Échantillonnage", "Sampling"),
+        icon::DIAL,
+        sampling_controls(s, p, &k),
+    );
+    if s.lfm3_dflash() {
+        cards.push(sampling);
+    } else {
+        cards.insert(0, sampling);
+    }
+    for card in cards {
+        body = body.child(card);
     }
     let info = s.ready_info();
     if let Some(runtime) = info.map(|i| i.runtime.clone()).filter(|r| !r.is_empty()) {

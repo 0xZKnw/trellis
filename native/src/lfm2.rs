@@ -867,7 +867,7 @@ impl Projection {
         ensure!(
             self.bias.is_none()
                 && x.shape().len() == 2
-                && (1..=LFM3_VERIFY_MAX_ROWS).contains(&x.shape()[0])
+                && (1..=16).contains(&x.shape()[0])
                 && x.shape()[1] == self.logical_input
                 && x.dtype() == Dtype::Float16
                 && weight.dtype() == Dtype::Float16
@@ -951,6 +951,11 @@ impl Projection {
 /// LFM3-PLD: anchor plus at most three prompt-lookup proposals.
 pub(crate) const LFM3_VERIFY_MAX_ROWS: i32 = 4;
 
+#[cfg(test)]
+thread_local! {
+    static DF14_SUBMITS:std::cell::Cell<usize>=const {std::cell::Cell::new(0)};
+}
+
 pub(crate) enum ProjectionBundle<const N: usize> {
     Separate(Box<[Projection; N]>),
     Grouped(Box<Exl3Group>),
@@ -991,6 +996,20 @@ impl<const N: usize> ProjectionBundle<N> {
     }
 
     pub(crate) fn forward(&self, x: &Array) -> Result<Vec<Array>> {
+        if N == 2
+            && crate::linear::lfm3_verify_options().pair
+            && let Self::Separate(p) = self
+            && p.iter()
+                .all(|v| v.bias.is_none() && v.logical_input == 2048 && v.logical_output == 7680)
+            && let (ProjectionWeights::Exl3(a), ProjectionWeights::Exl3(b)) =
+                (&p[0].weights, &p[1].weights)
+            && let Some(out) = a.verify_ffn_pair(b, x)?
+        {
+            for v in p.iter() {
+                crate::calibration_capture::observe(&v.name, x)?;
+            }
+            return Ok(out);
+        }
         match self {
             Self::Grouped(g) => g.forward(x),
             Self::Separate(p) => p.iter().map(|p| p.forward(x)).collect(),
@@ -1121,7 +1140,13 @@ impl Attention {
         })
     }
 
-    fn forward(&mut self, x: &Array, offset: i32, set: Option<&SetMask>) -> Result<Array> {
+    fn forward(
+        &mut self,
+        x: &Array,
+        offset: i32,
+        set: Option<&SetMask>,
+        step: Option<&ArStep>,
+    ) -> Result<Array> {
         let time = *x
             .shape()
             .get(1)
@@ -1137,8 +1162,25 @@ impl Attention {
             .rms_norm(&self.k_norm, self.eps)?
             .transpose(&[0, 2, 1, 3])?;
         if let Some(rope) = &self.lfm3_rope {
-            q = rope.apply(&q, offset)?;
-            k = rope.apply(&k, offset)?;
+            if let Some(step) = step
+                && step.options.rope
+                && q.shape() == [1, 16, 1, 128]
+                && k.shape() == [1, 4, 1, 128]
+                && q.dtype() == Dtype::Float16
+                && k.dtype() == Dtype::Float16
+            {
+                // With one token T and H can trade places without moving data.
+                (q, k) = step.rotations.apply(
+                    rope,
+                    &q.reshape(&[1, 1, 16, 128])?,
+                    &k.reshape(&[1, 1, 4, 128])?,
+                    offset,
+                    &[0],
+                )?;
+            } else {
+                q = rope.apply(&q, offset)?;
+                k = rope.apply(&k, offset)?;
+            }
         } else {
             q = q.rope(self.head_dim, self.theta, offset)?;
             k = k.rope(self.head_dim, self.theta, offset)?;
@@ -1154,7 +1196,10 @@ impl Attention {
             Some(previous) => Array::concatenate(&[previous, &v], 2)?,
             None => v,
         };
-        let attended = if let Some(window) = self.window {
+        let attended = if let Some(window) = self.window
+            && !(step.is_some_and(|s| s.options.mask)
+                && crate::lfm3::unmasked_step(time, keys.shape()[2], window))
+        {
             let key_count = keys.shape()[2];
             let mask = crate::lfm3::sliding_mask(time, key_count, window)?.astype(q.dtype())?;
             Array::sdpa_mask(&q, &keys, &values, (self.head_dim as f32).powf(-0.5), &mask)?
@@ -1183,7 +1228,19 @@ impl Attention {
                 time > 1,
             )?
         };
-        let out = if let Some(projection) = &self.gate {
+        let out = if step.is_some_and(|s| s.options.gate)
+            && let Some(projection) = &self.gate
+            && let Some(w) = projection.dense_weight()
+            && w.shape() == [16, 2048]
+            && w.dtype() == Dtype::Float16
+            && x.shape() == [1, 1, 2048]
+            && x.dtype() == Dtype::Float16
+            && attended.shape() == [1, 16, 1, 128]
+            && attended.dtype() == Dtype::Float16
+        {
+            crate::calibration_capture::observe(&projection.name, x)?;
+            crate::lfm3_kernels::tree_gate(x, w, &attended)?
+        } else if let Some(projection) = &self.gate {
             let gate = projection.forward(x)?;
             if attended.dtype() == Dtype::Float16 && gate.dtype() == Dtype::Float16 {
                 crate::lfm3_kernels::attention_gate(&attended, &gate)?
@@ -1211,7 +1268,12 @@ impl Attention {
 
     /// LFM3-PLD: `rows` T1 steps without mutating the cache. Every query sees
     /// exactly the keys its T1 step would see (same count, same SWA mask).
-    fn verify(&self, x: &Array, offset: i32) -> Result<(Array, PendingLayer)> {
+    fn verify(
+        &self,
+        x: &Array,
+        offset: i32,
+        tree: Option<&TreePlan<'_>>,
+    ) -> Result<(Array, PendingLayer)> {
         let time = *x
             .shape()
             .get(1)
@@ -1222,84 +1284,150 @@ impl Attention {
             .as_ref()
             .context("verification requires LFM3 RoPE")?;
         let projections = self.qkv.forward(x)?;
-        let q = rope.apply(
-            &projections[0]
-                .reshape(&[1, time, self.heads, self.head_dim])?
-                .rms_norm(&self.q_norm, self.eps)?
-                .transpose(&[0, 2, 1, 3])?,
-            offset,
-        )?;
-        let k = rope.apply(
-            &projections[1]
-                .reshape(&[1, time, self.kv_heads, self.head_dim])?
-                .rms_norm(&self.k_norm, self.eps)?
-                .transpose(&[0, 2, 1, 3])?,
-            offset,
-        )?;
+        let rotate = |a: &Array| match tree {
+            Some(plan) => match &plan.device {
+                Some(device) => rope.apply_device_depths(a, offset, device.depths),
+                None => rope.apply_depths(a, offset, &plan.tree.context("missing tree")?.depths),
+            },
+            None => rope.apply(a, offset),
+        };
+        let q = projections[0]
+            .reshape(&[1, time, self.heads, self.head_dim])?
+            .rms_norm(&self.q_norm, self.eps)?;
+        let k = projections[1]
+            .reshape(&[1, time, self.kv_heads, self.head_dim])?
+            .rms_norm(&self.k_norm, self.eps)?;
+        let (q, k) = if let Some(plan) = tree
+            && let Some(t) = plan.tree
+            && let Some(rotations) = &plan.rotations
+            && (self.heads, self.kv_heads, self.head_dim) == (16, 4, 128)
+            && q.dtype() == Dtype::Float16
+            && k.dtype() == Dtype::Float16
+        {
+            rotations.apply(rope, &q, &k, offset, &t.depths)?
+        } else {
+            (
+                rotate(&q.transpose(&[0, 2, 1, 3])?)?,
+                rotate(&k.transpose(&[0, 2, 1, 3])?)?,
+            )
+        };
         let v = projections[2]
             .reshape(&[1, time, self.kv_heads, self.head_dim])?
             .transpose(&[0, 2, 1, 3])?;
         let previous = self.keys.as_ref().map_or(0, |keys| keys.shape()[2]);
         let scale = (self.head_dim as f32).powf(-0.5);
         let mut attended = Vec::with_capacity(time as usize);
-        for row in 0..time {
-            let k_row = k.slice(2, row, row + 1)?;
-            let v_row = v.slice(2, row, row + 1)?;
-            // Keys T1 holds before this row: the trimmed cache plus earlier rows.
-            let held = previous + row;
-            let start = self.window.map_or(0, |w| (held - (w - 1)).max(0));
-            let past = |cache: &Option<Array>, rows: &Array| -> Result<Option<Array>> {
-                let mut parts = Vec::new();
-                if let Some(cache) = cache
-                    && start < previous
+        // Build the pending KV just once. Contiguous ancestor ranges are
+        // views; branches gather only the new rows, never their siblings.
+        let extend = |cache: &Option<Array>, rows: &Array| match cache {
+            Some(cache) => Array::concatenate(&[cache, rows], 2),
+            None => rows.try_clone(),
+        };
+        let keys = extend(&self.keys, &k)?;
+        let values = extend(&self.values, &v)?;
+        let mut row = 0;
+        if let Some(plan) = tree
+            && (previous + time < 1024
+                || (previous + time <= 32768 && crate::array::base_m5_attention()))
+            && self.heads == 16
+            && self.kv_heads == 4
+            && self.head_dim == 128
+            && [&q, &keys, &values]
+                .iter()
+                .all(|a| a.dtype() == Dtype::Float16)
+        {
+            static PREFETCH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let preload = match &self.output.weights {
+                ProjectionWeights::Exl3(w)
+                    if *PREFETCH.get_or_init(|| {
+                        std::env::var("MLXL3_LFM3_PREFETCH").as_deref() == Ok("1")
+                    }) =>
                 {
-                    parts.push(cache.slice(2, start, previous)?);
+                    Some(w.prefetch_words()?)
                 }
-                let first = (start - previous).max(0);
-                if first < row {
-                    parts.push(rows.slice(2, first, row)?);
+                _ => None,
+            };
+            attended.push(crate::lfm3_kernels::tree_attention(
+                &q,
+                &keys,
+                &values,
+                &plan.masks,
+                self.window.unwrap_or(32768),
+                plan.device.map_or(0, |p| p.prior),
+                preload.as_ref(),
+            )?);
+            row = time;
+        }
+        ensure!(
+            row == time || tree.is_none_or(|t| t.device.is_none()),
+            "unsupported queued attention"
+        );
+        while row < time {
+            let path = tree.map(|t| &t.paths[row as usize]);
+            let count = path.map_or(row + 1, |p| p.count);
+            let end = previous + count;
+            let start = self.window.map_or(0, |w| (end - w).max(0));
+            // Same depth means identical sequence length. Batch the queries
+            // without padding or changing the single-query SDPA reduction.
+            let group = tree
+                .and_then(|t| t.groups.get(&(row as usize)))
+                .filter(|_| end - start <= 1024);
+            let batch = group.map_or(1, |g| g.shape()[0]);
+            let visible = |all: &Array| -> Result<Array> {
+                let Some(ids) = group else {
+                    return visible_kv(all, previous, start, end, path);
+                };
+                let new = all
+                    .slice(2, previous, previous + time)?
+                    .take(ids, 2)?
+                    .reshape(&[self.kv_heads, batch, count, self.head_dim])?
+                    .transpose(&[1, 0, 2, 3])?;
+                if start >= previous {
+                    return new.slice(2, start - previous, count);
                 }
-                Ok(match parts.len() {
-                    0 => None,
-                    1 => parts.pop(),
-                    _ => Some(Array::concatenate(&parts.iter().collect::<Vec<_>>(), 2)?),
-                })
+                let prefix = all.slice(2, start, previous)?.broadcast_to(&[
+                    batch,
+                    self.kv_heads,
+                    previous - start,
+                    self.head_dim,
+                ])?;
+                Array::concatenate(&[&prefix, &new], 2)
             };
-            let keys = match past(&self.keys, &k)? {
-                Some(past) => Array::concatenate(&[&past, &k_row], 2)?,
-                None => k_row,
-            };
-            let values = match past(&self.values, &v)? {
-                Some(past) => Array::concatenate(&[&past, &v_row], 2)?,
-                None => v_row,
-            };
-            let q_row = q.slice(2, row, row + 1)?;
-            attended.push(if let Some(window) = self.window {
+            let keys = visible(&keys)?;
+            let values = visible(&values)?;
+            let q_row = q.slice(2, row, row + batch)?.transpose(&[2, 1, 0, 3])?;
+            let result = if let Some(window) = self.window {
                 let mask =
                     crate::lfm3::sliding_mask(1, keys.shape()[2], window)?.astype(q.dtype())?;
                 Array::sdpa_mask(&q_row, &keys, &values, scale, &mask)?
             } else {
                 Array::sdpa(&q_row, &keys, &values, scale, false)?
-            });
+            };
+            attended.push(result.transpose(&[2, 1, 0, 3])?);
+            row += batch;
         }
         let attended = Array::concatenate(&attended.iter().collect::<Vec<_>>(), 2)?;
-        let gate = self
+        let projection = self
             .gate
             .as_ref()
-            .context("verification requires the LFM3 attention gate")?
-            .forward(x)?;
-        ensure!(
-            attended.dtype() == Dtype::Float16 && gate.dtype() == Dtype::Float16,
-            "LFM3 verification requires F16 attention"
-        );
-        let out = crate::lfm3_kernels::attention_gate(&attended, &gate)?;
-        let keys = match &self.keys {
-            Some(cache) => Array::concatenate(&[cache, &k], 2)?,
-            None => k,
-        };
-        let values = match &self.values {
-            Some(cache) => Array::concatenate(&[cache, &v], 2)?,
-            None => v,
+            .context("verification requires the LFM3 attention gate")?;
+        let out = if tree.is_some_and(|plan| plan.batch_gate)
+            && let Some(w) = projection.dense_weight()
+            && w.shape() == [16, 2048]
+            && w.dtype() == Dtype::Float16
+            && x.shape() == [1, time, 2048]
+            && x.dtype() == Dtype::Float16
+            && attended.shape() == [1, 16, time, 128]
+        {
+            crate::calibration_capture::observe(&projection.name, x)?;
+            crate::lfm3_kernels::tree_gate(x, w, &attended)?
+        } else {
+            // A plain GEMM can round a gate differently from T1.
+            let gates = (0..time)
+                .map(|r| projection.forward(&x.slice(1, r, r + 1)?))
+                .collect::<Result<Vec<_>>>()?;
+            let gate = Array::concatenate(&gates.iter().collect::<Vec<_>>(), 1)?;
+            crate::lfm3_kernels::attention_gate(&attended, &gate)?
         };
         Ok((
             self.output.forward(&out)?,
@@ -1325,6 +1453,7 @@ pub(crate) struct SetMask {
 }
 
 /// LFM3-PLD: cache candidates of one verified layer, committed for a prefix.
+#[derive(Clone)]
 pub(crate) enum PendingLayer {
     /// Untrimmed cache plus every verified row.
     Attention {
@@ -1334,13 +1463,196 @@ pub(crate) enum PendingLayer {
     },
     /// Convolution state after each verified row.
     Conv(Vec<Array>),
+    TreeConv(Array),
 }
 
 /// LFM3-PLD: result of `Lfm2::verify_rows`; nothing changes until committed.
+#[derive(Clone)]
 pub struct Lfm3Verification {
+    hidden: Option<Array>,
     rows: i32,
     offset: i32,
     layers: Vec<PendingLayer>,
+    paths: Option<Vec<TreePath>>,
+}
+
+impl Lfm3Verification {
+    // Resolve only after the two-cycle graph completes. Remove siblings
+    // from the pending prefix before handing it to the ordinary commit.
+    pub(crate) fn bind_device_tree(
+        &mut self,
+        tree: &crate::speculative::DraftTree,
+        prior: Option<(i32, &[i32])>,
+    ) -> Result<()> {
+        ensure!(
+            tree.is_valid()
+                && tree.rows() == self.rows as usize
+                && self.paths.as_ref().is_some_and(Vec::is_empty)
+        );
+        self.paths = Some(
+            (0..tree.rows())
+                .map(|r| TreePath::new(&tree.parents, r))
+                .collect::<Result<_>>()?,
+        );
+        if let Some((n, path)) = prior {
+            let count = i32::try_from(path.len())?;
+            ensure!(
+                (1..=16).contains(&n)
+                    && (1..=n).contains(&count)
+                    && path.iter().all(|i| (0..n).contains(i))
+            );
+            let ids = Array::from_i32(path, &[count])?;
+            self.offset += count;
+            for layer in &mut self.layers {
+                if let PendingLayer::Attention {
+                    keys,
+                    values,
+                    previous,
+                } = layer
+                {
+                    let start = *previous - n;
+                    ensure!(start > 0);
+                    let select = |x: &Array| {
+                        Array::concatenate(
+                            &[
+                                &x.slice(2, 0, start)?,
+                                &x.slice(2, start, *previous)?.take(&ids, 2)?,
+                                &x.slice(2, *previous, *previous + self.rows)?,
+                            ],
+                            2,
+                        )
+                    };
+                    *keys = select(keys)?;
+                    *values = select(values)?;
+                    *previous = start + count;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn async_hidden(&self) -> Result<()> {
+        self.hidden
+            .as_ref()
+            .context("missing preview activations")?
+            .async_eval()
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct DeviceTree<'a> {
+    pub ids: &'a Array,
+    pub depths: &'a Array,
+    pub masks: &'a Array,
+    pub ancestors: &'a Array,
+    pub prior: i32,
+}
+
+struct TreePlan<'a> {
+    tree: Option<&'a crate::speculative::DraftTree>,
+    rotations: Option<crate::lfm3::TreeRotations>,
+    batch_gate: bool,
+    device: Option<DeviceTree<'a>>,
+    masks: Array,
+    paths: Vec<TreePath>,
+    ancestors: Array,
+    groups: std::collections::BTreeMap<usize, Array>,
+}
+
+impl<'a> TreePlan<'a> {
+    fn new(tree: &'a crate::speculative::DraftTree) -> Result<Self> {
+        let mut paths = Vec::new();
+        let mut groups = std::collections::BTreeMap::new();
+        let mut ancestors = Vec::new();
+        let mut masks = Vec::new();
+        let mut rows = Vec::new();
+        let mut first = 0;
+        for r in 0..tree.rows() {
+            let path = crate::lfm3::tree_path(&tree.parents, r).context("invalid LFM3 path")?;
+            masks.push(crate::lfm3::path_mask(&path).context("invalid tree mask")?);
+            let len = path.len() as i32;
+            for i in len - 7..len {
+                ancestors.push(if i < 0 { i } else { path[i as usize] });
+            }
+            rows.extend_from_slice(&path);
+            paths.push(TreePath::new(&tree.parents, r)?);
+            if tree.depths.get(r + 1) != Some(&tree.depths[r]) {
+                if r > first {
+                    groups.insert(
+                        first,
+                        Array::from_i32(&rows, &[(r - first + 1) as i32, len])?,
+                    );
+                }
+                rows.clear();
+                first = r + 1;
+            }
+        }
+        static FUSIONS: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
+        let (gate, rotation) =
+            *FUSIONS.get_or_init(
+                || match std::env::var("MLXL3_LFM3_TREE_FUSIONS").as_deref() {
+                    Ok("gate") => (true, false),
+                    Ok("rope") => (false, true),
+                    Ok("both") => (true, true),
+                    _ => (false, false),
+                },
+            );
+        let eligible = (gate || rotation) && crate::array::is_m5_gpu()?;
+        Ok(Self {
+            tree: Some(tree),
+            rotations: (eligible && rotation).then(Default::default),
+            batch_gate: eligible && gate,
+            device: None,
+            paths,
+            groups,
+            masks: Array::from_u32(&masks, &[tree.rows() as i32])?,
+            ancestors: Array::from_i32(&ancestors, &[tree.rows() as i32, 7])?,
+        })
+    }
+}
+
+#[derive(Clone)]
+struct TreePath {
+    count: i32,
+    indices: Option<Array>,
+}
+
+impl TreePath {
+    fn new(parents: &[usize], row: usize) -> Result<Self> {
+        let path = crate::lfm3::tree_path(parents, row).context("invalid LFM3 parent")?;
+        let count = path.len() as i32;
+        let indices = if path.len() == row + 1 {
+            None
+        } else {
+            Some(Array::from_i32(&path, &[count])?)
+        };
+        Ok(Self { count, indices })
+    }
+
+    fn select(&self, a: &Array, axis: i32) -> Result<Array> {
+        match &self.indices {
+            Some(ids) => a.take(ids, axis),
+            None => a.slice(axis, 0, self.count),
+        }
+    }
+}
+
+fn visible_kv(
+    all: &Array,
+    previous: i32,
+    start: i32,
+    end: i32,
+    path: Option<&TreePath>,
+) -> Result<Array> {
+    let Some(path) = path.filter(|p| p.indices.is_some()) else {
+        return all.slice(2, start, end);
+    };
+    let new = path.select(&all.slice(2, previous, all.shape()[2])?, 2)?;
+    if start >= previous {
+        new.slice(2, start - previous, end - previous)
+    } else {
+        Array::concatenate(&[&all.slice(2, start, previous)?, &new], 2)
+    }
 }
 
 struct ShortConv {
@@ -1476,7 +1788,7 @@ impl ShortConv {
 
 impl ShortConv {
     /// LFM3-PLD: chain the fused T1 convolution step over each row.
-    fn verify(&self, x: &Array) -> Result<(Array, PendingLayer)> {
+    fn verify(&self, x: &Array, tree: Option<&TreePlan<'_>>) -> Result<(Array, PendingLayer)> {
         let time = *x
             .shape()
             .get(1)
@@ -1490,21 +1802,52 @@ impl ShortConv {
             bcx.dtype() == Dtype::Float16,
             "LFM3 verification requires F16 convolution"
         );
-        let mut state = match &self.state {
+        let state = match &self.state {
             Some(state) => state.try_clone()?,
             None => Array::zeros_dtype(&[1, self.length - 1, self.dim], bcx.dtype())?,
         };
+        if let Some(plan) = tree {
+            ensure!(
+                state.shape() == [1, 6, self.dim]
+                    && self.weight.shape() == [self.dim, 7, 1]
+                    && state.dtype() == Dtype::Float16
+                    && self.weight.dtype() == Dtype::Float16
+                    && bcx.shape() == [1, time, self.dim * 3]
+                    && plan.ancestors.shape() == [time, 7],
+                "invalid LFM3 tree convolution"
+            );
+            let mut out = array::metal_kernel(
+                &format!("mlxl3_lfm3_tree_conv_{}_{time}", self.dim),
+                &["bcx", "state", "weight", "ancestors"],
+                &["y", "next_state"],
+                &format!("constant uint DIM = {}u;", self.dim),
+                include_str!("../shaders/lfm3_verify_conv.metal"),
+                &[&bcx, &state, &self.weight, &plan.ancestors],
+                &[vec![1, time, self.dim], vec![time, 6, self.dim]],
+                &[Dtype::Float16; 2],
+                [self.dim, time, 1],
+                [self.dim.min(256), 1, 1],
+            )?;
+            return Ok((
+                self.output.forward(&out[0])?,
+                PendingLayer::TreeConv(out.remove(1)),
+            ));
+        }
         let mut mixed = Vec::with_capacity(time as usize);
         let mut states = Vec::with_capacity(time as usize);
         for row in 0..time {
+            let input_state = if row == 0 {
+                &state
+            } else {
+                &states[row as usize - 1]
+            };
             let (value, next) = crate::lfm3_kernels::short_conv_step(
                 &bcx.slice(1, row, row + 1)?,
-                &state,
+                input_state,
                 &self.weight,
             )?;
             mixed.push(value);
-            states.push(next.try_clone()?);
-            state = next;
+            states.push(next);
         }
         let mixed = Array::concatenate(&mixed.iter().collect::<Vec<_>>(), 1)?;
         Ok((self.output.forward(&mixed)?, PendingLayer::Conv(states)))
@@ -1788,10 +2131,16 @@ impl Layer {
         })
     }
 
-    fn forward(&mut self, x: &Array, offset: i32, set: Option<&SetMask>) -> Result<Array> {
+    fn forward(
+        &mut self,
+        x: &Array,
+        offset: i32,
+        set: Option<&SetMask>,
+        step: Option<&ArStep>,
+    ) -> Result<Array> {
         let normalized = x.rms_norm(&self.operator_norm, self.eps)?;
         let mut mixed = match &mut self.operator {
-            Operator::Attention(attention) => attention.forward(&normalized, offset, set)?,
+            Operator::Attention(attention) => attention.forward(&normalized, offset, set, step)?,
             Operator::Conv(conv) => conv.forward(&normalized)?,
         };
         if let Some(norm) = &self.post_operator_norm {
@@ -1807,15 +2156,20 @@ impl Layer {
     }
 
     /// LFM3-PLD: `forward` for several T1 rows without touching the caches.
-    fn verify(&self, x: &Array, offset: i32) -> Result<(Array, PendingLayer)> {
+    fn verify(
+        &self,
+        x: &Array,
+        offset: i32,
+        tree: Option<&TreePlan<'_>>,
+    ) -> Result<(Array, PendingLayer)> {
         ensure!(
             matches!(self.feed_forward, FeedForward::Dense { .. }),
             "verification requires dense LFM3 feed-forward layers"
         );
         let normalized = x.rms_norm(&self.operator_norm, self.eps)?;
         let (mut mixed, pending) = match &self.operator {
-            Operator::Attention(attention) => attention.verify(&normalized, offset)?,
-            Operator::Conv(conv) => conv.verify(&normalized)?,
+            Operator::Attention(attention) => attention.verify(&normalized, offset, tree)?,
+            Operator::Conv(conv) => conv.verify(&normalized, tree)?,
         };
         if let Some(norm) = &self.post_operator_norm {
             mixed = mixed.rms_norm(norm, self.eps)?;
@@ -1869,6 +2223,27 @@ pub struct SampledStep {
     pub certified: bool,
     /// Check oracle only: the full-head row of a certified step.
     pub reference: Option<Vec<f32>>,
+}
+
+/// Canonical law for the bridge, plus the optional full-head check row.
+pub struct SampledLaw {
+    pub distribution: crate::sampling::Distribution,
+    pub certified: bool,
+    pub reference: Option<Vec<f32>>,
+}
+
+pub(crate) enum SampleOutput {
+    Row(SampledStep, Option<Vec<u32>>),
+    Draw((u32, u64), Option<Vec<f32>>),
+}
+
+impl SampleOutput {
+    pub(crate) fn row(self) -> Result<(SampledStep, Option<Vec<u32>>)> {
+        match self {
+            Self::Row(step, ids) => Ok((step, ids)),
+            Self::Draw(..) => anyhow::bail!("a draw cannot provide a distribution"),
+        }
+    }
 }
 
 /// LFM3-EMBED-LAZY: the input embedding table, resident in F16 or read
@@ -1953,7 +2328,43 @@ pub(crate) fn lazy_embeddings_enabled(separate_head: bool, flag: Option<&[u8]>) 
     separate_head && flag == Some(b"1")
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+struct ArOptions {
+    rope: bool,
+    gate: bool,
+    mask: bool,
+    stride: usize,
+    nt2: bool,
+    compact: bool,
+    draw: bool,
+}
+
+impl ArOptions {
+    fn parse(mode: &str) -> Self {
+        let fused = matches!(mode, "all" | "all4" | "all8" | "q5all" | "fast5" | "draw5");
+        Self {
+            rope: fused || mode == "rope",
+            gate: fused || mode == "gate",
+            mask: fused || mode == "mask",
+            stride: match mode {
+                "pipe4" | "all4" | "pipe5" | "q5all" | "fast5" | "draw5" => 4,
+                "pipe8" | "all8" | "nt8" | "fast8" => 8,
+                _ => 0,
+            },
+            nt2: matches!(mode, "nt8" | "fast8"),
+            compact: matches!(mode, "fast8" | "fast5" | "draw5"),
+            draw: mode == "draw5",
+        }
+    }
+}
+
+struct ArStep {
+    options: ArOptions,
+    rotations: crate::lfm3::TreeRotations,
+}
+
 pub struct Lfm2 {
+    ar: ArOptions,
     embeddings: Embeddings,
     /// Checkpoint record of the embedding table, kept for mode switches.
     /// Name and record, boxed to keep the model enum small.
@@ -2029,7 +2440,7 @@ impl Lfm2 {
             };
             let mut hidden = self.embed_tokens(tokens)?;
             for layer in &mut self.layers {
-                hidden = layer.forward(&hidden, 0, Some(&set))?;
+                hidden = layer.forward(&hidden, 0, Some(&set), None)?;
             }
             let first = hidden.slice(1, 0, 1)?.rms_norm(&self.norm, self.eps)?;
             first.astype(Dtype::Float32)?.to_f32()
@@ -2249,7 +2660,20 @@ impl Lfm2 {
         }
         let moe_exact_prefill = exact_moe_prefill_config(&config, attention.len(), true)
             && exact_moe_projection_metadata(checkpoint);
+        let mode = std::env::var("MLXL3_LFM3_AR").unwrap_or_default();
+        let ar = ArOptions::parse(&mode);
         Ok(Self {
+            ar: if ar != ArOptions::default()
+                && crate::lfm3::ar_model(
+                    checkpoint.model_type == "lfm3",
+                    checkpoint.bits,
+                    array::is_m5_gpu()?,
+                    matches!(mode.as_str(), "pipe5" | "q5all" | "fast5" | "draw5"),
+                ) {
+                ar
+            } else {
+                ArOptions::default()
+            },
             embeddings,
             embedding_source: Box::new((embedding_name, embedding_info)),
             norm,
@@ -2325,7 +2749,23 @@ impl Lfm2 {
         tokens: &[u32],
         embedded: Option<Array>,
     ) -> Result<Array> {
-        self.forward_with(tokens, embedded, |model, hidden, time| {
+        self.forward_captured(tokens, embedded, None)
+    }
+
+    pub(crate) fn draft_head(&self) -> Result<&Array> {
+        self.head
+            .as_ref()
+            .and_then(Projection::dense_weight)
+            .context("LFM3 DFlash2 requires a dense target head")
+    }
+
+    pub(crate) fn forward_captured(
+        &mut self,
+        tokens: &[u32],
+        embedded: Option<Array>,
+        taps: Option<&mut Vec<Array>>,
+    ) -> Result<Array> {
+        self.forward_with(tokens, embedded, taps, false, |model, hidden, time| {
             match &model.head {
                 Some(head) => head.forward(hidden)?,
                 None => hidden.matmul(&model.embeddings.table()?.transpose(&[1, 0])?)?,
@@ -2392,7 +2832,7 @@ impl Lfm2 {
             self.certified_head.is_some(),
             "certified LFM2 head is not enabled"
         );
-        self.forward_with(tokens, embedded, |model, hidden, _| {
+        self.forward_with(tokens, embedded, None, false, |model, hidden, _| {
             let head = model
                 .head
                 .as_ref()
@@ -2435,6 +2875,10 @@ impl Lfm2 {
         })
     }
 
+    pub(crate) fn adaptive_draw_available(&self) -> bool {
+        self.ar.draw
+    }
+
     /// L1 (default for sampled steps, `MLXL3_LFM3_CERT_SAMPLE=0` disables it):
     /// one T1 step returning the log probabilities `Sampler::distribution`
     /// receives. Certified steps keep
@@ -2449,8 +2893,9 @@ impl Lfm2 {
         embedded: Option<Array>,
         sampler: &crate::sampling::Sampler,
         history: &crate::sampling::History,
-        check: bool,
-    ) -> Result<SampledStep> {
+        (check, rng): (bool, Option<u64>),
+        taps: Option<&mut Vec<Array>>,
+    ) -> Result<SampleOutput> {
         ensure!(
             tokens.len() == 1,
             "certified LFM2 head steps take one token"
@@ -2462,7 +2907,7 @@ impl Lfm2 {
             ),
             "certified LFM2 sampling head is not enabled"
         );
-        self.forward_with(tokens, embedded, |model, hidden, _| {
+        self.forward_with(tokens, embedded, taps, true, |model, hidden, _| {
             let head = model
                 .head
                 .as_ref()
@@ -2471,6 +2916,7 @@ impl Lfm2 {
                 head.forward(hidden)?.slice(1, 0, 1)?.log_probs()?.to_f32()
             };
             let mut values = None;
+            let mut ids = None;
             if let (Some(crate::lfm3_cert_head::Screen::Int8(certified)), Some(weight), Some(k)) = (
                 &model.certified_head,
                 head.dense_weight(),
@@ -2478,15 +2924,34 @@ impl Lfm2 {
             ) && hidden.dtype() == Dtype::Float16
             {
                 let x = hidden.reshape(&[1, hidden.shape()[hidden.shape().len() - 1]])?;
-                let rows = certified.sample(weight, &x, k)?;
-                values = crate::lfm3_cert_head::certified_values(
-                    &rows,
-                    usize::try_from(model.vocab_size)?,
-                    sampler,
-                    history,
-                );
+                let (rows, safe) = if model.ar.compact && !model.ar.nt2 {
+                    certified.sample_checked(weight, &x, k, true)?
+                } else {
+                    (certified.sample(weight, &x, k)?, true)
+                };
+                if safe {
+                    values = crate::lfm3_cert_head::certified_values(
+                        &rows,
+                        usize::try_from(model.vocab_size)?,
+                        sampler,
+                        history,
+                    );
+                }
+                if model.ar.compact && values.is_some() {
+                    ids = Some(rows.ids);
+                } else if model.ar.draw
+                    && values.is_none()
+                    && model.vocab_size == 128000
+                    && let Some(state) = rng
+                    && let Some(draw) = rows.dominant_draw(sampler, history, state)
+                {
+                    return Ok(SampleOutput::Draw(
+                        draw,
+                        if check { Some(full()?) } else { None },
+                    ));
+                }
             }
-            Ok(match values {
+            let step = match values {
                 Some(values) => SampledStep {
                     values,
                     certified: true,
@@ -2497,7 +2962,8 @@ impl Lfm2 {
                     certified: false,
                     reference: None,
                 },
-            })
+            };
+            Ok(SampleOutput::Row(step, ids))
         })
     }
 
@@ -2505,6 +2971,8 @@ impl Lfm2 {
         &mut self,
         tokens: &[u32],
         embedded: Option<Array>,
+        mut taps: Option<&mut Vec<Array>>,
+        sampled: bool,
         finish: impl FnOnce(&Self, &Array, i32) -> Result<T>,
     ) -> Result<T> {
         ensure!(
@@ -2534,8 +3002,30 @@ impl Lfm2 {
                 Some(hidden) => hidden,
                 None => self.embed_tokens(tokens)?,
             };
-            for layer in &mut self.layers {
-                hidden = layer.forward(&hidden, self.offset, None)?;
+            let step = (time == 1
+                && (taps.is_none() || sampled)
+                && self.ar != ArOptions::default())
+            .then(|| ArStep {
+                options: self.ar,
+                rotations: Default::default(),
+            });
+            let layers = self.layers.len();
+            for (index, layer) in self.layers.iter_mut().enumerate() {
+                hidden = if step.is_some() && self.ar.nt2 {
+                    crate::linear::with_lfm3_nt2(|| {
+                        layer.forward(&hidden, self.offset, None, step.as_ref())
+                    })?
+                } else {
+                    layer.forward(&hidden, self.offset, None, step.as_ref())?
+                };
+                if step.is_some() && crate::lfm3::ar_submit(index, layers, self.ar.stride) {
+                    hidden.async_eval()?;
+                }
+                if let Some(taps) = taps.as_deref_mut()
+                    && crate::lfm3::DRAFT_LAYERS.contains(&index)
+                {
+                    taps.push(hidden.try_clone()?);
+                }
             }
             let hidden = hidden.rms_norm(&self.norm, self.eps)?;
             let value = finish(self, &hidden, time)?;
@@ -2595,7 +3085,7 @@ impl Lfm2 {
                 None => self.embed_tokens(tokens)?,
             };
             for layer in &mut self.layers {
-                hidden = layer.forward(&hidden, 0, Some(&set))?;
+                hidden = layer.forward(&hidden, 0, Some(&set), None)?;
             }
             let hidden = hidden.rms_norm(&self.norm, self.eps)?;
             hidden.eval()?;
@@ -2658,7 +3148,7 @@ impl Lfm2 {
                         let position = self.offset + row as i32;
                         let mixed = match &mut layer.operator {
                             Operator::Attention(attention) => {
-                                attention.forward(&input, position, None)?
+                                attention.forward(&input, position, None, None)?
                             }
                             Operator::Conv(conv) => conv.forward(&input)?,
                         };
@@ -2713,11 +3203,168 @@ impl Lfm2 {
         &self,
         tokens: &[u32],
         hidden: Array,
+        taps: Option<&mut Vec<Array>>,
+    ) -> Result<(Array, Lfm3Verification)> {
+        self.verify_batch(tokens, hidden, taps, None)
+    }
+
+    pub(crate) fn verify_tree(
+        &self,
+        tree: &crate::speculative::DraftTree,
+        taps: &mut Vec<Array>,
+    ) -> Result<(Array, Lfm3Verification)> {
+        ensure!(
+            (2..=16).contains(&tree.rows()) && tree.is_valid(),
+            "invalid LFM3 verification tree"
+        );
+        crate::linear::with_lfm3_verify(|| {
+            self.verify_batch(
+                &tree.tokens,
+                self.embed_tokens(&tree.tokens)?,
+                Some(taps),
+                Some(TreePlan::new(tree)?),
+            )
+        })
+    }
+
+    pub(crate) fn queue_available(&self) -> bool {
+        matches!(&self.embeddings, Embeddings::Resident(_)) && crate::array::base_m5_attention()
+    }
+
+    pub(crate) fn device_embeddings(&self, ids: &Array) -> Result<Array> {
+        let Embeddings::Resident(table) = &self.embeddings else {
+            anyhow::bail!("queue requires resident embeddings")
+        };
+        ensure!(
+            ids.dtype() == Dtype::UInt32
+                && ids.shape().len() == 1
+                && (1..=16).contains(&ids.shape()[0])
+        );
+        table.take(ids, 0)
+    }
+
+    pub(crate) fn verify_device(
+        &self,
+        device: DeviceTree<'_>,
+        taps: &mut Vec<Array>,
+    ) -> Result<(Array, Lfm3Verification)> {
+        let n = device.ids.shape()[0];
+        ensure!(
+            (2..=16).contains(&n)
+                && matches!(device.prior, 0..=16)
+                && device.depths.shape() == [n]
+                && device.ancestors.shape() == [n, 7]
+                && device.masks.shape() == [n]
+        );
+        let plan = TreePlan {
+            tree: None,
+            rotations: None,
+            batch_gate: false,
+            device: Some(device),
+            masks: device.masks.try_clone()?,
+            ancestors: device.ancestors.try_clone()?,
+            paths: vec![],
+            groups: Default::default(),
+        };
+        let h = self
+            .device_embeddings(device.ids)?
+            .reshape(&[1, n, self.embeddings.dim()])?;
+        crate::linear::with_lfm3_verify(|| {
+            self.verify_batch(&vec![0; n as usize], h, Some(taps), Some(plan))
+        })
+    }
+
+    // The second graph uses all first-cycle K/V rows. Its mask excludes
+    // siblings. Convolutions need just the selected leaf's final state.
+    pub(crate) fn verify_following(
+        &mut self,
+        first: &Lfm3Verification,
+        leaf: &Array,
+        device: DeviceTree<'_>,
+        taps: &mut Vec<Array>,
+    ) -> Result<(Array, Lfm3Verification)> {
+        ensure!(
+            first.layers.len() == self.layers.len()
+                && device.prior == first.rows
+                && first.offset == self.offset
+                && leaf.shape() == [1]
+        );
+        let mut caches = first
+            .layers
+            .iter()
+            .map(|p| -> Result<_> {
+                Ok(match p {
+                    PendingLayer::Attention { keys, values, .. } => {
+                        (Some(keys.try_clone()?), Some(values.try_clone()?))
+                    }
+                    PendingLayer::TreeConv(states) => (Some(states.take(leaf, 0)?), None),
+                    _ => anyhow::bail!("expected tree states"),
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let swap = |model: &mut Self, caches: &mut [(Option<Array>, Option<Array>)]| {
+            for (layer, (a, b)) in model.layers.iter_mut().zip(caches) {
+                match &mut layer.operator {
+                    Operator::Attention(att) => {
+                        std::mem::swap(&mut att.keys, a);
+                        std::mem::swap(&mut att.values, b);
+                    }
+                    Operator::Conv(conv) => std::mem::swap(&mut conv.state, a),
+                }
+            }
+        };
+        swap(self, &mut caches);
+        let result = self.verify_device(device, taps);
+        swap(self, &mut caches);
+        result
+    }
+
+    pub(crate) fn screen_tree_sample(&self, pending: &Lfm3Verification) -> Result<Option<Array>> {
+        let Some(crate::lfm3_cert_head::Screen::Int8(screen)) = &self.certified_head else {
+            return Ok(None);
+        };
+        if !(std::env::var("MLXL3_LFM3_TREE_HEAD").as_deref() == Ok("1")
+            || crate::lfm3_cert_head::shared_tree_head(pending.rows))
+            || !crate::array::base_m5_attention()
+            || !crate::array::supports_exl3_tensor_ops()?
+        {
+            return Ok(None);
+        }
+        Ok(Some(screen.tree_probabilities(
+            self.draft_head()?,
+            pending.hidden.as_ref().context("missing hidden rows")?,
+        )?))
+    }
+
+    pub(crate) fn screen_tree(&self, pending: &Lfm3Verification) -> Result<Array> {
+        let Some(crate::lfm3_cert_head::Screen::Int8(screen)) = &self.certified_head else {
+            anyhow::bail!("missing int8 verification screen")
+        };
+        screen.verify_greedy(
+            self.draft_head()?,
+            pending
+                .hidden
+                .as_ref()
+                .context("missing tree activations")?,
+        )
+    }
+
+    fn verify_batch(
+        &self,
+        tokens: &[u32],
+        hidden: Array,
+        mut taps: Option<&mut Vec<Array>>,
+        tree: Option<TreePlan<'_>>,
     ) -> Result<(Array, Lfm3Verification)> {
         let rows = i32::try_from(tokens.len()).context("too many verification rows")?;
+        let max_rows = if tree.is_some() {
+            16
+        } else {
+            LFM3_VERIFY_MAX_ROWS
+        };
         ensure!(
-            (2..=LFM3_VERIFY_MAX_ROWS).contains(&rows),
-            "LFM3 verification requires 2 to {LFM3_VERIFY_MAX_ROWS} rows"
+            (2..=max_rows).contains(&rows),
+            "LFM3 verification requires 2 to {max_rows} rows"
         );
         ensure!(
             tokens.iter().all(|&token| token < self.vocab_size as u32),
@@ -2737,9 +3384,23 @@ impl Lfm2 {
             .context("LFM3 verification requires a dense head")?;
         let mut hidden = hidden;
         let mut layers = Vec::with_capacity(self.layers.len());
-        for layer in &self.layers {
-            let (next, pending) = layer.verify(&hidden, self.offset)?;
+        let submit = crate::linear::mixed_rows(rows)
+            && tree.is_some()
+            && self.ar.draw
+            && crate::linear::lfm3_verify_options().pipe;
+        for (index, layer) in self.layers.iter().enumerate() {
+            let (next, pending) = layer.verify(&hidden, self.offset, tree.as_ref())?;
             hidden = next;
+            if submit && crate::lfm3::ar_submit(index, self.layers.len(), 4) {
+                hidden.async_eval()?;
+                #[cfg(test)]
+                DF14_SUBMITS.set(DF14_SUBMITS.get() + 1);
+            }
+            if let Some(taps) = taps.as_deref_mut()
+                && crate::lfm3::DRAFT_LAYERS.contains(&index)
+            {
+                taps.push(hidden.try_clone()?);
+            }
             layers.push(pending);
         }
         let hidden = hidden
@@ -2749,6 +3410,8 @@ impl Lfm2 {
         Ok((
             logits,
             Lfm3Verification {
+                hidden: tree.as_ref().map(|_| hidden),
+                paths: tree.map(|p| p.paths),
                 rows,
                 offset: self.offset,
                 layers,
@@ -2764,12 +3427,79 @@ impl Lfm2 {
         accepted: i32,
     ) -> Result<()> {
         ensure!(
+            verification.paths.is_none(),
+            "tree verification requires a branch"
+        );
+        self.commit_path(verification, accepted, None)
+    }
+
+    /// Build a lazy graph against an uncommitted branch. Only MLX handles
+    /// are cloned. Restore every cache slot before returning to the emitter.
+    pub(crate) fn preview_branch<T>(
+        &mut self,
+        pending: Lfm3Verification,
+        row: usize,
+        taps: &mut [Array],
+        build: impl FnOnce(&Self, i32, &[Array]) -> Result<T>,
+    ) -> Result<T> {
+        let offset = self.offset;
+        let saved = self
+            .layers
+            .iter()
+            .map(|l| match &l.operator {
+                Operator::Attention(a) => (a.keys.clone(), a.values.clone()),
+                Operator::Conv(c) => (c.state.clone(), None),
+            })
+            .collect::<Vec<_>>();
+        let result = self
+            .commit_branch(pending, row, taps)
+            .and_then(|n| build(self, n, taps));
+        self.offset = offset;
+        for (layer, (a, b)) in self.layers.iter_mut().zip(saved) {
+            match &mut layer.operator {
+                Operator::Attention(att) => {
+                    att.keys = a;
+                    att.values = b;
+                }
+                Operator::Conv(c) => c.state = a,
+            }
+        }
+        result
+    }
+
+    pub(crate) fn commit_branch(
+        &mut self,
+        verification: Lfm3Verification,
+        row: usize,
+        taps: &mut [Array],
+    ) -> Result<i32> {
+        let path = verification
+            .paths
+            .as_ref()
+            .and_then(|p| p.get(row))
+            .context("invalid branch")?;
+        let count = path.count;
+        for tap in taps {
+            *tap = path.select(tap, 1)?;
+        }
+        self.commit_path(verification, count, Some(row))?;
+        Ok(count)
+    }
+
+    fn commit_path(
+        &mut self,
+        verification: Lfm3Verification,
+        accepted: i32,
+        row: Option<usize>,
+    ) -> Result<()> {
+        ensure!(
             (1..=verification.rows).contains(&accepted)
                 && verification.offset == self.offset
                 && verification.layers.len() == self.layers.len(),
             "stale or invalid LFM3 verification commit"
         );
-        let index = usize::try_from(accepted - 1)?;
+        let index = row.unwrap_or(usize::try_from(accepted - 1)?);
+        let path = verification.paths.as_ref().map(|paths| &paths[index]);
         for (layer, pending) in self.layers.iter_mut().zip(verification.layers) {
             match (&mut layer.operator, pending) {
                 (
@@ -2782,12 +3512,15 @@ impl Lfm2 {
                 ) => {
                     let end = previous + accepted;
                     let start = attention.window.map_or(0, |w| (end - (w - 1)).max(0));
-                    attention.keys = Some(keys.slice(2, start, end)?);
-                    attention.values = Some(values.slice(2, start, end)?);
+                    attention.keys = Some(visible_kv(&keys, previous, start, end, path)?);
+                    attention.values = Some(visible_kv(&values, previous, start, end, path)?);
                 }
                 (Operator::Conv(conv), PendingLayer::Conv(mut states)) => {
                     ensure!(states.len() > index, "missing LFM3 convolution state");
                     conv.state = Some(states.swap_remove(index));
+                }
+                (Operator::Conv(conv), PendingLayer::TreeConv(states)) => {
+                    conv.state = Some(states.slice(0, index as i32, index as i32 + 1)?);
                 }
                 _ => anyhow::bail!("LFM3 verification layer kinds do not match"),
             }
@@ -2846,7 +3579,8 @@ impl Lfm2 {
     /// (calibration capture). The cache is reset before and after.
     pub(crate) fn calibration_hidden(&mut self, tokens: &[u32]) -> Result<Array> {
         self.reset();
-        let hidden = self.forward_with(tokens, None, |_, hidden, _| hidden.try_clone());
+        let hidden =
+            self.forward_with(tokens, None, None, false, |_, hidden, _| hidden.try_clone());
         self.reset();
         hidden
     }

@@ -792,8 +792,9 @@ pub struct StreamFilter {
     inkling: bool,
     /// MiniCPM5 format: the same, from a `<function name="` that starts a line.
     minicpm: bool,
-    /// Qwen4 format: the same, from a `<tool_call>` anywhere in the text.
+    /// Qwen4 and LFM3: the same, from a `<tool_call>` anywhere in the text.
     qwen4: bool,
+    lfm3: bool,
     /// Whether the held text starts a line (nothing shown yet, or the shown text ended one).
     line_start: bool,
     /// Whether text other than whitespace was shown: whitespace before a first call is not.
@@ -816,9 +817,71 @@ impl StreamFilter {
             inkling: false,
             minicpm: false,
             qwen4: false,
+            lfm3: false,
             line_start: true,
             shown_text: false,
         }
+    }
+
+    /// Choose once for both the streamed answer and the final argument parser.
+    pub fn for_prompt(offered: bool, lfm3: bool, rendered: &str) -> Option<Self> {
+        if !offered {
+            return None;
+        }
+        Some(if lfm3 {
+            Self {
+                lfm3: true,
+                ..Self::qwen4()
+            }
+        } else if rendered.contains("<|message_system|>tool_declare<|content_xml|>") {
+            Self::inkling()
+        } else if rendered.contains(MINICPM_TOOL_GUIDE) {
+            Self::minicpm()
+        } else if rendered.contains(QWEN4_TOOL_GUIDE) {
+            Self::qwen4()
+        } else {
+            Self::new()
+        })
+    }
+
+    // LFM3's template permits function XML after prose. Exclude quoted
+    // examples and JSON in prose from both the early announcement and dispatch.
+    fn literal_marker(&self, answer: &str) -> bool {
+        self.lfm3
+            && answer.split_once(JSON_OPEN).is_some_and(|(prefix, body)| {
+                !prefix.trim().is_empty()
+                    && (!body.trim_start().starts_with("<function=")
+                        || !prefix.matches('`').count().is_multiple_of(2)
+                        || !prefix.matches("~~~").count().is_multiple_of(2))
+            })
+    }
+
+    pub fn preparing_name<'a>(&self, answer: &'a str) -> Option<&'a str> {
+        if self.literal_marker(answer) {
+            return None;
+        }
+        preparing_call_name(answer)
+    }
+
+    /// Flush the last visible fragment and leave just the calls for the parser.
+    pub fn finish_answer(&mut self, answer: &mut String) -> Vec<String> {
+        let mut visible = self.finish();
+        if !self.qwen4 {
+            return visible;
+        }
+        let calls = qwen4_calls(answer);
+        if calls.is_empty() {
+            answer.clear();
+            return visible;
+        }
+        let start = answer.len() - calls.len();
+        if self.literal_marker(answer) {
+            visible.push(calls.to_owned());
+            answer.clear();
+        } else {
+            answer.drain(..start);
+        }
+        visible
     }
 
     /// Filter for prompts that offer tools in the MiniCPM5 format (`MINICPM_TOOL_GUIDE`).
@@ -1556,6 +1619,62 @@ mod tests {
     }
 
     #[test]
+    fn lfm3_agent_streams_the_preamble_and_dispatches_write() {
+        let prose = "Bien sûr ! Voici un petit script Python :";
+        let xml = "<tool_call>\n<function=write>\n<parameter=content>\ndef f(n):\n    return n + 1\n\n</parameter>\n<parameter=path>\nhello.py\n</parameter>\n</function>\n</tool_call>";
+        let text = format!("{prose}{xml}");
+        let prompt = "<tools>\n{\"name\":\"write\"}\n</tools>";
+        assert!(StreamFilter::for_prompt(false, true, prompt).is_none());
+        assert!(parse_answer(&text).unwrap().is_empty());
+        for split in text.char_indices().map(|(i, _)| i).chain([text.len()]) {
+            let mut f = StreamFilter::for_prompt(true, true, prompt).unwrap();
+            let mut shown = f.feed(&text[..split]).concat();
+            shown += &f.feed(&text[split..]).concat();
+            let mut payload = text.clone();
+            shown += &f.finish_answer(&mut payload).concat();
+            assert_eq!(shown, prose);
+            assert!(f.is_preparing_tool());
+            assert_eq!(f.preparing_name(&text), Some("write"));
+            let calls = parse_answer(&payload).unwrap();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].name, "write");
+            assert_eq!(
+                calls[0].arguments,
+                serde_json::json!({"path":"hello.py","content":"def f(n):\n    return n + 1"})
+            );
+        }
+        for mut s in [
+            format!("Exemple : ```xml\n{xml}"),
+            format!("`{xml}`"),
+            "texte <tool_call>{\"name\":\"write\"}</tool_call>".into(),
+            "Salut !".into(),
+        ] {
+            let mut f = StreamFilter::for_prompt(true, true, prompt).unwrap();
+            let original = s.clone();
+            assert_eq!(f.preparing_name(&s), None);
+            let shown = f.feed(&s).concat() + &f.finish_answer(&mut s).concat();
+            assert_eq!(shown, original);
+            assert!(parse_answer(&s).unwrap().is_empty());
+        }
+        for mut s in [
+            format!("{prose}<tool_call>\n<function=write>"),
+            format!("{text} suite"),
+        ] {
+            let mut f = StreamFilter::for_prompt(true, true, prompt).unwrap();
+            f.feed(&s);
+            f.finish_answer(&mut s);
+            assert!(parse_answer(&s).is_err());
+        }
+        let mut payload = text.clone();
+        let mut generic = StreamFilter::for_prompt(true, false, prompt).unwrap();
+        generic.finish_answer(&mut payload);
+        assert_eq!(payload, text);
+        let mut qwen = StreamFilter::for_prompt(true, false, QWEN4_TOOL_GUIDE).unwrap();
+        qwen.finish_answer(&mut payload);
+        assert_eq!(payload, xml);
+    }
+
+    #[test]
     fn qwen4_filter_shows_text_before_calls_at_every_chunk_boundary() {
         for (input, shown) in [
             (
@@ -1987,6 +2106,20 @@ mod tests {
 #[cfg(kani)]
 mod verification {
     use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn lfm3_tool_filter_requires_offered_tools() {
+        let offered: bool = kani::any();
+        let f = StreamFilter::for_prompt(offered, true, "");
+        assert_eq!(f.is_some(), offered);
+        if let Some(filter) = f {
+            assert!(filter.qwen4 && filter.lfm3);
+            assert!(!filter.is_preparing_tool());
+            kani::cover!(offered);
+        }
+        kani::cover!(!offered);
+    }
 
     #[kani::proof]
     fn tool_preparation_flag_matches_hidden_state() {

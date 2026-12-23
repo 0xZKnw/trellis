@@ -19,6 +19,8 @@ use crate::{EngineState, State, store};
 /// What `ready` reports about speculative decoding (`BridgeEvent`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Caps {
+    pub lfm3_draft: Option<String>,
+    pub lfm3_fixed_width: Option<i64>,
     pub dflash_supported: Option<bool>,
     pub dflash_tune_supported: bool,
     pub dflash_configure_supported: bool,
@@ -43,6 +45,8 @@ pub struct Caps {
 impl Default for Caps {
     fn default() -> Self {
         Caps {
+            lfm3_draft: None,
+            lfm3_fixed_width: None,
             dflash_supported: None,
             dflash_tune_supported: false,
             dflash_configure_supported: false,
@@ -72,6 +76,15 @@ impl Caps {
             .unwrap_or(1)
             .clamp(1, 3);
         Caps {
+            lfm3_fixed_width: v["lfm3_fixed_width"]
+                .as_i64()
+                .filter(|w| (1..=6).contains(w)),
+            lfm3_draft: s("dflash_draft_path").filter(|p| {
+                !p.is_empty()
+                    && v["dflash_family"] == "lfm3"
+                    && b("dflash_supported") == Some(true)
+                    && b("dflash_configure_supported") == Some(true)
+            }),
             dflash_supported: b("dflash_supported"),
             dflash_tune_supported: b("dflash_tune_supported") == Some(true),
             dflash_configure_supported: b("dflash_configure_supported") == Some(true),
@@ -648,7 +661,7 @@ impl State {
     }
     /// Tune is not ported: no depth Tune ever runs here.
     pub fn mtp_visible(&self) -> bool {
-        !(self.dspark_visible() && !self.mtp_available() && !self.tuning_mtp())
+        self.mtp_available() || self.tuning_mtp() || !(self.dspark_visible() || self.lfm3_dflash())
     }
 
     /// `mtpBuiltIn` for both the chat bridge and the Agent model server.
@@ -677,6 +690,31 @@ impl State {
     }
     pub fn dflash_applicable(&self) -> bool {
         self.accel.dflash_enabled && self.dflash_available()
+    }
+
+    pub fn lfm3_dflash(&self) -> bool {
+        (self.accel.caps.lfm3_draft.is_some()
+            || (self.pi_agent_active() && self.accel.caps.dflash_supported == Some(true)))
+            && self.model_type() == "lfm3"
+    }
+
+    /// LFM3 engines that accept a per-request proposal width (1 to 15).
+    /// Blood's width is fixed when the engine starts, even with sampling.
+    pub fn lfm3_dflash_width(&self) -> bool {
+        self.lfm3_dflash()
+            && self.accel.caps.dflash_sampling_supported == Some(true)
+            && self.accel.caps.lfm3_fixed_width.is_none()
+    }
+
+    fn dflash_switch_key(&self) -> String {
+        if self.lfm3_dflash() {
+            format!(
+                "studio.lfm3DFlash.{}",
+                self.model_path().unwrap_or_default()
+            )
+        } else {
+            K_DFLASH.to_owned()
+        }
     }
     pub fn flash_next(&self) -> bool {
         self.model_type() == "qwen4_exp"
@@ -878,6 +916,18 @@ impl State {
     }
 
     fn save_dflash_selection(&self) {
+        if self.lfm3_dflash() {
+            if !self.lfm3_dflash_width() {
+                return;
+            }
+            if let Some(d) = &self.defaults {
+                d.set_f64(
+                    &format!("{}.width", self.dflash_switch_key()),
+                    self.accel.dflash_mode as f64,
+                );
+            }
+            return;
+        }
         let (Some(d), Some(key)) = (self.defaults.as_ref(), self.dflash_key()) else {
             return;
         };
@@ -897,6 +947,21 @@ impl State {
         self.accel.dflash_mode = 1;
         self.accel.dflash_rows.clear();
         self.accel.dflash_tuned_at = None;
+        if self.lfm3_dflash() {
+            let key = self.dflash_switch_key();
+            self.accel.dflash_enabled = self.defaults.as_ref().is_some_and(|d| d.flag(&key));
+            self.accel.dflash_draft_path = self.accel.caps.lfm3_draft.clone().unwrap_or_default();
+            self.accel.dflash_mode = if self.lfm3_dflash_width() {
+                self.defaults
+                    .as_ref()
+                    .and_then(|d| d.number(&format!("{key}.width")))
+                    .filter(|n| n.fract() == 0. && (1.0..=15.0).contains(n))
+                    .unwrap_or(3.) as i64
+            } else {
+                self.accel.caps.lfm3_fixed_width.unwrap_or(3)
+            };
+            return;
+        }
         let Some(saved) = self
             .defaults
             .as_ref()
@@ -919,7 +984,8 @@ impl State {
     }
 
     pub fn set_dflash_mode(&mut self, mode: i64) {
-        if self.generating() || !(1..=3).contains(&mode) {
+        let max = if self.lfm3_dflash_width() { 15 } else { 3 };
+        if self.generating() || self.accel.dflash_downloading || !(1..=max).contains(&mode) {
             return;
         }
         self.accel.dflash_mode = mode;
@@ -973,8 +1039,9 @@ impl State {
                 },
             ),
         };
-        self.accel.dflash_enabled = enabled;
-        self.accel.dflash_draft_path = draft;
+        let liquid = self.model_type() == "lfm3";
+        self.accel.dflash_enabled = !liquid && enabled;
+        self.accel.dflash_draft_path = if liquid { String::new() } else { draft };
         self.accel.dflash_rows.clear();
         self.accel.dflash_mode = 1;
         self.clear_capabilities();
@@ -1013,6 +1080,9 @@ impl State {
         // The Agent server already applied the launch arguments and reported its actual state.
         if self.pi_agent_active() {
             self.accel.mtp_depth = 1;
+            if self.lfm3_dflash() {
+                self.restore_dflash_selection();
+            }
             return;
         }
         self.accel.dspark_enabled =
@@ -1055,6 +1125,9 @@ impl State {
     ) -> Result<(), String> {
         let request = if kind == "mtp" {
             json!({"type": "set_mtp", "request_id": request_id, "enabled": enabled, "mtp_head_path": path})
+        } else if self.lfm3_dflash() {
+            json!({"type": "set_dflash", "request_id": request_id, "enabled": enabled,
+                "dflash_draft_path": path, "dflash_mode": self.accel.dflash_mode})
         } else {
             json!({"type": "set_dflash", "request_id": request_id, "enabled": enabled, "dflash_draft_path": path})
         };
@@ -1299,11 +1372,19 @@ impl State {
         if self.generating() {
             return;
         }
+        if self.pi_agent_active() && self.lfm3_dflash() {
+            self.accel.dflash_enabled = enabled;
+            self.accel.dflash_error = None;
+            if let Some(d) = &self.defaults {
+                d.set_bool(&self.dflash_switch_key(), enabled);
+            }
+            return;
+        }
         if !enabled {
             self.cancel_dflash_preparation();
             self.accel.dflash_enabled = false;
             if let Some(d) = self.defaults.as_ref() {
-                d.set_bool(K_DFLASH, false)
+                d.set_bool(&self.dflash_switch_key(), false)
             }
             self.save_dflash_selection();
             if self.accel.caps.dflash_configure_supported && self.bridge.is_some() {
@@ -1352,6 +1433,10 @@ impl State {
         self.accel.dflash_downloading = true;
         self.accel.dflash_model = model.clone();
         self.accel.dflash_flash = flash;
+        if self.lfm3_dflash() {
+            self.accel.dflash_compatible = false;
+            return self.dflash_draft_ready(self.accel.dflash_draft_path.clone());
+        }
         self.accel.dflash_compatible = download_compatible;
         if flash && !download_compatible {
             // Raw Flash drafts are validated by the resident loader and its acknowledgement.
@@ -1414,7 +1499,7 @@ impl State {
 
     fn dflash_draft_ready(&mut self, path: String) {
         let model = self.accel.dflash_model.clone();
-        if !self.accel.dflash_compatible {
+        if !self.accel.dflash_compatible && !self.lfm3_dflash() {
             self.commit_dflash_draft(&path, &model)
         }
         self.cancel_mtp_preparation();
@@ -1446,7 +1531,7 @@ impl State {
         self.remember_mtp(false);
         self.accel.dflash_enabled = true;
         if let Some(d) = self.defaults.as_ref() {
-            d.set_bool(K_DFLASH, true)
+            d.set_bool(&self.dflash_switch_key(), true)
         }
         self.save_dflash_selection();
         self.dflash_settled();
@@ -2466,6 +2551,9 @@ impl State {
                 l("Indisponible pour ce modèle", "Unavailable for this model")
             }
             .into();
+        }
+        if self.generating() && self.lfm3_dflash() && self.pi_agent_active() && a.dflash_enabled {
+            return l("Demandé pour cette réponse", "Requested for this reply").into();
         }
         if self.generating() {
             return if a.dflash_active == Some(true) {

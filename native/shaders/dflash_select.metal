@@ -1,5 +1,11 @@
 #if DFLASH_STAGE == 1
+#if DFLASH_MASS
+// 6144 BF16 tokens per shard: exactly three aligned uint4s per lane.
+static_assert(DFLASH_VOCABULARY == 49152u);
+constexpr uint K = 16, Shards = 8, VectorTokens = 8, ChunkVectors = 3;
+#else
 constexpr uint K = 16, Shards = 8, VectorTokens = 8, ChunkVectors = 16;
+#endif
 uint group = threadgroup_position_in_grid.x;
 uint position = group / Shards;
 uint shard = group % Shards;
@@ -64,6 +70,10 @@ for (uint chunk = 0; chunk < vectors; chunk += 256 * ChunkVectors) {
   float threshold = thresholds[0];
   for (uint other = 1; other < 8; ++other)
     threshold = min(threshold, thresholds[other]);
+#if DFLASH_MASS
+  float peak = simd_max(best);
+  float denom = 0.0f;
+#endif
   for (uint i = 0; i < ChunkVectors; ++i) {
     uint index = chunk + thread_position_in_threadgroup.x + i * 256;
     if (index >= vectors)
@@ -72,6 +82,9 @@ for (uint chunk = 0; chunk < vectors; chunk += 256 * ChunkVectors) {
     for (uint word = 0; word < 4; ++word) {
       float low = as_type<float>(loaded[i][word] << 16);
       float high = as_type<float>(loaded[i][word] & 0xffff0000u);
+#if DFLASH_MASS
+      denom += exp(low - peak) + exp(high - peak);
+#endif
       if (low >= threshold &&
           dflash_top_beats(low, token + 2 * word, values[K - 1], ids[K - 1]))
         dflash_top16_insert(values, ids, low, token + 2 * word);
@@ -81,6 +94,14 @@ for (uint chunk = 0; chunk < vectors; chunk += 256 * ChunkVectors) {
         dflash_top16_insert(values, ids, high, token + 2 * word + 1);
     }
   }
+#if DFLASH_MASS
+  float z = simd_sum(denom);
+  if (thread_index_in_simdgroup == 0) {
+    uint slot = (group * 8 + simdgroup_index_in_threadgroup) * 2;
+    partitions[slot] = peak;
+    partitions[slot+1] = z;
+  }
+#endif
 }
 
 threadgroup float round_values[2][8];
@@ -124,6 +145,19 @@ if (simdgroup_index_in_threadgroup == 0) {
   uint token;
   dflash_merge_shards(partial_ids, partial_values, position,
                       thread_index_in_simdgroup, value, token);
+#if DFLASH_MASS
+  // Rebase the 64 partial sums at the exact global BF16 maximum.
+  uint lane = thread_index_in_simdgroup;
+  float peak = simd_max(value);
+  float total = 0.0f;
+  for (uint i = lane; i < 64; i += 32) {
+    uint slot = (position * 64 + i) * 2;
+    total += partitions[slot+1] * exp(partitions[slot] - peak);
+  }
+  float denominator = simd_sum(total);
+  float numerator = simd_sum(lane < Candidates ? exp(value - peak) : 0.0f);
+  if (lane == 0) log_mass[position] = log(numerator) - log(denominator);
+#endif
   if (thread_index_in_simdgroup < Candidates) {
     candidates[position * Candidates + thread_index_in_simdgroup] = token;
     unary[position * Candidates + thread_index_in_simdgroup] = bfloat(value);

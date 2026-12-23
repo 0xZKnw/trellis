@@ -332,9 +332,11 @@ pub async fn serve(
     let shutdown = shutdown_signal()?;
     let executable = std::env::current_exe()?;
     let mut command = Command::new(executable);
-    // The Blood LFM3 bridge is text-only: keep serve/Agent tools, MCP,
-    // reasoning and structured output on the native LFM3 engine.
-    command.env("MLXL3_LFM3_BACKEND", "rust");
+    // Only the private Pi server opts into the Blood tool adapter. Keep the
+    // general-purpose API (including structured output) on the native bridge.
+    if std::env::var("MLXL3_LFM3_AGENT").as_deref() != Ok("1") {
+        command.env("MLXL3_LFM3_BACKEND", "rust");
+    }
     if let Some(registry) = registry {
         command.arg("--registry").arg(registry);
     }
@@ -411,8 +413,49 @@ fn prefill_counts(event: &Value) -> Option<(u64, u64)> {
         .then_some((done, total))
 }
 
+// Pi sends this per turn, so moving the slider never restarts the server.
+// The bridge alone resolves the managed draft; no client-supplied path.
+fn take_lfm3_width(
+    chat: &mut Value,
+    bridge: &Value,
+    spec: &Speculation,
+) -> Result<Option<u64>, &'static str> {
+    let Some(width) = chat
+        .as_object_mut()
+        .and_then(|o| o.remove("lfm3_dflash_width"))
+    else {
+        return Ok(None);
+    };
+    if bridge["lfm3_dflash"] != true || spec.mtp_head.is_some() || spec.dflash_draft.is_some() {
+        return Err("Per-request LFM3 DFlash2 is unavailable");
+    }
+    if let Some(fixed) = bridge["lfm3_fixed_width"].as_u64() {
+        return (width.as_u64() == Some(fixed))
+            .then_some(Some(fixed))
+            .ok_or("This LFM3 engine requires its advertised fixed width");
+    }
+    width
+        .as_u64()
+        .filter(|w| (1..=15).contains(w))
+        .map(Some)
+        .ok_or("lfm3_dflash_width must be an integer from 1 to 15")
+}
+
 fn bridge_capabilities(ready: &Value) -> Value {
     let mut public = serde_json::Map::new();
+    // Sampling support does not imply that the proposal width can change.
+    if ready["dflash_family"] == "lfm3"
+        && ready["dflash_supported"] == true
+        && ready["dflash_sampling_supported"] == true
+    {
+        public.insert("lfm3_dflash".into(), json!(true));
+        if let Some(width) = ready["lfm3_fixed_width"]
+            .as_u64()
+            .filter(|n| (1..=6).contains(n))
+        {
+            public.insert("lfm3_fixed_width".into(), json!(width));
+        }
+    }
     for key in [
         "mtp_supported",
         // the bridge verifies MTP drafts by exact speculative sampling: Desktop's Agent mode
@@ -884,6 +927,11 @@ async fn handle_inner(request: Request<Body>, state: Arc<State>) -> Response<Bod
             "This model does not support images",
         );
     }
+    let mut chat = chat;
+    let width = match take_lfm3_width(&mut chat, &state.bridge_info, &state.speculation) {
+        Ok(width) => width,
+        Err(err) => return flavor.error(StatusCode::BAD_REQUEST, err),
+    };
     let mut request = match bridge_request(&chat, &state.model) {
         Ok(request) => request,
         Err(err) => return flavor.error(StatusCode::BAD_REQUEST, err),
@@ -892,6 +940,10 @@ async fn handle_inner(request: Request<Body>, state: Arc<State>) -> Response<Bod
         return flavor.error(StatusCode::BAD_REQUEST, err);
     }
     state.speculation.apply(&mut request, &state.bridge_info);
+    if let Some(width) = width {
+        request["dflash2"] = json!(true);
+        request["dflash_mode"] = json!(width);
+    }
     let id = match &wire {
         Wire::OpenAi { .. } | Wire::Ollama(_) => {
             format!("chatcmpl-{}-{serial}", std::process::id())
@@ -2020,9 +2072,18 @@ struct TokenUsage {
 
 impl TokenUsage {
     fn desktop_timing(&self, stats: &Value) -> Value {
-        json!({"type":"desktop_timing","prompt":self.prompt,"cached":self.cached,
+        let mut timing = json!({"type":"desktop_timing","prompt":self.prompt,"cached":self.cached,
             "output":self.completion,"prefill":self.prefill_seconds,"decode":self.decode_seconds,
-            "ttft":stats["ttft_seconds"].as_f64()})
+            "ttft":stats["ttft_seconds"].as_f64()});
+        if let (Some(proposed), Some(accepted)) = (
+            stats["dflash_proposed_tokens"].as_u64(),
+            stats["dflash_accepted_tokens"].as_u64(),
+        ) && accepted <= proposed
+        {
+            timing["dflash_proposed_tokens"] = json!(proposed);
+            timing["dflash_accepted_tokens"] = json!(accepted);
+        }
+        timing
     }
 
     fn new(prompt: u64, completion: u64, maximum: Option<u64>) -> Option<Self> {
@@ -2542,6 +2603,65 @@ mod tests {
         process::Command,
         sync::{Mutex, Semaphore},
     };
+
+    #[test]
+    fn lfm3_dflash_agent_width_is_bounded_and_private() {
+        let mut ready = json!({"dflash_family":"lfm3","dflash_supported":true,
+            "dflash_sampling_supported":false,"dflash_draft_path":"/private/path"});
+        assert!(bridge_capabilities(&ready).get("lfm3_dflash").is_none());
+        ready["dflash_sampling_supported"] = json!(true);
+        let caps = bridge_capabilities(&ready);
+        assert!(caps.get("dflash_draft_path").is_none());
+        let spec = super::Speculation::default();
+        ready["lfm3_fixed_width"] = json!(3);
+        let blood = bridge_capabilities(&ready);
+        assert_eq!(blood["lfm3_fixed_width"], 3);
+        assert_eq!(
+            super::take_lfm3_width(&mut json!({}), &blood, &spec),
+            Ok(None)
+        );
+        assert_eq!(
+            super::take_lfm3_width(&mut json!({"lfm3_dflash_width":3}), &blood, &spec),
+            Ok(Some(3))
+        );
+        assert!(
+            super::take_lfm3_width(&mut json!({"lfm3_dflash_width":7}), &blood, &spec).is_err()
+        );
+        for width in 1..=15 {
+            let mut chat = json!({"lfm3_dflash_width":width,"temperature":0.1});
+            assert_eq!(
+                super::take_lfm3_width(&mut chat, &caps, &spec),
+                Ok(Some(width))
+            );
+            assert_eq!(chat, json!({"temperature":0.1}));
+            assert_eq!(super::take_lfm3_width(&mut chat, &caps, &spec), Ok(None));
+        }
+        for width in [json!(0), json!(16), json!("5"), json!(-1), json!(3.5)] {
+            assert!(
+                super::take_lfm3_width(&mut json!({"lfm3_dflash_width":width}), &caps, &spec)
+                    .is_err()
+            );
+        }
+        for conflict in [
+            Speculation {
+                mtp_head: Some("head".into()),
+                ..Default::default()
+            },
+            Speculation {
+                dflash_draft: Some("draft".into()),
+                ..Default::default()
+            },
+        ] {
+            assert!(
+                super::take_lfm3_width(&mut json!({"lfm3_dflash_width":3}), &caps, &conflict)
+                    .is_err()
+            );
+        }
+        assert!(
+            super::take_lfm3_width(&mut json!({"lfm3_dflash_width":15}), &json!({}), &spec)
+                .is_err()
+        );
+    }
 
     /// APP-2026-12-06-AGENT-MTP-SAMPLING: `/v1/capabilities` forwards the bridge's sampled-MTP
     /// announcement as a boolean, and only as a boolean.

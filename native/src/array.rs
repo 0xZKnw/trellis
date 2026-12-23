@@ -618,6 +618,14 @@ pub fn release_idle_cache_with_policy(memory_saver: bool) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn base_m5_attention() -> bool {
+    static BASE: OnceLock<bool> = OnceLock::new();
+    *BASE.get_or_init(|| {
+        metal::Device::system_default().is_some_and(|d| d.name() == "Apple M5")
+            && std::env::var_os("MLX_SDPA_BLOCKS").is_none()
+    })
+}
+
 pub fn is_m5_gpu() -> Result<bool> {
     initialize()?;
     // Allow testing the portable path, never force TensorOps on an older GPU.

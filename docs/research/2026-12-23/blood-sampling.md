@@ -1,6 +1,6 @@
 # Blood, échantillonnage et Agent — 2026-12-23
 
-## BLOOD-SAMPLE-01 — en cours
+## BLOOD-SAMPLE-01 — validé sur le DMG 3.0.9
 
 **Question.** Conserver les tirages de la cible Blood en vérifiant plusieurs
 propositions par bloc, puis permettre à Pi de traiter les appels d'outils.
@@ -129,8 +129,34 @@ propositions par bloc, puis permettre à Pi de traiter les appels d'outils.
   2/4/5, k=0/129/80, graine u64 maximale, même texte avec/sans draft,
   32 sorties. CLI Blood : 0 et 7 refusés (`release-w*.jsonl`).
   Inventaires 5/5 et Clippy strict MLX après correction des compteurs.
+- Reprise du binaire `--release --features mlx,chat` : 133 réussis,
+  21 ignorés (`native-suite2.log`). Blood extrait de l'archive privée :
+  `check .` et `lint .` terminés avec succès (conseils `unmarked_copy`
+  des poignées Metal), 19/19 LFM3 et 15/15 sampling_metal. Contrôle HTTP
+  préalable (`http_width.py`, moteur de contrôle et `41a6d065`) sur
+  `u64::MAX` : 24 jetons identiques sans/avec/sans draft pour 1, 3 et 6 ;
+  override d'environnement 9 ramené à 6 avec avertissement, largeurs
+  HTTP incohérentes refusées par 400, chemin du draft non exposé.
+  Préparer les artefacts depuis `8defdde5494e81ed124a896e4c17b4c6875cf9c8`.
+- DMG monté, binaire signé `69edde75` : 30/30 comparaisons du bridge
+  et contrôles HTTP réussis. Mesures `bench-20261223T202441Z-49612` :
+  parité sur les 16 sorties, 70,34 → 134,04 tok/s code et 71,50 →
+  88,60 texte, mais passage batterie → secteur au cours de l'essai.
+  Résultats non retenus pour annoncer le gain. Refaire le même protocole
+  une fois sur secteur stable, sans modification de l'app ni du modèle.
+- **Mesure retenue** : M5, macOS 27.2, secteur avant et après,
+  économie d'énergie désactivée, `bench-20261223T202613Z-50044/summary.json`,
+  exécutable signé `69edde752b3896d3a426ef327620ae5be0dcef7ebf5c791b0c3afa9841e05498`.
+  Quatre paires alternées par invite comme prévu, mêmes sorties, 16 mesures.
+  Code : 70,53 (69,97–71,49) → 136,90 (134,68–137,28) tok/s,
+  60/103 acceptés, médianes TTFT 30,56 → 32,31 ms, préfill 1 841 →
+  1 740 tok/s, durée 1,377 → 0,726 s. Texte : 70,74 (69,37–71,17) →
+  88,09 (87,66–89,28) tok/s, 41/157 acceptés, TTFT 30,74 → 33,28 ms,
+  préfill 1 928 → 1 781 tok/s, durée 1,374 → 1,112 s. Pic RSS relevé
+  2 126,9 Mio. Gain de décodage pour ces deux invites ; coût initial
+  légèrement supérieur. Pas d'extrapolation aux longs contextes.
 
-## BLOOD-PI-02 — en cours
+## BLOOD-PI-02 — validé sur le DMG 3.0.9
 
 ### Avant l'essai
 
@@ -161,8 +187,30 @@ brute (`pi-preview-0-5.log`). Refaire sur la distribution avec graines u64.
 Les contrôles MLX 5 et 8 bpw réussissent les mêmes trois tâches avec Pi
 (`pi-mlx-0-native.log`, `pi-mlx-1-8.log`). Ces contrôles ne sont pas
 chronométrés pour comparaison.
+Le lecteur local `pi_report.py` accepte ces trois traces et rejette sept
+mutations (dont préfixe incomplet, chronologie client, compteurs et cache
+incohérents, débit non fini). Vérifier sur l'app montée signée que Pi et
+les largeurs se comportent comme dans les tests de l'app de contrôle,
+puis lancer la comparaison prévue en début de fiche.
 
-## BLOOD-RANK-03 — en cours
+DMG : 3/3 sessions de validation réussies (`mounted-report.json`).
+Comparaison MLX/Blood/Blood/MLX après branchement secteur : temps client
+cumulés des trois tours 11,103 / 6,888 / 6,474 / 10,619 s
+(`paired-report.json`), outils vérifiés. Largeurs, cache et longueurs
+différentes : comparaison de parcours uniquement.
+Sur les deux sessions Blood, décodage lecture 120,93 et 123,26 tok/s,
+écriture 124,27 et 128,68, écriture sans draft 64,13 et 64,32.
+Temps au premier jeton moteur de la lecture plus long sur Blood (1,40–1,73 s
+contre 1,06–1,14 s) ; sur l'écriture suivante, 0,05 s contre 0,90–0,93 s.
+4 640 et 4 628 jetons évalués sur les trois tours Blood, 13 956 et 14 026
+sur MLX, grâce à la réutilisation différente du préfixe. Lecture puis
+écriture : 53/87 et 55/90, puis 53/87 et 54/87 acceptés sous Blood ;
+aucune proposition après désactivation. Largeurs MLX 15/7, Blood 3/3.
+`http-final.log` confirme les bornes sur le DMG. Signatures strictes,
+manifestes et contenu du runtime identiques à l'archive moteur, Pi 1.8.0,
+`tracked_changes=false`. Essais terminés, volume éjecté et GPU libéré.
+
+## BLOOD-RANK-03 — non concluant, hors distribution
 
 ### Avant l'essai
 

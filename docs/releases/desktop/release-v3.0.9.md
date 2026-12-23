@@ -26,7 +26,7 @@ In two Agent runs per engine, the same three Pi tasks took a combined 6.47–6.8
 
 Use **Settings → Updates → Search** or [download the Apple Silicon DMG](https://github.com/0xZKnw/trellis/releases/download/v3.0.9/MLXL3-Desktop-v3.0.9-b145-Apple-Silicon.dmg). Requires macOS 26.2 or newer. The Mac app is ad-hoc signed and has not been notarized. Windows uses a separate runtime. The changes above apply to Mac.
 
-The app includes [Engine 3.0.6](https://github.com/0xZKnw/trellis/releases/tag/engine-v3.0.6) and a separate `lfm3_blood` executable. Updating only the standalone engine does not install Blood. Set `MLXL3_LFM3_BACKEND=rust` before launching Desktop to select MLX, or `MLXL3_LFM3_WIDTH=1` through `6` to change the Blood width. Blood speculation stops at the 32,768-token draft boundary. Longer generations continue on the target.
+The app includes [Engine 3.0.6](https://github.com/0xZKnw/trellis/releases/tag/engine-v3.0.6) and a separate `lfm3_blood` executable. The in-app engine updater leaves Blood unchanged. CLI users can [download both executables together](https://github.com/0xZKnw/trellis/releases/download/engine-v3.0.6/Trellis-Standalone-v3.0.6-macOS-arm64.zip). Set `MLXL3_LFM3_BACKEND=rust` before launching Desktop to select MLX, or `MLXL3_LFM3_WIDTH=1` through `6` to change the Blood width. Blood speculation stops at the 32,768-token draft boundary. Longer generations continue on the target.
 
 ## Verification and limits
 
@@ -42,7 +42,8 @@ On an instrumented build, all 128,000 target scores matched the sequential refer
 - `MLXL3-Desktop-v3.0.9-b145-Apple-Silicon.dmg` (166,597,869 bytes), SHA-256 `1c66a46db7161922483591d15b0ddc0514d2437b8cb2992854a62987fe4117d9`.
 - `MLXL3-Desktop-v3.0.9-b145-Apple-Silicon.dmg.sha256` (110 bytes), SHA-256 `9bb3811b7686be4518c93ea764c4783365f9285d6d47d184f982efd14d8c50f6`.
 - Bundled `mlxl3` (19,132,992 bytes), SHA-256 `51d865b7c825a08532e010798875837021519ad93acaec28d15c16f99a353b3d`.
-- Bundled `lfm3_blood` (1,470,272 bytes), SHA-256 `69edde752b3896d3a426ef327620ae5be0dcef7ebf5c791b0c3afa9841e05498`. This standalone executable is built separately from the Trellis source tree.
+- Bundled `lfm3_blood` (1,470,272 bytes), SHA-256 `69edde752b3896d3a426ef327620ae5be0dcef7ebf5c791b0c3afa9841e05498`.
+- **Blood source supplement:** [68 source files](https://github.com/0xZKnw/trellis/tree/b4423e6169fe742454b79217e5ef4ff53d2e72a4/native/blood) and [build instructions](https://github.com/0xZKnw/trellis/blob/b4423e6169fe742454b79217e5ef4ff53d2e72a4/native/README.md#building-the-blood-sidecar). The original tag predates this import. A clean clone of `b4423e6169fe742454b79217e5ef4ff53d2e72a4` reproduced the signed Blood executable byte for byte with the original toolchain. All 129 selected CPU tests passed.
 
 ## Acknowledgements
 

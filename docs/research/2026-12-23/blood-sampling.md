@@ -248,7 +248,7 @@ Pour la qualification finale reconstruire la version avec graines u64
 depuis l'archive privée des sources, puis contrôler la parité, les bornes
 HTTP et répéter le protocole de BLOOD-SAMPLE-01 sur le binaire livré.
 
-## BLOOD-SOURCE-04 — vérification de la distribution
+## BLOOD-SOURCE-04 — distribution vérifiée sur le clone public
 
 Après publication, les tags 3.0.9 et moteur 3.0.6 ne contenaient que
 l'adaptateur Rust. Importer à l'identique les 68 fichiers de l'archive
@@ -288,3 +288,13 @@ réutilisés pour ce contrôle. Le constructeur Swift historique a seulement
 du manifeste ou des sources rejetées sans écraser un binaire existant.
 Tests des workflows 4/4 ; `shellcheck` du constructeur et `actionlint`
 du workflow Blood réussis. Aucune preuve formelle du packaging shell.
+
+Clone GitHub vierge `b4423e6169fe742454b79217e5ef4ff53d2e72a4` :
+les 68 fichiers de `native/blood` correspondent à l'archive de référence.
+`blood check .`, `scripts/build-lfm3-blood.sh`, signature puis comparaison
+du résultat : `41a6d065…` → `69edde75…`, identité octet pour octet avec
+le Blood du DMG. `blood test compute_graph generation jinja kv_cache lfm3 sampling --release --timeout 120` :
+129/129 tests hôtes réussis, aucun ignoré, arbre Git resté propre.
+Le clone est sous `trellis-integration/proof-public-blood`, les artefacts
+de contrôle sous `release-309/build/source-proof/`. Les tags initiaux
+restent sur `8defdde5` ; les deux notes lient les sources complémentaires.

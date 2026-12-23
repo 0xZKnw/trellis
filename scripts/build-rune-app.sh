@@ -25,6 +25,17 @@ if [[ "${app_dir}" != "${repo_dir}/dist/rune/Trellis Desktop.app" ]]; then
     exit 2
 fi
 
+# Link Blood before selecting Xcode for Swift. Desktop 3.0.9 used the
+# system Command Line Tools for Blood and Xcode for the app.
+lfm3_blood="${MLXL3_LFM3_BLOOD:-}"
+if [[ -z "${lfm3_blood}" ]]; then
+    "${script_dir}/build-lfm3-blood.sh"
+    lfm3_blood="${repo_dir}/build/blood/lfm3_blood"
+elif [[ ! -f "${lfm3_blood}" || ! -x "${lfm3_blood}" ]]; then
+    print -u2 "MLXL3_LFM3_BLOOD must point to an executable lfm3_blood binary: ${lfm3_blood}"
+    exit 1
+fi
+
 if [[ "${reuse}" != 1 || ! -x "${runtime_dist_dir}/mlxl3" ]]; then
     "${script_dir}/build-engine.sh"
 fi
@@ -57,21 +68,10 @@ install -m 644 "${repo_dir}/LICENSE" "${repo_dir}/THIRD_PARTY_NOTICES.md" "${app
 ditto "${repo_dir}/LICENSES" "${app_dir}/Contents/Resources/LICENSES"
 sh "${repo_dir}/scripts/copy-image21-resources.sh" "${app_dir}/Contents/Resources/Image21"
 ditto "${runtime_dist_dir}" "${app_dir}/Contents/Resources/runtime"
-# Optional Blood LFM3 sidecar, kept outside the managed 4-file engine archive.
-lfm3_blood="${MLXL3_LFM3_BLOOD:-}"
-if [[ -n "${lfm3_blood}" ]]; then
-    if [[ ! -x "${lfm3_blood}" ]]; then
-        print -u2 "MLXL3_LFM3_BLOOD must point to an executable lfm3_blood binary: ${lfm3_blood}"
-        exit 1
-    fi
-elif [[ -x "${repo_dir}/../trellis-blood/lfm3_blood" ]]; then
-    lfm3_blood="${repo_dir}/../trellis-blood/lfm3_blood"
-fi
-if [[ -n "${lfm3_blood}" ]]; then
-    install -m 755 "${lfm3_blood}" "${app_dir}/Contents/Resources/lfm3_blood"
-    lipo "${app_dir}/Contents/Resources/lfm3_blood" -verify_arch arm64
-    codesign --force --sign - "${app_dir}/Contents/Resources/lfm3_blood"
-fi
+# Required Blood LFM3 sidecar, kept outside the managed 4-file engine archive.
+install -m 755 "${lfm3_blood}" "${app_dir}/Contents/Resources/lfm3_blood"
+lipo "${app_dir}/Contents/Resources/lfm3_blood" -verify_arch arm64
+codesign --force --sign - "${app_dir}/Contents/Resources/lfm3_blood"
 ditto "${repo_dir}/build/pi/pi" "${app_dir}/Contents/Resources/pi"
 ditto "${repo_dir}/build/quantizer/mlxl3-quantize" "${app_dir}/Contents/Resources/quantizer"
 [[ -f "${app_dir}/Contents/Resources/quantizer/mlx.metallib" ]]
@@ -86,6 +86,7 @@ codesign --verify --deep --strict "${app_dir}"
 [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "${app_dir}/Contents/Info.plist")" == MLXL3Studio ]]
 [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "${app_dir}/Contents/Info.plist")" == io.mlxl3.desktop ]]
 "${app_dir}/Contents/Resources/runtime/mlxl3" list --json >/dev/null
+"${app_dir}/Contents/Resources/lfm3_blood" runtime-info >/dev/null
 # Signing the app re-signs pi: it must still start.
 "${app_dir}/Contents/Resources/pi/pi" --version >/dev/null
 # pi's `screenshot` tool runs the app itself: a bad call answers one JSON line, no window.

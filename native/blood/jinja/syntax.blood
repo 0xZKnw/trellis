@@ -1,0 +1,1052 @@
+// Template lexer and parser for the documented Jinja subset. Template source is
+// validated and turned into a small AST; nothing is evaluated in this file.
+namespace jinja
+
+const TOK_TEXT: u8 = 0
+const TOK_OUTPUT: u8 = 1
+const TOK_STMT: u8 = 2
+
+const TERM_EOF: u8 = 0
+const TERM_ELIF: u8 = 1
+const TERM_ELSE: u8 = 2
+const TERM_ENDIF: u8 = 3
+const TERM_ENDFOR: u8 = 4
+
+const STOP_IF: u64 = 1
+const STOP_FOR: u64 = 2
+const STOP_FOR_ELSE: u64 = 4
+
+const UN_NOT: u8 = 0
+const UN_NEG: u8 = 1
+const UN_POS: u8 = 2
+
+const BIN_AND: u8 = 0
+const BIN_OR: u8 = 1
+const BIN_ADD: u8 = 2
+const BIN_SUB: u8 = 3
+const BIN_MUL: u8 = 4
+const BIN_DIV: u8 = 5
+const BIN_FLOORDIV: u8 = 6
+const BIN_MOD: u8 = 7
+const BIN_CONCAT: u8 = 8
+
+const CMP_EQ: u8 = 0
+const CMP_NE: u8 = 1
+const CMP_LT: u8 = 2
+const CMP_LE: u8 = 3
+const CMP_GT: u8 = 4
+const CMP_GE: u8 = 5
+const CMP_IN: u8 = 6
+const CMP_NOT_IN: u8 = 7
+
+priv struct Token {
+    kind: u8,
+    text: str,
+    line: u64,
+    col: u64,
+}
+
+priv struct Branch {
+    cond: Expr,
+    body: Vec<Node>,
+}
+
+priv enum Expr {
+    Literal { value: std.json.Value },
+    Variable { name: str },
+    Field { base: Box<Expr>, name: str },
+    List { items: Vec<Expr> },
+    Unary { op: u8, operand: Box<Expr> },
+    Binary { op: u8, left: Box<Expr>, right: Box<Expr> },
+    Compare { operands: Vec<Expr>, ops: Vec<u8> },
+}
+
+priv enum Node {
+    Text { text: str },
+    Output { expr: Expr, line: u64, col: u64 },
+    If { branches: Vec<Branch>, otherwise: Vec<Node>, line: u64, col: u64 },
+    For {
+        target: str,
+        iterable: Expr,
+        body: Vec<Node>,
+        otherwise: Vec<Node>,
+        line: u64,
+        col: u64,
+    },
+}
+
+priv struct TemplateParser {
+    tokens: Vec<Token>,
+    pos: u64,
+}
+
+priv struct SeqResult {
+    nodes: Vec<Node>,
+    term: u8,
+    rest: str,
+    line: u64,
+    col: u64,
+}
+
+priv struct ExprParser {
+    src: str,
+    pos: u64,
+    line: u64,
+    col: u64,
+}
+
+priv fn err_text(line: u64, col: u64, detail: str) -> str {
+    "line ${line}, column ${col}: ${detail}"
+}
+
+// --- Whitespace and character helpers -------------------------------------
+
+priv fn is_ws_byte(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 11u8 || b == 12u8
+}
+
+priv fn ltrim_ws(s: str) -> str {
+    let n = s.len()
+    let i: u64 = 0
+    while i < n && is_ws_byte(s.byte(i)) {
+        i += 1
+    }
+    s[i..n].clone()
+}
+
+priv fn rtrim_ws(s: str) -> str {
+    let n = s.len()
+    let end = n
+    while end > 0 && is_ws_byte(s.byte(end - 1)) {
+        end -= 1
+    }
+    s[0..end].clone()
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn is_ident_start(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+}
+
+priv fn is_ident_continue(b: u8) -> bool {
+    is_ident_start(b) || is_digit(b)
+}
+
+// --- Template lexer --------------------------------------------------------
+
+priv fn find_marker(s: str, from: u64) -> Option<u64> {
+    let n = s.len()
+    let i = from
+    while i + 1 < n {
+        if s.byte(i) == 123u8 {
+            let second = s.byte(i + 1)
+            if second == 123u8 || second == 37u8 || second == 35u8 {
+                return .Some(i)
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+// Quote-aware closing-delimiter search so `{{ "}}" }}` is not cut short.
+priv fn find_close(s: str, from: u64, close: str, quotes: bool) -> Option<u64> {
+    let n = s.len()
+    let c0 = close.byte(0)
+    let c1 = close.byte(1)
+    let i = from
+    let quote: u8 = 0
+    while i + 1 < n {
+        let b = s.byte(i)
+        if quotes && quote != 0 {
+            if b == 92u8 {
+                i += 2
+            } else {
+                if b == quote {
+                    quote = 0
+                }
+                i += 1
+            }
+        } else if quotes && (b == 39u8 || b == 34u8) {
+            quote = b
+            i += 1
+        } else if b == c0 && s.byte(i + 1) == c1 {
+            return .Some(i)
+        } else {
+            i += 1
+        }
+    }
+    .None
+}
+
+priv fn advance_line_col(s: str, from: u64, to: u64, mut line: u64, mut col: u64) {
+    let i = from
+    while i < to {
+        let b = s.byte(i)
+        if b == 10u8 {
+            line += 1
+            col = 1
+        } else if (b & 192u8) != 128u8 {
+            // Count Unicode scalar values, not UTF-8 continuation bytes.
+            col += 1
+        }
+        i += 1
+    }
+}
+
+priv fn flush_text(mut tokens: Vec<Token>, pending: str, trim_left: bool) {
+    let text: str = if trim_left { rtrim_ws(pending) } else { pending.clone() }
+    if text.len() > 0 {
+        tokens.push(Token { kind: TOK_TEXT, text: text, line: 0, col: 0 })
+    }
+}
+
+priv fn lex_template(template: str) -> Vec<Token> fails { Error } {
+    let n = template.len()
+    if n > MAX_TEMPLATE_BYTES {
+        fail Error { message: "template exceeds limit of ${MAX_TEMPLATE_BYTES} bytes" }
+    }
+    let tokens: Vec<Token> = []
+    let pending: str = ""
+    let strip_next = false
+    let pos: u64 = 0
+    let line: u64 = 1
+    let col: u64 = 1
+    while pos < n {
+        let marker = match find_marker(template, pos) {
+            .Some(v) => v,
+            .None => n,
+        }
+        let chunk = template[pos..marker]
+        if strip_next {
+            pending.push(ltrim_ws(chunk))
+            strip_next = false
+        } else {
+            pending.push(chunk)
+        }
+        advance_line_col(template, pos, marker, mut line, mut col)
+        pos = marker
+        if pos >= n {
+            break
+        }
+
+        let tag_line = line
+        let tag_col = col
+        let second = template.byte(pos + 1)
+        if pos + 2 < n && template.byte(pos + 2) == 43u8 {
+            fail Error { message: err_text(tag_line, tag_col, "unsupported feature: whitespace-control `+` marker is not supported") }
+        }
+        let trim_left = pos + 2 < n && template.byte(pos + 2) == 45u8
+        let content_start = if trim_left { pos + 3 } else { pos + 2 }
+
+        if second == 35u8 {
+            // Comment: `{# ... #}` disappears, including its delimiters.
+            let close_at = match find_close(template, content_start, "#}", false) {
+                .Some(v) => v,
+                .None => fail Error { message: err_text(tag_line, tag_col, "unclosed comment `{#`") },
+            }
+            let trim_right = close_at > content_start && template.byte(close_at - 1) == 45u8
+            flush_text(mut tokens, pending, trim_left)
+            pending = ""
+            strip_next = trim_right
+            advance_line_col(template, pos, close_at + 2, mut line, mut col)
+            pos = close_at + 2
+            continue
+        }
+
+        let close_text = if second == 123u8 { "}}" } else { "%}" }
+        let close_at = match find_close(template, content_start, close_text, true) {
+            .Some(v) => v,
+            .None => {
+                let what = if second == 123u8 { "output tag `{{`" } else { "statement tag `{%`" }
+                fail Error { message: err_text(tag_line, tag_col, "unclosed ${what}") }
+            }
+        }
+        let trim_right = close_at > content_start && template.byte(close_at - 1) == 45u8
+        let content_end = if trim_right { close_at - 1 } else { close_at }
+        let inner: str = template[content_start..content_end].clone()
+
+        flush_text(mut tokens, pending, trim_left)
+        pending = ""
+        let kind = if second == 123u8 { TOK_OUTPUT } else { TOK_STMT }
+        tokens.push(Token { kind: kind, text: inner, line: tag_line, col: tag_col })
+        strip_next = trim_right
+        advance_line_col(template, pos, close_at + 2, mut line, mut col)
+        pos = close_at + 2
+    }
+    if pending.len() > 0 {
+        tokens.push(Token { kind: TOK_TEXT, text: pending, line: line, col: col })
+    }
+    tokens
+}
+
+// --- Expression lexer/parser ----------------------------------------------
+
+priv fn expr_skip_ws(mut p: ExprParser) {
+    let n = p.src.len()
+    while p.pos < n && is_ws_byte(p.src.byte(p.pos)) {
+        p.pos += 1
+    }
+}
+
+priv fn expr_take_byte(mut p: ExprParser, b: u8) -> bool {
+    expr_skip_ws(mut p)
+    if p.pos < p.src.len() && p.src.byte(p.pos) == b {
+        p.pos += 1
+        return true
+    }
+    false
+}
+
+priv fn expr_take_word(mut p: ExprParser, word: str) -> bool {
+    expr_skip_ws(mut p)
+    let n = p.src.len()
+    let wl = word.len()
+    if p.pos + wl > n {
+        return false
+    }
+    let i: u64 = 0
+    while i < wl {
+        if p.src.byte(p.pos + i) != word.byte(i) {
+            return false
+        }
+        i += 1
+    }
+    if p.pos + wl < n && is_ident_continue(p.src.byte(p.pos + wl)) {
+        return false
+    }
+    p.pos += wl
+    true
+}
+
+priv fn expr_read_ident(mut p: ExprParser) -> str fails { Error } {
+    expr_skip_ws(mut p)
+    let n = p.src.len()
+    if p.pos >= n || !is_ident_start(p.src.byte(p.pos)) {
+        fail Error { message: err_text(p.line, p.col, "expected an identifier") }
+    }
+    let start = p.pos
+    p.pos += 1
+    while p.pos < n && is_ident_continue(p.src.byte(p.pos)) {
+        p.pos += 1
+    }
+    let name: str = p.src[start..p.pos].clone()
+    name
+}
+
+priv fn hex_value(b: u8) -> i64 {
+    if b >= 48u8 && b <= 57u8 {
+        return (b - 48u8).to_i64()
+    }
+    if b >= 65u8 && b <= 70u8 {
+        return (b - 55u8).to_i64()
+    }
+    if b >= 97u8 && b <= 102u8 {
+        return (b - 87u8).to_i64()
+    }
+    -1
+}
+
+priv fn read_hex4(mut p: ExprParser) -> u32 fails { Error } {
+    if p.pos + 4 > p.src.len() {
+        fail Error { message: err_text(p.line, p.col, "incomplete `\\u` escape in string literal") }
+    }
+    let v: u32 = 0u32
+    let i: u64 = 0
+    while i < 4 {
+        let h = hex_value(p.src.byte(p.pos))
+        if h < 0 {
+            fail Error { message: err_text(p.line, p.col, "invalid `\\u` escape in string literal") }
+        }
+        v = v * 16u32 + h.to_u32()
+        p.pos += 1
+        i += 1
+    }
+    v
+}
+
+priv fn expr_parse_string(mut p: ExprParser) -> std.json.Value fails { Error } {
+    let quote = p.src.byte(p.pos)
+    p.pos += 1
+    let n = p.src.len()
+    let bld = std.text.Builder.new()
+    loop {
+        if p.pos >= n {
+            fail Error { message: err_text(p.line, p.col, "unterminated string literal") }
+        }
+        let chunk_start = p.pos
+        while p.pos < n {
+            let b = p.src.byte(p.pos)
+            if b == quote || b == 92u8 {
+                break
+            }
+            p.pos += 1
+        }
+        if p.pos > chunk_start {
+            bld.push_str(p.src[chunk_start..p.pos])
+        }
+        if p.pos >= n {
+            fail Error { message: err_text(p.line, p.col, "unterminated string literal") }
+        }
+        let b = p.src.byte(p.pos)
+        if b == quote {
+            p.pos += 1
+            let text = bld.finish()
+            return .Str { value: text }
+        }
+        // Backslash escape.
+        p.pos += 1
+        if p.pos >= n {
+            fail Error { message: err_text(p.line, p.col, "unterminated escape in string literal") }
+        }
+        let esc = p.src.byte(p.pos)
+        p.pos += 1
+        if esc == 92u8 {
+            bld.push_str("\\")
+        } else if esc == 39u8 {
+            bld.push_str("'")
+        } else if esc == 34u8 {
+            bld.push_str("\"")
+        } else if esc == 110u8 {
+            bld.push_str("\n")
+        } else if esc == 114u8 {
+            bld.push_str("\r")
+        } else if esc == 116u8 {
+            bld.push_str("\t")
+        } else if esc == 98u8 {
+            let _ = bld.push_scalar(8u32)
+        } else if esc == 102u8 {
+            let _ = bld.push_scalar(12u32)
+        } else if esc == 47u8 {
+            bld.push_str("/")
+        } else if esc == 117u8 {
+            let hi = read_hex4(mut p)?
+            if hi >= 55296u32 && hi <= 56319u32 {
+                if p.pos + 1 >= n || p.src.byte(p.pos) != 92u8 || p.src.byte(p.pos + 1) != 117u8 {
+                    fail Error { message: err_text(p.line, p.col, "unpaired high surrogate in string literal") }
+                }
+                p.pos += 2
+                let lo = read_hex4(mut p)?
+                if lo < 56320u32 || lo > 57343u32 {
+                    fail Error { message: err_text(p.line, p.col, "invalid low surrogate in string literal") }
+                }
+                let cp = 65536u32 + ((hi - 55296u32) << 10u32) + (lo - 56320u32)
+                let _ = bld.push_scalar(cp)
+            } else if hi >= 56320u32 && hi <= 57343u32 {
+                fail Error { message: err_text(p.line, p.col, "unpaired low surrogate in string literal") }
+            } else {
+                let _ = bld.push_scalar(hi)
+            }
+        } else {
+            let shown = std.text.from_scalar(esc.to_u32())
+            fail Error { message: err_text(p.line, p.col, "unsupported escape sequence `\\${shown}` in string literal") }
+        }
+    }
+}
+
+priv fn expr_parse_number(mut p: ExprParser) -> std.json.Value {
+    let start = p.pos
+    let n = p.src.len()
+    while p.pos < n && is_digit(p.src.byte(p.pos)) {
+        p.pos += 1
+    }
+    if p.pos + 1 < n && p.src.byte(p.pos) == 46u8 && is_digit(p.src.byte(p.pos + 1)) {
+        p.pos += 1
+        while p.pos < n && is_digit(p.src.byte(p.pos)) {
+            p.pos += 1
+        }
+    }
+    if p.pos < n && (p.src.byte(p.pos) == 101u8 || p.src.byte(p.pos) == 69u8) {
+        p.pos += 1
+        if p.pos < n && (p.src.byte(p.pos) == 43u8 || p.src.byte(p.pos) == 45u8) {
+            p.pos += 1
+        }
+        let digits_start = p.pos
+        while p.pos < n && is_digit(p.src.byte(p.pos)) {
+            p.pos += 1
+        }
+        if p.pos == digits_start {
+            // Leave the malformed exponent in place; the caller reports trailing input.
+            p.pos = start
+            while p.pos < n && is_digit(p.src.byte(p.pos)) {
+                p.pos += 1
+            }
+            if p.pos + 1 < n && p.src.byte(p.pos) == 46u8 && is_digit(p.src.byte(p.pos + 1)) {
+                p.pos += 1
+                while p.pos < n && is_digit(p.src.byte(p.pos)) {
+                    p.pos += 1
+                }
+            }
+        }
+    }
+    let text: str = p.src[start..p.pos].clone()
+    .Number { value: std.json.Number { text: text } }
+}
+
+priv fn expr_parse_primary(mut p: ExprParser, depth: u64) -> Expr fails { Error } {
+    expr_skip_ws(mut p)
+    let n = p.src.len()
+    if p.pos >= n {
+        fail Error { message: err_text(p.line, p.col, "expected an expression") }
+    }
+    let b = p.src.byte(p.pos)
+    if b == 39u8 || b == 34u8 {
+        let value = expr_parse_string(mut p)?
+        return Expr.Literal { value: value }
+    }
+    if is_digit(b) {
+        let value = expr_parse_number(mut p)
+        return Expr.Literal { value: value }
+    }
+    if b == 40u8 {
+        // Parenthesized expression.
+        if depth + 1 > MAX_DEPTH {
+            fail Error { message: err_text(p.line, p.col, "expression nesting exceeds limit of ${MAX_DEPTH}") }
+        }
+        p.pos += 1
+        let inner = expr_parse_or(mut p, depth + 1)?
+        expr_skip_ws(mut p)
+        if p.pos >= n || p.src.byte(p.pos) != 41u8 {
+            fail Error { message: err_text(p.line, p.col, "expected `)`") }
+        }
+        p.pos += 1
+        return inner
+    }
+    if b == 91u8 {
+        // List literal.
+        if depth + 1 > MAX_DEPTH {
+            fail Error { message: err_text(p.line, p.col, "expression nesting exceeds limit of ${MAX_DEPTH}") }
+        }
+        p.pos += 1
+        let items: Vec<Expr> = []
+        expr_skip_ws(mut p)
+        if p.pos < n && p.src.byte(p.pos) == 93u8 {
+            p.pos += 1
+            return Expr.List { items: items }
+        }
+        loop {
+            let item = expr_parse_or(mut p, depth + 1)?
+            items.push(item)
+            expr_skip_ws(mut p)
+            if p.pos >= n {
+                fail Error { message: err_text(p.line, p.col, "unterminated list literal") }
+            }
+            let sep = p.src.byte(p.pos)
+            if sep == 44u8 {
+                p.pos += 1
+                expr_skip_ws(mut p)
+                if p.pos < n && p.src.byte(p.pos) == 93u8 {
+                    p.pos += 1
+                    break
+                }
+            } else if sep == 93u8 {
+                p.pos += 1
+                break
+            } else {
+                fail Error { message: err_text(p.line, p.col, "expected `,` or `]` in list literal") }
+            }
+        }
+        return Expr.List { items: items }
+    }
+    if is_ident_start(b) {
+        let start = p.pos
+        p.pos += 1
+        while p.pos < n && is_ident_continue(p.src.byte(p.pos)) {
+            p.pos += 1
+        }
+        let name: str = p.src[start..p.pos].clone()
+        if name == "true" || name == "True" {
+            return Expr.Literal { value: .Bool { value: true } }
+        }
+        if name == "false" || name == "False" {
+            return Expr.Literal { value: .Bool { value: false } }
+        }
+        if name == "none" || name == "None" || name == "null" {
+            return Expr.Literal { value: .Null }
+        }
+        if name == "and" || name == "or" || name == "not" || name == "in" || name == "is" {
+            fail Error { message: err_text(p.line, p.col, "unexpected keyword `${name}` in expression") }
+        }
+        return Expr.Variable { name: name }
+    }
+    if b == 123u8 {
+        fail Error { message: err_text(p.line, p.col, "unsupported feature: object literals are not supported") }
+    }
+    fail Error { message: err_text(p.line, p.col, "expected a value, variable, or list") }
+}
+
+priv fn expr_parse_postfix(mut p: ExprParser, depth: u64) -> Expr fails { Error } {
+    let base = expr_parse_primary(mut p, depth)?
+    loop {
+        expr_skip_ws(mut p)
+        if p.pos >= p.src.len() {
+            break
+        }
+        let b = p.src.byte(p.pos)
+        if b == 46u8 {
+            p.pos += 1
+            let name = expr_read_ident(mut p)?
+            base = Expr.Field { base: Box.new(base), name: name }
+        } else if b == 40u8 {
+            fail Error { message: err_text(p.line, p.col, "unsupported feature: function calls are not supported") }
+        } else if b == 91u8 {
+            fail Error { message: err_text(p.line, p.col, "unsupported feature: subscripts (`[...]`) are not supported; use `for` to iterate") }
+        } else if b == 124u8 {
+            fail Error { message: err_text(p.line, p.col, "unsupported feature: filters (`|`) are not supported") }
+        } else if expr_take_word(mut p, "is") {
+            fail Error { message: err_text(p.line, p.col, "unsupported feature: tests (`is ...`) are not supported") }
+        } else {
+            break
+        }
+    }
+    base
+}
+
+priv fn expr_parse_unary(mut p: ExprParser, depth: u64) -> Expr fails { Error } {
+    expr_skip_ws(mut p)
+    let n = p.src.len()
+    if p.pos < n {
+        let b = p.src.byte(p.pos)
+        if b == 45u8 || b == 43u8 {
+            if depth + 1 > MAX_DEPTH {
+                fail Error { message: err_text(p.line, p.col, "expression nesting exceeds limit of ${MAX_DEPTH}") }
+            }
+            p.pos += 1
+            let inner = expr_parse_unary(mut p, depth + 1)?
+            let op = if b == 45u8 { UN_NEG } else { UN_POS }
+            return Expr.Unary { op: op, operand: Box.new(inner) }
+        }
+    }
+    expr_parse_postfix(mut p, depth)?
+}
+
+priv fn expr_parse_mul(mut p: ExprParser, depth: u64) -> Expr fails { Error } {
+    let left = expr_parse_unary(mut p, depth)?
+    loop {
+        expr_skip_ws(mut p)
+        let n = p.src.len()
+        if p.pos >= n {
+            break
+        }
+        let b = p.src.byte(p.pos)
+        let op: u8 = 255u8
+        if b == 42u8 {
+            if p.pos + 1 < n && p.src.byte(p.pos + 1) == 42u8 {
+                fail Error { message: err_text(p.line, p.col, "unsupported feature: exponentiation (`**`) is not supported") }
+            }
+            p.pos += 1
+            op = BIN_MUL
+        } else if b == 47u8 {
+            if p.pos + 1 < n && p.src.byte(p.pos + 1) == 47u8 {
+                p.pos += 2
+                op = BIN_FLOORDIV
+            } else {
+                p.pos += 1
+                op = BIN_DIV
+            }
+        } else if b == 37u8 {
+            p.pos += 1
+            op = BIN_MOD
+        }
+        if op == 255u8 {
+            break
+        }
+        let right = expr_parse_unary(mut p, depth)?
+        left = Expr.Binary { op: op, left: Box.new(left), right: Box.new(right) }
+    }
+    left
+}
+
+priv fn expr_parse_add(mut p: ExprParser, depth: u64) -> Expr fails { Error } {
+    let left = expr_parse_mul(mut p, depth)?
+    loop {
+        expr_skip_ws(mut p)
+        let n = p.src.len()
+        if p.pos >= n {
+            break
+        }
+        let b = p.src.byte(p.pos)
+        let op: u8 = 255u8
+        if b == 43u8 {
+            p.pos += 1
+            op = BIN_ADD
+        } else if b == 45u8 {
+            p.pos += 1
+            op = BIN_SUB
+        }
+        if op == 255u8 {
+            break
+        }
+        let right = expr_parse_mul(mut p, depth)?
+        left = Expr.Binary { op: op, left: Box.new(left), right: Box.new(right) }
+    }
+    left
+}
+
+priv fn expr_parse_concat(mut p: ExprParser, depth: u64) -> Expr fails { Error } {
+    let left = expr_parse_add(mut p, depth)?
+    while expr_take_byte(mut p, 126u8) {
+        let right = expr_parse_add(mut p, depth)?
+        left = Expr.Binary { op: BIN_CONCAT, left: Box.new(left), right: Box.new(right) }
+    }
+    left
+}
+
+priv fn expr_take_comparison(mut p: ExprParser) -> Option<u8> {
+    expr_skip_ws(mut p)
+    let n = p.src.len()
+    if p.pos >= n {
+        return .None
+    }
+    let b = p.src.byte(p.pos)
+    if b == 61u8 && p.pos + 1 < n && p.src.byte(p.pos + 1) == 61u8 {
+        p.pos += 2
+        return .Some(CMP_EQ)
+    }
+    if b == 33u8 && p.pos + 1 < n && p.src.byte(p.pos + 1) == 61u8 {
+        p.pos += 2
+        return .Some(CMP_NE)
+    }
+    if b == 60u8 {
+        if p.pos + 1 < n && p.src.byte(p.pos + 1) == 61u8 {
+            p.pos += 2
+            return .Some(CMP_LE)
+        }
+        p.pos += 1
+        return .Some(CMP_LT)
+    }
+    if b == 62u8 {
+        if p.pos + 1 < n && p.src.byte(p.pos + 1) == 61u8 {
+            p.pos += 2
+            return .Some(CMP_GE)
+        }
+        p.pos += 1
+        return .Some(CMP_GT)
+    }
+    let save = p.pos
+    if expr_take_word(mut p, "in") {
+        return .Some(CMP_IN)
+    }
+    if expr_take_word(mut p, "not") {
+        if expr_take_word(mut p, "in") {
+            return .Some(CMP_NOT_IN)
+        }
+        p.pos = save
+    }
+    .None
+}
+
+priv fn expr_parse_comparison(mut p: ExprParser, depth: u64) -> Expr fails { Error } {
+    let operands: Vec<Expr> = []
+    let ops: Vec<u8> = []
+    let first = expr_parse_concat(mut p, depth)?
+    operands.push(first)
+    loop {
+        let op_opt = expr_take_comparison(mut p)
+        let op = match op_opt {
+            .Some(v) => v,
+            .None => break,
+        }
+        let right = expr_parse_concat(mut p, depth)?
+        ops.push(op)
+        operands.push(right)
+    }
+    Expr.Compare { operands: operands, ops: ops }
+}
+
+priv fn expr_parse_not(mut p: ExprParser, depth: u64) -> Expr fails { Error } {
+    if expr_take_word(mut p, "not") {
+        if depth + 1 > MAX_DEPTH {
+            fail Error { message: err_text(p.line, p.col, "expression nesting exceeds limit of ${MAX_DEPTH}") }
+        }
+        let inner = expr_parse_not(mut p, depth + 1)?
+        return Expr.Unary { op: UN_NOT, operand: Box.new(inner) }
+    }
+    expr_parse_comparison(mut p, depth)?
+}
+
+priv fn expr_parse_and(mut p: ExprParser, depth: u64) -> Expr fails { Error } {
+    let left = expr_parse_not(mut p, depth)?
+    while expr_take_word(mut p, "and") {
+        let right = expr_parse_not(mut p, depth)?
+        left = Expr.Binary { op: BIN_AND, left: Box.new(left), right: Box.new(right) }
+    }
+    left
+}
+
+priv fn expr_parse_or(mut p: ExprParser, depth: u64) -> Expr fails { Error } {
+    let left = expr_parse_and(mut p, depth)?
+    while expr_take_word(mut p, "or") {
+        let right = expr_parse_and(mut p, depth)?
+        left = Expr.Binary { op: BIN_OR, left: Box.new(left), right: Box.new(right) }
+    }
+    left
+}
+
+priv fn parse_expression(text: str, line: u64, col: u64) -> Expr fails { Error } {
+    let p = ExprParser { src: text.clone(), pos: 0, line: line, col: col }
+    let expr = expr_parse_or(mut p, 0)?
+    expr_skip_ws(mut p)
+    if p.pos < p.src.len() {
+        let b = p.src.byte(p.pos)
+        if b == 61u8 {
+            fail Error { message: err_text(line, col, "unsupported feature: assignments are not supported in expressions") }
+        }
+        if b == 124u8 {
+            fail Error { message: err_text(line, col, "unsupported feature: filters (`|`) are not supported") }
+        }
+        if b == 91u8 {
+            fail Error { message: err_text(line, col, "unsupported feature: subscripts (`[...]`) are not supported") }
+        }
+        if is_ident_start(b) {
+            let start = p.pos
+            while p.pos < p.src.len() && is_ident_continue(p.src.byte(p.pos)) {
+                p.pos += 1
+            }
+            let word: str = p.src[start..p.pos].clone()
+            if word == "if" {
+                fail Error { message: err_text(line, col, "unsupported feature: inline `if` expressions and loop filters are not supported") }
+            }
+            fail Error { message: err_text(line, col, "unexpected trailing input `${word}` in expression") }
+        }
+        fail Error { message: err_text(line, col, "unexpected trailing input in expression") }
+    }
+    expr
+}
+
+// --- Statement tag helpers -------------------------------------------------
+
+priv struct Header {
+    keyword: str,
+    rest: str,
+}
+
+priv fn split_header(text: str) -> Header {
+    let n = text.len()
+    let i: u64 = 0
+    while i < n && is_ws_byte(text.byte(i)) {
+        i += 1
+    }
+    let start = i
+    while i < n && is_ident_continue(text.byte(i)) {
+        i += 1
+    }
+    let keyword: str = text[start..i].clone()
+    while i < n && is_ws_byte(text.byte(i)) {
+        i += 1
+    }
+    let rest: str = text[i..n].clone()
+    Header { keyword: keyword, rest: rest }
+}
+
+priv fn term_mask_term(term: u8) -> u64 {
+    if term == TERM_ELIF {
+        return STOP_IF
+    }
+    if term == TERM_ELSE {
+        return STOP_IF | STOP_FOR
+    }
+    if term == TERM_ENDIF {
+        return STOP_IF
+    }
+    if term == TERM_ENDFOR {
+        return STOP_FOR | STOP_FOR_ELSE
+    }
+    0u64
+}
+
+priv fn seq_parse(mut p: TemplateParser, stops: u64, depth: u64) -> SeqResult fails { Error } {
+    let nodes: Vec<Node> = []
+    let ntokens = p.tokens.len()
+    loop {
+        if p.pos >= ntokens {
+            return SeqResult { nodes: nodes, term: TERM_EOF, rest: "", line: 0, col: 0 }
+        }
+        let kind = p.tokens[p.pos].kind
+        let text = p.tokens[p.pos].text.clone()
+        let line = p.tokens[p.pos].line
+        let col = p.tokens[p.pos].col
+        p.pos += 1
+
+        if kind == TOK_TEXT {
+            nodes.push(Node.Text { text: text })
+            continue
+        }
+        if kind == TOK_OUTPUT {
+            let expr = parse_expression(text, line, col)?
+            nodes.push(Node.Output { expr: expr, line: line, col: col })
+            continue
+        }
+
+        // Statement tag.
+        let header = split_header(text)
+        let kw = header.keyword
+        if kw == "" {
+            fail Error { message: err_text(line, col, "empty statement tag") }
+        }
+        let term: u8 = 255u8
+        if kw == "elif" {
+            term = TERM_ELIF
+        } else if kw == "else" {
+            term = TERM_ELSE
+        } else if kw == "endif" {
+            term = TERM_ENDIF
+        } else if kw == "endfor" {
+            term = TERM_ENDFOR
+        }
+
+        if term != 255u8 {
+            if (stops & term_mask_term(term)) != 0 {
+                if term == TERM_ELIF && kw == "elif" && header.rest.len() == 0 {
+                    fail Error { message: err_text(line, col, "`elif` requires a condition") }
+                }
+                if term == TERM_ELSE && header.rest.len() > 0 {
+                    fail Error { message: err_text(line, col, "`else` does not take arguments") }
+                }
+                if (term == TERM_ENDIF || term == TERM_ENDFOR) && header.rest.len() > 0 {
+                    fail Error { message: err_text(line, col, "`${kw}` does not take arguments") }
+                }
+                return SeqResult { nodes: nodes, term: term, rest: header.rest, line: line, col: col }
+            }
+            if term == TERM_ELIF || term == TERM_ELSE || term == TERM_ENDIF || term == TERM_ENDFOR {
+                fail Error { message: err_text(line, col, "unexpected `${kw}` without a matching block") }
+            }
+        }
+
+        if kw == "if" {
+            if header.rest.len() == 0 {
+                fail Error { message: err_text(line, col, "`if` requires a condition") }
+            }
+            if depth + 1 > MAX_DEPTH {
+                fail Error { message: err_text(line, col, "template nesting exceeds limit of ${MAX_DEPTH}") }
+            }
+            let node = parse_if_block(mut p, header.rest, line, col, depth + 1)?
+            nodes.push(node)
+        } else if kw == "for" {
+            if header.rest.len() == 0 {
+                fail Error { message: err_text(line, col, "`for` requires `<name> in <expression>`") }
+            }
+            if depth + 1 > MAX_DEPTH {
+                fail Error { message: err_text(line, col, "template nesting exceeds limit of ${MAX_DEPTH}") }
+            }
+            let node = parse_for_block(mut p, header.rest, line, col, depth + 1)?
+            nodes.push(node)
+        } else {
+            fail Error { message: err_text(line, col, "unsupported statement `${kw}` (supported: if, elif, else, for, endfor, endif)") }
+        }
+    }
+}
+
+priv fn parse_if_block(mut p: TemplateParser, cond_text: str, line: u64, col: u64, depth: u64) -> Node fails { Error } {
+    let branches: Vec<Branch> = []
+    let first_cond = parse_expression(cond_text, line, col)?
+    let first_body = seq_parse(mut p, STOP_IF, depth)?
+    branches.push(Branch { cond: first_cond, body: first_body.nodes })
+
+    let term = first_body.term
+    let term_rest = first_body.rest
+    let term_line = first_body.line
+    let term_col = first_body.col
+    while term == TERM_ELIF {
+        if term_rest.len() == 0 {
+            fail Error { message: err_text(term_line, term_col, "`elif` requires a condition") }
+        }
+        let cond = parse_expression(term_rest, term_line, term_col)?
+        let body = seq_parse(mut p, STOP_IF, depth)?
+        branches.push(Branch { cond: cond, body: body.nodes })
+        term = body.term
+        term_rest = body.rest
+        term_line = body.line
+        term_col = body.col
+    }
+
+    let otherwise: Vec<Node> = []
+    if term == TERM_ELSE {
+        let body = seq_parse(mut p, STOP_IF, depth)?
+        otherwise = body.nodes
+        term = body.term
+        term_line = body.line
+        term_col = body.col
+    }
+    if term == TERM_EOF {
+        fail Error { message: err_text(line, col, "unclosed `if` block (missing `endif`)") }
+    }
+    if term != TERM_ENDIF {
+        fail Error { message: err_text(term_line, term_col, "expected `endif`") }
+    }
+    Node.If { branches: branches, otherwise: otherwise, line: line, col: col }
+}
+
+priv fn parse_for_block(mut p: TemplateParser, header_text: str, line: u64, col: u64, depth: u64) -> Node fails { Error } {
+    // Header grammar: <identifier> in <expression>
+    let n = header_text.len()
+    let i: u64 = 0
+    while i < n && is_ws_byte(header_text.byte(i)) {
+        i += 1
+    }
+    if i >= n || !is_ident_start(header_text.byte(i)) {
+        fail Error { message: err_text(line, col, "`for` expects a loop variable name after `for`") }
+    }
+    let target_start = i
+    i += 1
+    while i < n && is_ident_continue(header_text.byte(i)) {
+        i += 1
+    }
+    let target: str = header_text[target_start..i].clone()
+    if target == "in" {
+        fail Error { message: err_text(line, col, "`for` expects a loop variable before `in`") }
+    }
+    while i < n && is_ws_byte(header_text.byte(i)) {
+        i += 1
+    }
+    if i + 2 > n || header_text.byte(i) != 105u8 || header_text.byte(i + 1) != 110u8 {
+        fail Error { message: err_text(line, col, "expected `in` after the `for` loop variable (tuple unpacking is not supported)") }
+    }
+    if i + 2 < n && is_ident_continue(header_text.byte(i + 2)) {
+        fail Error { message: err_text(line, col, "expected `in` after the `for` loop variable") }
+    }
+    i += 2
+    let expr_start = i
+    while i < n && is_ws_byte(header_text.byte(i)) {
+        i += 1
+    }
+    if i >= n {
+        fail Error { message: err_text(line, col, "`for` requires an expression after `in`") }
+    }
+    if target == "loop" {
+        fail Error { message: err_text(line, col, "`loop` is reserved for loop metadata and cannot be a loop variable") }
+    }
+    let expr_text: str = header_text[expr_start..n].clone()
+    let iterable = parse_expression(expr_text, line, col)?
+
+    let body = seq_parse(mut p, STOP_FOR, depth)?
+    let otherwise: Vec<Node> = []
+    let term = body.term
+    let term_line = body.line
+    let term_col = body.col
+    if term == TERM_ELSE {
+        let alt = seq_parse(mut p, STOP_FOR_ELSE, depth)?
+        otherwise = alt.nodes
+        term = alt.term
+        term_line = alt.line
+        term_col = alt.col
+    }
+    if term == TERM_EOF {
+        fail Error { message: err_text(line, col, "unclosed `for` block (missing `endfor`)") }
+    }
+    if term != TERM_ENDFOR {
+        fail Error { message: err_text(term_line, term_col, "expected `endfor`") }
+    }
+    Node.For { target: target, iterable: iterable, body: body.nodes, otherwise: otherwise, line: line, col: col }
+}
+
+priv fn parse_template(template: str) -> Vec<Node> fails { Error } {
+    let tokens = lex_template(template)?
+    let p = TemplateParser { tokens: tokens, pos: 0 }
+    let result = seq_parse(mut p, 0u64, 0)?
+    // seq_parse with no stop mask only returns at EOF.
+    result.nodes
+}

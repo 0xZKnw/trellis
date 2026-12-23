@@ -151,6 +151,8 @@ cd trellis
 
 [Set up your environment](CONTRIBUTING.md#set-up-a-development-checkout) · [Build a package](CONTRIBUTING.md#packaging) · [Run the tests](CONTRIBUTING.md#run-the-checks-relevant-to-your-change)
 
+The [Blood + Metal source for LFM3](native/blood/) includes the model, DFlash2 verifier, sampler, Metal bindings and tests used for the Mac app. See [building and verifying `lfm3_blood`](native/README.md#building-the-blood-sidecar).
+
 <details>
 <summary><strong>Repository map</strong></summary>
 

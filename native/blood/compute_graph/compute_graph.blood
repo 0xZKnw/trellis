@@ -1,0 +1,750 @@
+//! Compute-graph planning for Blood: a deterministic DAG scheduler and scratch
+//! memory planner for ordered compute operations.
+//!
+//! This package is deliberately distinct from general-purpose graph traversal:
+//! it plans a compute kernel's operations. You declare external inputs, external
+//! outputs and arena-backed scratch tensors, register operations that read and
+//! write tensors and may carry explicit ordering dependencies, then call
+//! [`Graph.plan`]. Planning validates tensor flow, detects dependency cycles,
+//! produces a deterministic topological schedule, and packs scratch tensors into
+//! one aligned arena while reusing slots whose live ranges do not overlap.
+//!
+//! The companion [`chunks`] utility splits a sequential index range into
+//! bounded, non-overlapping dispatch batches.
+
+namespace compute_graph
+
+/// Checked failure returned by every fallible function in this package.
+pub struct Error {
+    pub message: str,
+}
+
+/// Maximum number of batches [`chunks`] may produce for one call.
+pub const MAX_CHUNKS: u64 = 1_048_576
+
+/// One non-overlapping, half-open dispatch range `[start, end)`.
+@derive(Copy, Eq)
+pub struct Chunk {
+    pub start: u64,
+    pub end: u64,
+}
+
+/// Split `[start, end)` into consecutive half-open chunks of at most
+/// `max_batch` indices.
+///
+/// `start == 0` is allowed, as is any `start <= end`. An empty range
+/// (`start == end`) returns an empty `Vec`. The chunks cover the input range
+/// exactly, never overlap, preserve order, and each has a length in
+/// `1..=max_batch`. `start`, `end` and `max_batch` may be as large as
+/// `std.u64.MAX` as long as the range is valid; no chunk end ever overflows.
+///
+/// Fails with [`Error`] when `start > end`, when `max_batch == 0`, or when the
+/// range would need more than [`MAX_CHUNKS`] batches.
+pub fn chunks(start: u64, end: u64, max_batch: u64) -> Vec<Chunk> fails { Error } {
+    if start > end {
+        fail Error { message: "chunks: start $start must not be greater than end $end" }
+    }
+    if max_batch == 0 {
+        fail Error { message: "chunks: max_batch must be greater than zero" }
+    }
+    let remaining = end - start
+    if remaining == 0 {
+        let empty: Vec<Chunk> = []
+        return empty
+    }
+    let extra = if remaining % max_batch == 0 { 0u64 } else { 1u64 }
+    let count = remaining / max_batch + extra
+    if count > MAX_CHUNKS {
+        fail Error {
+            message: "chunks: range needs $count chunks, above MAX_CHUNKS $MAX_CHUNKS",
+        }
+    }
+    let out: Vec<Chunk> = Vec.with_capacity(count)
+    let cur = start
+    while cur < end {
+        let left = end - cur
+        let step = if left < max_batch { left } else { max_batch }
+        let next = cur + step
+        out.push(Chunk { start: cur, end: next })
+        cur = next
+    }
+    out
+}
+
+/// How a tensor participates in a compute graph.
+@derive(Copy, Eq)
+priv enum TensorKind {
+    Input,
+    Output,
+    Scratch,
+}
+
+priv struct TensorDef {
+    name: str,
+    kind: TensorKind,
+    bytes: u64,
+    alignment: u64,
+}
+
+priv struct OpDef {
+    name: str,
+    deps: Vec<u64>,
+    reads: Vec<u64>,
+    writes: Vec<u64>,
+}
+
+/// A single scratch tensor together with its live schedule interval.
+@derive(Copy)
+priv struct ScratchItem {
+    tensor: u64,
+    bytes: u64,
+    alignment: u64,
+    start: u64,
+    end: u64,
+}
+
+/// A scratch tensor already assigned to the arena.
+@derive(Copy)
+priv struct PlacedItem {
+    offset: u64,
+    bytes: u64,
+    start: u64,
+    end: u64,
+}
+
+/// Builder for a compute DAG with external inputs/outputs and arena scratch.
+///
+/// Tensors and operations are numbered from zero in insertion order. Tensor
+/// names must be non-empty and unique across all kinds; operation names must be
+/// non-empty and unique. Each scratch tensor must be written by exactly one
+/// operation and read by at least one operation; each output must be written by
+/// exactly one operation; inputs can never be written.
+pub struct Graph {
+    tensors: Vec<TensorDef>,
+    ops: Vec<OpDef>,
+}
+
+/// Result of planning a [`Graph`]: schedule, arena offsets, lifetimes and peak.
+pub struct Plan {
+    schedule: Vec<u64>,
+    schedule_names: Vec<str>,
+    offsets: Vec<Option<u64>>,
+    lifetimes: Vec<Option<(u64, u64)>>,
+    peak: u64,
+}
+
+pub fn Graph.new() -> Graph {
+    Graph {
+        tensors: Vec.with_capacity<TensorDef>(0),
+        ops: Vec.with_capacity<OpDef>(0),
+    }
+}
+
+priv fn contains_id(xs: [u64], value: u64) -> bool {
+    for x in xs {
+        if x == value {
+            return true
+        }
+    }
+    false
+}
+
+priv fn find_id(xs: [u64], value: u64) -> Option<u64> {
+    for i in 0..xs.len() {
+        if xs[i] == value {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn checked_add(a: u64, b: u64, what: str) -> u64 fails { Error } {
+    if a > std.u64.MAX - b {
+        fail Error { message: "$what overflows u64" }
+    }
+    a + b
+}
+
+priv fn align_up(value: u64, alignment: u64, what: str) -> u64 fails { Error } {
+    if alignment <= 1 {
+        return value
+    }
+    let rem = value % alignment
+    if rem == 0 {
+        return value
+    }
+    checked_add(value, alignment - rem, what)?
+}
+
+priv fn push_tensor(
+    mut g: Graph,
+    name: str,
+    kind: TensorKind,
+    bytes: u64,
+    alignment: u64,
+) -> u64 fails { Error } {
+    if name.len() == 0 {
+        fail Error { message: "tensor name must not be empty" }
+    }
+    if bytes == 0 {
+        fail Error { message: "tensor '$name' must have at least one byte" }
+    }
+    if alignment == 0 || (alignment & (alignment - 1)) != 0 {
+        fail Error { message: "tensor '$name' alignment must be a power of two" }
+    }
+    for t in g.tensors {
+        if t.name == name {
+            fail Error { message: "tensor '$name' is already defined" }
+        }
+    }
+    let id = g.tensors.len()
+    g.tensors.push(TensorDef {
+        name: name.clone(),
+        kind,
+        bytes,
+        alignment,
+    })
+    id
+}
+
+/// Declare an external input tensor. Inputs are read-only to operations and are
+/// not placed in the scratch arena.
+pub fn Graph.input(
+    mut g: Graph,
+    name: str,
+    bytes: u64,
+    alignment: u64,
+) -> u64 fails { Error } {
+    push_tensor(mut g, name, TensorKind.Input, bytes, alignment)?
+}
+
+/// Declare an external output tensor. An output must be written by exactly one
+/// operation and is not placed in the scratch arena.
+pub fn Graph.output(
+    mut g: Graph,
+    name: str,
+    bytes: u64,
+    alignment: u64,
+) -> u64 fails { Error } {
+    push_tensor(mut g, name, TensorKind.Output, bytes, alignment)?
+}
+
+/// Declare an arena-backed scratch (intermediate) tensor. A scratch tensor
+/// must be written by exactly one operation and read by at least one other
+/// operation.
+pub fn Graph.scratch(
+    mut g: Graph,
+    name: str,
+    bytes: u64,
+    alignment: u64,
+) -> u64 fails { Error } {
+    push_tensor(mut g, name, TensorKind.Scratch, bytes, alignment)?
+}
+
+/// Add an operation and return its id.
+///
+/// `deps` are explicit dependencies on already-registered operations that must
+/// run earlier. `reads` and `writes` reference tensors by id and drive both
+/// liveness analysis and implicit producer-before-consumer ordering. An
+/// operation may not list a tensor twice in `reads` or `writes`, may not both
+/// read and write the same tensor, and may not write an input.
+pub fn Graph.op(
+    mut g: Graph,
+    name: str,
+    deps: [u64],
+    reads: [u64],
+    writes: [u64],
+) -> u64 fails { Error } {
+    if name.len() == 0 {
+        fail Error { message: "operation name must not be empty" }
+    }
+    for existing in g.ops {
+        if existing.name == name {
+            fail Error { message: "operation '$name' is already defined" }
+        }
+    }
+    let op_count = g.ops.len()
+    let tensor_count = g.tensors.len()
+    for d in deps {
+        if d >= op_count {
+            fail Error {
+                message: "operation '$name' depends on unknown operation $d",
+            }
+        }
+    }
+    for i in 0..reads.len() {
+        let t = reads[i]
+        if t >= tensor_count {
+            fail Error { message: "operation '$name' reads unknown tensor $t" }
+        }
+        for j in 0..i {
+            if reads[j] == t {
+                fail Error {
+                    message: "operation '$name' lists tensor '${g.tensors[t].name}' more than once in reads",
+                }
+            }
+        }
+    }
+    for i in 0..writes.len() {
+        let t = writes[i]
+        if t >= tensor_count {
+            fail Error { message: "operation '$name' writes unknown tensor $t" }
+        }
+        for j in 0..i {
+            if writes[j] == t {
+                fail Error {
+                    message: "operation '$name' lists tensor '${g.tensors[t].name}' more than once in writes",
+                }
+            }
+        }
+        if g.tensors[t].kind is .Input {
+            fail Error {
+                message: "operation '$name' writes input tensor '${g.tensors[t].name}'",
+            }
+        }
+    }
+    for t in reads {
+        if contains_id(writes, t) {
+            fail Error {
+                message: "operation '$name' both reads and writes tensor '${g.tensors[t].name}'",
+            }
+        }
+    }
+
+    let stored_deps: Vec<u64> = []
+    for d in deps {
+        if !contains_id(stored_deps, d) {
+            stored_deps.push(d)
+        }
+    }
+    let stored_reads: Vec<u64> = []
+    for t in reads {
+        stored_reads.push(t)
+    }
+    let stored_writes: Vec<u64> = []
+    for t in writes {
+        stored_writes.push(t)
+    }
+    let id = g.ops.len()
+    g.ops.push(OpDef {
+        name: name.clone(),
+        deps: stored_deps,
+        reads: stored_reads,
+        writes: stored_writes,
+    })
+    id
+}
+
+/// Add an explicit dependency edge after both operations exist:
+/// `op` must run after `dep`.
+///
+/// Unlike the `deps` argument of [`Graph.op`], this accepts forward references
+/// and self-dependencies; any cycle is reported by [`Graph.plan`]. Duplicate
+/// edges are ignored.
+pub fn Graph.depend(mut g: Graph, op: u64, dep: u64) -> () fails { Error } {
+    if op >= g.ops.len() {
+        fail Error { message: "depend: unknown operation $op" }
+    }
+    if dep >= g.ops.len() {
+        fail Error { message: "depend: unknown operation $dep" }
+    }
+    if !contains_id(g.ops[op].deps, dep) {
+        g.ops[op].deps.push(dep)
+    }
+}
+
+priv fn heap_push(mut heap: Vec<u64>, value: u64) {
+    heap.push(value)
+    let i = heap.len() - 1
+    while i > 0 {
+        let parent = (i - 1) / 2
+        if heap[parent] <= heap[i] {
+            break
+        }
+        let tmp = heap[parent]
+        heap[parent] = heap[i]
+        heap[i] = tmp
+        i = parent
+    }
+}
+
+priv fn heap_pop(mut heap: Vec<u64>) -> Option<u64> {
+    if heap.len() == 0 {
+        return .None
+    }
+    let top = heap[0]
+    let last = heap.pop() ?? 0
+    if heap.len() > 0 {
+        heap[0] = last
+        let i: u64 = 0
+        let going = true
+        while going {
+            let left = 2 * i + 1
+            if left >= heap.len() {
+                going = false
+            } else {
+                let right = left + 1
+                let smallest = left
+                if right < heap.len() && heap[right] < heap[left] {
+                    smallest = right
+                }
+                if heap[i] <= heap[smallest] {
+                    going = false
+                } else {
+                    let tmp = heap[i]
+                    heap[i] = heap[smallest]
+                    heap[smallest] = tmp
+                    i = smallest
+                }
+            }
+        }
+    }
+    .Some(top)
+}
+
+priv fn intervals_overlap(a_start: u64, a_end: u64, b_start: u64, b_end: u64) -> bool {
+    a_start <= b_end && b_start <= a_end
+}
+
+/// Plan the graph under a hard arena budget of `budget_bytes`.
+///
+/// Validation and planning proceed in this order:
+/// 1. Tensor flow: outputs and scratch tensors must have exactly one producer,
+///    scratch tensors must have at least one consumer, and inputs must have no
+///    producer.
+/// 2. Dependencies: explicit edges, plus implicit edges from each tensor's
+///    producer to every operation that reads it. Cycles are reported with a
+///    concrete cycle path.
+/// 3. Scheduling: Kahn's algorithm with a min-heap, so the schedule is the
+///    lexicographically smallest topological order by operation id. Independent
+///    ready operations therefore run in insertion order.
+/// 4. Lifetimes: a scratch tensor is live from its producer's schedule position
+///    through its last consumer's schedule position, inclusive.
+/// 5. Arena packing: scratch tensors are placed largest-first, then by earlier
+///    lifetime and then by id, each at the lowest aligned offset that does not
+///    overlap any already-placed tensor whose lifetime overlaps its own. Two
+///    scratch tensors can share a slot only when one lifetime ends strictly
+///    before the other begins (`end < start`); tensors touched in the same step
+///    never alias, so an operation may read its inputs while writing outputs.
+/// 6. Budget: the resulting arena high-water mark (`peak_bytes`) must be at
+///    most `budget_bytes`, otherwise planning fails without returning a plan.
+///
+/// The packing is a deterministic greedy allocator, not an optimal solver, but
+/// every returned plan is internally consistent and within budget.
+pub fn Graph.plan(g: Graph, budget_bytes: u64) -> Plan fails { Error } {
+    let op_count = g.ops.len()
+    let tensor_count = g.tensors.len()
+
+    // 1. Tensor flow validation and producer/consumer lists.
+    let producers: Vec<Vec<u64>> = Vec.with_capacity(tensor_count)
+    let consumers: Vec<Vec<u64>> = Vec.with_capacity(tensor_count)
+    for _ in 0..tensor_count {
+        producers.push(Vec.with_capacity<u64>(1))
+        consumers.push(Vec.with_capacity<u64>(1))
+    }
+    for op in 0..op_count {
+        for t in g.ops[op].writes {
+            producers[t].push(op)
+        }
+        for t in g.ops[op].reads {
+            consumers[t].push(op)
+        }
+    }
+    for t in 0..tensor_count {
+        let def = g.tensors[t]
+        match def.kind {
+            .Input => {
+                if producers[t].len() != 0 {
+                    fail Error {
+                        message: "input tensor '${def.name}' cannot be written",
+                    }
+                }
+            },
+            .Output => {
+                if producers[t].len() == 0 {
+                    fail Error {
+                        message: "output tensor '${def.name}' has no producing operation",
+                    }
+                }
+                if producers[t].len() > 1 {
+                    fail Error {
+                        message: "output tensor '${def.name}' is written by more than one operation",
+                    }
+                }
+            },
+            .Scratch => {
+                if producers[t].len() == 0 {
+                    fail Error {
+                        message: "scratch tensor '${def.name}' is never written",
+                    }
+                }
+                if producers[t].len() > 1 {
+                    fail Error {
+                        message: "scratch tensor '${def.name}' is written by more than one operation",
+                    }
+                }
+                if consumers[t].len() == 0 {
+                    fail Error {
+                        message: "scratch tensor '${def.name}' is never read",
+                    }
+                }
+            },
+        }
+    }
+
+    // 2. Combined dependency graph: explicit edges plus data edges.
+    let preds: Vec<Vec<u64>> = Vec.with_capacity(op_count)
+    let succs: Vec<Vec<u64>> = Vec.with_capacity(op_count)
+    for _ in 0..op_count {
+        preds.push(Vec.with_capacity<u64>(2))
+        succs.push(Vec.with_capacity<u64>(2))
+    }
+    for op in 0..op_count {
+        for d in g.ops[op].deps {
+            if d < op_count && !contains_id(preds[op], d) {
+                preds[op].push(d)
+            }
+        }
+        for t in g.ops[op].reads {
+            if producers[t].len() == 1 {
+                let p = producers[t][0]
+                if !contains_id(preds[op], p) {
+                    preds[op].push(p)
+                }
+            }
+        }
+    }
+    for op in 0..op_count {
+        for d in preds[op] {
+            if !contains_id(succs[d], op) {
+                succs[d].push(op)
+            }
+        }
+    }
+
+    // 3. Deterministic Kahn scheduling with cycle reporting.
+    let indegree: Vec<u64> = Vec.with_capacity(op_count)
+    for op in 0..op_count {
+        indegree.push(preds[op].len())
+    }
+    let heap: Vec<u64> = []
+    for op in 0..op_count {
+        if indegree[op] == 0 {
+            heap_push(mut heap, op)
+        }
+    }
+    let done: Vec<bool> = Vec.filled<bool>(op_count, false)
+    let schedule: Vec<u64> = Vec.with_capacity(op_count)
+    while heap.len() > 0 {
+        let op = heap_pop(mut heap) ?? 0
+        schedule.push(op)
+        done[op] = true
+        for nxt in succs[op] {
+            indegree[nxt] = indegree[nxt] - 1
+            if indegree[nxt] == 0 {
+                heap_push(mut heap, nxt)
+            }
+        }
+    }
+    if schedule.len() != op_count {
+        let start: u64 = 0
+        for op in 0..op_count {
+            if !done[op] {
+                start = op
+                break
+            }
+        }
+        // Walk backwards along dependencies inside the unscheduled subgraph.
+        // Every unscheduled operation keeps at least one unscheduled
+        // predecessor, so following the lowest-id predecessor must revisit an
+        // operation and close a cycle. Reversing the walked suffix reports the
+        // cycle in forward execution order.
+        let backwards: Vec<u64> = [start]
+        let cur = start
+        while backwards.len() <= op_count {
+            let prev = op_count
+            for cand in preds[cur] {
+                if !done[cand] && cand < prev {
+                    prev = cand
+                }
+            }
+            if prev >= op_count {
+                break
+            }
+            match find_id(backwards, prev) {
+                .Some(k) => {
+                    let msg = "dependency cycle detected: "
+                    let last = backwards.len() - 1
+                    msg.push(g.ops[backwards[k]].name)
+                    let i = last
+                    while i > k {
+                        msg.push(" -> ")
+                        msg.push(g.ops[backwards[i]].name)
+                        i = i - 1
+                    }
+                    msg.push(" -> ")
+                    msg.push(g.ops[backwards[k]].name)
+                    fail Error { message: msg }
+                },
+                .None => {
+                    backwards.push(prev)
+                    cur = prev
+                },
+            }
+        }
+        fail Error { message: "dependency cycle detected" }
+    }
+
+    // 4. Lifetimes of scratch tensors over schedule positions.
+    let position: Vec<u64> = Vec.filled<u64>(op_count, 0)
+    for step in 0..schedule.len() {
+        position[schedule[step]] = step
+    }
+    let lifetimes: Vec<Option<(u64, u64)>> = Vec.with_capacity(tensor_count)
+    for _ in 0..tensor_count {
+        lifetimes.push(.None)
+    }
+    let scratch: Vec<u64> = []
+    for t in 0..tensor_count {
+        if g.tensors[t].kind is .Scratch {
+            let p = producers[t][0]
+            let first = position[p]
+            let last = first
+            for c in consumers[t] {
+                if position[c] > last {
+                    last = position[c]
+                }
+            }
+            lifetimes[t] = .Some((first, last))
+            scratch.push(t)
+        }
+    }
+
+    // 5. Greedy aligned arena packing with lifetime-based slot reuse.
+    let order: Vec<ScratchItem> = Vec.with_capacity(scratch.len())
+    for t in scratch {
+        let span = lifetimes[t] ?? (0, 0)
+        order.push(ScratchItem {
+            tensor: t,
+            bytes: g.tensors[t].bytes,
+            alignment: g.tensors[t].alignment,
+            start: span.0,
+            end: span.1,
+        })
+    }
+    order.sort_by { a, b =>
+        if a.bytes != b.bytes {
+            b.bytes.cmp(a.bytes)
+        } else if a.start != b.start {
+            a.start.cmp(b.start)
+        } else if a.end != b.end {
+            a.end.cmp(b.end)
+        } else {
+            a.tensor.cmp(b.tensor)
+        }
+    }
+    let offsets: Vec<Option<u64>> = Vec.with_capacity(tensor_count)
+    for _ in 0..tensor_count {
+        offsets.push(.None)
+    }
+    let placed: Vec<PlacedItem> = Vec.with_capacity(order.len())
+    let peak: u64 = 0
+    for item in order {
+        let blocks: Vec<(u64, u64)> = []
+        for other in placed {
+            if intervals_overlap(item.start, item.end, other.start, other.end) {
+                let end = checked_add(other.offset, other.bytes, "arena placement")?
+                blocks.push((other.offset, end))
+            }
+        }
+        blocks.sort_by { a, b => a.0.cmp(b.0) }
+        let candidate: u64 = 0
+        for block in blocks {
+            if block.1 <= candidate {
+                // Already past this occupied range.
+            } else if checked_add(candidate, item.bytes, "arena placement")? <= block.0 {
+                break
+            } else {
+                candidate = align_up(block.1, item.alignment, "arena placement")?
+            }
+        }
+        let end = checked_add(candidate, item.bytes, "arena placement")?
+        if end > peak {
+            peak = end
+        }
+        offsets[item.tensor] = .Some(candidate)
+        placed.push(PlacedItem {
+            offset: candidate,
+            bytes: item.bytes,
+            start: item.start,
+            end: item.end,
+        })
+    }
+
+    // 6. Budget validation.
+    if peak > budget_bytes {
+        fail Error {
+            message: "memory budget exceeded: plan needs $peak bytes but budget is $budget_bytes bytes",
+        }
+    }
+
+    let names: Vec<str> = Vec.with_capacity(schedule.len())
+    for op in schedule {
+        names.push(g.ops[op].name.clone())
+    }
+    Plan {
+        schedule,
+        schedule_names: names,
+        offsets,
+        lifetimes,
+        peak,
+    }
+}
+
+/// Operation ids in execution order.
+pub fn Plan.schedule(p: Plan) -> Vec<u64> {
+    p.schedule.clone()
+}
+
+/// Operation names in execution order.
+pub fn Plan.schedule_names(p: Plan) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(p.schedule_names.len())
+    for name in p.schedule_names {
+        out.push(name.clone())
+    }
+    out
+}
+
+/// Number of scheduled operations.
+pub fn Plan.op_count(p: Plan) -> u64 {
+    p.schedule.len()
+}
+
+/// Number of tensors known to the graph.
+pub fn Plan.tensor_count(p: Plan) -> u64 {
+    p.offsets.len()
+}
+
+/// Arena high-water mark in bytes for the planned scratch allocations.
+pub fn Plan.peak_bytes(p: Plan) -> u64 {
+    p.peak
+}
+
+/// Arena byte offset assigned to `tensor`, or `.None` for inputs, outputs and
+/// unknown ids. Scratch offsets are always a multiple of the tensor alignment.
+pub fn Plan.offset(p: Plan, tensor: u64) -> Option<u64> {
+    if tensor >= p.offsets.len() {
+        return .None
+    }
+    p.offsets[tensor]
+}
+
+/// Inclusive schedule-position lifetime `(first, last)` of a scratch tensor
+/// (`first` is the producer step, `last` the final consumer step), or `.None`
+/// for inputs, outputs and unknown ids.
+pub fn Plan.lifetime(p: Plan, tensor: u64) -> Option<(u64, u64)> {
+    if tensor >= p.lifetimes.len() {
+        return .None
+    }
+    p.lifetimes[tensor]
+}

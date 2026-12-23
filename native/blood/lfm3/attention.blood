@@ -1,0 +1,214 @@
+/// LFM3-1.7B-EXL3-5bpw single-token incremental attention adapter.
+///
+/// Model facts fixed here (not in the reusable `attention` library):
+/// hidden 2048, 16 query heads, 4 KV heads, head_dim 128, GQA group 4,
+/// scale 1/sqrt(128), BF16 per-head RMSNorm eps 1e-5, raw F16 sigmoid gate.
+/// Full attention uses partial half-split RoPE (pairs 0..31, theta 1e6) and
+/// unbounded causal attention; sliding attention uses all 64 pairs (theta
+/// 1e4) and a 256-token window including the query.
+///
+/// `run` and `run_row` share one implementation. `run_row` selects 0-based
+/// `row` inside contiguous [batch, width] x/q/k/v/out buffers by binding each
+/// at its byte offset through the library; caches, norms, gate and frequencies
+/// remain shared. The library requires 128-wide heads and supports at most
+/// 262144 positions. Sliding layers use a 256-row physical ring.
+namespace lfm3
+
+const FREQ_BYTES: u64 = 256
+
+// Rounded-to-FP32 inverse frequencies: base^-2i/128 for theta=10000 (all 64
+// pairs of the sliding layers) and theta=1e6 (the 32 rotated pairs of the
+// partial-RoPE full-attention layers).
+const SLIDING_INV_FREQ: [f32; 64] = [
+    1.0f32, 0.865964353f32, 0.749894202f32, 0.649381638f32, 0.562341332f32, 0.486967534f32, 0.421696514f32, 0.365174115f32,
+    0.316227764f32, 0.273841977f32, 0.237137377f32, 0.2053525f32, 0.177827939f32, 0.153992653f32, 0.133352146f32, 0.115478195f32,
+    0.100000001f32, 0.0865964293f32, 0.0749894232f32, 0.0649381652f32, 0.0562341325f32, 0.0486967526f32, 0.0421696492f32, 0.0365174115f32,
+    0.0316227749f32, 0.0273841955f32, 0.0237137377f32, 0.0205352511f32, 0.0177827943f32, 0.0153992651f32, 0.013335214f32, 0.0115478197f32,
+    0.00999999978f32, 0.00865964312f32, 0.00749894232f32, 0.00649381615f32, 0.00562341325f32, 0.00486967526f32, 0.00421696482f32, 0.00365174119f32,
+    0.00316227763f32, 0.00273841969f32, 0.00237137382f32, 0.00205352507f32, 0.00177827943f32, 0.00153992651f32, 0.00133352145f32, 0.00115478202f32,
+    0.00100000005f32, 0.000865964335f32, 0.000749894185f32, 0.000649381604f32, 0.000562341302f32, 0.000486967532f32, 0.000421696517f32, 0.000365174114f32,
+    0.000316227757f32, 0.000273841957f32, 0.00023713737f32, 0.00020535251f32, 0.00017782794f32, 0.00015399266f32, 0.00013335215f32, 0.0001154782f32,
+]
+
+const FULL_INV_FREQ: [f32; 64] = [
+    1.0f32, 0.805842161f32, 0.649381638f32, 0.523299098f32, 0.421696514f32, 0.339820832f32, 0.273841977f32, 0.220673412f32,
+    0.177827939f32, 0.143301263f32, 0.115478195f32, 0.0930572078f32, 0.0749894232f32, 0.0604296401f32, 0.0486967526f32, 0.0392418988f32,
+    0.0316227749f32, 0.0254829675f32, 0.0205352511f32, 0.0165481716f32, 0.013335214f32, 0.0107460786f32, 0.00865964312f32, 0.00697830599f32,
+    0.00562341325f32, 0.00453158375f32, 0.00365174119f32, 0.00294272718f32, 0.00237137382f32, 0.00191095297f32, 0.00153992651f32, 0.00124093774f32,
+    0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+    0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+    0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+    0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+]
+
+/// Compiled LFM3 attention kernels plus the two layer-type frequency buffers.
+pub struct Attention {
+    kernels: attention.Attention,
+    sliding_freq: metal.Buffer,
+    full_freq: metal.Buffer,
+    backup_k: metal.Buffer,
+    backup_v: metal.Buffer,
+}
+
+/// Compile the shared attention pipelines and load both LFM3 RoPE tables.
+priv fn build_attention(dev: metal.Device, use_mpp: bool) -> Attention needs { metal.MetalSys } fails { metal.Error } {
+    let kernels = if use_mpp { attention.Attention.new(dev)? } else { attention.Attention.new_without_mpp(dev)? }
+    errdefer kernels.close()
+    let sliding_freq = dev.new_buffer(FREQ_BYTES)?
+    errdefer sliding_freq.close()
+    sliding_freq.write_f32(0, SLIDING_INV_FREQ)?
+    let full_freq = dev.new_buffer(FREQ_BYTES)?
+    errdefer full_freq.close()
+    full_freq.write_f32(0, FULL_INV_FREQ)?
+    let backup_k = dev.new_buffer(16 * 512 * 4)?
+    errdefer backup_k.close()
+    let backup_v = dev.new_buffer(16 * 512 * 4)?
+    errdefer backup_v.close()
+    Attention { kernels, sliding_freq, full_freq, backup_k, backup_v }
+}
+
+/// Compile the shared attention pipelines with the optional MPP batch path.
+pub fn Attention.new(dev: metal.Device) -> Attention needs { metal.MetalSys } fails { metal.Error } {
+    build_attention(dev, true)?
+}
+
+/// Compile the shared attention pipelines without MPP, keeping the exact path.
+pub fn Attention.new_without_mpp(dev: metal.Device) -> Attention needs { metal.MetalSys } fails { metal.Error } {
+    build_attention(dev, false)?
+}
+
+/// Release the pipelines and both frequency buffers.
+pub fn Attention.close(move a: Attention) needs { metal.MetalSys } {
+    attention.Attention.close(move a.kernels)
+    metal.Buffer.close(move a.sliding_freq)
+    metal.Buffer.close(move a.full_freq)
+    metal.Buffer.close(move a.backup_k)
+    metal.Buffer.close(move a.backup_v)
+}
+
+/// Encode one incremental LFM3 attention token into the caller's encoder.
+///
+/// Exact original flat single-row API: x [2048], q [16,128], k/v [4,128],
+/// q_norm/k_norm raw BF16 [128], gate raw F16 [16,2048], cache rows
+/// [kv, 512], out [16,128]. Buffers may be larger; `run` uses row 0.
+pub fn Attention.run(
+    a: Attention,
+    enc: metal.Encoder,
+    x: metal.Buffer,
+    q: metal.Buffer,
+    k: metal.Buffer,
+    v: metal.Buffer,
+    q_norm: metal.Buffer,
+    k_norm: metal.Buffer,
+    gate: metal.Buffer,
+    keys: metal.Buffer,
+    vals: metal.Buffer,
+    out: metal.Buffer,
+    pos: u64,
+    sliding: bool,
+) needs { metal.MetalSys } fails { metal.Error } {
+    a.run_row(enc, x, q, k, v, q_norm, k_norm, gate, keys, vals, out, pos, sliding, 0)?
+}
+
+/// As `run`, selecting 0-based `row` within contiguous [batch, width]
+/// x/q/k/v/out buffers. Caches and all shared weights stay unchanged.
+pub fn Attention.run_row(
+    a: Attention,
+    enc: metal.Encoder,
+    x: metal.Buffer,
+    q: metal.Buffer,
+    k: metal.Buffer,
+    v: metal.Buffer,
+    q_norm: metal.Buffer,
+    k_norm: metal.Buffer,
+    gate: metal.Buffer,
+    keys: metal.Buffer,
+    vals: metal.Buffer,
+    out: metal.Buffer,
+    pos: u64,
+    sliding: bool,
+    row: u64,
+) needs { metal.MetalSys } fails { metal.Error } {
+    let cfg: attention.Config = if sliding {
+        attention.Config { q_heads: 16, kv_heads: 4, window: SLIDING_ROWS, rope_pairs: 64 }
+    } else {
+        attention.Config { q_heads: 16, kv_heads: 4, window: 0, rope_pairs: 32 }
+    }
+    if sliding {
+        a.kernels.run_norm_gate_row(
+            enc, cfg, a.sliding_freq, x, q, k, v,
+            q_norm, k_norm, gate, keys, vals, out, pos, row,
+        )?
+    } else {
+        a.kernels.run_norm_gate_row(
+            enc, cfg, a.full_freq, x, q, k, v,
+            q_norm, k_norm, gate, keys, vals, out, pos, row,
+        )?
+    }
+}
+
+/// Batched full-attention prefill for contiguous rows with window = 0.
+/// Batches wider than 16 are sliced in ascending 16-row causal order.
+pub fn Attention.run_batch(
+    a: Attention,
+    enc: metal.Encoder,
+    x: metal.Buffer,
+    q: metal.Buffer,
+    k: metal.Buffer,
+    v: metal.Buffer,
+    q_norm: metal.Buffer,
+    k_norm: metal.Buffer,
+    gate: metal.Buffer,
+    keys: metal.Buffer,
+    vals: metal.Buffer,
+    out: metal.Buffer,
+    base_pos: u64,
+    rows: u64,
+) needs { metal.MetalSys } fails { metal.Error } {
+    let cfg: attention.Config = attention.Config { q_heads: 16, kv_heads: 4, window: 0, rope_pairs: 32 }
+    if rows <= 16u64 {
+        a.kernels.run_norm_gate_batch(
+            enc, cfg, a.full_freq, x, q, k, v,
+            q_norm, k_norm, gate, keys, vals, out, base_pos, 0, rows,
+        )?
+    } else {
+        a.kernels.run_norm_gate_batch_wide(
+            enc, cfg, a.full_freq, x, q, k, v,
+            q_norm, k_norm, gate, keys, vals, out, base_pos, 0, rows,
+        )?
+    }
+}
+
+/// Batched sliding-window prefill for contiguous rows over the 256-row ring.
+/// Batches wider than 16 are sliced in ascending 16-row causal order.
+pub fn Attention.run_batch_sliding(
+    a: Attention,
+    enc: metal.Encoder,
+    x: metal.Buffer,
+    q: metal.Buffer,
+    k: metal.Buffer,
+    v: metal.Buffer,
+    q_norm: metal.Buffer,
+    k_norm: metal.Buffer,
+    gate: metal.Buffer,
+    keys: metal.Buffer,
+    vals: metal.Buffer,
+    out: metal.Buffer,
+    base_pos: u64,
+    rows: u64,
+) needs { metal.MetalSys } fails { metal.Error } {
+    let cfg: attention.Config = attention.Config { q_heads: 16, kv_heads: 4, window: SLIDING_ROWS, rope_pairs: 64 }
+    if rows <= 16u64 {
+        a.kernels.run_norm_gate_batch_ring(
+            enc, cfg, a.sliding_freq, x, q, k, v,
+            q_norm, k_norm, gate, keys, vals, a.backup_k, a.backup_v, out,
+            base_pos, rows,
+        )?
+    } else {
+        a.kernels.run_norm_gate_batch_ring_wide(
+            enc, cfg, a.sliding_freq, x, q, k, v,
+            q_norm, k_norm, gate, keys, vals, a.backup_k, a.backup_v, out,
+            base_pos, rows,
+        )?
+    }
+}

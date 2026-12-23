@@ -1,0 +1,415 @@
+namespace sampling_metal
+
+priv fn cpu_argmax(values: Vec<f32>) -> u32 {
+    let best = 0u64
+    for i in 0..values.len() {
+        if i == 0 || values[i] > values[best] {
+            best = i
+        }
+    }
+    best.to_u32()
+}
+
+priv fn run_greedy(dev: metal.Device, q: metal.Queue, g: Greedy, values: Vec<f32>) -> u32
+    needs { metal.MetalSys } fails { metal.Error } {
+    let n: u64 = values.len()
+    let logits = dev.new_buffer(n * 4)?
+    defer logits.close()
+    logits.write_f32(0, values)?
+    let cb = q.new_command_buffer()?
+    defer cb.close()
+    let enc = cb.compute_encoder()?
+    defer enc.close()
+    g.encode(enc, logits, n)?
+    enc.end()?
+    cb.commit()?
+    cb.wait()?
+    g.read()?
+}
+
+priv fn run_rejects(dev: metal.Device, q: metal.Queue, g: Greedy, values: Vec<f32>) -> bool
+    needs { metal.MetalSys } fails { metal.Error } {
+    let n: u64 = values.len()
+    let logits = dev.new_buffer(n * 4)?
+    defer logits.close()
+    logits.write_f32(0, values)?
+    let cb = q.new_command_buffer()?
+    defer cb.close()
+    let enc = cb.compute_encoder()?
+    defer enc.close()
+    g.encode(enc, logits, n)?
+    enc.end()?
+    cb.commit()?
+    cb.wait()?
+    try {
+        let _ = g.read()?
+        false
+    } catch {
+        metal.Error { message } => message.contains("NaN or infinity")
+    }
+}
+
+test "greedy argmax handles odd lengths, arbitrary positions and all-negative logits" {
+    provide { metal.MetalSys } {
+        let dev = metal.Device.system_default()?
+        defer dev.close()
+        let q = dev.new_queue()?
+        defer q.close()
+        let g = Greedy.new(dev, 20000)?
+        defer g.close()
+
+        let counts: [u64; 10] = [1, 2, 3, 7, 255, 257, 4095, 4096, 4097, 12289]
+        let targets: [u64; 10] = [0, 1, 1, 6, 254, 0, 4094, 4095, 4096, 8193]
+        for k in 0..counts.len() {
+            let n = counts[k]
+            let vals: Vec<f32> = []
+            for i in 0..n {
+                let t = i.to_i64()
+                let raw = ((t * 37 + t * t * 3 + 11) % 1009).to_f32()
+                vals.push(raw / 17.0f32 - 20.0f32)
+            }
+            vals[targets[k]] = 123.5f32
+            assert run_greedy(dev, q, g, vals)? == targets[k].to_u32()
+        }
+
+        // The sentinel -infinity must stay below every finite all-negative value.
+        let neg: Vec<f32> = []
+        neg.push(-90.5f32)
+        neg.push(-3.25f32)
+        neg.push(-1000000.0f32)
+        neg.push(-3.5f32)
+        neg.push(-0.125f32)
+        neg.push(-12.0f32)
+        assert run_greedy(dev, q, g, neg)? == 4u32
+
+        let neg_last: Vec<f32> = []
+        neg_last.push(-4.0f32)
+        neg_last.push(-3.0f32)
+        neg_last.push(-2.0f32)
+        neg_last.push(-1.5f32)
+        assert run_greedy(dev, q, g, neg_last)? == 3u32
+        ()
+    }
+}
+
+test "greedy argmax breaks ties by lowest id, including across tile boundaries" {
+    provide { metal.MetalSys } {
+        let dev = metal.Device.system_default()?
+        defer dev.close()
+        let q = dev.new_queue()?
+        defer q.close()
+        let g = Greedy.new(dev, 20000)?
+        defer g.close()
+
+        let small: Vec<f32> = []
+        for i in 0..9u64 {
+            small.push(if i == 3 || i == 5 || i == 7 { 4.5f32 } else { 1.0f32 })
+        }
+        assert run_greedy(dev, q, g, small)? == 3u32
+
+        // Equal maxima in the first, second and third 4096-element tiles.
+        let large: Vec<f32> = []
+        for i in 0..10000u64 {
+            large.push(-2.0f32)
+        }
+        large[4095] = 77.25f32
+        large[4096] = 77.25f32
+        large[8192] = 77.25f32
+        large[9999] = 77.25f32
+        assert run_greedy(dev, q, g, large)? == 4095u32
+
+        large[4095] = 76.0f32
+        assert run_greedy(dev, q, g, large)? == 4096u32
+
+        // Signed zero compares equal, so the lower index wins.
+        let zeros: Vec<f32> = []
+        for i in 0..12u64 {
+            zeros.push(-1.0f32)
+        }
+        zeros[6] = -0.0f32
+        zeros[10] = 0.0f32
+        assert run_greedy(dev, q, g, zeros)? == 6u32
+        ()
+    }
+}
+
+test "greedy argmax handles 128000 logits and hierarchical reduction" {
+    provide { metal.MetalSys } {
+        let dev = metal.Device.system_default()?
+        defer dev.close()
+        let q = dev.new_queue()?
+        defer q.close()
+        let g = Greedy.new(dev, 128000)?
+        defer g.close()
+
+        let vals: Vec<f32> = []
+        for i in 0..128000u64 {
+            let t = i.to_i64()
+            let raw = ((t * 13 + t * t * 5 + 7) % 4093).to_f32()
+            vals.push(raw / 31.0f32 - 66.0f32)
+        }
+        vals[123456] = 100.0f32
+        assert run_greedy(dev, q, g, vals)? == 123456u32
+        assert cpu_argmax(vals) == 123456u32
+
+        // A tie in the final tile still picks the earlier id.
+        vals[127999] = 100.0f32
+        assert run_greedy(dev, q, g, vals)? == 123456u32
+
+        vals[123456] = 99.5f32
+        assert run_greedy(dev, q, g, vals)? == 127999u32
+
+        // Last element only.
+        vals[127999] = 200.0f32
+        assert run_greedy(dev, q, g, vals)? == 127999u32
+        ()
+    }
+}
+
+test "greedy argmax rejects NaN and infinities anywhere in the counted range" {
+    provide { metal.MetalSys } {
+        let dev = metal.Device.system_default()?
+        defer dev.close()
+        let q = dev.new_queue()?
+        defer q.close()
+        let g = Greedy.new(dev, 128000)?
+        defer g.close()
+
+        let nan = std.f32.NAN
+        let pinf = std.f32.INFINITY
+        let ninf = std.f32.NEG_INFINITY
+        let neg_nan = std.f32.from_bits(0xffc00001u32)
+        let signal_nan = std.f32.from_bits(0x7f800001u32)
+
+        let a: Vec<f32> = []
+        for i in 0..7u64 {
+            a.push(if i == 6 { 100.0f32 } else { 1.0f32 })
+        }
+        a[0] = nan
+        assert run_rejects(dev, q, g, a)?
+
+        let b: Vec<f32> = []
+        for i in 0..5001u64 {
+            b.push(if i == 0 { 50.0f32 } else { -4.0f32 })
+        }
+        b[5000] = pinf
+        assert run_rejects(dev, q, g, b)?
+
+        let c: Vec<f32> = []
+        for i in 0..5001u64 {
+            c.push(-1.0f32)
+        }
+        c[1234] = ninf
+        assert run_rejects(dev, q, g, c)?
+
+        let d: Vec<f32> = []
+        for i in 0..8193u64 {
+            d.push(0.5f32)
+        }
+        d[8192] = neg_nan
+        assert run_rejects(dev, q, g, d)?
+
+        let e: Vec<f32> = []
+        for i in 0..128000u64 {
+            e.push(-10.0f32)
+        }
+        e[0] = 42.0f32
+        e[100000] = signal_nan
+        assert run_rejects(dev, q, g, e)?
+
+        // An invalid value beyond count is outside the row and must be ignored.
+        let outside: Vec<f32> = []
+        for i in 0..10u64 {
+            outside.push(if i == 2 { 9.0f32 } else { 0.0f32 })
+        }
+        outside[5] = nan
+        let logits = dev.new_buffer(10 * 4)?
+        defer logits.close()
+        logits.write_f32(0, outside)?
+        let cb = q.new_command_buffer()?
+        defer cb.close()
+        let enc = cb.compute_encoder()?
+        defer enc.close()
+        g.encode(enc, logits, 5)?
+        enc.end()?
+        cb.commit()?
+        cb.wait()?
+        assert g.read()? == 2u32
+
+        // A failed invalid result must not poison later valid reuse.
+        let good: Vec<f32> = []
+        good.push(-8.0f32)
+        good.push(-1.0f32)
+        good.push(-3.0f32)
+        assert run_greedy(dev, q, g, good)? == 1u32
+        ()
+    }
+}
+
+test "greedy sampler reuses scratch and result buffers across rows and sizes" {
+    provide { metal.MetalSys } {
+        let dev = metal.Device.system_default()?
+        defer dev.close()
+        let q = dev.new_queue()?
+        defer q.close()
+        let g = Greedy.new(dev, 128000)?
+        defer g.close()
+
+        // No completed encode yet: the initialized invalid marker is rejected.
+        let before: bool = try {
+            let _ = g.read()?
+            false
+        } catch {
+            metal.Error { message } => message.contains("NaN or infinity")
+        }
+        assert before
+
+        for round in 0..4u64 {
+            let n = if round % 2 == 0 { 128000u64 } else { 9001u64 }
+            let vals: Vec<f32> = []
+            for i in 0..n {
+                vals.push(((i * 19 + round * 7) % 211).to_f32() * 0.25f32 - 27.0f32)
+            }
+            let target = (n * 3 / 4 + round * 13) % n
+            vals[target] = 88.0f32 + round.to_f32()
+            assert run_greedy(dev, q, g, vals)? == target.to_u32()
+        }
+
+        // A short row after a long invalid row must not inherit scratch state.
+        let bad: Vec<f32> = []
+        for i in 0..128000u64 {
+            bad.push(1.0f32)
+        }
+        bad[127999] = pinf_value()
+        assert run_rejects(dev, q, g, bad)?
+
+        let tiny: Vec<f32> = []
+        tiny.push(-5.0f32)
+        assert run_greedy(dev, q, g, tiny)? == 0u32
+        ()
+    }
+}
+
+test "row-relative greedy selection checks offsets before multiplication" {
+    provide { metal.MetalSys } {
+        let dev = metal.Device.system_default()?
+        defer dev.close()
+        let q = dev.new_queue()?
+        defer q.close()
+        let g = Greedy.new(dev, 5000)?
+        defer g.close()
+        let data = dev.new_buffer(10000 * 4)?
+        defer data.close()
+        let vals = std.Vec.filled<f32>(10000, 0.0f32)
+        vals[0] = 9.0f32
+        vals[9999] = 7.0f32
+        data.write_f32(0, vals.view_of())?
+        let cb = q.new_command_buffer()?
+        defer cb.close()
+        let enc = cb.compute_encoder()?
+        defer enc.close()
+        let rejected = try {
+            g.encode_row(enc, data, 5000, 18446744073709551615u64)?
+            false
+        } catch { metal.Error { .. } => true }
+        assert rejected
+        g.encode_row(enc, data, 5000, 1)?
+        enc.end()?
+        cb.commit()?
+        cb.wait()?
+        assert g.read()? == 4999u32
+    }
+}
+
+priv fn pinf_value() -> f32 {
+    std.f32.INFINITY
+}
+
+test "greedy sampler validates capacity, count, buffer bounds and reports errors" {
+    provide { metal.MetalSys } {
+        let dev = metal.Device.system_default()?
+        defer dev.close()
+        let q = dev.new_queue()?
+        defer q.close()
+
+        let zero_cap: bool = try {
+            let g0 = Greedy.new(dev, 0)?
+            g0.close()
+            false
+        } catch {
+            metal.Error { message } => message.contains("capacity")
+        }
+        assert zero_cap
+
+        let huge_cap: bool = try {
+            let gh = Greedy.new(dev, 4294967296u64)?
+            gh.close()
+            false
+        } catch {
+            metal.Error { message } => message.contains("capacity")
+        }
+        assert huge_cap
+
+        let g = Greedy.new(dev, 7)?
+        defer g.close()
+        let logits = dev.new_buffer(7 * 4)?
+        defer logits.close()
+        let vals: [f32; 7] = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]
+        logits.write_f32(0, vals)?
+
+        let cb = q.new_command_buffer()?
+        let enc = cb.compute_encoder()?
+        let count_zero: bool = try {
+            g.encode(enc, logits, 0)?
+            false
+        } catch {
+            metal.Error { message } => message.contains("count")
+        }
+        enc.end()?
+        enc.close()
+        cb.close()
+        assert count_zero
+
+        let cb2 = q.new_command_buffer()?
+        let enc2 = cb2.compute_encoder()?
+        let count_over_cap: bool = try {
+            g.encode(enc2, logits, 8)?
+            false
+        } catch {
+            metal.Error { message } => message.contains("count")
+        }
+        enc2.end()?
+        enc2.close()
+        cb2.close()
+        assert count_over_cap
+
+        let short = dev.new_buffer(6 * 4)?
+        defer short.close()
+        let short_vals: [f32; 6] = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+        short.write_f32(0, short_vals)?
+        let cb3 = q.new_command_buffer()?
+        let enc3 = cb3.compute_encoder()?
+        let too_small: bool = try {
+            g.encode(enc3, short, 7)?
+            false
+        } catch {
+            metal.Error { message } => message.contains("buffer too small")
+        }
+        enc3.end()?
+        enc3.close()
+        cb3.close()
+        assert too_small
+
+        // The failed encodes above never dispatched; the sampler still works.
+        let cb4 = q.new_command_buffer()?
+        defer cb4.close()
+        let enc4 = cb4.compute_encoder()?
+        defer enc4.close()
+        g.encode(enc4, logits, 7)?
+        enc4.end()?
+        cb4.commit()?
+        cb4.wait()?
+        assert g.read()? == 6u32
+        ()
+    }
+}

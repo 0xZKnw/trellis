@@ -1,0 +1,931 @@
+// Parsing a strict subset of Hugging Face `tokenizer.json` (BPE only), streaming
+// with std.json.Pull so large vocabularies and merge tables are not materialized
+// as an intermediate JSON tree.
+namespace tokenizers
+
+const PRE_NONE: u8 = 0
+const PRE_BYTE_LEVEL: u8 = 1
+const PRE_CL100K_SEQUENCE: u8 = 2
+
+/// Parse a `tokenizer.json` document into a [[Tokenizer]].
+///
+/// Accepts the subset documented in README.md: version 1.0, BPE model, optional
+/// ByteLevel pre-tokenizer or Sequence(Split(cl100k regex, Isolated), ByteLevel),
+/// null or ByteLevel decoder/post-processor, null normalizer/truncation/padding,
+/// and literal added tokens. Every other configuration fails with a descriptive
+/// [[Error]].
+pub fn parse(json: str) -> Tokenizer fails { Error } {
+    let raw = std.bytes.of_str(json)
+    try {
+        parse_inner(raw)?
+    } catch {
+        Error { message } => fail Error { message: message },
+        std.json.Bad { at, field, expected, found } => {
+            let bad = std.json.Bad { at: at, field: field, expected: expected, found: found }
+            fail Error { message: "invalid JSON: ${bad.format_in(raw)}" }
+        },
+    }
+}
+
+// --- Pull helpers ---------------------------------------------------------
+
+priv fn kind_name(k: std.json.Kind) -> str {
+    match k {
+        .Null => "null",
+        .Bool => "boolean",
+        .Number => "number",
+        .Str => "string",
+        .Array => "array",
+        .Object => "object",
+    }
+}
+
+priv fn pull_str(mut p: std.json.Pull, label: str) -> str fails { Error, std.json.Bad } {
+    let k = p.peek_kind()?
+    if k != .Str {
+        fail Error { message: "`$label` must be a string, found ${kind_name(k)}" }
+    }
+    p.read_str()?
+}
+
+priv fn pull_bool(mut p: std.json.Pull, label: str) -> bool fails { Error, std.json.Bad } {
+    let k = p.peek_kind()?
+    if k != .Bool {
+        fail Error { message: "`$label` must be a boolean, found ${kind_name(k)}" }
+    }
+    p.read_bool()?
+}
+
+priv fn pull_u32(mut p: std.json.Pull, label: str) -> u32 fails { Error, std.json.Bad } {
+    let k = p.peek_kind()?
+    if k != .Number {
+        fail Error { message: "`$label` must be an unsigned integer, found ${kind_name(k)}" }
+    }
+    let big: u64 = try {
+        p.read_u64()?
+    } catch {
+        std.json.Bad { .. } => fail Error { message: "`$label` must be an unsigned integer" },
+    }
+    if big > 4294967295u64 {
+        fail Error { message: "`$label` must be between 0 and 4294967295" }
+    }
+    big.to_u32()
+}
+
+priv fn null_only(mut p: std.json.Pull, message: str) fails { Error, std.json.Bad } {
+    if p.peek_kind()? != .Null {
+        fail Error { message: message.clone() }
+    }
+    p.read_null()?
+}
+
+// --- ByteLevel configurations --------------------------------------------
+
+@derive(Copy)
+priv struct ByteLevelCfg {
+    add_prefix_space: bool,
+    use_regex: bool,
+}
+
+@derive(Copy)
+priv struct PreSpec {
+    kind: u8,
+    add_prefix_space: bool,
+    byte_use_regex: bool,
+}
+
+// Parses a ByteLevel decoder / post-processor / Sequence stage object. `type` must
+// be "ByteLevel"; unknown fields are rejected.
+priv fn parse_bytelevel_object(mut p: std.json.Pull, label: str) -> ByteLevelCfg fails { Error, std.json.Bad } {
+    let k = p.peek_kind()?
+    if k != .Object {
+        fail Error { message: "$label must be an object, found ${kind_name(k)}" }
+    }
+    p.enter_object()?
+    let seen: Set<str> = Set.new()
+    let type_seen = false
+    let lbl_type = "${label}.type"
+    let lbl_prefix = "${label}.add_prefix_space"
+    let lbl_trim = "${label}.trim_offsets"
+    let lbl_regex = "${label}.use_regex"
+    let add_prefix_space = false
+    let use_regex = true
+    loop {
+        let raw_opt = p.next_field_key()?
+        let key = match raw_opt {
+            .Some(raw) => std.json.key_str(raw)?,
+            .None => break,
+        }
+        if !seen.insert(key.clone()) {
+            fail Error { message: "duplicate field `$key` in $label" }
+        }
+        if key == "type" {
+            let t = pull_str(mut p, lbl_type)?
+            if t != "ByteLevel" {
+                fail Error { message: "unsupported ${label} type `$t` (only ByteLevel is supported)" }
+            }
+            type_seen = true
+        } else if key == "add_prefix_space" {
+            add_prefix_space = pull_bool(mut p, lbl_prefix)?
+        } else if key == "trim_offsets" {
+            let _ = pull_bool(mut p, lbl_trim)?
+        } else if key == "use_regex" {
+            use_regex = pull_bool(mut p, lbl_regex)?
+        } else {
+            fail Error { message: "unsupported field `$key` in $label" }
+        }
+    }
+    if !type_seen {
+        fail Error { message: "missing required field `${label}.type`" }
+    }
+    ByteLevelCfg { add_prefix_space: add_prefix_space, use_regex: use_regex }
+}
+
+// --- Pre-tokenizer --------------------------------------------------------
+
+priv fn parse_pre_tokenizer(mut p: std.json.Pull) -> PreSpec fails { Error, std.json.Bad } {
+    let k = p.peek_kind()?
+    if k == .Null {
+        p.read_null()?
+        return PreSpec { kind: PRE_NONE, add_prefix_space: false, byte_use_regex: true }
+    }
+    if k != .Object {
+        fail Error { message: "pre_tokenizer must be null or an object, found ${kind_name(k)}" }
+    }
+    p.enter_object()?
+    let seen: Set<str> = Set.new()
+    let type_opt: Option<str> = .None
+    let seq_opt: Option<PreSpec> = .None
+    let add_prefix_space = false
+    let byte_use_regex = true
+    let has_byte_fields = false
+    loop {
+        let raw_opt = p.next_field_key()?
+        let key = match raw_opt {
+            .Some(raw) => std.json.key_str(raw)?,
+            .None => break,
+        }
+        if !seen.insert(key.clone()) {
+            fail Error { message: "duplicate field `$key` in pre_tokenizer" }
+        }
+        if key == "type" {
+            type_opt = .Some(pull_str(mut p, "pre_tokenizer.type")?)
+        } else if key == "add_prefix_space" {
+            add_prefix_space = pull_bool(mut p, "pre_tokenizer.add_prefix_space")?
+            has_byte_fields = true
+        } else if key == "trim_offsets" {
+            let _ = pull_bool(mut p, "pre_tokenizer.trim_offsets")?
+            has_byte_fields = true
+        } else if key == "use_regex" {
+            byte_use_regex = pull_bool(mut p, "pre_tokenizer.use_regex")?
+            has_byte_fields = true
+        } else if key == "pretokenizers" {
+            seq_opt = .Some(parse_pretokenizer_sequence(mut p)?)
+        } else {
+            fail Error { message: "unsupported field `$key` in pre_tokenizer" }
+        }
+    }
+    let ptype = match type_opt {
+        .Some(t) => t,
+        .None => fail Error { message: "missing required field `pre_tokenizer.type`" },
+    }
+    if ptype == "ByteLevel" {
+        if seq_opt is .Some(_) {
+            fail Error { message: "unsupported field `pretokenizers` in ByteLevel pre_tokenizer" }
+        }
+        PreSpec { kind: PRE_BYTE_LEVEL, add_prefix_space: add_prefix_space, byte_use_regex: byte_use_regex }
+    } else if ptype == "Sequence" {
+        if has_byte_fields {
+            fail Error { message: "unsupported ByteLevel field directly on Sequence pre_tokenizer; put it on the ByteLevel stage" }
+        }
+        match seq_opt {
+            .Some(s) => s,
+            .None => fail Error { message: "missing required field `pre_tokenizer.pretokenizers`" },
+        }
+    } else {
+        fail Error { message: "unsupported pre_tokenizer type `$ptype` (only ByteLevel, or Sequence with the cl100k Split regex and ByteLevel, is supported)" }
+    }
+}
+
+priv fn parse_pretokenizer_sequence(mut p: std.json.Pull) -> PreSpec fails { Error, std.json.Bad } {
+    let k = p.peek_kind()?
+    if k != .Array {
+        fail Error { message: "pre_tokenizer.pretokenizers must be an array, found ${kind_name(k)}" }
+    }
+    p.enter_array()?
+    let count: u64 = 0
+    let add_prefix_space = false
+    let byte_use_regex = false
+    loop {
+        let ek = p.next_elem_kind()?
+        let stage_kind = match ek {
+            .Some(x) => x,
+            .None => break,
+        }
+        if count == 0 {
+            if stage_kind != .Object {
+                fail Error { message: "unsupported pre_tokenizer Sequence layout: first stage must be Split" }
+            }
+            parse_split_cl100k(mut p)?
+        } else if count == 1 {
+            if stage_kind != .Object {
+                fail Error { message: "unsupported pre_tokenizer Sequence layout: second stage must be ByteLevel" }
+            }
+            let cfg = parse_bytelevel_object(mut p, "pre_tokenizer.pretokenizers[1]")?
+            add_prefix_space = cfg.add_prefix_space
+            byte_use_regex = cfg.use_regex
+        } else {
+            fail Error { message: "unsupported pre_tokenizer Sequence layout: expected exactly two stages (cl100k Split then ByteLevel)" }
+        }
+        count += 1
+    }
+    if count != 2 {
+        fail Error { message: "unsupported pre_tokenizer Sequence layout: expected Split(cl100k regex, Isolated) then ByteLevel" }
+    }
+    PreSpec { kind: PRE_CL100K_SEQUENCE, add_prefix_space: add_prefix_space, byte_use_regex: byte_use_regex }
+}
+
+priv fn parse_split_cl100k(mut p: std.json.Pull) fails { Error, std.json.Bad } {
+    p.enter_object()?
+    let seen: Set<str> = Set.new()
+    let type_seen = false
+    let pattern_seen = false
+    let behavior_seen = false
+    let invert_seen = false
+    loop {
+        let raw_opt = p.next_field_key()?
+        let key = match raw_opt {
+            .Some(raw) => std.json.key_str(raw)?,
+            .None => break,
+        }
+        if !seen.insert(key.clone()) {
+            fail Error { message: "duplicate field `$key` in pre_tokenizer Split stage" }
+        }
+        if key == "type" {
+            let t = pull_str(mut p, "pre_tokenizer Split.type")?
+            if t != "Split" {
+                fail Error { message: "unsupported pre_tokenizer Sequence layout: first stage must be Split, found `$t`" }
+            }
+            type_seen = true
+        } else if key == "pattern" {
+            parse_split_pattern(mut p)?
+            pattern_seen = true
+        } else if key == "behavior" {
+            let b = pull_str(mut p, "pre_tokenizer Split.behavior")?
+            if b != "Isolated" {
+                fail Error { message: "unsupported pre_tokenizer Split behavior `$b` (only Isolated is supported)" }
+            }
+            behavior_seen = true
+        } else if key == "invert" {
+            let inv = pull_bool(mut p, "pre_tokenizer Split.invert")?
+            if inv {
+                fail Error { message: "pre_tokenizer Split invert=true is not supported" }
+            }
+            invert_seen = true
+        } else {
+            fail Error { message: "unsupported field `$key` in pre_tokenizer Split stage" }
+        }
+    }
+    if !type_seen { fail Error { message: "missing required field `pre_tokenizer Split.type`" } }
+    if !pattern_seen { fail Error { message: "missing required field `pre_tokenizer Split.pattern`" } }
+    if !behavior_seen { fail Error { message: "missing required field `pre_tokenizer Split.behavior`" } }
+    if !invert_seen { fail Error { message: "missing required field `pre_tokenizer Split.invert`" } }
+}
+
+priv fn parse_split_pattern(mut p: std.json.Pull) fails { Error, std.json.Bad } {
+    let k = p.peek_kind()?
+    if k != .Object {
+        fail Error { message: "pre_tokenizer Split pattern must be an object with a \"Regex\" string" }
+    }
+    p.enter_object()?
+    let seen: Set<str> = Set.new()
+    let found = false
+    loop {
+        let raw_opt = p.next_field_key()?
+        let key = match raw_opt {
+            .Some(raw) => std.json.key_str(raw)?,
+            .None => break,
+        }
+        if !seen.insert(key.clone()) {
+            fail Error { message: "duplicate field `$key` in pre_tokenizer Split pattern" }
+        }
+        if key == "Regex" {
+            let regex = pull_str(mut p, "pre_tokenizer Split pattern.Regex")?
+            if regex != CL100K_SPLIT_REGEX {
+                fail Error { message: "unsupported pre_tokenizer Split regex (only the exact cl100k/Llama-3 pattern is supported)" }
+            }
+            found = true
+        } else {
+            fail Error { message: "unsupported field `$key` in pre_tokenizer Split pattern" }
+        }
+    }
+    if !found {
+        fail Error { message: "missing required field `pre_tokenizer Split.pattern.Regex`" }
+    }
+}
+
+priv fn parse_post_processor(mut p: std.json.Pull) fails { Error, std.json.Bad } {
+    let k = p.peek_kind()?
+    if k == .Null {
+        p.read_null()?
+        return
+    }
+    if k != .Object {
+        fail Error { message: "post_processor must be null or an object, found ${kind_name(k)}" }
+    }
+    let _ = parse_bytelevel_object(mut p, "post_processor")?
+}
+
+priv fn parse_decoder(mut p: std.json.Pull) -> bool fails { Error, std.json.Bad } {
+    let k = p.peek_kind()?
+    if k == .Null {
+        p.read_null()?
+        return false
+    }
+    if k != .Object {
+        fail Error { message: "decoder must be null or an object, found ${kind_name(k)}" }
+    }
+    let _ = parse_bytelevel_object(mut p, "decoder")?
+    true
+}
+
+// --- Model ----------------------------------------------------------------
+
+priv struct ParsedModel {
+    vocab: Map<str, u32>,
+    id_to_token: Map<u32, str>,
+    merges: Map<u64, u64>,
+    unk_token: Option<str>,
+    ignore_merges: bool,
+}
+
+priv fn parse_model(mut p: std.json.Pull) -> ParsedModel fails { Error, std.json.Bad } {
+    let k = p.peek_kind()?
+    if k != .Object {
+        fail Error { message: "model must be an object, found ${kind_name(k)}" }
+    }
+    p.enter_object()?
+    let seen: Set<str> = Set.new()
+    let vocab: Map<str, u32> = Map.new()
+    let id_to_token: Map<u32, str> = Map.new()
+    let merges: Map<u64, u64> = Map.new()
+    let pending_merges: Vec<(str, str)> = []
+    let has_pending_merges = false
+    let unk_token: Option<str> = .None
+    let ignore_merges = false
+    let type_seen = false
+    let vocab_seen = false
+    let merges_seen = false
+    loop {
+        let raw_opt = p.next_field_key()?
+        let key = match raw_opt {
+            .Some(raw) => std.json.key_str(raw)?,
+            .None => break,
+        }
+        if !seen.insert(key.clone()) {
+            fail Error { message: "duplicate field `$key` in model" }
+        }
+        if key == "type" {
+            let mt = pull_str(mut p, "model.type")?
+            if mt != "BPE" {
+                fail Error { message: "unsupported model type `$mt` (only BPE is supported)" }
+            }
+            type_seen = true
+        } else if key == "dropout" {
+            null_only(mut p, "BPE dropout is not supported; `model.dropout` must be null")?
+        } else if key == "unk_token" {
+            let uk = p.peek_kind()?
+            if uk == .Null {
+                p.read_null()?
+            } else if uk == .Str {
+                unk_token = .Some(p.read_str()?)
+            } else {
+                fail Error { message: "`model.unk_token` must be null or a string, found ${kind_name(uk)}" }
+            }
+        } else if key == "continuing_subword_prefix" {
+            null_only(mut p, "BPE continuing_subword_prefix is not supported; `model.continuing_subword_prefix` must be null")?
+        } else if key == "end_of_word_suffix" {
+            null_only(mut p, "BPE end_of_word_suffix is not supported; `model.end_of_word_suffix` must be null")?
+        } else if key == "fuse_unk" {
+            if pull_bool(mut p, "model.fuse_unk")? {
+                fail Error { message: "BPE fuse_unk=true is not supported" }
+            }
+        } else if key == "byte_fallback" {
+            if pull_bool(mut p, "model.byte_fallback")? {
+                fail Error { message: "BPE byte_fallback=true is not supported" }
+            }
+        } else if key == "ignore_merges" {
+            ignore_merges = pull_bool(mut p, "model.ignore_merges")?
+        } else if key == "vocab" {
+            parse_vocab(mut p, mut vocab, mut id_to_token)?
+            vocab_seen = true
+        } else if key == "merges" {
+            if vocab_seen {
+                parse_merges(mut p, mut merges, vocab)?
+                merges_seen = true
+            } else {
+                // Rare JSON order (merges before vocab): collect the pairs now and
+                // validate/insert them once the vocabulary has been parsed.
+                parse_merges_pending(mut p, mut pending_merges)?
+                has_pending_merges = true
+                merges_seen = true
+            }
+        } else {
+            fail Error { message: "unsupported field `$key` in model" }
+        }
+    }
+    if !type_seen {
+        fail Error { message: "missing required field `model.type`" }
+    }
+    if !vocab_seen {
+        fail Error { message: "missing required field `model.vocab`" }
+    }
+    if !merges_seen {
+        fail Error { message: "missing required field `model.merges`" }
+    }
+    if has_pending_merges {
+        let pi: u64 = 0
+        while pi < pending_merges.len() {
+            add_merge(pi, pending_merges[pi].0, pending_merges[pi].1, mut merges, vocab)?
+            pi += 1
+        }
+    }
+    ParsedModel {
+        vocab: move vocab,
+        id_to_token: move id_to_token,
+        merges: move merges,
+        unk_token: move unk_token,
+        ignore_merges: ignore_merges,
+    }
+}
+
+priv fn parse_vocab(
+    mut p: std.json.Pull,
+    mut vocab: Map<str, u32>,
+    mut id_to_token: Map<u32, str>,
+) fails { Error, std.json.Bad } {
+    let k = p.peek_kind()?
+    if k != .Object {
+        fail Error { message: "`model.vocab` must be an object mapping tokens to ids, found ${kind_name(k)}" }
+    }
+    p.enter_object()?
+    loop {
+        let raw_opt = p.next_field_key()?
+        let tok = match raw_opt {
+            .Some(raw) => std.json.key_str(raw)?,
+            .None => break,
+        }
+        if tok.len() == 0 {
+            fail Error { message: "`model.vocab` contains an empty token" }
+        }
+        if vocab.contains_str(tok) {
+            fail Error { message: "duplicate vocabulary token `$tok`" }
+        }
+        let id = pull_u32(mut p, "model.vocab id")?
+        if id_to_token.contains(id) {
+            fail Error { message: "duplicate vocabulary id $id" }
+        }
+        vocab.insert(tok.clone(), id)
+        id_to_token.insert(id, tok)
+    }
+}
+
+priv fn parse_merges(
+    mut p: std.json.Pull,
+    mut merges: Map<u64, u64>,
+    vocab: Map<str, u32>,
+) fails { Error, std.json.Bad } {
+    let k = p.peek_kind()?
+    if k != .Array {
+        fail Error { message: "`model.merges` must be an array, found ${kind_name(k)}" }
+    }
+    p.enter_array()?
+    let rank: u64 = 0
+    loop {
+        let ek = p.next_elem_kind()?
+        let kind = match ek {
+            .Some(x) => x,
+            .None => break,
+        }
+        let left: str = ""
+        let right: str = ""
+        if kind == .Str {
+            let s = p.read_str()?
+            let parts = s.split(" ")
+            if parts.len() != 2 || parts[0].len() == 0 || parts[1].len() == 0 {
+                fail Error { message: "merge entry $rank (`$s`) must be \"left right\" with exactly one space; use a [left, right] pair for symbols that contain spaces" }
+            }
+            left = parts[0].clone()
+            right = parts[1].clone()
+        } else if kind == .Array {
+            p.enter_array()?
+            let first_opt = p.next_elem_kind()?
+            let first_kind = match first_opt {
+                .Some(x) => x,
+                .None => fail Error { message: "merge entry $rank must contain exactly two symbol strings" },
+            }
+            if first_kind != .Str {
+                fail Error { message: "merge entry $rank must contain two symbol strings" }
+            }
+            left = p.read_str()?
+            let second_opt = p.next_elem_kind()?
+            let second_kind = match second_opt {
+                .Some(x) => x,
+                .None => fail Error { message: "merge entry $rank must contain exactly two symbol strings" },
+            }
+            if second_kind != .Str {
+                fail Error { message: "merge entry $rank must contain two symbol strings" }
+            }
+            right = p.read_str()?
+            let extra_opt = p.next_elem_kind()?
+            match extra_opt {
+                .Some(_) => fail Error { message: "merge entry $rank must contain exactly two symbol strings" },
+                .None => {}
+            }
+            if left.len() == 0 || right.len() == 0 {
+                fail Error { message: "merge entry $rank contains an empty symbol" }
+            }
+        } else {
+            fail Error { message: "merge entry $rank must be a string or a [left, right] pair, found ${kind_name(kind)}" }
+        }
+        add_merge(rank, left, right, mut merges, vocab)?
+        rank += 1
+    }
+}
+
+// Validates a merge pair against the vocabulary and inserts its packed rank/id entry.
+priv fn add_merge(
+    rank: u64,
+    left: str,
+    right: str,
+    mut merges: Map<u64, u64>,
+    vocab: Map<str, u32>,
+) fails { Error } {
+    let lid: u32 = match vocab.lookup_str(left) {
+        .Some(x) => x,
+        .None => fail Error { message: "merge entry $rank references `$left`, which is not in `model.vocab`" },
+    }
+    let rid: u32 = match vocab.lookup_str(right) {
+        .Some(x) => x,
+        .None => fail Error { message: "merge entry $rank references `$right`, which is not in `model.vocab`" },
+    }
+    let merged = std.text.concat(left, right)
+    let mid: u32 = match vocab.lookup_str(merged) {
+        .Some(x) => x,
+        .None => fail Error { message: "merge entry $rank (`$left` + `$right`) produces `$merged`, which is not in `model.vocab`" },
+    }
+    let key = (lid.to_u64() << 32) | rid.to_u64()
+    if merges.contains(key) {
+        fail Error { message: "duplicate merge entry $rank (`$left` + `$right`)" }
+    }
+    if rank > 4294967295u64 {
+        fail Error { message: "too many merge entries" }
+    }
+    merges.insert(key, (rank << 32) | mid.to_u64())
+}
+
+// Reads merge pairs without vocabulary validation (used only when `merges` appears
+// before `vocab` in the model object).
+priv fn parse_merges_pending(mut p: std.json.Pull, mut out: Vec<(str, str)>) fails { Error, std.json.Bad } {
+    let k = p.peek_kind()?
+    if k != .Array {
+        fail Error { message: "`model.merges` must be an array, found ${kind_name(k)}" }
+    }
+    p.enter_array()?
+    let rank: u64 = 0
+    loop {
+        let ek = p.next_elem_kind()?
+        let kind = match ek {
+            .Some(x) => x,
+            .None => break,
+        }
+        let left: str = ""
+        let right: str = ""
+        if kind == .Str {
+            let s = p.read_str()?
+            let parts = s.split(" ")
+            if parts.len() != 2 || parts[0].len() == 0 || parts[1].len() == 0 {
+                fail Error { message: "merge entry $rank (`$s`) must be \"left right\" with exactly one space" }
+            }
+            left = parts[0].clone()
+            right = parts[1].clone()
+        } else if kind == .Array {
+            p.enter_array()?
+            let first_opt = p.next_elem_kind()?
+            let first_kind = match first_opt {
+                .Some(x) => x,
+                .None => fail Error { message: "merge entry $rank must contain exactly two symbol strings" },
+            }
+            if first_kind != .Str {
+                fail Error { message: "merge entry $rank must contain two symbol strings" }
+            }
+            left = p.read_str()?
+            let second_opt = p.next_elem_kind()?
+            let second_kind = match second_opt {
+                .Some(x) => x,
+                .None => fail Error { message: "merge entry $rank must contain exactly two symbol strings" },
+            }
+            if second_kind != .Str {
+                fail Error { message: "merge entry $rank must contain two symbol strings" }
+            }
+            right = p.read_str()?
+            let extra_opt = p.next_elem_kind()?
+            match extra_opt {
+                .Some(_) => fail Error { message: "merge entry $rank must contain exactly two symbol strings" },
+                .None => {}
+            }
+            if left.len() == 0 || right.len() == 0 {
+                fail Error { message: "merge entry $rank contains an empty symbol" }
+            }
+        } else {
+            fail Error { message: "merge entry $rank must be a string or a [left, right] pair, found ${kind_name(kind)}" }
+        }
+        out.push((move left, move right))
+        rank += 1
+    }
+}
+
+// --- Added tokens ---------------------------------------------------------
+
+priv struct AddedData {
+    tokens: Vec<AddedToken>,
+    by_id: Map<u32, str>,
+    by_content: Map<str, u32>,
+    special_ids: Set<u32>,
+}
+
+priv fn parse_added_tokens(mut p: std.json.Pull) -> AddedData fails { Error, std.json.Bad } {
+    let data = AddedData {
+        tokens: [],
+        by_id: Map.new(),
+        by_content: Map.new(),
+        special_ids: Set.new(),
+    }
+    let k = p.peek_kind()?
+    if k == .Null {
+        p.read_null()?
+        return data
+    }
+    if k != .Array {
+        fail Error { message: "`added_tokens` must be an array, found ${kind_name(k)}" }
+    }
+    p.enter_array()?
+    let idx: u64 = 0
+    loop {
+        let ek = p.next_elem_kind()?
+        let kind = match ek {
+            .Some(x) => x,
+            .None => break,
+        }
+        let label = "added_tokens[$idx]"
+        let lbl_id = "${label}.id"
+        let lbl_content = "${label}.content"
+        let lbl_single_word = "${label}.single_word"
+        let lbl_lstrip = "${label}.lstrip"
+        let lbl_rstrip = "${label}.rstrip"
+        let lbl_normalized = "${label}.normalized"
+        let lbl_special = "${label}.special"
+        if kind != .Object {
+            fail Error { message: "`$label` must be an object" }
+        }
+        p.enter_object()?
+        let seen: Set<str> = Set.new()
+        let id_opt: Option<u32> = .None
+        let content_opt: Option<str> = .None
+        let single_word = false
+        let lstrip = false
+        let rstrip = false
+        let special = false
+        loop {
+            let raw_opt = p.next_field_key()?
+            let key = match raw_opt {
+                .Some(raw) => std.json.key_str(raw)?,
+                .None => break,
+            }
+            if !seen.insert(key.clone()) {
+                fail Error { message: "duplicate field `$key` in $label" }
+            }
+            if key == "id" {
+                id_opt = .Some(pull_u32(mut p, lbl_id)?)
+            } else if key == "content" {
+                content_opt = .Some(pull_str(mut p, lbl_content)?)
+            } else if key == "single_word" {
+                single_word = pull_bool(mut p, lbl_single_word)?
+            } else if key == "lstrip" {
+                lstrip = pull_bool(mut p, lbl_lstrip)?
+            } else if key == "rstrip" {
+                rstrip = pull_bool(mut p, lbl_rstrip)?
+            } else if key == "normalized" {
+                // The normalizer is required to be null, so normalization is the identity
+                // and this flag has no effect. Validate its type anyway.
+                let _ = pull_bool(mut p, lbl_normalized)?
+            } else if key == "special" {
+                special = pull_bool(mut p, lbl_special)?
+            } else {
+                fail Error { message: "unsupported field `$key` in $label" }
+            }
+        }
+        let id = match id_opt {
+            .Some(x) => x,
+            .None => fail Error { message: "missing required field `${label}.id`" },
+        }
+        let content = match content_opt {
+            .Some(x) => x,
+            .None => fail Error { message: "missing required field `${label}.content`" },
+        }
+        if content.len() == 0 {
+            fail Error { message: "`${label}.content` must not be empty" }
+        }
+        if single_word {
+            fail Error { message: "added token `$content`: single_word=true is not supported" }
+        }
+        if lstrip {
+            fail Error { message: "added token `$content`: lstrip=true is not supported" }
+        }
+        if rstrip {
+            fail Error { message: "added token `$content`: rstrip=true is not supported" }
+        }
+        if data.by_id.contains(id) {
+            fail Error { message: "duplicate added token id $id" }
+        }
+        if data.by_content.contains_str(content) {
+            fail Error { message: "duplicate added token content `$content`" }
+        }
+        data.by_content.insert(content.clone(), id)
+        data.by_id.insert(id, content.clone())
+        if special {
+            data.special_ids.insert(id)
+        }
+        data.tokens.push(AddedToken { id: id, content: move content, special: special })
+        idx += 1
+    }
+    data
+}
+
+// --- Top-level ------------------------------------------------------------
+
+priv fn parse_inner(raw: [u8]) -> Tokenizer fails { Error, std.json.Bad } {
+    let p = std.json.Pull.new(raw)
+    let doc = p.next_doc()?
+    match doc {
+        .None => fail Error { message: "invalid JSON: empty document" },
+        .Some(k) => {
+            if k != .Object {
+                fail Error { message: "tokenizer.json must be an object, found ${kind_name(k)}" }
+            }
+        }
+    }
+    p.enter_object()?
+
+    let seen: Set<str> = Set.new()
+    let version_seen = false
+    let pre = PreSpec { kind: PRE_NONE, add_prefix_space: false, byte_use_regex: true }
+    let decoder_byte_level = false
+    let model_opt: Option<ParsedModel> = .None
+    let added_opt: Option<AddedData> = .None
+
+    loop {
+        let raw_opt = p.next_field_key()?
+        let key = match raw_opt {
+            .Some(raw_key) => std.json.key_str(raw_key)?,
+            .None => break,
+        }
+        if !seen.insert(key.clone()) {
+            fail Error { message: "duplicate field `$key` in tokenizer.json" }
+        }
+        if key == "version" {
+            let v = pull_str(mut p, "version")?
+            if v != "1.0" {
+                fail Error { message: "unsupported tokenizer.json version `$v` (only \"1.0\" is supported)" }
+            }
+            version_seen = true
+        } else if key == "truncation" {
+            null_only(mut p, "truncation is not supported; `truncation` must be null or omitted")?
+        } else if key == "padding" {
+            null_only(mut p, "padding is not supported; `padding` must be null or omitted")?
+        } else if key == "normalizer" {
+            let nk = p.peek_kind()?
+            if nk != .Null {
+                fail Error { message: "normalizer (${kind_name(nk)}) is not supported; `normalizer` must be null or omitted" }
+            }
+            p.read_null()?
+        } else if key == "pre_tokenizer" {
+            pre = parse_pre_tokenizer(mut p)?
+        } else if key == "post_processor" {
+            parse_post_processor(mut p)?
+        } else if key == "decoder" {
+            decoder_byte_level = parse_decoder(mut p)?
+        } else if key == "model" {
+            model_opt = .Some(parse_model(mut p)?)
+        } else if key == "added_tokens" {
+            added_opt = .Some(parse_added_tokens(mut p)?)
+        } else {
+            fail Error { message: "unsupported field `$key` in tokenizer.json" }
+        }
+    }
+    if !p.at_end() {
+        fail Error { message: "invalid JSON: unexpected trailing content after tokenizer.json object" }
+    }
+    if !version_seen {
+        fail Error { message: "missing required field `tokenizer.json.version`" }
+    }
+    let model = match model_opt {
+        .Some(m) => m,
+        .None => fail Error { message: "missing required field `tokenizer.json.model`" },
+    }
+    let added_data: AddedData = match added_opt {
+        .Some(a) => a,
+        .None => AddedData {
+            tokens: [],
+            by_id: Map.new(),
+            by_content: Map.new(),
+            special_ids: Set.new(),
+        },
+    }
+
+    let byte_level = pre.kind != PRE_NONE
+    if byte_level && !decoder_byte_level {
+        fail Error { message: "ByteLevel pre_tokenizer requires a ByteLevel decoder; a null decoder would decode byte-mapped symbols incorrectly" }
+    }
+    if decoder_byte_level && !byte_level {
+        fail Error { message: "ByteLevel decoder requires a ByteLevel pre_tokenizer; refusing a mismatched model" }
+    }
+
+    // Move the parsed model into working locals.
+    let vocab = model.vocab
+    let id_to_token = model.id_to_token
+    let merges = model.merges
+    let unk_token = model.unk_token
+    let ignore_merges = model.ignore_merges
+
+    // --- unk token --------------------------------------------------------
+    let unk_id: Option<u32> = .None
+    match unk_token {
+        .Some(unk) => {
+            match vocab.lookup_str(unk) {
+                .Some(id) => unk_id = .Some(id),
+                .None => fail Error { message: "BPE `model.unk_token` (`$unk`) is not in `model.vocab`" },
+            }
+        }
+        .None => {}
+    }
+
+    // --- ByteLevel alphabet -----------------------------------------------
+    let byte_chars: Vec<str> = []
+    let byte_ids: Vec<u32> = []
+    if byte_level {
+        let b: u64 = 0
+        while b < 256 {
+            let sym = byte_char(b.to_u8())
+            match vocab.lookup_str(sym) {
+                .Some(id) => {
+                    byte_ids.push(id)
+                    byte_chars.push(move sym)
+                }
+                .None => fail Error { message: "ByteLevel vocabulary is missing the byte-mapped symbol for byte $b; all 256 byte symbols are required" },
+            }
+            b += 1
+        }
+    }
+
+    // --- added-token / vocabulary consistency -----------------------------
+    let ai: u64 = 0
+    while ai < added_data.tokens.len() {
+        let tid = added_data.tokens[ai].id
+        let content = added_data.tokens[ai].content
+        match id_to_token.lookup(tid) {
+            .Some(existing) => {
+                if existing != content {
+                    fail Error { message: "added token `$content` uses id $tid, which the vocabulary already assigns to `$existing`" }
+                }
+            }
+            .None => {}
+        }
+        match vocab.lookup_str(content) {
+            .Some(vid) => {
+                if vid != tid {
+                    fail Error { message: "added token `$content` has id $tid, but the vocabulary assigns it id $vid" }
+                }
+            }
+            .None => {}
+        }
+        ai += 1
+    }
+
+    Tokenizer {
+        vocab: move vocab,
+        id_to_token: move id_to_token,
+        merges: move merges,
+        unk_id: unk_id,
+        byte_level: byte_level,
+        cl100k_split: pre.kind == PRE_CL100K_SEQUENCE,
+        add_prefix_space: pre.add_prefix_space,
+        use_regex: pre.byte_use_regex,
+        ignore_merges: ignore_merges,
+        byte_chars: move byte_chars,
+        byte_ids: move byte_ids,
+        added: move added_data.tokens,
+        added_by_id: move added_data.by_id,
+        special_ids: move added_data.special_ids,
+    }
+}

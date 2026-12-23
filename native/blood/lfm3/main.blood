@@ -1,0 +1,434 @@
+/// CLI for the real LFM3-1.7B-EXL3-5bpw hybrid model.
+namespace lfm3
+
+const CLI_VOCAB_SIZE: u64 = MODEL_VOCAB_SIZE
+const CLI_EOS_ID: u32 = 124900
+const CLI_MAX_CONTEXT: u64 = MAX_CAPACITY
+const CLI_DEFAULT_GENERATE: u64 = 32
+
+const CLI_MODE_NONE: u8 = 0
+const CLI_MODE_PROMPT: u8 = 1
+const CLI_MODE_RAW: u8 = 2
+const CLI_MODE_TOKENS: u8 = 3
+
+priv struct CliError {
+    message: str,
+}
+
+priv fn usage() -> str {
+    "usage: lfm3_blood MODEL_DIR (--prompt TEXT | --raw TEXT | --tokens ID,ID,...) [--generate N] [--logits PATH] [--timings] [--dflash2 DIR] [--draft-width 1..6]\n       lfm3_blood runtime-info | list --json | bridge MODEL [--context-length N] [--dflash2 DIR] [--draft-width 1..6]"
+}
+
+priv fn draft_width_arg(value: str) -> u64 fails { CliError } {
+    let n = parse_count(value, "--draft-width")?
+    if n < 1 || n > MAX_DRAFT_WIDTH { fail CliError { message: "--draft-width must be in 1..6" } }
+    n
+}
+
+priv fn parse_count(text: str, flag: str) -> u64 fails { CliError } {
+    let value = try { std.num.parse_u64(text)? } catch {
+        std.Malformed { .. } => fail CliError { message: "$flag expects a non-negative integer: $text" },
+        std.Overflow { .. } => fail CliError { message: "$flag value is out of range: $text" },
+    }
+    if value > CLI_MAX_CONTEXT {
+        fail CliError { message: "$flag must be at most $CLI_MAX_CONTEXT" }
+    }
+    value
+}
+
+priv fn parse_token_ids(text: str) -> Vec<u32> fails { CliError } {
+    if text.len() == 0 {
+        fail CliError { message: "--tokens requires at least one comma-separated token id" }
+    }
+    let parts = text.split(",")
+    let ids = Vec.with_capacity<u32>(parts.len())
+    for part in parts {
+        if part.len() == 0 {
+            fail CliError { message: "--tokens contains an empty token id" }
+        }
+        let value = try { std.num.parse_u64(part)? } catch {
+            std.Malformed { .. } => fail CliError { message: "invalid token id in --tokens: $part" },
+            std.Overflow { .. } => fail CliError { message: "token id out of range in --tokens: $part" },
+        }
+        if value >= CLI_VOCAB_SIZE {
+            fail CliError { message: "token id $value is outside vocabulary [0, $CLI_VOCAB_SIZE)" }
+        }
+        ids.push(value.to_u32())
+    }
+    if ids.len() == 0 {
+        fail CliError { message: "--tokens requires at least one token id" }
+    }
+    ids
+}
+
+priv fn validate_prompt(ids: [u32], generate: u64) fails { CliError } {
+    let n = ids.len()
+    if n == 0 {
+        fail CliError { message: "input encodes to zero tokens" }
+    }
+    if n > CLI_MAX_CONTEXT {
+        fail CliError { message: "prompt has $n tokens, exceeding maximum context $CLI_MAX_CONTEXT" }
+    }
+    if generate > CLI_MAX_CONTEXT - n {
+        fail CliError { message: "prompt length $n + --generate $generate exceeds maximum context $CLI_MAX_CONTEXT" }
+    }
+    for token in ids {
+        if token.to_u64() >= CLI_VOCAB_SIZE {
+            fail CliError { message: "prompt token $token is outside vocabulary [0, $CLI_VOCAB_SIZE)" }
+        }
+    }
+}
+
+priv fn require_logits(logits: [f32]) fails { CliError } {
+    if logits.len() != CLI_VOCAB_SIZE {
+        fail CliError { message: "model returned ${logits.len()} logits; expected $CLI_VOCAB_SIZE" }
+    }
+    for i in 0..logits.len() {
+        if !logits[i].is_finite() {
+            fail CliError { message: "model returned a non-finite logit at index $i" }
+        }
+    }
+}
+
+// Blood 0.0.19 Bytes has push_u32_le but no push_f32_le method; this writes
+// the same IEEE-754 f32 little-endian bytes the CLI contract requires.
+priv fn push_f32_le(mut out: std.bytes.Bytes, value: f32) {
+    out.push_u32_le(value.to_bits())
+}
+
+/// Write FIRST next-token logits as little-endian IEEE-754 f32 bytes.
+///
+/// The output is created exclusively with `OpenHow.CreateNew`: an existing
+/// file, directory, checkpoint, tokenizer, or symlink is never truncated or
+/// overwritten, even if it appears after the early existence check.
+priv fn write_logits(path: str, logits: [f32]) needs { std.sys.Fs } fails { CliError, std.sys.IoError } {
+    let bytes = std.bytes.Bytes.with_capacity(logits.len() * 4)
+    for value in logits {
+        push_f32_le(mut bytes, value)
+    }
+    let fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.CreateNew)?
+    } catch {
+        std.sys.IoError { kind, .. } if kind == std.sys.IoKind.Exists => fail CliError {
+            message: "refusing to write --logits: path already exists: $path",
+        },
+        std.sys.IoError { .. } => fail CliError {
+            message: "cannot create --logits file: $path",
+        },
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, bytes.view_of())?
+}
+
+/// Decode as much of the generated prefix as forms valid UTF-8. The decoder
+/// rejects incomplete trailing byte sequences, so drop trailing token ids
+/// until decoding succeeds (for example when generation stops mid-codepoint).
+priv fn decode_for_display(tokenizer: tokenizers.Tokenizer, generated: [u32]) -> str {
+    let end = generated.len()
+    if end > 0 && generated[end - 1] == CLI_EOS_ID {
+        end -= 1
+    }
+    loop (limit: u64 = end) {
+        if limit == 0 {
+            break ""
+        }
+        let attempt: Option<str> = try {
+            let text = tokenizer.decode(generated[0..limit])?
+            Option.Some(text)
+        } catch {
+            tokenizers.Error { .. } => .None
+        }
+        match move attempt {
+            .Some(text) => break text,
+            .None => continue(limit - 1),
+        }
+    }
+}
+
+priv fn append_csv(mut out: std.bytes.Bytes, ids: [u32]) {
+    for i in 0..ids.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        out.push_u64(ids[i].to_u64())
+    }
+}
+
+priv fn load_tokenizer(path: str) -> tokenizers.Tokenizer needs { std.sys.Fs } fails { tokenizers.Error, std.sys.IoError, std.Malformed } {
+    let bytes = std.sys.Fs.read_regular_bounded(path, 64 * 1024 * 1024)?
+    tokenizers.parse(std.text.from_utf8_slice(bytes.view_of())?)?
+}
+
+priv fn run() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Signals, metal.MetalSys } fails { CliError, metal.Error, tokenizers.Error, sampling.Error, std.sys.IoError, std.Malformed } {
+    let run_start = std.perf.now_ns()
+    let args = std.os.args()
+    if args.len() > 0 && (args[0] == "bridge" || args[0] == "list" || args[0] == "runtime-info" || args[0] == "hub") {
+        return bridge_cli(args.view_of())?
+    }
+    let model_dir: Option<str> = .None
+    let mode: u8 = CLI_MODE_NONE
+    let input_text: str = ""
+    let generate: u64 = CLI_DEFAULT_GENERATE
+    let logits_path: Option<str> = .None
+    let timings = false
+    let draft_dir = ""
+    let width: u64 = DEFAULT_DRAFT_WIDTH
+
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--prompt" || arg == "--raw" || arg == "--tokens" {
+            if mode != CLI_MODE_NONE {
+                fail CliError { message: "specify exactly one of --prompt, --raw, or --tokens" }
+            }
+            if i + 1 >= args.len() {
+                fail CliError { message: "$arg requires a value" }
+            }
+            mode = if arg == "--prompt" { CLI_MODE_PROMPT } else if arg == "--raw" { CLI_MODE_RAW } else { CLI_MODE_TOKENS }
+            input_text = args[i + 1].clone()
+            i += 2
+        } else if arg == "--generate" {
+            if i + 1 >= args.len() {
+                fail CliError { message: "--generate requires a value" }
+            }
+            generate = parse_count(args[i + 1], "--generate")?
+            i += 2
+        } else if arg == "--logits" {
+            if i + 1 >= args.len() {
+                fail CliError { message: "--logits requires a path" }
+            }
+            if args[i + 1].len() == 0 {
+                fail CliError { message: "--logits requires a non-empty path" }
+            }
+            logits_path = .Some(args[i + 1].clone())
+            i += 2
+        } else if arg == "--dflash2" || arg == "--draft-width" {
+            if i + 1 >= args.len() || args[i + 1].len() == 0 { fail CliError { message: "$arg requires a value" } }
+            if arg == "--dflash2" { draft_dir = args[i + 1].clone() }
+            else { width = draft_width_arg(args[i + 1])? }
+            i += 2
+        } else if arg == "--timings" {
+            timings = true
+            i += 1
+        } else if arg.len() > 0 && arg.byte(0) == '-' {
+            fail CliError { message: "unknown option: $arg\n${usage()}" }
+        } else {
+            match model_dir {
+                .Some(_) => fail CliError { message: "unexpected extra positional argument: $arg\n${usage()}" },
+                .None => {
+                    if arg.len() == 0 {
+                        fail CliError { message: "MODEL_DIR must not be empty" }
+                    }
+                    model_dir = .Some(arg.clone())
+                }
+            }
+            i += 1
+        }
+    }
+
+    if mode == CLI_MODE_NONE {
+        fail CliError { message: "missing input mode; ${usage()}" }
+    }
+    let dir = match move model_dir {
+        .Some(path) => path,
+        .None => fail CliError { message: "missing MODEL_DIR; ${usage()}" },
+    }
+    let model_path = std.path.join(dir, "model.safetensors")
+    let tokenizer_path = std.path.join(dir, "tokenizer.json")
+
+    // Refuse existing --logits targets before any tokenizer/model work. The actual
+    // write below repeats the guard atomically with OpenHow.CreateNew.
+    if logits_path is .Some(path) {
+        if std.sys.Fs.exists(path)? {
+            fail CliError { message: "refusing to write --logits: path already exists: $path" }
+        }
+    }
+
+    let tokenize_ns: u64 = 0
+    let load_ns: u64 = 0
+    let prefill_ns: u64 = 0
+    let first_ns: u64 = 0
+    let ttft_ns: u64 = 0
+    let decode_ns: u64 = 0
+    let total_ns: u64 = 0
+
+    let tokenizer_opt: Option<tokenizers.Tokenizer> = .None
+    let prompt_ids: Vec<u32> = Vec.new<u32>()
+    if mode == CLI_MODE_TOKENS {
+        prompt_ids = parse_token_ids(input_text)?
+    } else {
+        let tokenize_start = if timings { std.perf.now_ns() } else { 0 }
+        let tokenizer = load_tokenizer(tokenizer_path)?
+        let plain = if mode == CLI_MODE_PROMPT { render_prompt(input_text)? } else { input_text.clone() }
+        let encoded = tokenizer.encode(plain)?
+        if timings {
+            tokenize_ns = std.perf.now_ns() - tokenize_start
+        }
+        prompt_ids = encoded
+        tokenizer_opt = .Some(tokenizer)
+    }
+    validate_prompt(prompt_ids.view_of(), generate)?
+
+    let load_start = if timings { std.perf.now_ns() } else { 0 }
+    let dev = metal.Device.system_default()?
+    defer dev.close()
+    let capacity = prompt_ids.len() + generate
+    let with_mpp = draft_dir.len() > 0 && prompt_ids.len() < DRAFT_CONTEXT && generate > 2u64
+    let disable_mpp = match std.sys.Env.var("TRELLIS_BLOOD_NO_MPP") {
+        .Some(value) => value == "1",
+        .None => false,
+    }
+    let mpp_mode: MppMode = if disable_mpp { .Off } else if with_mpp { .Full } else { .Exl3Only }
+    let model = Model.load_with_options(dev, model_path, capacity, mpp_mode)?
+    defer model.close()
+    if draft_dir.len() > 0 && prompt_ids.len() < DRAFT_CONTEXT && generate > 2 {
+        model.speculation = .Some(load_speculation(dev, draft_dir, capacity, width, model.bundle.lm_head)?)
+        model.drafting = true
+    }
+    if timings {
+        load_ns = std.perf.now_ns() - load_start
+    }
+
+    let budget = make_budget(prompt_ids.len(), generate, capacity)?
+    let logits: Vec<f32> = []
+    let output = if logits_path is .Some(_) { Output.Logits } else if generate == 0 { Output.Hidden } else { Output.Greedy }
+    let prefill_start = if timings { std.perf.now_ns() } else { 0 }
+    for chunk in prefill_plan(0, prompt_ids.len())? {
+        let last = chunk.end == prompt_ids.len()
+        logits = model.forward(prompt_ids[chunk.start..chunk.end], if last { output } else { Output.Hidden })?
+    }
+    if output == .Logits { require_logits(logits.view_of())? }
+    if timings {
+        prefill_ns = std.perf.now_ns() - prefill_start
+    }
+
+    // Keep the existing logits-before-generation behavior, but exclude this
+    // optional file write from reported timings (first/ttft/total).
+    let logits_write_ns: u64 = 0
+    match logits_path {
+        .Some(path) => {
+            let logits_write_start = if timings { std.perf.now_ns() } else { 0 }
+            write_logits(path, logits.view_of())?
+            if timings {
+                logits_write_ns = std.perf.now_ns() - logits_write_start
+            }
+        }
+        .None => {}
+    }
+
+    let generated: Vec<u32> = Vec.with_capacity(generate)
+    let first_selected_ns: u64 = 0
+    let last_selected_ns: u64 = 0
+    let pending: Vec<u32> = []
+    let cursor: u64 = 0
+    while !budget.done() {
+        let next = if cursor < pending.len() {
+            let id = pending[cursor]
+            cursor += 1
+            id
+        } else if budget.count() == 0 && output == .Logits {
+            sampling.greedy(logits.view_of())?
+        } else {
+            model.selector.read()?
+        }
+        if timings {
+            let selected_ns = std.perf.now_ns()
+            if budget.count() == 0 {
+                first_selected_ns = selected_ns
+            }
+            last_selected_ns = selected_ns
+        }
+        if next.to_u64() >= CLI_VOCAB_SIZE {
+            fail CliError { message: "sampled token $next is outside vocabulary [0, $CLI_VOCAB_SIZE)" }
+        }
+        generated.push(next)
+        if accept_token(mut budget, next)? && cursor == pending.len() {
+            if model.drafting && model.pos < DRAFT_CONTEXT {
+                pending = greedy_block(mut model, next, generate - budget.count())?
+                cursor = 0
+            } else {
+                let _ = model.forward([next], .Greedy)?
+            }
+        }
+    }
+
+    let generated_count = generated.len()
+    let decoded_count = if generated_count > 0 { generated_count - 1 } else { 0 }
+    if timings {
+        if generated_count > 0 {
+            first_ns = first_selected_ns - prefill_start - logits_write_ns
+            ttft_ns = first_selected_ns - run_start - logits_write_ns
+        }
+        if generated_count > 1 {
+            decode_ns = last_selected_ns - first_selected_ns
+        }
+    }
+
+    let decoded = ""
+    if mode != CLI_MODE_TOKENS {
+        match move tokenizer_opt {
+            .Some(tokenizer) => {
+                decoded = decode_for_display(tokenizer, generated.view_of())
+            }
+            .None => {}
+        }
+    }
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("PROMPT ")
+    append_csv(mut out, prompt_ids.view_of())
+    out.push_byte('\n')
+    out.push_str("GENERATED ")
+    append_csv(mut out, generated.view_of())
+    out.push_byte('\n')
+    if decoded.len() > 0 {
+        out.push_str(decoded)
+        if decoded.byte(decoded.len() - 1) != '\n' {
+            out.push_byte('\n')
+        }
+    }
+    std.sys.Stdio.write_out(out.view_of())?
+    if timings {
+        let run_end = std.perf.now_ns()
+        total_ns = run_end - run_start - logits_write_ns
+        let timing_line = "TIMING tokenize_ns=${tokenize_ns} load_ns=${load_ns} prefill_ns=${prefill_ns} first_ns=${first_ns} ttft_ns=${ttft_ns} decode_ns=${decode_ns} decoded=${decoded_count} prompt=${prompt_ids.len()} generated=${generated_count} total_ns=${total_ns}"
+        std.sys.Stdio.eprintln(timing_line)
+        if draft_dir.len() > 0 {
+            std.sys.Stdio.eprintln("DFLASH blocks=${model.counters.blocks} proposed=${model.counters.proposed} accepted=${model.counters.accepted}")
+        }
+    }
+    0u8
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Signals } {
+    provide { metal.MetalSys } {
+        try {
+            run()?
+        } catch {
+            CliError { message } => {
+                std.sys.Stdio.eprintln("lfm3_blood: $message")
+                1u8
+            }
+            metal.Error { message } => {
+                std.sys.Stdio.eprintln("lfm3_blood: metal error: $message")
+                1u8
+            }
+            tokenizers.Error { message } => {
+                std.sys.Stdio.eprintln("lfm3_blood: tokenizer error: $message")
+                1u8
+            }
+            sampling.Error { message } => {
+                std.sys.Stdio.eprintln("lfm3_blood: sampling error: $message")
+                1u8
+            }
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("lfm3_blood: i/o error")
+                1u8
+            }
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("lfm3_blood: malformed UTF-8 input")
+                1u8
+            }
+        }
+    }
+}

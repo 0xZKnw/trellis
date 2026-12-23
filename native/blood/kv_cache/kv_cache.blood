@@ -1,0 +1,1311 @@
+/// `kv_cache`: model-agnostic paged CPU key/value-cache storage for Blood.
+///
+/// The package has no third-party dependencies and makes no assumptions about a
+/// model architecture, head layout, tokenizer, or GPU backend. A cache is
+/// configured with four caller-chosen numbers:
+///
+///   * `layers` - how many layers each token stores;
+///   * `capacity` - the maximum number of tokens a view may hold;
+///   * `width` - the number of `f32` values one layer of one token stores;
+///   * `page_size` - how many tokens one physical page holds.
+///
+/// Storage is a real paged layout: tokens live in fixed-size physical pages
+/// drawn from a bounded pool, and each view (sequence branch) maps logical page
+/// numbers to physical pages through its own page table. Pages are allocated on
+/// demand, released pages are recycled, and views can share prefix pages with
+/// copy-on-write (see [`PagedKv.fork`]).
+///
+/// Two standalone helpers exist for adapters that only need the cache policy:
+/// [`reusable_prefix`] decides whether a complete cached token prefix may be
+/// reused, and [`storage_bytes`] computes a checked K + V byte budget.
+namespace kv_cache
+
+/// Hard ceiling, in `f32` elements, on the reserved capacity of one K or V plane
+/// of a cache.
+///
+/// A pool reserves at most this many `f32` slots for `keys` and at most this
+/// many for `values` (64 MiB per plane, 128 MiB for both at 4 bytes per slot),
+/// measured as the actual vector capacities reported by [`PagedKv.reserved_bytes`].
+pub const MAX_PLANE_ELEMENTS: u64 = 16_777_216
+
+/// Hard ceiling on distinct physical pages in one pool.
+pub const MAX_PAGES: u64 = 1_048_576
+
+/// Hard ceiling on logical page-table entries across all live views of a pool.
+pub const MAX_LOGICAL_PAGES: u64 = 1_048_576
+
+/// Hard ceiling on simultaneously live views (sequence branches) in one pool.
+pub const MAX_VIEWS: u64 = 1024
+
+/// First 8 bytes of a snapshot: ASCII `BKVCACHE` read as a little-endian `u64`.
+pub const SNAPSHOT_MAGIC: u64 = 0x4548_4341_4356_4B42
+
+/// Fixed snapshot header size: magic plus five `u64` fields (48 bytes).
+pub const SNAPSHOT_HEADER_BYTES: u64 = 48
+
+/// Checked failure returned by every fallible operation in this package.
+pub struct Error {
+    pub message: str,
+}
+
+/// The K and V vectors of one token, each `[layers][width]` in flat order.
+pub struct TokenKv {
+    pub k: Vec<f32>,
+    pub v: Vec<f32>,
+}
+
+/// One sequence branch: its logical-to-physical page table and token length.
+priv struct View {
+    page_table: Vec<u64>,
+    len: u64,
+    alive: bool,
+}
+
+/// Bounded, paged, copy-on-write KV storage for one pool of sequence views.
+///
+/// `PagedKv.new` creates a pool with a single empty view, id `0`. Append tokens
+/// with [`PagedKv.append`], read them back with [`PagedKv.k`], [`PagedKv.v`],
+/// [`PagedKv.token`], or [`PagedKv.range`], shorten with [`PagedKv.truncate`],
+/// branch with [`PagedKv.fork`], and serialize with [`PagedKv.snapshot`] /
+/// [`PagedKv.restore`].
+///
+/// Per-view data layout is token-major inside a page:
+/// `keys[phys * page_elems + layer * layer_elems + slot * width + elem]`, where
+/// `page_elems = layers * page_size * width`, `layer_elems = page_size * width`,
+/// and `slot` is the token's offset inside its logical page.
+pub struct PagedKv {
+    priv layer_count: u64,
+    priv token_capacity: u64,
+    priv token_width: u64,
+    priv page_tokens: u64,
+    priv page_limit: u64,
+    priv page_elems: u64,
+    priv layer_elems: u64,
+    priv token_elems: u64,
+    priv keys: Vec<f32>,
+    priv values: Vec<f32>,
+    priv refs: Vec<u32>,
+    priv free_pages: Vec<u64>,
+    priv next_fresh: u64,
+    priv live_pages: u64,
+    priv peak_pages: u64,
+    priv logical_pages: u64,
+    priv live_views: u64,
+    priv views: Vec<View>,
+}
+
+/// Checked `u64` multiplication; overflow returns `Error` instead of trapping.
+priv fn checked_mul(a: u64, b: u64, what: str) -> u64 fails { Error } {
+    if a == 0 || b == 0 {
+        return 0
+    }
+    if a > std.u64.MAX / b {
+        fail Error { message: "$what overflows u64" }
+    }
+    a * b
+}
+
+/// Checked `u64` addition; overflow returns `Error` instead of trapping.
+priv fn checked_add(a: u64, b: u64, what: str) -> u64 fails { Error } {
+    if a > std.u64.MAX - b {
+        fail Error { message: "$what overflows u64" }
+    }
+    a + b
+}
+
+/// Ceiling of `a / b` for positive `b`, without risking `a + b` overflow.
+priv fn ceil_div(a: u64, b: u64) -> u64 {
+    let q = a / b
+    if a % b == 0 { q } else { q + 1 }
+}
+
+priv fn require_positive(n: u64, what: str) -> () fails { Error } {
+    if n == 0 {
+        fail Error { message: "$what must be greater than zero" }
+    }
+}
+
+/// Return `cached.len()` only when the entire cached prefix can be reused.
+///
+/// The result is exactly `cached.len()` when `cached` is non-empty, `incoming`
+/// starts with every element of `cached`, and `incoming.len() > cached.len()`.
+/// In every other case the result is `0`: when `cached` is empty, when either
+/// token stream mismatches or is shorter, and deliberately when `incoming`
+/// equals `cached`. The last cached token must be evaluated again against an
+/// uncached token, so a hybrid state (recurrent layers plus attention) never
+/// has to be rewound to an earlier position. The function assumes no model
+/// layout and inspects only the token ids it is given.
+pub fn reusable_prefix(cached: [u32], incoming: [u32]) -> u64 {
+    let n = cached.len()
+    if n == 0 || incoming.len() <= n {
+        return 0
+    }
+    for i in 0..n {
+        if cached[i] != incoming[i] {
+            return 0
+        }
+    }
+    n
+}
+
+/// Checked byte size of a full K and V cache, in bytes.
+///
+/// Computed as `2 * layers * capacity * width * element_bytes` with checked
+/// `u64` arithmetic. K bytes and V bytes are each computed with a checked
+/// multiplication and then added with a checked addition, so the K plane, the V
+/// plane, and their sum can never wrap. Zero in any argument yields `0` bytes;
+/// overflow returns `Error`. `element_bytes` is caller supplied (4 for `f32`,
+/// 2 for `bf16`/`f16`, 1 for an 8-bit format, and so on); no element size is
+/// assumed by this package.
+pub fn storage_bytes(
+    layers: u64,
+    capacity: u64,
+    width: u64,
+    element_bytes: u64,
+) -> u64 fails { Error } {
+    if layers == 0 || capacity == 0 || width == 0 || element_bytes == 0 {
+        return 0
+    }
+    let layer_tokens = checked_mul(layers, capacity, "storage_bytes layers * capacity")?
+    let plane_elems = checked_mul(layer_tokens, width, "storage_bytes plane elements")?
+    let k_bytes = checked_mul(plane_elems, element_bytes, "storage_bytes K plane bytes")?
+    let v_bytes = checked_mul(plane_elems, element_bytes, "storage_bytes V plane bytes")?
+    checked_add(k_bytes, v_bytes, "storage_bytes K + V bytes")?
+}
+
+/// Allocate an empty pool with the package default per-plane element ceiling.
+///
+/// `layers`, `capacity`, `width`, and `page_size` must all be positive. See
+/// [`PagedKv.with_budget`] for the exact validation and memory accounting.
+pub fn PagedKv.new(
+    layers: u64,
+    capacity: u64,
+    width: u64,
+    page_size: u64,
+) -> PagedKv fails { Error } {
+    let c = PagedKv.with_budget(layers, capacity, width, page_size, MAX_PLANE_ELEMENTS)?
+    c
+}
+
+/// Allocate an empty pool with an explicit per-plane element budget.
+///
+/// Let `max_pages = ceil(capacity / page_size)` and
+/// `plane_elems = max_pages * layers * page_size * width` (the logical capacity
+/// of one K or V plane, including any unused slots in the last page). Allocation
+/// fails unless:
+///
+///   * all four dimensions are positive;
+///   * `max_plane_elements` is positive and at most [`MAX_PLANE_ELEMENTS`];
+///   * `max_pages <= MAX_PAGES`;
+///   * `plane_elems <= max_plane_elements`;
+///   * the actual reserved capacity of each `f32` plane (`keys.cap()` and
+///     `values.cap()`) is at most `max_plane_elements`.
+///
+/// The last check matters because Blood's `Vec.with_capacity` may round a
+/// request up (for example, 72 requested floats can reserve 96 slots). The
+/// budget is a hard bound on the actual reservation, not only on the logical
+/// size; [`PagedKv.reserved_bytes`] reports the true K + V reservation and is
+/// at most `2 * max_plane_elements * 4` bytes. Vector lengths start at zero and
+/// grow only as fresh physical pages are touched, so an empty cache does not
+/// initialize its reservation.
+///
+/// The pool creates one live, empty view with id `0`.
+pub fn PagedKv.with_budget(
+    layers: u64,
+    capacity: u64,
+    width: u64,
+    page_size: u64,
+    max_plane_elements: u64,
+) -> PagedKv fails { Error } {
+    require_positive(layers, "PagedKv layers")?
+    require_positive(capacity, "PagedKv capacity")?
+    require_positive(width, "PagedKv width")?
+    require_positive(page_size, "PagedKv page_size")?
+    require_positive(max_plane_elements, "PagedKv max_plane_elements")?
+    if max_plane_elements > MAX_PLANE_ELEMENTS {
+        fail Error { message: "PagedKv max_plane_elements exceeds MAX_PLANE_ELEMENTS" }
+    }
+    let page_limit = ceil_div(capacity, page_size)
+    if page_limit > MAX_PAGES {
+        fail Error { message: "PagedKv page count exceeds MAX_PAGES" }
+    }
+    let layer_elems = checked_mul(page_size, width, "PagedKv page row elements")?
+    let page_elems = checked_mul(layers, layer_elems, "PagedKv page elements")?
+    let plane_elems = checked_mul(page_limit, page_elems, "PagedKv plane elements")?
+    if plane_elems > max_plane_elements {
+        fail Error { message: "PagedKv plane of $plane_elems elements exceeds the budget of $max_plane_elements" }
+    }
+    let token_elems = checked_mul(layers, width, "PagedKv token elements")?
+
+    let keys: Vec<f32> = std.Vec.with_capacity<f32>(plane_elems)
+    let values: Vec<f32> = std.Vec.with_capacity<f32>(plane_elems)
+    let keys_reserved = keys.cap()
+    let values_reserved = values.cap()
+    if keys_reserved > max_plane_elements || values_reserved > max_plane_elements {
+        fail Error { message: "PagedKv reserved vector capacity exceeds the per-plane budget of $max_plane_elements elements" }
+    }
+    let refs: Vec<u32> = std.Vec.with_capacity<u32>(page_limit)
+    let free_pages: Vec<u64> = std.Vec.with_capacity<u64>(page_limit)
+    let views: Vec<View> = std.Vec.with_capacity<View>(1)
+    views.push(View { page_table: Vec.new(), len: 0, alive: true })
+
+    PagedKv {
+        layer_count: layers,
+        token_capacity: capacity,
+        token_width: width,
+        page_tokens: page_size,
+        page_limit: page_limit,
+        page_elems: page_elems,
+        layer_elems: layer_elems,
+        token_elems: token_elems,
+        keys: keys,
+        values: values,
+        refs: refs,
+        free_pages: free_pages,
+        next_fresh: 0,
+        live_pages: 0,
+        peak_pages: 0,
+        logical_pages: 0,
+        live_views: 1,
+        views: views,
+    }
+}
+
+/// Number of layers each stored token carries.
+pub fn PagedKv.layers(c: PagedKv) -> u64 {
+    c.layer_count
+}
+
+/// Maximum number of tokens a single view may hold.
+pub fn PagedKv.capacity(c: PagedKv) -> u64 {
+    c.token_capacity
+}
+
+/// Number of `f32` values stored per layer of one token.
+pub fn PagedKv.width(c: PagedKv) -> u64 {
+    c.token_width
+}
+
+/// Maximum number of tokens one physical page holds.
+pub fn PagedKv.page_size(c: PagedKv) -> u64 {
+    c.page_tokens
+}
+
+/// Maximum number of physical pages the pool may hold (`ceil(capacity/page_size)`).
+pub fn PagedKv.max_pages(c: PagedKv) -> u64 {
+    c.page_limit
+}
+
+/// Number of `f32` elements reserved for each of K and V
+/// (`max_pages * layers * page_size * width`).
+pub fn PagedKv.plane_capacity(c: PagedKv) -> u64 {
+    c.page_limit * c.page_elems
+}
+
+/// Bytes actually reserved for K and V storage at construction.
+///
+/// This is `(keys.cap() + values.cap()) * 4`. It is at least
+/// `2 * plane_capacity * 4` and at most `2 * max_plane_elements * 4`; the
+/// vector allocator can round capacity up, so it may exceed the logical plane
+/// size. It never changes during the pool's lifetime.
+pub fn PagedKv.reserved_bytes(c: PagedKv) -> u64 {
+    (c.keys.cap() + c.values.cap()) * 4
+}
+
+/// Bytes whose elements have been initialized, i.e. touched by fresh pages.
+///
+/// This is `(keys.len() + values.len()) * 4`, which tracks the high-water mark
+/// of physical pages ever allocated; recycled pages do not grow it. It never
+/// exceeds [`PagedKv.reserved_bytes`].
+pub fn PagedKv.resident_bytes(c: PagedKv) -> u64 {
+    (c.keys.len() + c.values.len()) * 4
+}
+
+/// Number of physical pages currently referenced by at least one view.
+pub fn PagedKv.live_pages(c: PagedKv) -> u64 {
+    c.live_pages
+}
+
+/// Highest number of simultaneously live physical pages seen so far.
+pub fn PagedKv.peak_pages(c: PagedKv) -> u64 {
+    c.peak_pages
+}
+
+/// Sum of logical page-table entries across all live views.
+pub fn PagedKv.logical_pages(c: PagedKv) -> u64 {
+    c.logical_pages
+}
+
+/// Number of live views (the initial view plus unreleased forks).
+pub fn PagedKv.views(c: PagedKv) -> u64 {
+    c.live_views
+}
+
+/// Number of tokens currently stored in `view`.
+pub fn PagedKv.len(c: PagedKv, view: u64) -> u64 fails { Error } {
+    require_view(c, view, "PagedKv len")?
+    c.views[view].len
+}
+
+/// Whether `view` currently stores no tokens.
+pub fn PagedKv.is_empty(c: PagedKv, view: u64) -> bool fails { Error } {
+    c.len(view)? == 0
+}
+
+priv fn require_view(c: PagedKv, view: u64, what: str) -> () fails { Error } {
+    if view >= c.views.len() {
+        fail Error { message: "$what: view does not exist" }
+    }
+    if !c.views[view].alive {
+        fail Error { message: "$what: view has been released" }
+    }
+}
+
+priv fn has_free_page(c: PagedKv) -> bool {
+    c.free_pages.len() > 0 || c.next_fresh < c.page_limit
+}
+
+/// Take a free physical page and mark it referenced once. Caller must have
+/// checked [`has_free_page`]. Fresh pages push zeroed slots into K and V.
+priv fn alloc_page(mut c: PagedKv) -> u64 {
+    let popped = c.free_pages.try_pop()
+    if popped is .Some(id) {
+        c.refs[id] = 1u32
+        c.live_pages = c.live_pages + 1
+        if c.live_pages > c.peak_pages {
+            c.peak_pages = c.live_pages
+        }
+        return id
+    }
+    let id = c.next_fresh
+    c.next_fresh = c.next_fresh + 1
+    c.refs.push(1u32)
+    for _ in 0..c.page_elems {
+        c.keys.push(0.0)
+        c.values.push(0.0)
+    }
+    c.live_pages = c.live_pages + 1
+    if c.live_pages > c.peak_pages {
+        c.peak_pages = c.live_pages
+    }
+    id
+}
+
+/// Drop one reference to a physical page; free and recycle it at zero.
+priv fn unref_page(mut c: PagedKv, id: u64) {
+    let before = c.refs[id]
+    c.refs[id] = before - 1u32
+    if before == 1u32 {
+        c.free_pages.push(id)
+        c.live_pages = c.live_pages - 1
+    }
+}
+
+/// Copy every K and V element of physical page `from` into physical page `to`.
+priv fn copy_page(mut c: PagedKv, from: u64, to: u64) {
+    let from_base = from * c.page_elems
+    let to_base = to * c.page_elems
+    for i in 0..c.page_elems {
+        c.keys[to_base + i] = c.keys[from_base + i]
+        c.values[to_base + i] = c.values[from_base + i]
+    }
+}
+
+/// Append one token's K and V vectors to `view`, returning the new token count.
+///
+/// `k` and `v` must each have exactly `layers * width` finite values, laid out
+/// as `[layers][width]`. `view` must be live and shorter than `capacity`. The
+/// token is placed at the end of the view, which allocates a physical page for
+/// a new logical page or copies a shared page on write (copy-on-write) before
+/// modifying it. If any validation, budget, page, or copy-on-write allocation
+/// check fails, the pool, all views, and all page contents are left unchanged.
+pub fn PagedKv.append(
+    mut c: PagedKv,
+    view: u64,
+    k: [f32],
+    v: [f32],
+) -> u64 fails { Error } {
+    require_view(c, view, "PagedKv append")?
+    if k.len() != c.token_elems {
+        fail Error { message: "PagedKv append: k length must equal layers * width" }
+    }
+    if v.len() != c.token_elems {
+        fail Error { message: "PagedKv append: v length must equal layers * width" }
+    }
+    let pos = c.views[view].len
+    if pos >= c.token_capacity {
+        fail Error { message: "PagedKv append: view is full at capacity" }
+    }
+    for x in k {
+        if !x.is_finite() {
+            fail Error { message: "PagedKv append: k contains a non-finite value" }
+        }
+    }
+    for x in v {
+        if !x.is_finite() {
+            fail Error { message: "PagedKv append: v contains a non-finite value" }
+        }
+    }
+
+    let logical = pos / c.page_tokens
+    let slot = pos % c.page_tokens
+    let existing = c.views[view].page_table.len()
+    let phys: u64 = 0
+    let need_cow = false
+    let need_page = false
+    if logical < existing {
+        phys = c.views[view].page_table[logical]
+        if c.refs[phys] > 1u32 {
+            need_cow = true
+        }
+    } else {
+        need_page = true
+        if existing >= c.page_limit {
+            fail Error { message: "PagedKv append: view page table is full" }
+        }
+        if c.logical_pages >= MAX_LOGICAL_PAGES {
+            fail Error { message: "PagedKv append: logical page budget exceeded" }
+        }
+    }
+    if need_cow || need_page {
+        if !has_free_page(c) {
+            fail Error { message: "PagedKv append: pool has no free physical page" }
+        }
+    }
+
+    if need_page {
+        let id = alloc_page(mut c)
+        c.views[view].page_table.push(id)
+        c.logical_pages = c.logical_pages + 1
+        phys = id
+    } else if need_cow {
+        let id = alloc_page(mut c)
+        copy_page(mut c, phys, id)
+        c.refs[phys] = c.refs[phys] - 1u32
+        c.views[view].page_table[logical] = id
+        phys = id
+    }
+
+    let page_base = phys * c.page_elems
+    for l in 0..c.layer_count {
+        let dst = page_base + l * c.layer_elems + slot * c.token_width
+        let src = l * c.token_width
+        for w in 0..c.token_width {
+            c.keys[dst + w] = k[src + w]
+            c.values[dst + w] = v[src + w]
+        }
+    }
+    c.views[view].len = pos + 1
+    pos + 1
+}
+
+/// Shorten `view` to keep exactly its first `len` tokens.
+///
+/// `len` must not exceed the view's current length; an equal length is a
+/// no-op. Logical pages wholly beyond the new length are detached from the
+/// view and unreferenced (freed when no other view shares them). A trailing
+/// partial page keeps its storage and shared references; later appends into it
+/// use copy-on-write when it is still shared. Token data is never moved.
+pub fn PagedKv.truncate(mut c: PagedKv, view: u64, len: u64) fails { Error } {
+    require_view(c, view, "PagedKv truncate")?
+    let current_len = c.views[view].len
+    if len > current_len {
+        fail Error { message: "PagedKv truncate: len exceeds the view's current length" }
+    }
+    let keep = ceil_div(len, c.page_tokens)
+    let current_pages = c.views[view].page_table.len()
+    if keep < current_pages {
+        for logical in keep..current_pages {
+            let id = c.views[view].page_table[logical]
+            unref_page(mut c, id)
+        }
+        c.views[view].page_table.truncate(keep)
+        c.logical_pages = c.logical_pages - (current_pages - keep)
+    }
+    c.views[view].len = len
+}
+
+/// Create a new view that shares the first `prefix_len` tokens of `view`.
+///
+/// The new view gets its own page table, length `prefix_len`, and capacity
+/// equal to the pool's per-view capacity. Its logical pages point at the same
+/// physical pages as the source view, and every shared page's reference count
+/// is incremented. No KV data is copied. A later append into a shared page by
+/// either view copies that page first (copy-on-write), so branches never
+/// corrupt each other; truncating or releasing one view only drops its own
+/// references. `prefix_len` may be `0` (an empty branch) or any value up to
+/// the source view's current length, including the middle of a page.
+///
+/// Returns the new view id. Fails without changing anything if the source view
+/// is invalid, `prefix_len` is too large, the view limit or logical page budget
+/// (see [`MAX_LOGICAL_PAGES`]) would be exceeded, or the pool has no reusable
+/// view slot. Free view slots from [`PagedKv.release`] are reused.
+pub fn PagedKv.fork(mut c: PagedKv, view: u64, prefix_len: u64) -> u64 fails { Error } {
+    require_view(c, view, "PagedKv fork")?
+    if prefix_len > c.views[view].len {
+        fail Error { message: "PagedKv fork: prefix_len exceeds the source view's length" }
+    }
+    let needed = ceil_div(prefix_len, c.page_tokens)
+    if needed > c.page_limit {
+        fail Error { message: "PagedKv fork: prefix needs more pages than the pool allows" }
+    }
+    let total = checked_add(c.logical_pages, needed, "PagedKv fork logical pages")?
+    if total > MAX_LOGICAL_PAGES {
+        fail Error { message: "PagedKv fork: logical page budget exceeded" }
+    }
+
+    let slot: u64 = 0
+    let has_slot = for i in 0..c.views.len() {
+        if !c.views[i].alive {
+            slot = i
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_slot {
+        if c.views.len() >= MAX_VIEWS {
+            fail Error { message: "PagedKv fork: view limit reached" }
+        }
+        slot = c.views.len()
+    }
+
+    let table: Vec<u64> = std.Vec.with_capacity<u64>(needed)
+    for logical in 0..needed {
+        let id = c.views[view].page_table[logical]
+        table.push(id)
+    }
+    for i in 0..table.len() {
+        let id = table[i]
+        c.refs[id] = c.refs[id] + 1u32
+    }
+    let child = View { page_table: table, len: prefix_len, alive: true }
+    if has_slot {
+        c.views[slot] = child
+    } else {
+        c.views.push(child)
+    }
+    c.logical_pages = total
+    c.live_views = c.live_views + 1
+    slot
+}
+
+/// Release a view and drop all of its page references.
+///
+/// Shared pages stay alive for other views; pages whose last reference is
+/// dropped become free and are recycled by later appends or copy-on-write.
+/// The view id is invalid afterwards (calling `fork` later may hand that id to
+/// a new view). Fails if the view does not exist or was already released.
+pub fn PagedKv.release(mut c: PagedKv, view: u64) fails { Error } {
+    require_view(c, view, "PagedKv release")?
+    let count = c.views[view].page_table.len()
+    for logical in 0..count {
+        let id = c.views[view].page_table[logical]
+        unref_page(mut c, id)
+    }
+    c.views[view].page_table.clear()
+    c.views[view].len = 0
+    c.views[view].alive = false
+    c.logical_pages = c.logical_pages - count
+    c.live_views = c.live_views - 1
+}
+
+/// Copy the K vector of one stored token into a new `Vec<f32>`.
+///
+/// The result is `[layers][width]`. `token` must be less than the view's
+/// current length. Shared and copy-on-write pages are read transparently.
+pub fn PagedKv.k(c: PagedKv, view: u64, token: u64) -> Vec<f32> fails { Error } {
+    require_view(c, view, "PagedKv k")?
+    if token >= c.views[view].len {
+        fail Error { message: "PagedKv k: token is out of range for this view" }
+    }
+    let logical = token / c.page_tokens
+    let slot = token % c.page_tokens
+    let phys = c.views[view].page_table[logical]
+    let out: Vec<f32> = std.Vec.with_capacity<f32>(c.token_elems)
+    let page_base = phys * c.page_elems
+    for l in 0..c.layer_count {
+        let base = page_base + l * c.layer_elems + slot * c.token_width
+        for w in 0..c.token_width {
+            out.push(c.keys[base + w])
+        }
+    }
+    out
+}
+
+/// Copy the V vector of one stored token into a new `Vec<f32>`.
+///
+/// The result is `[layers][width]`; validation matches [`PagedKv.k`].
+pub fn PagedKv.v(c: PagedKv, view: u64, token: u64) -> Vec<f32> fails { Error } {
+    require_view(c, view, "PagedKv v")?
+    if token >= c.views[view].len {
+        fail Error { message: "PagedKv v: token is out of range for this view" }
+    }
+    let logical = token / c.page_tokens
+    let slot = token % c.page_tokens
+    let phys = c.views[view].page_table[logical]
+    let out: Vec<f32> = std.Vec.with_capacity<f32>(c.token_elems)
+    let page_base = phys * c.page_elems
+    for l in 0..c.layer_count {
+        let base = page_base + l * c.layer_elems + slot * c.token_width
+        for w in 0..c.token_width {
+            out.push(c.values[base + w])
+        }
+    }
+    out
+}
+
+/// Copy the K and V vectors of one stored token into a owned [`TokenKv`].
+pub fn PagedKv.token(c: PagedKv, view: u64, token: u64) -> TokenKv fails { Error } {
+    let kk = c.k(view, token)?
+    let vv = c.v(view, token)?
+    TokenKv { k: kk, v: vv }
+}
+
+/// Copy `count` consecutive tokens starting at `start` into owned vectors.
+///
+/// Both result vectors are flat `[count][layers][width]` in token order, so the
+/// `i`-th token's layer `l` and element `w` sits at
+/// `(i * layers + l) * width + w`. `start + count` must not exceed the view's
+/// length; `count == 0` returns two empty vectors. The whole range is validated
+/// before any data is copied.
+pub fn PagedKv.range(
+    c: PagedKv,
+    view: u64,
+    start: u64,
+    count: u64,
+) -> TokenKv fails { Error } {
+    require_view(c, view, "PagedKv range")?
+    let len = c.views[view].len
+    if start > len || count > len - start {
+        fail Error { message: "PagedKv range: requested range exceeds the view's length" }
+    }
+    let total = checked_mul(count, c.token_elems, "PagedKv range elements")?
+    let ks: Vec<f32> = std.Vec.with_capacity<f32>(total)
+    let vs: Vec<f32> = std.Vec.with_capacity<f32>(total)
+    for t in 0..count {
+        let token = start + t
+        let logical = token / c.page_tokens
+        let slot = token % c.page_tokens
+        let phys = c.views[view].page_table[logical]
+        let page_base = phys * c.page_elems
+        for l in 0..c.layer_count {
+            let base = page_base + l * c.layer_elems + slot * c.token_width
+            for w in 0..c.token_width {
+                ks.push(c.keys[base + w])
+                vs.push(c.values[base + w])
+            }
+        }
+    }
+    TokenKv { k: ks, v: vs }
+}
+
+/// Serialize one view into a self-describing little-endian snapshot.
+///
+/// The snapshot contains only this view's `len` logical tokens, not other
+/// views, page tables, freed pages, or capacity slack. Layout:
+///
+/// ```text
+/// offset 0   8 bytes  magic, SNAPSHOT_MAGIC little-endian ("BKVCACHE")
+/// offset 8   u64 LE   layers
+/// offset 16  u64 LE   capacity (pool per-view capacity)
+/// offset 24  u64 LE   width
+/// offset 32  u64 LE   page_size
+/// offset 40  u64 LE   token length
+/// offset 48  ...      K values, token-major [len][layers][width], each u32 LE bits
+/// then       ...      V values, same layout and count
+/// ```
+///
+/// Every `f32` is stored through its IEEE-754 bit pattern, so finite values are
+/// preserved bit-for-bit (including signed zeros). Total size is
+/// `48 + 2 * len * layers * width * 4` bytes. Fails for an invalid view or if
+/// the size arithmetic overflows (in practice bounded by the pool budget).
+pub fn PagedKv.snapshot(c: PagedKv, view: u64) -> Vec<u8> fails { Error } {
+    require_view(c, view, "PagedKv snapshot")?
+    let len = c.views[view].len
+    let floats = checked_mul(len, c.token_elems, "PagedKv snapshot elements")?
+    let plane_bytes = checked_mul(floats, 4u64, "PagedKv snapshot plane bytes")?
+    let payload_bytes = checked_mul(plane_bytes, 2u64, "PagedKv snapshot payload bytes")?
+    let total_bytes = checked_add(SNAPSHOT_HEADER_BYTES, payload_bytes, "PagedKv snapshot size")?
+
+    let out: Vec<u8> = std.Vec.with_capacity<u8>(total_bytes)
+    out.push_u64_le(SNAPSHOT_MAGIC)
+    out.push_u64_le(c.layer_count)
+    out.push_u64_le(c.token_capacity)
+    out.push_u64_le(c.token_width)
+    out.push_u64_le(c.page_tokens)
+    out.push_u64_le(len)
+    for t in 0..len {
+        let logical = t / c.page_tokens
+        let slot = t % c.page_tokens
+        let phys = c.views[view].page_table[logical]
+        let page_base = phys * c.page_elems
+        for l in 0..c.layer_count {
+            let base = page_base + l * c.layer_elems + slot * c.token_width
+            for w in 0..c.token_width {
+                out.push_u32_le(c.keys[base + w].to_bits())
+            }
+        }
+    }
+    for t in 0..len {
+        let logical = t / c.page_tokens
+        let slot = t % c.page_tokens
+        let phys = c.views[view].page_table[logical]
+        let page_base = phys * c.page_elems
+        for l in 0..c.layer_count {
+            let base = page_base + l * c.layer_elems + slot * c.token_width
+            for w in 0..c.token_width {
+                out.push_u32_le(c.values[base + w].to_bits())
+            }
+        }
+    }
+    out
+}
+
+priv fn reader_u64(mut r: std.bytes.Reader, what: str) -> u64 fails { Error } {
+    let value = r.u64_le()
+    if value is .Some(x) {
+        return x
+    }
+    fail Error { message: "$what: snapshot ended before the header was complete" }
+}
+
+priv fn reader_u32(mut r: std.bytes.Reader, what: str) -> u32 fails { Error } {
+    let value = r.u32_le()
+    if value is .Some(x) {
+        return x
+    }
+    fail Error { message: "$what: snapshot ended inside the payload" }
+}
+
+/// Restore a pool from snapshot bytes using the package default budget.
+///
+/// Equivalent to [`PagedKv.restore_with_budget`] with `MAX_PLANE_ELEMENTS`.
+pub fn PagedKv.restore(data: [u8]) -> PagedKv fails { Error } {
+    let c = PagedKv.restore_with_budget(data, MAX_PLANE_ELEMENTS)?
+    c
+}
+
+/// Validate and restore a pool from bytes produced by [`PagedKv.snapshot`].
+///
+/// The restored pool has the snapshot's layers, capacity, width, and page size,
+/// one live view (id `0`) holding the snapshot's tokens, and no other views.
+/// `max_plane_elements` bounds the actual reserved capacity of each `f32` plane
+/// exactly as in [`PagedKv.with_budget`]. The smallest accepted budget is
+/// therefore the rounded capacity that the vector allocator reserves for the
+/// snapshot's logical plane, which may be larger than
+/// `max_pages * layers * page_size * width`.
+///
+/// Restore rejects, with `Error` and without returning a partial pool:
+/// truncated or oversized input, a wrong magic value, any invalid dimension or
+/// budget, a token length larger than capacity, a byte length that is not
+/// exactly `48 + 2 * length * layers * width * 4`, and any non-finite K or V
+/// value. Page size is the snapshot's page size, and data is repacked into
+/// fresh pages in logical token order.
+pub fn PagedKv.restore_with_budget(
+    data: [u8],
+    max_plane_elements: u64,
+) -> PagedKv fails { Error } {
+    if data.len() < SNAPSHOT_HEADER_BYTES {
+        fail Error { message: "PagedKv restore: snapshot is shorter than the 48-byte header" }
+    }
+    let r = std.bytes.Reader.new(data)
+    let magic = reader_u64(mut r, "PagedKv restore magic")?
+    if magic != SNAPSHOT_MAGIC {
+        fail Error { message: "PagedKv restore: bad snapshot magic" }
+    }
+    let layers = reader_u64(mut r, "PagedKv restore layers")?
+    let capacity = reader_u64(mut r, "PagedKv restore capacity")?
+    let width = reader_u64(mut r, "PagedKv restore width")?
+    let page_size = reader_u64(mut r, "PagedKv restore page_size")?
+    let len = reader_u64(mut r, "PagedKv restore length")?
+
+    let cache = PagedKv.with_budget(layers, capacity, width, page_size, max_plane_elements)?
+    if len > capacity {
+        fail Error { message: "PagedKv restore: token length exceeds capacity" }
+    }
+    let floats = checked_mul(len, cache.token_elems, "PagedKv restore elements")?
+    let plane_bytes = checked_mul(floats, 4u64, "PagedKv restore plane bytes")?
+    let payload_bytes = checked_mul(plane_bytes, 2u64, "PagedKv restore payload bytes")?
+    let expected = checked_add(SNAPSHOT_HEADER_BYTES, payload_bytes, "PagedKv restore size")?
+    if data.len() != expected {
+        fail Error { message: "PagedKv restore: snapshot byte length does not match its header" }
+    }
+    if len == 0 {
+        return cache
+    }
+
+    let ks: Vec<f32> = std.Vec.with_capacity<f32>(floats)
+    for _ in 0..floats {
+        let bits = reader_u32(mut r, "PagedKv restore K")?
+        let x = std.f32.from_bits(bits)
+        if !x.is_finite() {
+            fail Error { message: "PagedKv restore: snapshot contains a non-finite K value" }
+        }
+        ks.push(x)
+    }
+    let vs: Vec<f32> = std.Vec.with_capacity<f32>(floats)
+    for _ in 0..floats {
+        let bits = reader_u32(mut r, "PagedKv restore V")?
+        let x = std.f32.from_bits(bits)
+        if !x.is_finite() {
+            fail Error { message: "PagedKv restore: snapshot contains a non-finite V value" }
+        }
+        vs.push(x)
+    }
+
+    let width_per_token = cache.token_elems
+    for t in 0..len {
+        let at = t * width_per_token
+        let k_end = at + width_per_token
+        cache.append(0, ks[at..k_end], vs[at..k_end])?
+    }
+    cache
+}
+
+// ---------------------------------------------------------------------------
+// Optional int8-quantized paged storage
+// ---------------------------------------------------------------------------
+
+/// Hard ceiling, in elements, on each quantized code plane and each scale plane
+/// of one [`Q8Kv`] pool.
+///
+/// A code plane reserves at most this many `i8` slots (8 MiB) and a scale plane
+/// at most this many `f32` slots (32 MiB), checked against the actual vector
+/// capacities. The worst-case data reservation is therefore
+/// `2 * 8 MiB + 2 * 32 MiB = 80 MiB` for the default budget.
+pub const MAX_Q8_ELEMENTS: u64 = 8_388_608
+
+/// Paged, single-view, symmetric int8-quantized KV storage.
+///
+/// `Q8Kv` is the optional quantized companion to [`PagedKv`]. It uses the same
+/// paging model (fixed-size pages, a bounded physical pool, lazy allocation,
+/// recycling, and truncation) for a single sequence, but each page stores:
+///
+///   * one `i8` code per `(page, layer, slot, element)` for K and for V, and
+///   * one `f32` scale per `(page, layer, slot)` for K and for V.
+///
+/// For each layer of each token, quantization is symmetric per token and layer:
+/// with `m = max(|x|)` over that layer's `width` values (computed in `f64`),
+/// `scale = f32(m / 127)` rounded downward if needed so `127 * scale <= m`.
+/// Every value becomes `code = round(x / scale)` clamped to `[-127, 127]` and
+/// stored as `i8`; an all-zero layer (or one whose scale underflows to `0`)
+/// stores zero codes and a zero scale. Reading returns `code * scale` narrowed
+/// to `f32`, so for a non-zero normal scale the error per element is at most
+/// about `scale / 2` (half an int8 step); dequantized values are always finite.
+///
+/// `Q8Kv` does not implement snapshots or prefix sharing; use [`PagedKv`] when
+/// bit-exact FP32 values, branching, or serialization are required.
+pub struct Q8Kv {
+    priv layer_count: u64,
+    priv token_capacity: u64,
+    priv token_width: u64,
+    priv page_tokens: u64,
+    priv page_limit: u64,
+    priv page_elems: u64,
+    priv layer_elems: u64,
+    priv scale_page_elems: u64,
+    priv token_elems: u64,
+    priv k_codes: Vec<i8>,
+    priv v_codes: Vec<i8>,
+    priv k_scales: Vec<f32>,
+    priv v_scales: Vec<f32>,
+    priv free_pages: Vec<u64>,
+    priv next_fresh: u64,
+    priv page_table: Vec<u64>,
+    priv len_tokens: u64,
+    priv live_pages: u64,
+    priv peak_pages: u64,
+}
+
+/// Allocate an empty quantized pool with the package default element ceiling.
+///
+/// `layers`, `capacity`, `width`, and `page_size` must be positive. See
+/// [`Q8Kv.with_budget`] for the exact validation and memory accounting.
+pub fn Q8Kv.new(
+    layers: u64,
+    capacity: u64,
+    width: u64,
+    page_size: u64,
+) -> Q8Kv fails { Error } {
+    let c = Q8Kv.with_budget(layers, capacity, width, page_size, MAX_Q8_ELEMENTS)?
+    c
+}
+
+/// Allocate an empty quantized pool with an explicit per-plane element budget.
+///
+/// Let `max_pages = ceil(capacity / page_size)`,
+/// `code_plane = max_pages * layers * page_size * width`, and
+/// `scale_plane = max_pages * layers * page_size`. Allocation fails unless all
+/// dimensions are positive, `max_plane_elements` is positive and at most
+/// [`MAX_Q8_ELEMENTS`], `max_pages <= MAX_PAGES`, both logical plane sizes are
+/// at most `max_plane_elements`, and the actual reserved capacities of all four
+/// vectors (`k_codes`, `v_codes`, `k_scales`, `v_scales`) are each at most
+/// `max_plane_elements`. As with [`PagedKv`], vector capacity rounding can make
+/// the actual reservation larger than the logical size, so the budget is
+/// checked against the actual reserved capacity. The total reserved data bytes
+/// reported by [`Q8Kv.reserved_bytes`] are therefore at most
+/// `10 * max_plane_elements` (2 bytes for codes plus 8 bytes for scales).
+///
+/// The pool starts empty with logical length `0` and reserves at most
+/// `MAX_PAGES` physical pages.
+pub fn Q8Kv.with_budget(
+    layers: u64,
+    capacity: u64,
+    width: u64,
+    page_size: u64,
+    max_plane_elements: u64,
+) -> Q8Kv fails { Error } {
+    require_positive(layers, "Q8Kv layers")?
+    require_positive(capacity, "Q8Kv capacity")?
+    require_positive(width, "Q8Kv width")?
+    require_positive(page_size, "Q8Kv page_size")?
+    require_positive(max_plane_elements, "Q8Kv max_plane_elements")?
+    if max_plane_elements > MAX_Q8_ELEMENTS {
+        fail Error { message: "Q8Kv max_plane_elements exceeds MAX_Q8_ELEMENTS" }
+    }
+    let page_limit = ceil_div(capacity, page_size)
+    if page_limit > MAX_PAGES {
+        fail Error { message: "Q8Kv page count exceeds MAX_PAGES" }
+    }
+    let layer_elems = checked_mul(page_size, width, "Q8Kv page row elements")?
+    let page_elems = checked_mul(layers, layer_elems, "Q8Kv code page elements")?
+    let scale_page_elems = checked_mul(layers, page_size, "Q8Kv scale page elements")?
+    let code_plane = checked_mul(page_limit, page_elems, "Q8Kv code plane elements")?
+    let scale_plane = checked_mul(page_limit, scale_page_elems, "Q8Kv scale plane elements")?
+    if code_plane > max_plane_elements {
+        fail Error { message: "Q8Kv code plane of $code_plane elements exceeds the budget of $max_plane_elements" }
+    }
+    if scale_plane > max_plane_elements {
+        fail Error { message: "Q8Kv scale plane of $scale_plane elements exceeds the budget of $max_plane_elements" }
+    }
+    let token_elems = checked_mul(layers, width, "Q8Kv token elements")?
+
+    let k_codes: Vec<i8> = std.Vec.with_capacity<i8>(code_plane)
+    let v_codes: Vec<i8> = std.Vec.with_capacity<i8>(code_plane)
+    let k_scales: Vec<f32> = std.Vec.with_capacity<f32>(scale_plane)
+    let v_scales: Vec<f32> = std.Vec.with_capacity<f32>(scale_plane)
+    if k_codes.cap() > max_plane_elements || v_codes.cap() > max_plane_elements {
+        fail Error { message: "Q8Kv reserved code capacity exceeds the per-plane budget of $max_plane_elements elements" }
+    }
+    if k_scales.cap() > max_plane_elements || v_scales.cap() > max_plane_elements {
+        fail Error { message: "Q8Kv reserved scale capacity exceeds the per-plane budget of $max_plane_elements elements" }
+    }
+    let free_pages: Vec<u64> = std.Vec.with_capacity<u64>(page_limit)
+
+    Q8Kv {
+        layer_count: layers,
+        token_capacity: capacity,
+        token_width: width,
+        page_tokens: page_size,
+        page_limit: page_limit,
+        page_elems: page_elems,
+        layer_elems: layer_elems,
+        scale_page_elems: scale_page_elems,
+        token_elems: token_elems,
+        k_codes: k_codes,
+        v_codes: v_codes,
+        k_scales: k_scales,
+        v_scales: v_scales,
+        free_pages: free_pages,
+        next_fresh: 0,
+        page_table: Vec.new(),
+        len_tokens: 0,
+        live_pages: 0,
+        peak_pages: 0,
+    }
+}
+
+/// Number of layers each quantized token carries.
+pub fn Q8Kv.layers(c: Q8Kv) -> u64 {
+    c.layer_count
+}
+
+/// Maximum number of tokens the quantized cache may hold.
+pub fn Q8Kv.capacity(c: Q8Kv) -> u64 {
+    c.token_capacity
+}
+
+/// Number of values per layer of one quantized token.
+pub fn Q8Kv.width(c: Q8Kv) -> u64 {
+    c.token_width
+}
+
+/// Maximum number of tokens one physical quantized page holds.
+pub fn Q8Kv.page_size(c: Q8Kv) -> u64 {
+    c.page_tokens
+}
+
+/// Maximum number of physical quantized pages (`ceil(capacity / page_size)`).
+pub fn Q8Kv.max_pages(c: Q8Kv) -> u64 {
+    c.page_limit
+}
+
+/// Logical code-plane size: `max_pages * layers * page_size * width` codes.
+pub fn Q8Kv.plane_capacity(c: Q8Kv) -> u64 {
+    c.page_limit * c.page_elems
+}
+
+/// Logical scale-plane size: `max_pages * layers * page_size` scales.
+pub fn Q8Kv.scale_capacity(c: Q8Kv) -> u64 {
+    c.page_limit * c.scale_page_elems
+}
+
+/// Bytes actually reserved for codes and scales at construction.
+///
+/// This is `k_codes.cap() + v_codes.cap() + 4 * (k_scales.cap() + v_scales.cap())`,
+/// at most `10 * max_plane_elements` bytes, and never changes.
+pub fn Q8Kv.reserved_bytes(c: Q8Kv) -> u64 {
+    c.k_codes.cap() + c.v_codes.cap() + (c.k_scales.cap() + c.v_scales.cap()) * 4
+}
+
+/// Bytes whose quantized storage has been initialized by fresh pages.
+///
+/// This tracks the high-water mark of physical pages ever allocated; recycled
+/// pages do not grow it, and it never exceeds [`Q8Kv.reserved_bytes`].
+pub fn Q8Kv.resident_bytes(c: Q8Kv) -> u64 {
+    c.k_codes.len() + c.v_codes.len() + (c.k_scales.len() + c.v_scales.len()) * 4
+}
+
+/// Number of tokens currently stored in the quantized cache.
+pub fn Q8Kv.len(c: Q8Kv) -> u64 {
+    c.len_tokens
+}
+
+/// Number of physical quantized pages currently referenced.
+pub fn Q8Kv.live_pages(c: Q8Kv) -> u64 {
+    c.live_pages
+}
+
+/// Highest number of simultaneously live physical quantized pages so far.
+pub fn Q8Kv.peak_pages(c: Q8Kv) -> u64 {
+    c.peak_pages
+}
+
+priv fn q8_has_free_page(c: Q8Kv) -> bool {
+    c.free_pages.len() > 0 || c.next_fresh < c.page_limit
+}
+
+/// Take a free physical page. Caller must have checked [`q8_has_free_page`].
+priv fn q8_alloc_page(mut c: Q8Kv) -> u64 {
+    let popped = c.free_pages.try_pop()
+    if popped is .Some(id) {
+        c.live_pages = c.live_pages + 1
+        if c.live_pages > c.peak_pages {
+            c.peak_pages = c.live_pages
+        }
+        return id
+    }
+    let id = c.next_fresh
+    c.next_fresh = c.next_fresh + 1
+    for _ in 0..c.page_elems {
+        c.k_codes.push(0)
+        c.v_codes.push(0)
+    }
+    for _ in 0..c.scale_page_elems {
+        c.k_scales.push(0.0)
+        c.v_scales.push(0.0)
+    }
+    c.live_pages = c.live_pages + 1
+    if c.live_pages > c.peak_pages {
+        c.peak_pages = c.live_pages
+    }
+    id
+}
+
+/// Quantization scale for a layer whose largest magnitude is `max_abs`.
+///
+/// The result is `f32(max_abs / 127)` but stepped down to the next lower `f32`
+/// when rounding would make `127 * scale > max_abs`. That keeps every
+/// dequantized code `scale * code` at or below `max_abs`, so finite inputs can
+/// never overflow to infinity on read. A zero (or underflowed) result means the
+/// layer is stored as zero codes with a zero scale.
+priv fn q8_scale(max_abs: f64) -> f32 {
+    if max_abs <= 0.0 {
+        return 0.0
+    }
+    let s = (max_abs / 127.0).to_f32()
+    if s == 0.0 {
+        return 0.0
+    }
+    if !s.is_finite() {
+        return std.f32.MAX
+    }
+    if s.to_f64() * 127.0 > max_abs {
+        return std.f32.from_bits(s.to_bits() - 1u32)
+    }
+    s
+}
+
+/// Round `x / scale` to the nearest `i8` in `[-127, 127]`; zero when scale is 0.
+priv fn q8_code(x: f32, scale: f32) -> i8 {
+    if scale == 0.0 {
+        return 0
+    }
+    let y = x.to_f64() / scale.to_f64()
+    let clamped = if y > 127.0 {
+        127.0
+    } else if y < -127.0 {
+        -127.0
+    } else {
+        y
+    }
+    std.f64.to_i8(std.f64.round(clamped))
+}
+
+/// Quantize and append one token, returning the new token count.
+///
+/// `k` and `v` must each have exactly `layers * width` finite values laid out as
+/// `[layers][width]`. The cache must not be full. A new logical page takes a
+/// free physical page (fresh or recycled); an existing page is written in
+/// place. All validation happens before any mutation, so a failed append leaves
+/// the length, page table, page contents, and pool counters unchanged.
+pub fn Q8Kv.append(mut c: Q8Kv, k: [f32], v: [f32]) -> u64 fails { Error } {
+    if k.len() != c.token_elems {
+        fail Error { message: "Q8Kv append: k length must equal layers * width" }
+    }
+    if v.len() != c.token_elems {
+        fail Error { message: "Q8Kv append: v length must equal layers * width" }
+    }
+    let pos = c.len_tokens
+    if pos >= c.token_capacity {
+        fail Error { message: "Q8Kv append: cache is full at capacity" }
+    }
+    for x in k {
+        if !x.is_finite() {
+            fail Error { message: "Q8Kv append: k contains a non-finite value" }
+        }
+    }
+    for x in v {
+        if !x.is_finite() {
+            fail Error { message: "Q8Kv append: v contains a non-finite value" }
+        }
+    }
+
+    let logical = pos / c.page_tokens
+    let slot = pos % c.page_tokens
+    let phys: u64 = 0
+    if logical == c.page_table.len() {
+        if c.page_table.len() >= c.page_limit {
+            fail Error { message: "Q8Kv append: page table is full" }
+        }
+        if !q8_has_free_page(c) {
+            fail Error { message: "Q8Kv append: pool has no free physical page" }
+        }
+        phys = q8_alloc_page(mut c)
+        c.page_table.push(phys)
+    } else {
+        phys = c.page_table[logical]
+    }
+
+    let page_base = phys * c.page_elems
+    let scale_base = phys * c.scale_page_elems
+    for l in 0..c.layer_count {
+        let row = l * c.token_width
+        let k_max: f64 = 0.0
+        for w in 0..c.token_width {
+            let a = k[row + w].to_f64().abs()
+            if a > k_max {
+                k_max = a
+            }
+        }
+        let v_max: f64 = 0.0
+        for w in 0..c.token_width {
+            let a = v[row + w].to_f64().abs()
+            if a > v_max {
+                v_max = a
+            }
+        }
+        let ks = q8_scale(k_max)
+        let vs = q8_scale(v_max)
+        let dst_codes = page_base + l * c.layer_elems + slot * c.token_width
+        let dst_scale = scale_base + l * c.page_tokens + slot
+        c.k_scales[dst_scale] = ks
+        c.v_scales[dst_scale] = vs
+        for w in 0..c.token_width {
+            c.k_codes[dst_codes + w] = q8_code(k[row + w], ks)
+            c.v_codes[dst_codes + w] = q8_code(v[row + w], vs)
+        }
+    }
+    c.len_tokens = pos + 1
+    pos + 1
+}
+
+/// Read and dequantize the K vector of `token` as `[layers][width]`.
+///
+/// `token` must be less than [`Q8Kv.len`]. Values are `code * scale` rounded to
+/// `f32` and are always finite.
+pub fn Q8Kv.k(c: Q8Kv, token: u64) -> Vec<f32> fails { Error } {
+    if token >= c.len_tokens {
+        fail Error { message: "Q8Kv k: token is out of range" }
+    }
+    let logical = token / c.page_tokens
+    let slot = token % c.page_tokens
+    let phys = c.page_table[logical]
+    let page_base = phys * c.page_elems
+    let scale_base = phys * c.scale_page_elems
+    let out: Vec<f32> = std.Vec.with_capacity<f32>(c.token_elems)
+    for l in 0..c.layer_count {
+        let scale = c.k_scales[scale_base + l * c.page_tokens + slot].to_f64()
+        let base = page_base + l * c.layer_elems + slot * c.token_width
+        for w in 0..c.token_width {
+            out.push((c.k_codes[base + w].to_f64() * scale).to_f32())
+        }
+    }
+    out
+}
+
+/// Read and dequantize the V vector of `token` as `[layers][width]`.
+///
+/// Validation and error bounds match [`Q8Kv.k`].
+pub fn Q8Kv.v(c: Q8Kv, token: u64) -> Vec<f32> fails { Error } {
+    if token >= c.len_tokens {
+        fail Error { message: "Q8Kv v: token is out of range" }
+    }
+    let logical = token / c.page_tokens
+    let slot = token % c.page_tokens
+    let phys = c.page_table[logical]
+    let page_base = phys * c.page_elems
+    let scale_base = phys * c.scale_page_elems
+    let out: Vec<f32> = std.Vec.with_capacity<f32>(c.token_elems)
+    for l in 0..c.layer_count {
+        let scale = c.v_scales[scale_base + l * c.page_tokens + slot].to_f64()
+        let base = page_base + l * c.layer_elems + slot * c.token_width
+        for w in 0..c.token_width {
+            out.push((c.v_codes[base + w].to_f64() * scale).to_f32())
+        }
+    }
+    out
+}
+
+/// Read both dequantized vectors of `token` into an owned [`TokenKv`].
+pub fn Q8Kv.token(c: Q8Kv, token: u64) -> TokenKv fails { Error } {
+    let kk = c.k(token)?
+    let vv = c.v(token)?
+    TokenKv { k: kk, v: vv }
+}
+
+/// Shorten the quantized cache to keep exactly its first `len` tokens.
+///
+/// `len` must not exceed the current length; an equal length is a no-op.
+/// Logical pages wholly beyond `len` are detached and their physical pages are
+/// recycled by later appends. Storage already initialized stays resident, so
+/// residency never exceeds the fixed reservation, and later reads see only the
+/// kept tokens (slots past `len` in a partial page are ignored until rewritten).
+pub fn Q8Kv.truncate(mut c: Q8Kv, len: u64) fails { Error } {
+    let current_len = c.len_tokens
+    if len > current_len {
+        fail Error { message: "Q8Kv truncate: len exceeds the current length" }
+    }
+    let keep = ceil_div(len, c.page_tokens)
+    let current_pages = c.page_table.len()
+    if keep < current_pages {
+        for logical in keep..current_pages {
+            let id = c.page_table[logical]
+            c.free_pages.push(id)
+            c.live_pages = c.live_pages - 1
+        }
+        c.page_table.truncate(keep)
+    }
+    c.len_tokens = len
+}

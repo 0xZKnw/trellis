@@ -1,0 +1,329 @@
+namespace sampling
+
+/// A recoverable sampling failure. `message` is a short, stable explanation.
+pub struct Error {
+    pub message: str
+}
+
+/// Sampling controls. Field defaults are the neutral values, so
+/// `Options { temperature: 0.8 }` changes only temperature.
+@derive(Copy)
+pub struct Options {
+    /// Softmax temperature in (0, +inf). Must be finite; 1.0 leaves logits unchanged.
+    pub temperature: f32 = 1.0
+    /// Keep only the highest-scoring `top_k` tokens. 0 disables this filter.
+    pub top_k: u32 = 0
+    /// Nucleus mass in (0, 1]. 1.0 disables this filter.
+    pub top_p: f32 = 1.0
+    /// Relative probability floor in [0, 1]. 0.0 disables this filter.
+    pub min_p: f32 = 0.0
+    /// CTRL-style repetition penalty in (0, +inf). 1.0 is neutral.
+    pub repetition_penalty: f32 = 1.0
+}
+
+/// Neutral sampling options.
+pub fn Options.default() -> Options {
+    Options {}
+}
+
+/// Small deterministic SplitMix64 generator owned by the caller.
+@derive(Copy)
+pub struct Rng {
+    priv state: u64
+}
+
+priv const RNG_GAMMA: u64 = 0x9e37_79b9_7f4a_7c15
+priv const RNG_MIX_A: u64 = 0xbf58_476d_1ce4_e5b9
+priv const RNG_MIX_B: u64 = 0x94d0_49bb_1331_11eb
+priv const UNIT_DENOMINATOR: f64 = 9_007_199_254_740_992.0
+priv const MAX_TOKEN_COUNT: u64 = 4_294_967_296
+
+/// Construct a repeatable generator from `seed`.
+pub fn Rng.seeded(seed: u64) -> Rng {
+    Rng { state: seed }
+}
+
+/// Advance the generator and return its next 64-bit word.
+pub fn Rng.next_u64(mut r: Rng) -> u64 {
+    r.state = std.u64.wrapping_add(r.state, RNG_GAMMA)
+    let z = r.state
+    z = std.u64.wrapping_mul(z ^ (z >> 30), RNG_MIX_A)
+    z = std.u64.wrapping_mul(z ^ (z >> 27), RNG_MIX_B)
+    z ^ (z >> 31)
+}
+
+/// Advance the generator and return a uniform f64 in [0, 1) with 53 random bits.
+pub fn Rng.next_unit(mut r: Rng) -> f64 {
+    let high = r.next_u64() >> 11
+    high.to_f64() / UNIT_DENOMINATOR
+}
+
+@derive(Copy)
+priv struct Candidate {
+    token: u32,
+    score: f64,
+}
+
+priv fn validate_logits(logits: [f32]) -> u64 fails { Error } {
+    let n = logits.len()
+    if n == 0 {
+        fail Error { message: "logits must not be empty" }
+    }
+    if n > MAX_TOKEN_COUNT {
+        fail Error { message: "logits length exceeds the u32 token range" }
+    }
+    for i in 0..n {
+        if !std.f32.is_finite(logits[i]) {
+            fail Error { message: "logits must be finite; NaN and infinity are not allowed" }
+        }
+    }
+    n
+}
+
+priv fn validate_options(options: Options) fails { Error } {
+    if !std.f32.is_finite(options.temperature) || !(options.temperature > 0.0) {
+        fail Error { message: "temperature must be finite and greater than 0" }
+    }
+    if !std.f32.is_finite(options.top_p) || !(options.top_p > 0.0) || options.top_p > 1.0 {
+        fail Error { message: "top_p must be finite and in (0, 1]" }
+    }
+    if !std.f32.is_finite(options.min_p) || options.min_p < 0.0 || options.min_p > 1.0 {
+        fail Error { message: "min_p must be finite and in [0, 1]" }
+    }
+    if !std.f32.is_finite(options.repetition_penalty) || !(options.repetition_penalty > 0.0) {
+        fail Error { message: "repetition_penalty must be finite and greater than 0" }
+    }
+}
+
+priv fn validate_draw(draw: f64) fails { Error } {
+    if !std.f64.is_finite(draw) || draw < 0.0 || draw >= 1.0 {
+        fail Error { message: "draw must be finite and in [0, 1)" }
+    }
+}
+
+priv fn penalize(score: f64, penalty: f64) -> f64 {
+    if score > 0.0 {
+        score / penalty
+    } else if score < 0.0 {
+        score * penalty
+    } else {
+        0.0
+    }
+}
+
+priv fn before(a: Candidate, b: Candidate) -> std.Ordering {
+    if a.score > b.score {
+        std.Ordering.Less
+    } else if a.score < b.score {
+        std.Ordering.Greater
+    } else if a.token < b.token {
+        std.Ordering.Less
+    } else if a.token > b.token {
+        std.Ordering.Greater
+    } else {
+        std.Ordering.Equal
+    }
+}
+
+/// Pick the highest logit. Exact ties go to the lowest token index.
+pub fn greedy(logits: [f32]) -> u32 fails { Error } {
+    let n = validate_logits(logits)?
+    let best: u64 = 0
+    let best_value = logits[0]
+    for i in 1..n {
+        let value = logits[i]
+        if value > best_value {
+            best_value = value
+            best = i
+        }
+    }
+    best.to_u32()
+}
+
+/// Build the filtered, temperature-scaled candidate weights once.
+///
+/// Order of operations: validate, apply the repetition penalty once to each
+/// recent allowed token, sort by penalized score descending (ties by token
+/// index), keep top-k, turn scores into stable weights with max subtraction,
+/// apply min-p and top-p against that same top-k distribution, then truncate.
+priv fn prepare(logits: [f32], options: Options, recent: [u32], excluded: [u32]) -> Vec<Candidate> fails { Error } {
+    let n = validate_logits(logits)?
+    validate_options(options)?
+
+    let filtered = excluded.len() > 0 || recent.len() > 0
+    let flags: Vec<u8> = Vec.new<u8>()
+    if filtered {
+        flags = Vec.filled(n, 0u8)
+        for i in 0..excluded.len() {
+            let token = excluded[i].to_u64()
+            if token >= n {
+                fail Error { message: "excluded token index is out of range" }
+            }
+            flags[token] = 1u8
+        }
+        for i in 0..recent.len() {
+            let token = recent[i].to_u64()
+            if token >= n {
+                fail Error { message: "recent token index is out of range" }
+            }
+            if flags[token] == 0u8 {
+                flags[token] = 2u8
+            }
+        }
+    }
+
+    let allowed: u64 = n
+    if filtered {
+        allowed = 0
+        for i in 0..n {
+            if flags[i] != 1u8 {
+                allowed += 1
+            }
+        }
+        if allowed == 0 {
+            fail Error { message: "no tokens remain after exclusions" }
+        }
+    }
+
+    let penalty = options.repetition_penalty.to_f64()
+    let candidates = Vec.with_capacity<Candidate>(allowed)
+    if !filtered {
+        for i in 0..n {
+            candidates.push(Candidate { token: i.to_u32(), score: logits[i].to_f64() })
+        }
+    } else {
+        for i in 0..n {
+            let flag = flags[i]
+            if flag != 1u8 {
+                let score = logits[i].to_f64()
+                if flag == 2u8 {
+                    score = penalize(score, penalty)
+                }
+                candidates.push(Candidate { token: i.to_u32(), score })
+            }
+        }
+    }
+
+    candidates.sort_unstable_by { a, b => before(a, b) }
+
+    let count = candidates.len()
+    if options.top_k > 0 && options.top_k.to_u64() < count {
+        count = options.top_k.to_u64()
+    }
+
+    let top_score = candidates[0].score
+    let temperature = options.temperature.to_f64()
+    for i in 0..count {
+        let shifted = (candidates[i].score - top_score) / temperature
+        candidates[i].score = std.f64.exp(shifted)
+    }
+
+    let keep = count
+
+    if options.min_p > 0.0 {
+        let threshold = options.min_p.to_f64() * candidates[0].score
+        let min_keep: u64 = 1
+        while min_keep < count && candidates[min_keep].score >= threshold {
+            min_keep += 1
+        }
+        if min_keep < keep {
+            keep = min_keep
+        }
+    }
+
+    if options.top_p < 1.0 {
+        let total = 0.0
+        for i in 0..count {
+            total += candidates[i].score
+        }
+        let target = total * options.top_p.to_f64()
+        let cumulative = 0.0
+        let found = count
+        for i in 0..count {
+            if found == count {
+                cumulative += candidates[i].score
+                if cumulative >= target {
+                    found = i + 1
+                }
+            }
+        }
+        if found < keep {
+            keep = found
+        }
+    }
+
+    candidates.truncate(keep)
+
+    // Underflowed weights can never be drawn. Removing them keeps the final
+    // fallback on a token with positive probability.
+    let positive = candidates.len()
+    while positive > 1 && candidates[positive - 1].score == 0.0 {
+        positive -= 1
+    }
+    candidates.truncate(positive)
+
+    candidates
+}
+
+priv fn draw_from(candidates: Vec<Candidate>, draw: f64) -> u32 {
+    let total = 0.0
+    for i in 0..candidates.len() {
+        total += candidates[i].score
+    }
+    let target = draw * total
+    let cumulative = 0.0
+    for i in 0..candidates.len() {
+        cumulative += candidates[i].score
+        if target < cumulative {
+            return candidates[i].token
+        }
+    }
+    candidates[candidates.len() - 1].token
+}
+
+/// Draw from the filtered distribution using a caller-supplied uniform draw in [0, 1).
+///
+/// `recent` tokens receive the CTRL-style repetition penalty once each. Tokens in
+/// `excluded` are never selected and take precedence over `recent`.
+pub fn sample_filtered(logits: [f32], options: Options, recent: [u32], excluded: [u32], draw: f64) -> u32 fails { Error } {
+    validate_draw(draw)?
+    let candidates = prepare(logits, options, recent, excluded)?
+    draw_from(candidates, draw)
+}
+
+/// Draw from the filtered distribution, deriving the uniform draw from `seed`.
+pub fn sample_filtered_with_seed(logits: [f32], options: Options, recent: [u32], excluded: [u32], seed: u64) -> u32 fails { Error } {
+    let candidates = prepare(logits, options, recent, excluded)?
+    let rng = Rng.seeded(seed)
+    let draw = rng.next_unit()
+    draw_from(candidates, draw)
+}
+
+/// Draw from the filtered distribution, consuming one draw from `rng`.
+///
+/// Validation happens before the RNG advances, so a failed call leaves `rng` unchanged.
+pub fn sample_filtered_with_rng(logits: [f32], options: Options, recent: [u32], excluded: [u32], mut rng: Rng) -> u32 fails { Error } {
+    let candidates = prepare(logits, options, recent, excluded)?
+    let draw = rng.next_unit()
+    draw_from(candidates, draw)
+}
+
+/// Draw without repetition history or exclusions using a caller-supplied uniform draw in [0, 1).
+pub fn sample_with_draw(logits: [f32], options: Options, draw: f64) -> u32 fails { Error } {
+    let none: [u32; 0] = []
+    sample_filtered(logits, options, none, none, draw)?
+}
+
+/// Draw without repetition history or exclusions using a deterministic seed.
+pub fn sample_with_seed(logits: [f32], options: Options, seed: u64) -> u32 fails { Error } {
+    let none: [u32; 0] = []
+    sample_filtered_with_seed(logits, options, none, none, seed)?
+}
+
+/// Draw without repetition history or exclusions, consuming one draw from `rng`.
+///
+/// Validation happens before the RNG advances, so a failed call leaves `rng` unchanged.
+pub fn sample_with_rng(logits: [f32], options: Options, mut rng: Rng) -> u32 fails { Error } {
+    let none: [u32; 0] = []
+    sample_filtered_with_rng(logits, options, none, none, mut rng)?
+}

@@ -1,0 +1,162 @@
+/// LFM3 non-attention GPU operations for one token or contiguous row batches.
+///
+/// Thin adapter over `nn_metal.Ops`: this file supplies only the fixed LFM3
+/// dimensions and scalar API, including row/batch entry points for packed
+/// prefill. Every method appends one dispatch (plus a buffer memory barrier) to
+/// the caller-owned encoder. The caller ends the encoder, commits, waits before
+/// CPU reads, and closes buffers and `Ops` after all uses complete.
+namespace lfm3
+
+const OPS_DIM: u64 = HIDDEN
+const OPS_FFN: u64 = FF_DIM
+const OPS_CONV_IN: u64 = CONV_PROJ_DIM
+const OPS_CONV_WIDTH: u64 = WT_CONV_WIDTH
+const OPS_VOCAB: u64 = MODEL_VOCAB_SIZE
+const OPS_EPS: f32 = 1.0e-5f32
+
+/// Compiled pipelines for the LFM3 non-attention kernels.
+pub struct Ops {
+    inner: nn_metal.Ops,
+}
+
+/// Compile the reusable kernel bundle once per device.
+pub fn Ops.new(dev: metal.Device) -> Ops needs { metal.MetalSys } fails { metal.Error } {
+    let inner = nn_metal.Ops.new(dev)?
+    Ops { inner }
+}
+
+/// Release every compiled pipeline. Close only after queued work using them
+/// has completed.
+pub fn Ops.close(move ops: Ops) needs { metal.MetalSys } {
+    nn_metal.Ops.close(move ops.inner)
+}
+
+priv fn ops_need(buf: metal.Buffer, bytes: u64, label: str) needs { metal.MetalSys } fails { metal.Error } {
+    if buf.length() < bytes {
+        fail metal.Error { message: "lfm3: $label buffer too small" }
+    }
+}
+
+/// Copy embedding row `token` from raw BF16 [128000,2048] into FP32 x [2048].
+pub fn Ops.embed(ops: Ops, enc: metal.Encoder, table: metal.Buffer, x: metal.Buffer, token: u64) needs { metal.MetalSys } fails { metal.Error } {
+    if token >= OPS_VOCAB {
+        fail metal.Error { message: "lfm3: embedding token out of range" }
+    }
+    ops_need(table, OPS_VOCAB * OPS_DIM * 2, "embedding table")?
+    ops_need(x, OPS_DIM * 4, "embedding output")?
+    ops.inner.embed(enc, table, x, token, OPS_VOCAB, OPS_DIM)?
+}
+
+/// Copy embedding row `token` into FP32 row `row` of x (at row * 2048).
+pub fn Ops.embed_row(ops: Ops, enc: metal.Encoder, table: metal.Buffer, x: metal.Buffer, token: u64, row: u64) needs { metal.MetalSys } fails { metal.Error } {
+    if token >= OPS_VOCAB {
+        fail metal.Error { message: "lfm3: embedding token out of range" }
+    }
+    ops.inner.embed_row(enc, table, x, token, OPS_VOCAB, OPS_DIM, row)?
+}
+
+/// Copy several embedding rows in one dispatch (batch 1..=128).
+pub fn Ops.embed_batch(ops: Ops, enc: metal.Encoder, table: metal.Buffer, x: metal.Buffer, tokens: [u32], batch: u64) needs { metal.MetalSys } fails { metal.Error } {
+    if batch == 1 {
+        if tokens.len() < 1 {
+            fail metal.Error { message: "lfm3: embed batch token list too short" }
+        }
+        ops.inner.embed_row(enc, table, x, tokens[0].to_u64(), OPS_VOCAB, OPS_DIM, 0u64)?
+    } else {
+        ops.inner.embed_batch(enc, table, x, tokens, OPS_VOCAB, OPS_DIM, batch)?
+    }
+}
+
+/// y = RMSNorm(x, raw BF16 weight) over the 2048 hidden dimension, eps 1e-5.
+/// x and y must be distinct FP32 buffers; weight is raw BF16 [2048].
+pub fn Ops.norm(ops: Ops, enc: metal.Encoder, x: metal.Buffer, weight: metal.Buffer, y: metal.Buffer) needs { metal.MetalSys } fails { metal.Error } {
+    ops_need(x, OPS_DIM * 4, "norm input")?
+    ops_need(weight, OPS_DIM * 2, "norm weight")?
+    ops_need(y, OPS_DIM * 4, "norm output")?
+    ops.inner.norm(enc, x, weight, y, OPS_DIM, OPS_EPS)?
+}
+
+/// Batched RMSNorm over `batch` contiguous FP32 rows of 2048 elements.
+pub fn Ops.norm_batch(ops: Ops, enc: metal.Encoder, x: metal.Buffer, weight: metal.Buffer, y: metal.Buffer, batch: u64) needs { metal.MetalSys } fails { metal.Error } {
+    ops.inner.norm_batch(enc, x, weight, y, OPS_DIM, OPS_EPS, batch)?
+}
+
+/// RMSNorm input row `row` of x into the first output row y[0..2048].
+pub fn Ops.norm_row(ops: Ops, enc: metal.Encoder, x: metal.Buffer, weight: metal.Buffer, y: metal.Buffer, row: u64) needs { metal.MetalSys } fails { metal.Error } {
+    ops.inner.norm_row(enc, x, weight, y, OPS_DIM, OPS_EPS, row)?
+}
+
+/// x += RMSNorm(branch, raw BF16 weight), in place in FP32 x [2048].
+/// branch and x must be distinct; weight is raw BF16 [2048].
+pub fn Ops.residual(ops: Ops, enc: metal.Encoder, x: metal.Buffer, branch: metal.Buffer, weight: metal.Buffer) needs { metal.MetalSys } fails { metal.Error } {
+    ops_need(x, OPS_DIM * 4, "residual x")?
+    ops_need(branch, OPS_DIM * 4, "residual branch")?
+    ops_need(weight, OPS_DIM * 2, "residual weight")?
+    ops.inner.residual(enc, x, branch, weight, OPS_DIM, OPS_EPS)?
+}
+
+/// Batched in-place residual RMSNorm over `batch` contiguous 2048-wide rows.
+pub fn Ops.residual_batch(ops: Ops, enc: metal.Encoder, x: metal.Buffer, branch: metal.Buffer, weight: metal.Buffer, batch: u64) needs { metal.MetalSys } fails { metal.Error } {
+    ops.inner.residual_batch(enc, x, branch, weight, OPS_DIM, OPS_EPS, batch)?
+}
+
+/// Batched fused update: x += RMSNorm(branch, post_weight), then
+/// y = RMSNorm(x, norm_weight) in one dispatch, preserving the two-dispatch
+/// arithmetic bit-for-bit.
+pub fn Ops.residual_norm_batch(ops: Ops, enc: metal.Encoder, x: metal.Buffer, branch: metal.Buffer, post_weight: metal.Buffer, norm_weight: metal.Buffer, y: metal.Buffer, batch: u64) needs { metal.MetalSys } fails { metal.Error } {
+    ops.inner.residual_norm_batch(enc, x, branch, post_weight, norm_weight, y, OPS_DIM, OPS_EPS, batch)?
+}
+
+/// LFM3 short convolution step for one zero-based position `pos`.
+///
+/// projected is FP32 [6144] = [b | c | gate-x], filter is raw BF16 [2048,1,7],
+/// state is FP32 [7,2048] using slot pos % 7 as a ring of b*x values (initially
+/// zero), and y is FP32 [2048] before conv.out_proj:
+///   y[ch] = c[ch] * sum_{tap=0..6} filter[ch,tap] * bx[pos-6+tap]
+/// with tap 6 using the current token and earlier taps padded with zeros.
+pub fn Ops.conv(ops: Ops, enc: metal.Encoder, projected: metal.Buffer, filter: metal.Buffer, state: metal.Buffer, y: metal.Buffer, pos: u64) needs { metal.MetalSys } fails { metal.Error } {
+    ops_need(projected, OPS_CONV_IN * 4, "conv projected")?
+    ops_need(filter, OPS_DIM * OPS_CONV_WIDTH * 2, "conv filter")?
+    ops_need(state, OPS_CONV_WIDTH * OPS_DIM * 4, "conv state")?
+    ops_need(y, OPS_DIM * 4, "conv output")?
+    ops.inner.conv(enc, projected, filter, state, y, pos, OPS_DIM, OPS_CONV_WIDTH)?
+}
+
+/// Convolution step reading projected row `row` and writing y row `row` while
+/// sharing the same 7-row state ring as `conv`.
+pub fn Ops.conv_row(ops: Ops, enc: metal.Encoder, projected: metal.Buffer, filter: metal.Buffer, state: metal.Buffer, y: metal.Buffer, pos: u64, row: u64) needs { metal.MetalSys } fails { metal.Error } {
+    ops.inner.conv_row(enc, projected, filter, state, y, pos, OPS_DIM, OPS_CONV_WIDTH, row)?
+}
+
+/// Batched causal ring convolution over contiguous rows starting at `pos`.
+/// One dispatch per layer preserves the exact sequential `conv_row` order.
+pub fn Ops.conv_batch(ops: Ops, enc: metal.Encoder, projected: metal.Buffer, filter: metal.Buffer, state: metal.Buffer, y: metal.Buffer, pos: u64, batch: u64) needs { metal.MetalSys } fails { metal.Error } {
+    if batch == 1 {
+        ops.inner.conv_row(enc, projected, filter, state, y, pos, OPS_DIM, OPS_CONV_WIDTH, 0u64)?
+    } else {
+        ops.inner.conv_batch(enc, projected, filter, state, y, pos, OPS_DIM, OPS_CONV_WIDTH, batch)?
+    }
+}
+
+/// y = silu(w1) * w3 over 7680 FP32 elements (w1 is the gate, w3 the up branch).
+pub fn Ops.swiglu(ops: Ops, enc: metal.Encoder, w1: metal.Buffer, w3: metal.Buffer, y: metal.Buffer) needs { metal.MetalSys } fails { metal.Error } {
+    ops_need(w1, OPS_FFN * 4, "swiglu w1")?
+    ops_need(w3, OPS_FFN * 4, "swiglu w3")?
+    ops_need(y, OPS_FFN * 4, "swiglu output")?
+    ops.inner.swiglu(enc, w1, w3, y, OPS_FFN)?
+}
+
+/// Batched elementwise SwiGLU over `batch` contiguous 7680-wide FP32 rows.
+pub fn Ops.swiglu_batch(ops: Ops, enc: metal.Encoder, w1: metal.Buffer, w3: metal.Buffer, y: metal.Buffer, batch: u64) needs { metal.MetalSys } fails { metal.Error } {
+    ops.inner.swiglu_batch(enc, w1, w3, y, OPS_FFN, batch)?
+}
+
+/// logits = raw FP16 table [128000,2048] * normalized FP32 x [2048], written
+/// as FP32 logits [128000]. x may be a larger buffer; only its first 2048
+/// elements are read.
+pub fn Ops.head(ops: Ops, enc: metal.Encoder, x: metal.Buffer, table: metal.Buffer, logits: metal.Buffer) needs { metal.MetalSys } fails { metal.Error } {
+    ops_need(x, OPS_DIM * 4, "head input")?
+    ops_need(table, OPS_VOCAB * OPS_DIM * 2, "head table")?
+    ops_need(logits, OPS_VOCAB * 4, "head logits")?
+    ops.inner.head(enc, x, table, logits, OPS_VOCAB, OPS_DIM)?
+}

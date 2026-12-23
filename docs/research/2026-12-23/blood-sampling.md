@@ -247,3 +247,44 @@ Conserver la variante pour étude, livrer le tri initial plus simple.
 Pour la qualification finale reconstruire la version avec graines u64
 depuis l'archive privée des sources, puis contrôler la parité, les bornes
 HTTP et répéter le protocole de BLOOD-SAMPLE-01 sur le binaire livré.
+
+## BLOOD-SOURCE-04 — vérification de la distribution
+
+Après publication, les tags 3.0.9 et moteur 3.0.6 ne contenaient que
+l'adaptateur Rust. Importer à l'identique les 68 fichiers de l'archive
+`7c06baee` de BLOOD-SAMPLE-01. Vérifier les empreintes des fichiers depuis
+un checkout propre et comparer le binaire recompilé puis signé avec celui
+du DMG. Réexécuter les tests hôtes. Aucun nouvel essai GPU ni mesure de
+performance ; les résultats précédents concernent le binaire signé du DMG.
+Conserver l'archive standard de l'updater et vérifier séparément l'assemblage
+autonome contenant les deux exécutables.
+
+Résultats : les 68 entrées correspondent à l'archive de référence.
+Sur la copie isolée, `blood check .`, 19/19 tests LFM3 et
+`blood build lfm3.main --release -o …/lfm3_release` donnent `41a6d065…`
+puis `69edde75…` après copie sous le nom `lfm3_blood` et signature ad hoc.
+`cmp` confirme l'identité avec le binaire du DMG téléchargé depuis GitHub.
+Le vérificateur de distribution exige le checkout propre d'origine : refus
+attendu dans la copie d'intégration modifiée, succès dans le clone du tag
+`8defdde5` avec le DMG et l'archive moteur téléchargés.
+
+`Trellis-Standalone-v3.0.6-macOS-arm64.zip` : les cinq fichiers du runtime,
+`lfm3_blood`, licence et notices du DMG, avec une liste de contrôle interne.
+Après extraction par `ditto`, les 22 empreintes, les signatures et les
+deux `runtime-info` sont conformes. ZIP publié sur `engine-v3.0.6` puis
+retéléchargé et comparé octet par octet (`16c7de5b…`, 72 116 599 octets).
+L'archive standard de l'updater conserve `faa341d8…`. Aucun modèle inclus.
+
+Le premier script liait le binaire sous le nom `lfm3_blood` (`79104e32…`
+avant signature) ; le nom de sortie modifie l'identifiant Mach-O. Le nom
+`lfm3_release` d'origine donne `6c0c62ba…` avec le linker Xcode 27200.0,
+et `41a6d065…` avec le linker 27106.1 des Command Line Tools. Le script
+conserve donc ce nom et les deux constructeurs lancent Blood avant de
+sélectionner Xcode pour Swift. `MLXL3_RUNE_REUSE_RUNTIME=1 scripts/build-rune-app.sh`
+sans override Blood : binaire signé identique à la 3.0.9 (`69edde75…`),
+empreinte du manifeste conforme. Le moteur, Pi et le convertisseur sont
+réutilisés pour ce contrôle. Le constructeur Swift historique a seulement
+été vérifié en syntaxe et sur le refus d'overrides incorrects. Six mutations
+du manifeste ou des sources rejetées sans écraser un binaire existant.
+Tests des workflows 4/4 ; `shellcheck` du constructeur et `actionlint`
+du workflow Blood réussis. Aucune preuve formelle du packaging shell.

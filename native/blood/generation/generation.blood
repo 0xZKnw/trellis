@@ -1,0 +1,297 @@
+/// `generation`: reusable, model-independent controls for iterative token
+/// generation and streaming text stop sequences.
+///
+/// Nothing here tokenizes, samples or calls a model. The driver supplies the
+/// chosen token ids and text chunks, and owns all model and I/O decisions.
+namespace generation
+
+/// A generation or streaming setup error with a human-readable explanation.
+pub struct Error {
+    pub message: str,
+}
+
+/// A bounded generation budget with cancellation, EOS handling and a terminal
+/// reason. The driver must stop when `push` returns `false` or `done` is true.
+///
+/// The effective number of accepted new tokens is
+/// `min(max_new, capacity - prompt)`. Reaching either bound yields `"length"`;
+/// accepting the EOS token first yields `"stop"`. A terminal state is final:
+/// later pushes fail without changing the count or reason.
+@derive(Copy)
+pub struct Budget {
+    limit: u64,
+    eos: u32,
+    count: u64,
+    finished: bool,
+    cancelled: bool,
+    stopped: bool,
+}
+
+/// Creates a budget for a prompt of `prompt` tokens in a context window of
+/// `capacity` tokens, allowing at most `max_new` new tokens before the EOS id
+/// `eos`. Fails if the prompt already exceeds the capacity. A zero remaining
+/// allowance (for example `max_new == 0` or `prompt == capacity`) is valid and
+/// starts already finished with reason `"length"`.
+pub fn Budget.new(prompt: u64, max_new: u64, capacity: u64, eos: u32) -> Budget fails { Error } {
+    if prompt > capacity {
+        fail Error { message: "prompt ($prompt) exceeds capacity ($capacity)" }
+    }
+    let room = capacity - prompt
+    let limit = if max_new < room { max_new } else { room }
+    Budget {
+        limit,
+        eos,
+        count: 0,
+        finished: limit == 0,
+        cancelled: false,
+        stopped: false,
+    }
+}
+
+/// Accepts one driver-supplied token and returns whether generation should
+/// continue *after* accepting it. Returns `false` when the token is EOS or when
+/// the last allowed token has just been accepted; `done()` is then true.
+/// Pushing into a finished, stopped, cancelled or length-limited budget fails
+/// with `generation.Error` and leaves the budget unchanged.
+pub fn Budget.push(mut b: Budget, token: u32) -> bool fails { Error } {
+    if b.finished {
+        fail Error { message: "generation budget is finished (${Budget.reason(b)}) and cannot accept token $token" }
+    }
+    b.count += 1
+    if token == b.eos {
+        b.finished = true
+        b.stopped = true
+        false
+    } else if b.count >= b.limit {
+        b.finished = true
+        false
+    } else {
+        true
+    }
+}
+
+/// Whether generation has reached a terminal state.
+pub fn Budget.done(b: Budget) -> bool {
+    b.finished
+}
+
+/// Number of accepted new tokens, excluding the prompt. EOS is counted when it
+/// is accepted. Cancelled or finished budgets keep the count reached so far.
+pub fn Budget.count(b: Budget) -> u64 {
+    b.count
+}
+
+/// Cancels a running budget. It is idempotent and non-failing. A budget that
+/// already finished keeps its original reason and count; cancelling a running
+/// budget sets the reason to `"cancelled"`.
+pub fn Budget.cancel(mut b: Budget) {
+    if !b.finished {
+        b.finished = true
+        b.cancelled = true
+    }
+}
+
+/// Terminal reason: `"stop"` (EOS), `"length"` (new-token or capacity bound,
+/// including a zero allowance), `"cancelled"`, or `"running"`.
+pub fn Budget.reason(b: Budget) -> str {
+    if b.cancelled {
+        "cancelled"
+    } else if b.stopped {
+        "stop"
+    } else if b.finished {
+        "length"
+    } else {
+        "running"
+    }
+}
+
+/// True when `needle` occurs in `haystack` starting at byte offset `at`.
+priv fn matches_at(haystack: [u8], at: u64, needle: str) -> bool {
+    let n = needle.len()
+    if at > haystack.len() || n > haystack.len() - at {
+        return false
+    }
+    let i = 0
+    while i < n {
+        if haystack[at + i] != needle.byte(i) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// True when the last `count` bytes of `haystack` equal the first `count`
+/// bytes of `needle`.
+priv fn suffix_is_prefix(haystack: [u8], needle: str, count: u64) -> bool {
+    let n = haystack.len()
+    if count > n || count > needle.len() {
+        return false
+    }
+    let start = n - count
+    let i = 0
+    while i < count {
+        if haystack[start + i] != needle.byte(i) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// Converts bytes assembled exclusively from valid `str` chunks. The fallback
+/// is unreachable for `StopStream`; keeping it total avoids exposing a UTF-8
+/// failure that the caller cannot cause.
+priv fn bytes_to_text(bytes: Vec<u8>) -> str {
+    std.bytes.to_str(bytes) ?? ""
+}
+
+/// Incremental stop-sequence detector over UTF-8 text chunks.
+///
+/// `feed` buffers only the shortest suffix that could still become a stop
+/// sequence, immediately releasing all other text, and never emits a partial
+/// UTF-8 code point. A stop sequence can span any number of chunks. When one
+/// completes, `feed` returns only the text before it, stops accepting input,
+/// and `matched()` names the sequence.
+///
+/// When several sequences complete, the one with the earliest ending byte
+/// wins; ties prefer the longer sequence (the earlier start), then declaration
+/// order. Matching is byte-exact on the UTF-8 encodings of the sequences.
+pub struct StopStream {
+    patterns: Vec<str>,
+    pending: Vec<u8>,
+    stopped: bool,
+    closed: bool,
+    matched_idx: u64,
+}
+
+/// Creates a stream that stops at any of `stops`. Empty stop sequences are
+/// rejected because they would match before any text. An empty list is valid
+/// and passes all text through; duplicates are harmless.
+pub fn StopStream.new(stops: [str]) -> StopStream fails { Error } {
+    let patterns = Vec.with_capacity(stops.len())
+    for stop in stops {
+        if stop.len() == 0 {
+            fail Error { message: "stop sequences must be non-empty" }
+        }
+        patterns.push(stop.clone())
+    }
+    StopStream {
+        patterns,
+        pending: Vec.new(),
+        stopped: false,
+        closed: false,
+        matched_idx: 0,
+    }
+}
+
+/// Feeds the next text chunk and returns the newly safe-to-emit prefix.
+/// After a stop match or after `finish`, further chunks are ignored and `""`
+/// is returned. An empty chunk is a no-op unless it completes nothing (it
+/// returns the text that is already safe to emit, if any).
+pub fn StopStream.feed(mut s: StopStream, chunk: str) -> str {
+    if s.closed {
+        return ""
+    }
+    if chunk.len() > 0 {
+        s.pending.push_str(chunk)
+    }
+    let n = s.pending.len()
+    if n == 0 {
+        return ""
+    }
+
+    let found = false
+    let best_start: u64 = 0
+    let best_end: u64 = 0
+    let best_len: u64 = 0
+    let best_idx: u64 = 0
+    for k in 0..s.patterns.len() {
+        let plen = s.patterns[k].len()
+        if plen > 0 && plen <= n {
+            let last = n - plen
+            let at = 0
+            let done = false
+            while at <= last && !done {
+                if matches_at(s.pending, at, s.patterns[k]) {
+                    let end = at + plen
+                    if !found || end < best_end || (end == best_end && plen > best_len) {
+                        best_start = at
+                        best_end = end
+                        best_len = plen
+                        best_idx = k
+                        found = true
+                    }
+                    done = true
+                } else {
+                    at += 1
+                }
+            }
+        }
+    }
+
+    if found {
+        let out = std.slice.to_vec(s.pending[..best_start])
+        s.pending.clear()
+        s.stopped = true
+        s.closed = true
+        s.matched_idx = best_idx
+        return bytes_to_text(out)
+    }
+
+    // Hold the longest suffix that is a proper prefix of some stop sequence.
+    let hold: u64 = 0
+    for k in 0..s.patterns.len() {
+        let plen = s.patterns[k].len()
+        if plen > 1 {
+            let max_hold = if n < plen - 1 { n } else { plen - 1 }
+            let len = max_hold
+            while len > hold {
+                if suffix_is_prefix(s.pending, s.patterns[k], len) {
+                    hold = len
+                    break
+                }
+                len -= 1
+            }
+        }
+    }
+
+    let cut = n - hold
+    // Defensive UTF-8 boundary guard: never split a multi-byte code point.
+    while cut > 0 && cut < n && (s.pending[cut] & 0xC0) == 0x80 {
+        cut -= 1
+    }
+    let out = std.slice.to_vec(s.pending[..cut])
+    std.Vec.drop_front(mut s.pending, cut)
+    bytes_to_text(out)
+}
+
+/// Finishes the stream and flushes any held-back text when no stop matched.
+/// Idempotent; returns `""` after a stop match or after the first `finish`.
+pub fn StopStream.finish(mut s: StopStream) -> str {
+    if s.closed {
+        return ""
+    }
+    s.closed = true
+    if s.pending.len() == 0 {
+        return ""
+    }
+    let out = std.slice.to_vec(s.pending)
+    s.pending.clear()
+    bytes_to_text(out)
+}
+
+/// Whether a stop sequence matched. This says nothing about whether held text
+/// has been flushed by `finish`.
+pub fn StopStream.stopped(s: StopStream) -> bool {
+    s.stopped
+}
+
+/// The stop sequence that matched, or `.None` while no stop has matched.
+pub fn StopStream.matched(s: StopStream) -> Option<str> {
+    if s.stopped {
+        .Some(s.patterns[s.matched_idx].clone())
+    } else {
+        .None
+    }
+}

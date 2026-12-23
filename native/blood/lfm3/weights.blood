@@ -1,0 +1,306 @@
+/// GPU weight loader for the LFM3-1.7B-EXL3-5bpw checkpoint.
+///
+/// Tensors are copied verbatim from the Safetensors payload into shared Metal
+/// buffers (F16, BF16, I16, I32 stay in their original dtype). EXL3 matrices
+/// are exposed as `exl3.Matrix` values with the `Mcg` codebook; their packed
+/// data is the raw `.trellis` buffer returned by `Weights.get`.
+namespace lfm3
+
+const WT_HIDDEN: u64 = HIDDEN
+const WT_FFN_DIM: u64 = FF_DIM
+const WT_CONV_IN: u64 = CONV_PROJ_DIM
+const WT_ATTN_KV: u64 = KV_DIM
+const WT_NUM_LAYERS: u64 = LAYERS
+const WT_VOCAB: u64 = MODEL_VOCAB_SIZE
+const WT_ATTN_HEAD_DIM: u64 = 128
+const WT_GATE_ROWS: u64 = 16
+const WT_CONV_WIDTH: u64 = 7
+const WT_MCG_MARKER: u32 = 0xcbac1fed
+const WT_MODEL_MAX_BYTES: u64 = 2200000000
+
+/// Loaded checkpoint weights: GPU buffers keyed by full tensor name and EXL3
+/// matrix descriptors keyed by tensor prefix (without `.trellis`).
+pub struct Weights {
+    name_index: std.Map<str, u64>,
+    buffers: Vec<metal.Buffer>,
+    matrix_index: std.Map<str, u64>,
+    matrices: Vec<exl3.Matrix>,
+}
+
+priv fn describe_shape(shape: [u64]) -> str {
+    let out = "["
+    for i in 0..shape.len() {
+        if i > 0 {
+            out.push(", ")
+        }
+        out.push_u64(shape[i])
+    }
+    out.push("]")
+    out
+}
+
+priv fn get_dtype(reader: safetensors.Reader, name: str) -> safetensors.DType fails { metal.Error } {
+    try {
+        reader.dtype(name)?
+    } catch {
+        safetensors.Error { message } => fail metal.Error { message: "$name: $message" },
+    }
+}
+
+priv fn get_shape(reader: safetensors.Reader, name: str) -> Vec<u64> fails { metal.Error } {
+    try {
+        reader.shape(name)?
+    } catch {
+        safetensors.Error { message } => fail metal.Error { message: "$name: $message" },
+    }
+}
+
+priv fn require_tensor(
+    reader: safetensors.Reader,
+    name: str,
+    want_dtype: safetensors.DType,
+    want_shape: [u64],
+) fails { metal.Error } {
+    let dtype = get_dtype(reader, name)?
+    if dtype != want_dtype {
+        fail metal.Error {
+            message: "$name: expected dtype ${want_dtype.name()}, got ${dtype.name()}",
+        }
+    }
+    let shape = get_shape(reader, name)?
+    let mismatch = shape.len() != want_shape.len()
+    if !mismatch {
+        for i in 0..want_shape.len() {
+            if shape[i] != want_shape[i] {
+                mismatch = true
+            }
+        }
+    }
+    if mismatch {
+        fail metal.Error {
+            message: "$name: expected shape ${describe_shape(want_shape)}, got ${describe_shape(shape.view_of())}",
+        }
+    }
+}
+
+priv fn read_u32_le(data: [u8]) -> u32 {
+    let reader = std.bytes.Reader.new(data)
+    match reader.u32_le() {
+        .Some(v) => v,
+        .None => 0u32,
+    }
+}
+
+priv fn expect_quantized(
+    mut reader: safetensors.Reader,
+    prefix: str,
+    rows: u64,
+    cols: u64,
+    mut matrices: Vec<exl3.Matrix>,
+    mut matrix_index: std.Map<str, u64>,
+    mut expected_count: u64,
+) needs { std.sys.Fs } fails { metal.Error } {
+    // Marker scalar: I32 [] whose bits must be the EXL3 MCG magic.
+    let mcg_name = "$prefix.mcg"
+    require_tensor(reader, mcg_name, safetensors.DType.I32, [])?
+    let marker_raw = try {
+        reader.chunk(mcg_name, 0)?
+    } catch {
+        safetensors.Error { message } => fail metal.Error { message: "$mcg_name: $message" },
+    }
+    if marker_raw.len() != 4 {
+        fail metal.Error { message: "$mcg_name: expected a 4-byte I32 scalar marker" }
+    }
+    if read_u32_le(marker_raw) != WT_MCG_MARKER {
+        fail metal.Error { message: "$mcg_name: invalid .mcg marker bits (expected 0xcbac1fed)" }
+    }
+    expected_count += 1
+
+    // Per-row and per-column FP16 scales.
+    let suh_name = "$prefix.suh"
+    require_tensor(reader, suh_name, safetensors.DType.F16, [rows])?
+    expected_count += 1
+    let svh_name = "$prefix.svh"
+    require_tensor(reader, svh_name, safetensors.DType.F16, [cols])?
+    expected_count += 1
+
+    // Trellis tiles: I16 [rows/16, cols/16, 8 * rate2].
+    let trellis_name = "$prefix.trellis"
+    let trellis_dtype = get_dtype(reader, trellis_name)?
+    if trellis_dtype != safetensors.DType.I16 {
+        fail metal.Error {
+            message: "$trellis_name: expected dtype I16, got ${trellis_dtype.name()}",
+        }
+    }
+    if rows % 16 != 0 || cols % 16 != 0 {
+        fail metal.Error { message: "$prefix: EXL3 rows and cols must be multiples of 16" }
+    }
+    let want_rows = rows / 16
+    let want_cols = cols / 16
+    let trellis_shape = get_shape(reader, trellis_name)?
+    if trellis_shape.len() != 3 {
+        fail metal.Error {
+            message: "$trellis_name: expected rank-3 shape [${want_rows}, ${want_cols}, 8*rate2], got ${describe_shape(trellis_shape.view_of())}",
+        }
+    }
+    if trellis_shape[0] != want_rows || trellis_shape[1] != want_cols {
+        fail metal.Error {
+            message: "$trellis_name: expected tiled shape [${want_rows}, ${want_cols}, 8*rate2], got ${describe_shape(trellis_shape.view_of())}",
+        }
+    }
+    if trellis_shape[2] % 8 != 0 {
+        fail metal.Error {
+            message: "$trellis_name: trellis.shape[2] (${trellis_shape[2]}) must be a multiple of 8",
+        }
+    }
+    let rate2 = trellis_shape[2] / 8
+    // Matrix.new validates rows/cols and rate2 range for the MCG codebook.
+    let matrix = exl3.Matrix.new(rows, cols, rate2, exl3.Codebook.Mcg)?
+    let matrix_id = matrices.len()
+    matrices.push(move matrix)
+    matrix_index.insert(prefix.clone(), matrix_id)
+    expected_count += 1
+}
+
+priv fn validate_checkpoint(mut reader: safetensors.Reader) -> (Vec<exl3.Matrix>, std.Map<str, u64>) needs { std.sys.Fs } fails { metal.Error } {
+    require_tensor(reader, "model.embed_tokens.weight", safetensors.DType.BF16, [WT_VOCAB, WT_HIDDEN])?
+    require_tensor(reader, "model.embedding_norm.weight", safetensors.DType.BF16, [WT_HIDDEN])?
+    require_tensor(reader, "lm_head.weight", safetensors.DType.F16, [WT_VOCAB, WT_HIDDEN])?
+    let expected_count = 3u64
+    let matrices: Vec<exl3.Matrix> = Vec.with_capacity(142)
+    let matrix_index: std.Map<str, u64> = std.Map.with_capacity(160)
+
+    for layer in 0..WT_NUM_LAYERS {
+        let base = "model.layers.${layer}"
+        require_tensor(reader, "${base}.operator_norm.weight", safetensors.DType.BF16, [WT_HIDDEN])?
+        require_tensor(reader, "${base}.post_operator_norm.weight", safetensors.DType.BF16, [WT_HIDDEN])?
+        require_tensor(reader, "${base}.ffn_norm.weight", safetensors.DType.BF16, [WT_HIDDEN])?
+        require_tensor(reader, "${base}.post_ffn_norm.weight", safetensors.DType.BF16, [WT_HIDDEN])?
+        expected_count += 4
+
+        if is_conv_layer(layer) {
+            // Conv/operator layers: 0 and all odd layers.
+            require_tensor(reader, "${base}.conv.conv.weight", safetensors.DType.BF16, [WT_HIDDEN, 1, WT_CONV_WIDTH])?
+            expected_count += 1
+            expect_quantized(mut reader, "${base}.conv.in_proj", WT_HIDDEN, WT_CONV_IN, mut matrices, mut matrix_index, mut expected_count)?
+            expect_quantized(mut reader, "${base}.conv.out_proj", WT_HIDDEN, WT_HIDDEN, mut matrices, mut matrix_index, mut expected_count)?
+            expect_quantized(mut reader, "${base}.feed_forward.w1", WT_HIDDEN, WT_FFN_DIM, mut matrices, mut matrix_index, mut expected_count)?
+            expect_quantized(mut reader, "${base}.feed_forward.w2", WT_FFN_DIM, WT_HIDDEN, mut matrices, mut matrix_index, mut expected_count)?
+            expect_quantized(mut reader, "${base}.feed_forward.w3", WT_HIDDEN, WT_FFN_DIM, mut matrices, mut matrix_index, mut expected_count)?
+        } else {
+            // Attention layers: even layers 2..22.
+            require_tensor(reader, "${base}.self_attn.k_norm.weight", safetensors.DType.BF16, [WT_ATTN_HEAD_DIM])?
+            require_tensor(reader, "${base}.self_attn.q_norm.weight", safetensors.DType.BF16, [WT_ATTN_HEAD_DIM])?
+            require_tensor(reader, "${base}.self_attn.gate_proj.weight", safetensors.DType.F16, [WT_GATE_ROWS, WT_HIDDEN])?
+            expected_count += 3
+            expect_quantized(mut reader, "${base}.self_attn.q_proj", WT_HIDDEN, WT_HIDDEN, mut matrices, mut matrix_index, mut expected_count)?
+            expect_quantized(mut reader, "${base}.self_attn.k_proj", WT_HIDDEN, WT_ATTN_KV, mut matrices, mut matrix_index, mut expected_count)?
+            expect_quantized(mut reader, "${base}.self_attn.v_proj", WT_HIDDEN, WT_ATTN_KV, mut matrices, mut matrix_index, mut expected_count)?
+            expect_quantized(mut reader, "${base}.self_attn.o_proj", WT_HIDDEN, WT_HIDDEN, mut matrices, mut matrix_index, mut expected_count)?
+            expect_quantized(mut reader, "${base}.feed_forward.w1", WT_HIDDEN, WT_FFN_DIM, mut matrices, mut matrix_index, mut expected_count)?
+            expect_quantized(mut reader, "${base}.feed_forward.w2", WT_FFN_DIM, WT_HIDDEN, mut matrices, mut matrix_index, mut expected_count)?
+            expect_quantized(mut reader, "${base}.feed_forward.w3", WT_HIDDEN, WT_FFN_DIM, mut matrices, mut matrix_index, mut expected_count)?
+        }
+    }
+
+    if reader.len() != expected_count {
+        fail metal.Error {
+            message: "checkpoint tensor count mismatch: expected $expected_count, got ${reader.len()}",
+        }
+    }
+    (matrices, matrix_index)
+}
+
+priv fn close_buffers(move buffers: Vec<metal.Buffer>) needs { metal.MetalSys } {
+    for b in move buffers {
+        metal.Buffer.close(move b)
+    }
+}
+
+/// Load and validate the full LFM3-1.7B-EXL3-5bpw checkpoint onto `dev`.
+///
+/// The host file is opened and validated through a bounded `safetensors.Reader`
+/// (2.2 GB cap) without staging the tensor payload in host memory. The complete
+/// header, layout and checkpoint schema are validated before any GPU buffer is
+/// allocated, then each tensor is copied directly into its shared buffer with
+/// `Buffer.write` in bounded chunks of at most `safetensors.READ_CHUNK_BYTES`
+/// bytes from the same open file descriptor. On any allocation, read or write
+/// error, every buffer already created is closed before the `metal.Error` is
+/// returned; the reader is closed on every exit path.
+pub fn Weights.load(dev: metal.Device, model_path: str) -> Weights needs { metal.MetalSys, std.sys.Fs } fails { metal.Error } {
+    let reader = try {
+        safetensors.Reader.open(model_path, WT_MODEL_MAX_BYTES)?
+    } catch {
+        safetensors.Error { message } => fail metal.Error { message: "safetensors: $message" },
+    }
+    defer safetensors.Reader.close(move reader)
+    let (matrices, matrix_index) = validate_checkpoint(mut reader)?
+    let names = reader.names()
+    let buffers: Vec<metal.Buffer> = Vec.with_capacity(names.len())
+    let name_index: std.Map<str, u64> = std.Map.with_capacity(names.len())
+    let next = 0u64
+    try {
+        for name in move names {
+            let byte_len = try {
+                reader.byte_len(name)?
+            } catch {
+                safetensors.Error { message } => fail metal.Error { message: "$name: $message" },
+            }
+            buffers.push(dev.new_buffer(byte_len)?)
+            let slot = buffers.len() - 1
+            let at = 0u64
+            while at < byte_len {
+                let chunk = try {
+                    reader.chunk(name, at)?
+                } catch {
+                    safetensors.Error { message } => fail metal.Error { message: "$name: $message" },
+                }
+                if chunk.len() == 0 {
+                    fail metal.Error { message: "$name: truncated tensor data" }
+                }
+                buffers[slot].write(at, chunk)?
+                at += chunk.len()
+            }
+            name_index.insert(name, next)
+            next += 1
+        }
+    } catch {
+        metal.Error { message } => {
+            close_buffers(move buffers)
+            fail metal.Error { message }
+        }
+    }
+    Weights {
+        name_index,
+        buffers,
+        matrix_index,
+        matrices,
+    }
+}
+
+/// Close every GPU buffer owned by this checkpoint.
+pub fn Weights.close(move w: Weights) needs { metal.MetalSys } {
+    close_buffers(move w.buffers)
+}
+
+/// Borrowed GPU buffer for a full tensor key, e.g.
+/// `model.layers.0.operator_norm.weight`.
+///
+/// The returned `metal.Buffer` is a handle to the same `MTLBuffer` owned by
+/// `Weights`; callers must not close it. All tensor dtypes stay as stored in
+/// the checkpoint (F16, BF16, I16, I32).
+pub fn Weights.get(w: Weights, name: str) -> metal.Buffer fails { metal.Error } {
+    match w.name_index.lookup_str(name) {
+        .Some(i) => w.buffers[i].clone(),
+        .None => fail metal.Error { message: "unknown tensor: $name" },
+    }
+}
+
+/// EXL3 descriptor for a quantized matrix prefix such as
+/// `model.layers.0.conv.in_proj` (without `.trellis`).
+pub fn Weights.matrix(w: Weights, prefix: str) -> exl3.Matrix fails { metal.Error } {
+    match w.matrix_index.lookup_str(prefix) {
+        .Some(i) => w.matrices[i].clone(),
+        .None => fail metal.Error { message: "unknown EXL3 matrix prefix: $prefix" },
+    }
+}

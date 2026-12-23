@@ -1,0 +1,1912 @@
+namespace exl3
+
+// Use units of 2^-24 so all finite half codewords and the unrounded
+// Mul1 expression are exact integers. Round once, ties to even.
+priv fn scaled(h: u64) -> i64 {
+    let e = (h >> 10) & 31
+    let frac = h & 1023
+    let n = if e == 0 { frac } else { (1024 + frac) << (e - 1) }
+    if h & 32768 != 0 { -n.to_i64() } else { n.to_i64() }
+}
+
+priv fn rounded(value: i64) -> u16 {
+    let n = if value < 0 { (-value).to_u64() } else { value.to_u64() }
+    let step = 1u64
+    let bias = 0u64
+    while n / step >= 2048 {
+        step = step * 2
+        bias = bias + 1024
+    }
+    let fraction = n / step
+    let rem = n % step
+    if rem * 2 > step || (rem * 2 == step && fraction % 2 == 1) {
+        fraction = fraction + 1
+    }
+    (bias + fraction + (if value < 0 { 32768u64 } else { 0u64 })).to_u16()
+}
+
+priv fn cpu_word(s: u64, book: Codebook) -> u16 {
+    if book == .Mul1 {
+        let v = s * 0x83dcd12du64
+        let sum = (v & 255) + ((v >> 8) & 255) + ((v >> 16) & 255) + ((v >> 24) & 255)
+        return rounded((1024 + sum.to_i64()) * 1774 * 64 - 1329 * 131072)
+    }
+    let v = if book == .Default { s * 89226354 + 64248484 } else { s * 0xcbac1fedu64 }
+    let a = (v & 0x8fff) ^ 0x3b60
+    let b = ((v >> 16) & 0x8fff) ^ 0x3b60
+    rounded(scaled(a) + scaled(b))
+}
+
+priv fn input_sign(i: u64) -> i64 {
+    if (i * 13 + i * i) % 17 < 8 { 1i64 } else { -1i64 }
+}
+
+priv fn half_f32(bits: u16) -> f32 {
+    scaled(bits.to_u64()).to_f32() / 16777216.0f32
+}
+
+priv fn half_bits_of_f64(value: f64) -> u16 {
+    let units = value * 16777216.0f64
+    let rounded_units = if units >= 0.0f64 { (units + 0.5f64).to_i64() } else { (units - 0.5f64).to_i64() }
+    rounded(rounded_units)
+}
+
+priv fn half_round_f32(value: f32) -> f32 {
+    half_f32(half_bits_of_f64(value.to_f64()))
+}
+
+const QMM_BATCH: u64 = 7
+
+priv fn check_matrix(dev: metal.Device, q: metal.Queue, k: Kernels, rate: u64, book: Codebook)
+    needs { metal.MetalSys, std.test.Asserts } fails { metal.Error } {
+    // Nine input tiles exercise a partial final SIMD iteration, three output tiles
+    // distinguish the matrix stride from the tile stride.
+    let m = Matrix.new(144, 48, rate, book)?
+    let n = 144u64 * 48
+    let src = dev.new_buffer(n * 2)?
+    defer src.close()
+    let packed = dev.new_buffer(m.packed_bytes())?
+    defer packed.close()
+    let states = dev.new_buffer(n * 2)?
+    defer states.close()
+    let values = dev.new_buffer(n * 2)?
+    defer values.close()
+    let x = dev.new_buffer(144 * 2)?
+    defer x.close()
+    let y = dev.new_buffer(48 * 2)?
+    defer y.close()
+    let xb = dev.new_buffer(QMM_BATCH * 144 * 2)?
+    defer xb.close()
+    let yb = dev.new_buffer(QMM_BATCH * 48 * 2)?
+    defer yb.close()
+    let data: [u16; 6912] = [0; 6912]
+    for i in 0..n {
+        data[i] = ((i * 4567 + i * i * 31 + i / 7 + 203) % 65536).to_u16()
+    }
+    let input: [u16; 144] = [0; 144]
+    for i in 0..144u64 {
+        input[i] = if input_sign(i) > 0 { 0x3c00u16 } else { 0xbc00u16 }
+    }
+    let batch_data: [u16; 1008] = [0; 1008]
+    for b in 0..QMM_BATCH {
+        for r in 0..144u64 {
+            let pick = (b * 5 + r * 3 + 1) % 11
+            let units = (pick.to_i64() - 5) * 4194304i64
+            batch_data[b * 144 + r] = rounded(units)
+        }
+    }
+    src.write_u16(0, data)?
+    x.write_u16(0, input)?
+    xb.write_u16(0, batch_data)?
+    let cb = q.new_command_buffer()?
+    defer cb.close()
+    let enc = cb.compute_encoder()?
+    defer enc.close()
+    k.pack(enc, m, src, packed)?
+    k.decode(enc, m, packed, states, values)?
+    k.qmv(enc, m, packed, x, y)?
+    k.qmm(enc, m, packed, xb, yb, QMM_BATCH)?
+    enc.end()?
+    cb.commit()?
+    cb.wait()?
+    let got_states: [u16; 6912] = [0; 6912]
+    let got_values: [u16; 6912] = [0; 6912]
+    let got_y: [u16; 48] = [0; 48]
+    let got_yb: [u16; 336] = [0; 336]
+    states.read_u16(0, mut got_states)?
+    values.read_u16(0, mut got_values)?
+    y.read_u16(0, mut got_y)?
+    yb.read_u16(0, mut got_yb)?
+    let batch_units: [i64; 1008] = [0; 1008]
+    for i in 0..1008u64 {
+        batch_units[i] = scaled(batch_data[i].to_u64())
+    }
+    let words: Vec<u16> = []
+    for i in 0..(m.packed_bytes() / 2) {
+        words.push(0)
+    }
+    packed.read_u16(0, mut words)?
+    let sums: [i64; 48] = [0; 48]
+    let sums_b: [i64; 336] = [0; 336]
+    for tile in 0..27u64 {
+        let history = 0u64
+        let base = tile * 256
+        // Seed the rolling register with the last 16 symbols of this tile.
+        for i in 240u64..256u64 {
+            let width = (rate + i % 2) / 2
+            history = ((history << width) | (data[base + i].to_u64() % (1u64 << width))) & 65535
+        }
+        let bits = 0u64
+        for i in 0..256u64 {
+            let width = (rate + i % 2) / 2
+            for b in 0..width {
+                let bit = (data[base + i].to_u64() >> (width - 1 - b)) & 1
+                history = ((history << 1) | bit) & 65535
+                bits = bits + 1
+                if bits % 16 == 0 {
+                    let index = tile * 8 * rate + ((bits / 16 - 1) ^ 1)
+                    assert words[index].to_u64() == history
+                }
+            }
+            assert got_states[base + i].to_u64() == history
+            let expected = cpu_word(history, book)
+            assert got_values[base + i] == expected
+            let row = tile / 3 * 16 + (i / 8 % 4) * 2 + i % 2 + (i / 2 % 2) * 8
+            let col = tile % 3 * 16 + i / 32 + (i / 4 % 2) * 8
+            let wu = scaled(expected.to_u64())
+            sums[col] = sums[col] + input_sign(row) * wu
+            for b in 0..QMM_BATCH {
+                sums_b[b * 48 + col] = sums_b[b * 48 + col] + batch_units[b * 144 + row] * wu
+            }
+        }
+    }
+    for col in 0..48u64 {
+        let want = sums[col].to_f32() / 16777216.0f32
+        let got = scaled(got_y[col].to_u64()).to_f32() / 16777216.0f32
+        assert (got - want).abs() <= 0.00001f32 + want.abs() * 0.0005f32
+    }
+    for b in 0..QMM_BATCH {
+        for col in 0..48u64 {
+            let index = b * 48 + col
+            let want = sums_b[index].to_f32() / 16777216.0f32 / 16777216.0f32
+            let got = scaled(got_yb[index].to_u64()).to_f32() / 16777216.0f32
+            assert (got - want).abs() <= 0.00002f32 + want.abs() * 0.0006f32
+        }
+    }
+}
+
+test "packed words, circular states, codebooks, fused QMV and batched QMM match CPU for all EXL3 rates" {
+    provide { metal.MetalSys } {
+        let dev = metal.Device.system_default()?
+        defer dev.close()
+        let k = Kernels.new(dev)?
+        defer k.close()
+        let q = dev.new_queue()?
+        defer q.close()
+        for rate in 2u64..17u64 {
+            if rate % 2 == 0 {
+                check_matrix(dev, q, k, rate, .Default)?
+                check_matrix(dev, q, k, rate, .Mcg)?
+            }
+            if rate % 2 == 0 || rate <= 7 {
+                check_matrix(dev, q, k, rate, .Mul1)?
+            }
+        }
+        ()
+    }
+}
+
+test "pre/post scale and normalized Walsh-Hadamard match CPU reference" {
+    provide { metal.MetalSys } {
+        let dev = metal.Device.system_default()?
+        defer dev.close()
+        let q = dev.new_queue()?
+        defer q.close()
+        let k = Kernels.new(dev)?
+        defer k.close()
+
+        let raw: [u16; 15] = [0; 15]
+        for i in 0..15u64 {
+            let units = ((i.to_i64() * 7 + 3) % 23 - 11) * 2097152i64
+            raw[i] = rounded(units)
+        }
+        let factors: [f32; 5] = [0.5, -1.5, 0.25, 2.0, -0.75]
+        let data = dev.new_buffer(15 * 2)?
+        defer data.close()
+        let scales = dev.new_buffer(5 * 4)?
+        defer scales.close()
+        data.write_u16(0, raw)?
+        scales.write_f32(0, factors)?
+        let cb = q.new_command_buffer()?
+        defer cb.close()
+        let enc = cb.compute_encoder()?
+        defer enc.close()
+        k.scale(enc, data, scales, 3, 5)?
+        enc.end()?
+        cb.commit()?
+        cb.wait()?
+        let scaled_data: [u16; 15] = [0; 15]
+        data.read_u16(0, mut scaled_data)?
+        for i in 0..15u64 {
+            let want = half_f32(raw[i]) * factors[i % 5]
+            let got = half_f32(scaled_data[i])
+            assert (got - want).abs() <= 0.001f32 + want.abs() * 0.0015f32
+        }
+
+        let n = 16u64
+        let vectors = 3u64
+        let raw_h: [u16; 48] = [0; 48]
+        for i in 0..48u64 {
+            let t = i.to_i64()
+            let units = ((t * t + t * 5 + 1) % 29 - 14) * 1048576i64
+            raw_h[i] = rounded(units)
+        }
+        let hdata = dev.new_buffer(48 * 2)?
+        defer hdata.close()
+        hdata.write_u16(0, raw_h)?
+        let cb2 = q.new_command_buffer()?
+        defer cb2.close()
+        let enc2 = cb2.compute_encoder()?
+        defer enc2.close()
+        k.hadamard(enc2, hdata, vectors, n)?
+        enc2.end()?
+        cb2.commit()?
+        cb2.wait()?
+        let transformed: [u16; 48] = [0; 48]
+        hdata.read_u16(0, mut transformed)?
+        let inv = 1.0f64 / std.f64.sqrt(n.to_f64())
+        for v in 0..vectors {
+            for j in 0..n {
+                let sum = 0.0f64
+                for kk in 0..n {
+                    let sign = if std.u64.popcount(j & kk) % 2 == 0 { 1.0f64 } else { -1.0f64 }
+                    let value = scaled(raw_h[v * n + kk].to_u64()).to_f64() / 16777216.0f64
+                    sum = sum + sign * value
+                }
+                let want = (sum * inv).to_f32()
+                let got = half_f32(transformed[v * n + j])
+                assert (got - want).abs() <= 0.003f32 + want.abs() * 0.0015f32
+            }
+        }
+
+        let cb3 = q.new_command_buffer()?
+        defer cb3.close()
+        let enc3 = cb3.compute_encoder()?
+        defer enc3.close()
+        k.hadamard(enc3, hdata, vectors, n)?
+        enc3.end()?
+        cb3.commit()?
+        cb3.wait()?
+        let squared: [u16; 48] = [0; 48]
+        hdata.read_u16(0, mut squared)?
+        for i in 0..48u64 {
+            let want = half_f32(raw_h[i])
+            let got = half_f32(squared[i])
+            assert (got - want).abs() <= 0.003f32 + want.abs() * 0.003f32
+        }
+        ()
+    }
+}
+
+test "transform shapes and buffers are validated" {
+    provide { metal.MetalSys } {
+        let dev = metal.Device.system_default()?
+        defer dev.close()
+        let k = Kernels.new(dev)?
+        defer k.close()
+        let q = dev.new_queue()?
+        defer q.close()
+        let m = Matrix.new(16, 16, 8, .Default)?
+        let packed = dev.new_buffer(m.packed_bytes())?
+        defer packed.close()
+        let small = dev.new_buffer(16)?
+        defer small.close()
+        let cb = q.new_command_buffer()?
+        defer cb.close()
+        let enc = cb.compute_encoder()?
+        defer enc.close()
+        let zero_scale = try {
+            k.scale(enc, small, small, 0, 4)?
+            false
+        } catch { metal.Error { message } => message.contains("positive") }
+        assert zero_scale
+        let small_scale = try {
+            k.scale(enc, small, small, 3, 4)?
+            false
+        } catch { metal.Error { message } => message.contains("scale buffer too small") }
+        assert small_scale
+        let bad_hadamard = try {
+            k.hadamard(enc, small, 1, 12)?
+            false
+        } catch { metal.Error { message } => message.contains("Hadamard expects") }
+        assert bad_hadamard
+        let small_hadamard = try {
+            k.hadamard(enc, small, 1, 16)?
+            false
+        } catch { metal.Error { message } => message.contains("Hadamard buffer too small") }
+        assert small_hadamard
+        let zero_batch = try {
+            k.qmm(enc, m, packed, small, small, 0)?
+            false
+        } catch { metal.Error { message } => message.contains("qmm batch") }
+        assert zero_batch
+        let small_batch = try {
+            k.qmm(enc, m, packed, small, small, 2)?
+            false
+        } catch { metal.Error { message } => message.contains("qmm buffer too small") }
+        assert small_batch
+        let unaligned_project = try {
+            k.project(enc, m, small, small, small, small, small, small, small)?
+            false
+        } catch { metal.Error { message } => message.contains("128-aligned") }
+        assert unaligned_project
+        let m128 = Matrix.new(128, 128, 10, .Mcg)?
+        let small_project = try {
+            k.project(enc, m128, small, small, small, small, small, small, small)?
+            false
+        } catch { metal.Error { message } => message.contains("project buffer too small") }
+        assert small_project
+        enc.end()?
+        cb.commit()?
+        cb.wait()?
+        ()
+    }
+}
+
+test "shape checks reject invalid dimensions, fractional codebooks and overflow" {
+    let bad_dim = try {
+        let _ = Matrix.new(16, 15, 8, .Default)?
+        false
+    } catch { metal.Error { message } => message.contains("dimensions") }
+    assert bad_dim
+    let bad_book = try {
+        let _ = Matrix.new(16, 16, 5, .Mcg)?
+        false
+    } catch { metal.Error { message } => message.contains("Mul1") }
+    assert bad_book
+    let overflow = try {
+        let _ = Matrix.new(65536, 65536, 6, .Mul1)?
+        false
+    } catch { metal.Error { message } => message.contains("indexing") }
+    assert overflow
+}
+
+test "EXL3 buffers are checked before encoding" {
+    provide { metal.MetalSys } {
+        let dev = metal.Device.system_default()?
+        defer dev.close()
+        let k = Kernels.new(dev)?
+        defer k.close()
+        let m = Matrix.new(16, 16, 5, .Mul1)?
+        assert m.packed_bytes() == 80
+        let q = dev.new_queue()?
+        defer q.close()
+        let cb = q.new_command_buffer()?
+        defer cb.close()
+        let enc = cb.compute_encoder()?
+        defer enc.close()
+        let small = dev.new_buffer(79)?
+        defer small.close()
+        let x = dev.new_buffer(32)?
+        defer x.close()
+        let y = dev.new_buffer(32)?
+        defer y.close()
+        let rejected = try {
+            k.qmv(enc, m, small, x, y)?
+            false
+        } catch { metal.Error { message } => message.contains("too small") }
+        assert rejected
+        enc.end()?
+        cb.commit()?
+        cb.wait()?
+        ()
+    }
+}
+
+test "Hadamard impulse cases cover n=1, 256 and 8192" {
+    provide { metal.MetalSys } {
+        let dev = metal.Device.system_default()?
+        defer dev.close()
+        let k = Kernels.new(dev)?
+        defer k.close()
+        let q = dev.new_queue()?
+        defer q.close()
+        let data = dev.new_buffer(8192 * 2)?
+        defer data.close()
+        let raw: [u16; 8192] = [0; 8192]
+        let got: [u16; 8192] = [0; 8192]
+        let sizes: [u64; 3] = [1, 256, 8192]
+        let impulses: [u64; 3] = [0, 37, 165]
+        for c in 0..3u64 {
+            for i in 0..8192u64 {
+                raw[i] = 0
+            }
+            let n = sizes[c]
+            let a = impulses[c]
+            raw[a] = 0x4400
+            data.write_u16(0, raw)?
+            let cb = q.new_command_buffer()?
+            let enc = cb.compute_encoder()?
+            k.hadamard(enc, data, 1, n)?
+            enc.end()?
+            cb.commit()?
+            cb.wait()?
+            enc.close()
+            cb.close()
+            data.read_u16(0, mut got)?
+            let magnitude = 4.0f64 / std.f64.sqrt(n.to_f64())
+            for j in 0..n {
+                let sign = if std.u64.popcount(j & a) % 2 == 0 { 1.0f64 } else { -1.0f64 }
+                let want = (sign * magnitude).to_f32()
+                let have = half_f32(got[j])
+                assert (have - want).abs() <= 0.0001f32 + want.abs() * 0.002f32
+            }
+        }
+        ()
+    }
+}
+
+const PROJ_ROWS: u64 = 32
+const PROJ_COLS: u64 = 32
+const PROJ_BATCH: u64 = 3
+
+test "complete scale-Hadamard-qmm-Hadamard-scale projection matches CPU oracle" {
+    provide { metal.MetalSys } {
+        let dev = metal.Device.system_default()?
+        defer dev.close()
+        let k = Kernels.new(dev)?
+        defer k.close()
+        let q = dev.new_queue()?
+        defer q.close()
+        let m = Matrix.new(PROJ_ROWS, PROJ_COLS, 8, .Mul1)?
+        let src = dev.new_buffer(PROJ_ROWS * PROJ_COLS * 2)?
+        defer src.close()
+        let packed = dev.new_buffer(m.packed_bytes())?
+        defer packed.close()
+        let xbuf = dev.new_buffer(PROJ_BATCH * PROJ_ROWS * 2)?
+        defer xbuf.close()
+        let ybuf = dev.new_buffer(PROJ_BATCH * PROJ_COLS * 2)?
+        defer ybuf.close()
+        let pre_buf = dev.new_buffer(PROJ_ROWS * 4)?
+        defer pre_buf.close()
+        let post_buf = dev.new_buffer(PROJ_COLS * 4)?
+        defer post_buf.close()
+
+        let symbols: [u16; 1024] = [0; 1024]
+        for i in 0..1024u64 {
+            symbols[i] = ((i * 4567 + i * i * 31 + i / 7 + 203) % 65536).to_u16()
+        }
+        let xin: [u16; 96] = [0; 96]
+        for b in 0..PROJ_BATCH {
+            for r in 0..PROJ_ROWS {
+                let pick = (b * 7 + r * 5 + 3) % 19
+                xin[b * PROJ_ROWS + r] = rounded((pick.to_i64() - 9) * 2097152i64)
+            }
+        }
+        let pre: [f32; 32] = [0.0; 32]
+        for r in 0..PROJ_ROWS {
+            let kind = r % 5
+            pre[r] = if kind == 0 { -0.5f32 } else if kind == 1 { 0.25f32 } else if kind == 2 { 0.75f32 } else if kind == 3 { -0.25f32 } else { 0.5f32 }
+        }
+        let post: [f32; 32] = [0.0; 32]
+        for c in 0..PROJ_COLS {
+            let kind = (c * 3 + 1) % 7
+            post[c] = if kind == 0 { 0.5f32 } else if kind == 1 { -0.25f32 } else if kind == 2 { 0.75f32 } else if kind == 3 { 0.125f32 } else if kind == 4 { -0.375f32 } else if kind == 5 { 1.0f32 } else { -0.5f32 }
+        }
+        src.write_u16(0, symbols)?
+        xbuf.write_u16(0, xin)?
+        pre_buf.write_f32(0, pre)?
+        post_buf.write_f32(0, post)?
+
+        let cb = q.new_command_buffer()?
+        defer cb.close()
+        let enc = cb.compute_encoder()?
+        defer enc.close()
+        k.pack(enc, m, src, packed)?
+        k.scale(enc, xbuf, pre_buf, PROJ_BATCH, PROJ_ROWS)?
+        k.hadamard(enc, xbuf, PROJ_BATCH, PROJ_ROWS)?
+        k.qmm(enc, m, packed, xbuf, ybuf, PROJ_BATCH)?
+        k.hadamard(enc, ybuf, PROJ_BATCH, PROJ_COLS)?
+        k.scale(enc, ybuf, post_buf, PROJ_BATCH, PROJ_COLS)?
+        enc.end()?
+        cb.commit()?
+        cb.wait()?
+        let got_y: [u16; 96] = [0; 96]
+        ybuf.read_u16(0, mut got_y)?
+
+        // Independent CPU decode from the source symbols, then explicit transforms.
+        let w: [f64; 1024] = [0.0; 1024]
+        let col_tiles = PROJ_COLS / 16
+        let tiles = (PROJ_ROWS / 16) * col_tiles
+        for tile in 0..tiles {
+            let history = 0u64
+            let base = tile * 256
+            for i in 240u64..256u64 {
+                history = ((history << 4) | (symbols[base + i].to_u64() % 16)) & 65535
+            }
+            for i in 0..256u64 {
+                for bit in 0..4u64 {
+                    let next = (symbols[base + i].to_u64() >> (3 - bit)) & 1
+                    history = ((history << 1) | next) & 65535
+                }
+                let codeword = cpu_word(history, .Mul1)
+                let row = tile / col_tiles * 16 + (i / 8 % 4) * 2 + i % 2 + (i / 2 % 2) * 8
+                let col = tile % col_tiles * 16 + i / 32 + (i / 4 % 2) * 8
+                w[row * PROJ_COLS + col] = half_f32(codeword).to_f64()
+            }
+        }
+        let x_pre: [f64; 96] = [0.0; 96]
+        for b in 0..PROJ_BATCH {
+            for r in 0..PROJ_ROWS {
+                let value = scaled(xin[b * PROJ_ROWS + r].to_u64()).to_f64() / 16777216.0f64
+                x_pre[b * PROJ_ROWS + r] = value * pre[r].to_f64()
+            }
+        }
+        let x_h: [f64; 96] = [0.0; 96]
+        let inv_rows = 1.0f64 / std.f64.sqrt(PROJ_ROWS.to_f64())
+        for b in 0..PROJ_BATCH {
+            for j in 0..PROJ_ROWS {
+                let sum = 0.0f64
+                for kk in 0..PROJ_ROWS {
+                    let sign = if std.u64.popcount(j & kk) % 2 == 0 { 1.0f64 } else { -1.0f64 }
+                    sum = sum + sign * x_pre[b * PROJ_ROWS + kk]
+                }
+                x_h[b * PROJ_ROWS + j] = sum * inv_rows
+            }
+        }
+        let y0: [f64; 96] = [0.0; 96]
+        for b in 0..PROJ_BATCH {
+            for c in 0..PROJ_COLS {
+                let sum = 0.0f64
+                for r in 0..PROJ_ROWS {
+                    sum = sum + x_h[b * PROJ_ROWS + r] * w[r * PROJ_COLS + c]
+                }
+                y0[b * PROJ_COLS + c] = sum
+            }
+        }
+        let y1: [f64; 96] = [0.0; 96]
+        let inv_cols = 1.0f64 / std.f64.sqrt(PROJ_COLS.to_f64())
+        for b in 0..PROJ_BATCH {
+            for j in 0..PROJ_COLS {
+                let sum = 0.0f64
+                for kk in 0..PROJ_COLS {
+                    let sign = if std.u64.popcount(j & kk) % 2 == 0 { 1.0f64 } else { -1.0f64 }
+                    sum = sum + sign * y0[b * PROJ_COLS + kk]
+                }
+                y1[b * PROJ_COLS + j] = sum * inv_cols
+            }
+        }
+        for b in 0..PROJ_BATCH {
+            for c in 0..PROJ_COLS {
+                let want = (y1[b * PROJ_COLS + c] * post[c].to_f64()).to_f32()
+                let have = half_f32(got_y[b * PROJ_COLS + c])
+                assert (have - want).abs() <= 0.004f32 + want.abs() * 0.015f32
+            }
+        }
+        ()
+    }
+}
+
+test "real Trellis MCG projection matches independent CPU oracle including blocks" {
+    provide { metal.MetalSys } {
+        let dev = metal.Device.system_default()?
+        defer dev.close()
+        let k = Kernels.new(dev)?
+        defer k.close()
+        let q = dev.new_queue()?
+        defer q.close()
+        let m = Matrix.new(256, 256, 10, .Mcg)?
+        assert m.packed_bytes() == 40960
+
+        // Raw packed I16 bytes: 256 tiles x 16*K = 80 u16 words per tile.
+        let packed_words: [u16; 20480] = [0; 20480]
+        for i in 0..20480u64 {
+            packed_words[i] = ((i * 40503 + i * i * 17 + (i / 11) * 331 + 911) % 65536).to_u16()
+        }
+        let suh_bits: [u16; 256] = [0; 256]
+        let svh_bits: [u16; 256] = [0; 256]
+        for i in 0..256u64 {
+            let via = (i * 7 + 3) % 13
+            suh_bits[i] = rounded((via.to_i64() - 6) * 524288i64)
+            let vja = (i * 5 + 11) % 17
+            svh_bits[i] = rounded((vja.to_i64() - 8) * 1048576i64)
+        }
+        let xin: [f32; 256] = [0.0; 256]
+        for i in 0..256u64 {
+            let base = (i % 37).to_f32() - 18.0f32
+            xin[i] = base * 0.03125f32 + (i % 7).to_f32() * 0.00137f32 - 0.0021f32
+        }
+
+        let packed = dev.new_buffer(m.packed_bytes())?
+        defer packed.close()
+        let suh = dev.new_buffer(256 * 2)?
+        defer suh.close()
+        let svh = dev.new_buffer(256 * 2)?
+        defer svh.close()
+        let xbuf = dev.new_buffer(256 * 4)?
+        defer xbuf.close()
+        let ybuf = dev.new_buffer(256 * 4)?
+        defer ybuf.close()
+        let tmp_in = dev.new_buffer(256 * 2)?
+        defer tmp_in.close()
+        let tmp_out = dev.new_buffer(256 * 2)?
+        defer tmp_out.close()
+        packed.write_u16(0, packed_words)?
+        suh.write_u16(0, suh_bits)?
+        svh.write_u16(0, svh_bits)?
+        xbuf.write_f32(0, xin)?
+        let cb = q.new_command_buffer()?
+        defer cb.close()
+        let enc = cb.compute_encoder()?
+        defer enc.close()
+        k.project(enc, m, packed, suh, svh, xbuf, ybuf, tmp_in, tmp_out)?
+        enc.end()?
+        cb.commit()?
+        cb.wait()?
+        let got_y: [f32; 256] = [0.0; 256]
+        ybuf.read_f32(0, mut got_y)?
+
+        // Independent CPU oracle: unpack raw trellis, MCG codebook, permutation.
+        let w: Vec<f32> = Vec.with_capacity<f32>(65536)
+        for i in 0..65536u64 {
+            w.push(0.0f32)
+        }
+        let tiles = 256u64
+        let col_tiles = 16u64
+        let kk = 5u64
+        let tile_words = 16u64 * kk
+        let words_per_tile = 8u64 * kk
+        for tile in 0..tiles {
+            let tile_base = tile * tile_words
+            for t in 0..256u64 {
+                let b0 = t * kk + kk + 256u64 * kk - 16u64
+                let b1 = b0 + 16u64
+                let i0 = b0 / 32u64
+                let i1 = (b1 - 1u64) / 32u64
+                let shift = (i1 + 1u64) * 32u64 - b1
+                let wi0 = i0 % words_per_tile
+                let wi1 = i1 % words_per_tile
+                let a = packed_words[tile_base + 2 * wi0].to_u64()
+                    | (packed_words[tile_base + 2 * wi0 + 1].to_u64() << 16)
+                let b = packed_words[tile_base + 2 * wi1].to_u64()
+                    | (packed_words[tile_base + 2 * wi1 + 1].to_u64() << 16)
+                let merged = (a << 32) | b
+                let state = ((merged >> shift) & 65535u64).to_u16()
+                let row_local = (t / 8 % 4) * 2 + t % 2 + (t / 2 % 2) * 8
+                let col_local = t / 32 + (t / 4 % 2) * 8
+                let row = tile / col_tiles * 16 + row_local
+                let col = tile % col_tiles * 16 + col_local
+                w[row * 256 + col] = half_f32(cpu_word(state.to_u64(), .Mcg))
+            }
+        }
+
+        let norm = 0.08838834764831845f32
+        let work: [f32; 128] = [0.0; 128]
+        let xhat: [f32; 256] = [0.0; 256]
+        for blk in 0..2u64 {
+            for i in 0..128u64 {
+                let col = blk * 128 + i
+                let x_half = half_f32(half_bits_of_f64(xin[col].to_f64()))
+                let s_half = half_f32(suh_bits[col])
+                let product = half_f32(half_bits_of_f64(x_half.to_f64() * s_half.to_f64()))
+                work[i] = product
+            }
+            for stage in 0..4u64 {
+                let stride = 1u64 << stage
+                for pair in 0..64u64 {
+                    let block = pair / stride
+                    let offset = pair % stride
+                    let i = block * stride * 2 + offset
+                    let j = i + stride
+                    let a = work[i]
+                    let b = work[j]
+                    work[i] = a + b
+                    work[j] = a - b
+                }
+            }
+            for i in 0..128u64 {
+                work[i] = half_round_f32(work[i])
+            }
+            for stage in 4..7u64 {
+                let stride = 1u64 << stage
+                for pair in 0..64u64 {
+                    let block = pair / stride
+                    let offset = pair % stride
+                    let i = block * stride * 2 + offset
+                    let j = i + stride
+                    let a = work[i]
+                    let b = work[j]
+                    work[i] = a + b
+                    work[j] = a - b
+                }
+            }
+            for i in 0..128u64 {
+                let rounded = half_round_f32(work[i])
+                let scaled = rounded * norm
+                xhat[blk * 128 + i] = half_round_f32(scaled)
+            }
+        }
+
+        let y_half: [f32; 256] = [0.0; 256]
+        for col in 0..256u64 {
+            let sum = 0.0f32
+            for row in 0..256u64 {
+                sum = sum + xhat[row] * w[row * 256 + col]
+            }
+            y_half[col] = half_round_f32(sum)
+        }
+        let ref_y: [f32; 256] = [0.0; 256]
+        for blk in 0..2u64 {
+            for i in 0..128u64 {
+                work[i] = y_half[blk * 128 + i]
+            }
+            for stage in 0..4u64 {
+                let stride = 1u64 << stage
+                for pair in 0..64u64 {
+                    let block = pair / stride
+                    let offset = pair % stride
+                    let i = block * stride * 2 + offset
+                    let j = i + stride
+                    let a = work[i]
+                    let b = work[j]
+                    work[i] = a + b
+                    work[j] = a - b
+                }
+            }
+            for i in 0..128u64 {
+                work[i] = half_round_f32(work[i])
+            }
+            for stage in 4..7u64 {
+                let stride = 1u64 << stage
+                for pair in 0..64u64 {
+                    let block = pair / stride
+                    let offset = pair % stride
+                    let i = block * stride * 2 + offset
+                    let j = i + stride
+                    let a = work[i]
+                    let b = work[j]
+                    work[i] = a + b
+                    work[j] = a - b
+                }
+            }
+            for i in 0..128u64 {
+                let col = blk * 128 + i
+                let rounded = half_round_f32(work[i])
+                let scaled = rounded * norm
+                let rotated = half_round_f32(scaled)
+                let s_half = half_f32(svh_bits[col])
+                ref_y[col] = half_f32(half_bits_of_f64(rotated.to_f64() * s_half.to_f64()))
+            }
+        }
+        for i in 0..256u64 {
+            let want = ref_y[i]
+            let got = got_y[i]
+            assert (got - want).abs() <= 0.003f32 + want.abs() * 0.004f32
+        }
+        ()
+    }
+}
+
+const PB_ROWS: u64 = 256
+const PB_COLS: u64 = 384
+const PB_WORDS: u64 = 30720
+const PB_MAX_BATCH: u64 = 17
+
+test "batched projection matches separate projections bitwise across full and partial tiles" {
+    provide { metal.MetalSys } {
+        let dev = metal.Device.system_default()?
+        defer dev.close()
+        let k = Kernels.new(dev)?
+        defer k.close()
+        let q = dev.new_queue()?
+        defer q.close()
+        let m = Matrix.new(PB_ROWS, PB_COLS, 10, .Mcg)?
+
+        let packed_words: [u16; 30720] = [0; 30720]
+        for i in 0..PB_WORDS {
+            packed_words[i] = ((i * 40503 + i * i * 17 + (i / 11) * 331 + 911) % 65536).to_u16()
+        }
+        let suh_bits: [u16; 256] = [0; 256]
+        for i in 0..PB_ROWS {
+            let via = (i * 7 + 3) % 13
+            suh_bits[i] = rounded((via.to_i64() - 6) * 524288i64)
+        }
+        let svh_bits: [u16; 384] = [0; 384]
+        for i in 0..PB_COLS {
+            let vja = (i * 5 + 11) % 17
+            svh_bits[i] = rounded((vja.to_i64() - 8) * 1048576i64)
+        }
+        let xin: [f32; 4352] = [0.0; 4352]
+        for b in 0..PB_MAX_BATCH {
+            for r in 0..PB_ROWS {
+                let base = ((b * 13 + r * 7) % 37).to_f32() - 18.0f32
+                xin[b * PB_ROWS + r] = base * 0.03125f32 + ((b + r) % 7).to_f32() * 0.00137f32 - 0.0021f32
+            }
+        }
+
+        let packed = dev.new_buffer(m.packed_bytes())?
+        defer packed.close()
+        let suh = dev.new_buffer(PB_ROWS * 2)?
+        defer suh.close()
+        let svh = dev.new_buffer(PB_COLS * 2)?
+        defer svh.close()
+        let xbuf = dev.new_buffer(PB_MAX_BATCH * PB_ROWS * 4)?
+        defer xbuf.close()
+        let ybuf = dev.new_buffer(PB_MAX_BATCH * PB_COLS * 4)?
+        defer ybuf.close()
+        let tmp_in = dev.new_buffer(PB_MAX_BATCH * PB_ROWS * 2)?
+        defer tmp_in.close()
+        let tmp_out = dev.new_buffer(PB_MAX_BATCH * PB_COLS * 2)?
+        defer tmp_out.close()
+        let xrow = dev.new_buffer(PB_ROWS * 4)?
+        defer xrow.close()
+        let yrow = dev.new_buffer(PB_COLS * 4)?
+        defer yrow.close()
+        let tmp_in_row = dev.new_buffer(PB_ROWS * 2)?
+        defer tmp_in_row.close()
+        let tmp_out_row = dev.new_buffer(PB_COLS * 2)?
+        defer tmp_out_row.close()
+        packed.write_u16(0, packed_words)?
+        suh.write_u16(0, suh_bits)?
+        svh.write_u16(0, svh_bits)?
+        xbuf.write_f32(0, xin)?
+
+        let batches: [u64; 8] = [1, 2, 4, 7, 8, 9, 16, 17]
+        for batch in batches {
+            let cb = q.new_command_buffer()?
+            let enc = cb.compute_encoder()?
+            k.project_batch(enc, m, packed, suh, svh, xbuf, ybuf, tmp_in, tmp_out, batch)?
+            enc.end()?
+            cb.commit()?
+            cb.wait()?
+            enc.close()
+            cb.close()
+            let got_batch: [f32; 6528] = [0.0; 6528]
+            ybuf.read_f32(0, mut got_batch)?
+            for b in 0..batch {
+                let row: [f32; 256] = [0.0; 256]
+                for r in 0..PB_ROWS {
+                    row[r] = xin[b * PB_ROWS + r]
+                }
+                xrow.write_f32(0, row)?
+                let cb_row = q.new_command_buffer()?
+                let enc_row = cb_row.compute_encoder()?
+                k.project(enc_row, m, packed, suh, svh, xrow, yrow, tmp_in_row, tmp_out_row)?
+                enc_row.end()?
+                cb_row.commit()?
+                cb_row.wait()?
+                enc_row.close()
+                cb_row.close()
+                let want: [f32; 384] = [0.0; 384]
+                yrow.read_f32(0, mut want)?
+                for c in 0..PB_COLS {
+                    assert got_batch[b * PB_COLS + c].to_bits() == want[c].to_bits()
+                }
+            }
+        }
+        ()
+    }
+}
+
+test "batched projection validates batch, buffers, alignment and 32-bit indexing" {
+    provide { metal.MetalSys } {
+        let dev = metal.Device.system_default()?
+        defer dev.close()
+        let k = Kernels.new(dev)?
+        defer k.close()
+        let q = dev.new_queue()?
+        defer q.close()
+        let cb = q.new_command_buffer()?
+        defer cb.close()
+        let enc = cb.compute_encoder()?
+        defer enc.close()
+        let m = Matrix.new(128, 128, 8, .Default)?
+        let packed = dev.new_buffer(m.packed_bytes())?
+        defer packed.close()
+        let suh = dev.new_buffer(128 * 2)?
+        defer suh.close()
+        let svh = dev.new_buffer(128 * 2)?
+        defer svh.close()
+        let x = dev.new_buffer(128 * 4)?
+        defer x.close()
+        let y = dev.new_buffer(128 * 4)?
+        defer y.close()
+        let tmp_in = dev.new_buffer(128 * 2)?
+        defer tmp_in.close()
+        let tmp_out = dev.new_buffer(128 * 2)?
+        defer tmp_out.close()
+
+        let zero_batch = try {
+            k.project_batch(enc, m, packed, suh, svh, x, y, tmp_in, tmp_out, 0)?
+            false
+        } catch { metal.Error { message } => message.contains("project batch") }
+        assert zero_batch
+        let huge_batch = try {
+            k.project_batch(enc, m, packed, suh, svh, x, y, tmp_in, tmp_out, 4294967296)?
+            false
+        } catch { metal.Error { message } => message.contains("project batch") }
+        assert huge_batch
+        let overflow_rows = try {
+            k.project_batch(enc, m, packed, suh, svh, x, y, tmp_in, tmp_out, 4294967295)?
+            false
+        } catch { metal.Error { message } => message.contains("exceeds 32-bit indexing") }
+        assert overflow_rows
+        let m256 = Matrix.new(128, 256, 8, .Default)?
+        let overflow_cols = try {
+            k.project_batch(enc, m256, packed, suh, svh, x, y, tmp_in, tmp_out, 16777216)?
+            false
+        } catch { metal.Error { message } => message.contains("exceeds 32-bit indexing") }
+        assert overflow_cols
+        let small_batch_buffers = try {
+            k.project_batch(enc, m, packed, suh, svh, x, y, tmp_in, tmp_out, 2)?
+            false
+        } catch { metal.Error { message } => message.contains("project buffer too small") }
+        assert small_batch_buffers
+        let m16 = Matrix.new(16, 16, 8, .Default)?
+        let unaligned = try {
+            k.project_batch(enc, m16, packed, suh, svh, x, y, tmp_in, tmp_out, 1)?
+            false
+        } catch { metal.Error { message } => message.contains("128-aligned") }
+        assert unaligned
+        enc.end()?
+        cb.commit()?
+        cb.wait()?
+        ()
+    }
+}
+
+// Frozen pre-optimization EXL3 QMV kernel used only by the parity test. It
+// mirrors the original generic path exactly so the specialized paths can be
+// checked bit-for-bit without compiling an extra production pipeline.
+const PRIOR_QMV_MSL: str = """
+#include <metal_stdlib>
+using namespace metal;
+struct Shape { uint rows, cols, rate2, book; };
+inline uint window(device const uint* tile, uint rate, uint end) {
+    uint i = (end - 1) >> 5;
+    uint prev = i == 0 ? 4 * rate - 1 : i - 1;
+    return uint(((ulong(tile[prev]) << 32) | tile[i]) >> ((0u - end) & 31));
+}
+inline half lookup(ushort s, uint book) {
+    if (book == 2) {
+        uint v = uint(s) * 0x83dcd12du;
+        uint sums = (v & 0x00ff00ffu) + ((v >> 8) & 0x00ff00ffu);
+        half h = half(1024 + (sums & 65535) + (sums >> 16));
+        return fma(h, as_type<half>(ushort(0x1eee)), as_type<half>(ushort(0xc931)));
+    }
+    uint v = book == 0 ? uint(s) * 89226354u + 64248484u : uint(s) * 0xcbac1fedu;
+    half2 pair = as_type<half2>((v & 0x8fff8fffu) ^ 0x3b603b60u);
+    return pair.x + pair.y;
+}
+inline float4 weights(device const uint* tile, uint end, uint rate, uint book) {
+    uint lo = window(tile, rate, end);
+    uint hi = rate <= 10 ? lo >> rate : window(tile, rate, end - rate);
+    uint odd = (rate + 1) / 2;
+    return float4(lookup(ushort(hi >> odd), book), lookup(ushort(hi), book),
+                  lookup(ushort(lo >> odd), book), lookup(ushort(lo), book));
+}
+kernel void qmv_prior(device const uint* packed [[buffer(0)]], device const half2* x [[buffer(1)]],
+                      device half* y [[buffer(2)]], constant Shape& m [[buffer(3)]],
+                      uint group [[threadgroup_position_in_grid]],
+                      uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    uint pair = group * 4 + simd;
+    uint c = pair & 7;
+    uint r = lane & 3;
+    uint end = ((c * 4 + r) * 4 + 2) * m.rate2;
+    float2 acc = 0;
+    for (uint t = lane / 4; t < m.rows / 16; t += 8) {
+        uint tile = t * (m.cols / 16) + pair / 8;
+        device const uint* w = packed + tile * (4 * m.rate2);
+        float4 a = float4(half4(x[t * 8 + r], x[t * 8 + r + 4]));
+        acc.x += dot(a, weights(w, end, m.rate2, m.book));
+        acc.y += dot(a, weights(w, end + 2 * m.rate2, m.rate2, m.book));
+    }
+    acc = simd_sum(acc);
+    if (lane == 0) {
+        uint j = (pair / 8) * 16 + c;
+        y[j] = half(acc.x);
+        y[j + 8] = half(acc.y);
+    }
+}
+"""
+
+const QMV_PARITY_ROWS: u64 = 144
+const QMV_PARITY_COLS: u64 = 48
+const QMV_PARITY_WORDS: u64 = 3456
+
+priv fn qmv_parity_case(dev: metal.Device, q: metal.Queue, k: Kernels, prior: metal.Pipeline,
+                        rate2: u64, book: Codebook, book_id: u32)
+    needs { metal.MetalSys } fails { metal.Error } {
+    let m = Matrix.new(QMV_PARITY_ROWS, QMV_PARITY_COLS, rate2, book)?
+    let packed = dev.new_buffer(QMV_PARITY_WORDS * 2)?
+    defer packed.close()
+    let x = dev.new_buffer(QMV_PARITY_ROWS * 2)?
+    defer x.close()
+    let y_new = dev.new_buffer(QMV_PARITY_COLS * 2)?
+    defer y_new.close()
+    let y_old = dev.new_buffer(QMV_PARITY_COLS * 2)?
+    defer y_old.close()
+
+    // Arbitrary packed words exercise each tile's circular history window,
+    // including the first symbols that wrap to the final word of the tile.
+    let packed_words: [u16; 3456] = [0; 3456]
+    let count = m.packed_bytes() / 2
+    for i in 0..count {
+        packed_words[i] = ((i * 40503 + i * i * 17 + (i / 11) * 331 + 911) % 65536).to_u16()
+    }
+    let xin: [u16; 144] = [0; 144]
+    for r in 0..QMV_PARITY_ROWS {
+        let units = (((r * 7 + 3) % 13).to_i64() - 6) * 1048576i64
+        xin[r] = rounded(units)
+    }
+    packed.write_u16(0, packed_words)?
+    x.write_u16(0, xin)?
+
+    let cb = q.new_command_buffer()?
+    defer cb.close()
+    let enc = cb.compute_encoder()?
+    defer enc.close()
+    k.qmv(enc, m, packed, x, y_new)?
+    let shape: [u32; 4] = [QMV_PARITY_ROWS.to_u32(), QMV_PARITY_COLS.to_u32(), rate2.to_u32(), book_id]
+    enc.set_pipeline(prior)?
+    enc.set_buffer(0, packed, 0)?
+    enc.set_buffer(1, x, 0)?
+    enc.set_buffer(2, y_old, 0)?
+    enc.set_u32s(3, shape)?
+    enc.dispatch(QMV_PARITY_COLS / 8, 1, 1, 128, 1, 1)?
+    enc.end()?
+    cb.commit()?
+    cb.wait()?
+
+    let got_new: [u16; 48] = [0; 48]
+    let got_old: [u16; 48] = [0; 48]
+    y_new.read_u16(0, mut got_new)?
+    y_old.read_u16(0, mut got_old)?
+    for c in 0..QMV_PARITY_COLS {
+        assert got_new[c] == got_old[c]
+    }
+    ()
+}
+
+test "specialized qmv matches prior kernel bit-for-bit across all rates, codebooks and wrap tiles" {
+    provide { metal.MetalSys } {
+        let dev = metal.Device.system_default()?
+        defer dev.close()
+        let q = dev.new_queue()?
+        defer q.close()
+        let k = Kernels.new(dev)?
+        defer k.close()
+        let lib = dev.new_library(PRIOR_QMV_MSL)?
+        defer lib.close()
+        let f = lib.new_function("qmv_prior")?
+        defer f.close()
+        let prior = dev.new_pipeline(f)?
+        defer prior.close()
+        for rate in 2u64..17u64 {
+            if rate % 2 == 0 {
+                qmv_parity_case(dev, q, k, prior, rate, .Default, 0u32)?
+                qmv_parity_case(dev, q, k, prior, rate, .Mcg, 1u32)?
+            }
+            if rate % 2 == 0 || rate <= 7 {
+                qmv_parity_case(dev, q, k, prior, rate, .Mul1, 2u32)?
+            }
+        }
+        ()
+    }
+}
+
+const QMM_PARITY_ROWS: u64 = 32
+const QMM_PARITY_COLS: u64 = 32
+const QMM_PARITY_MAX_BATCH: u64 = 17
+
+test "fast MCG qmm matches prior qmv bit-for-bit across K4/5/6/7 and batches" {
+    provide { metal.MetalSys } {
+        let dev = metal.Device.system_default()?
+        defer dev.close()
+        let q = dev.new_queue()?
+        defer q.close()
+        let k = Kernels.new(dev)?
+        defer k.close()
+        let lib = dev.new_library(PRIOR_QMV_MSL)?
+        defer lib.close()
+        let f = lib.new_function("qmv_prior")?
+        defer f.close()
+        let prior = dev.new_pipeline(f)?
+        defer prior.close()
+
+        let packed = dev.new_buffer(1024)?
+        defer packed.close()
+        let xb = dev.new_buffer(QMM_PARITY_MAX_BATCH * QMM_PARITY_ROWS * 2)?
+        defer xb.close()
+        let yb = dev.new_buffer(QMM_PARITY_MAX_BATCH * QMM_PARITY_COLS * 2)?
+        defer yb.close()
+        let yall = dev.new_buffer(QMM_PARITY_MAX_BATCH * QMM_PARITY_COLS * 2)?
+        defer yall.close()
+        let packed_words: [u16; 512] = [0; 512]
+        for i in 0..512u64 {
+            packed_words[i] = ((i * 40503 + i * i * 17 + (i / 11) * 331 + 911) % 65536).to_u16()
+        }
+        let xin: [u16; 544] = [0; 544]
+        for i in 0..544u64 {
+            let units = (((i * 7 + 3) % 13).to_i64() - 6) * 1048576i64
+            xin[i] = rounded(units)
+        }
+        packed.write_u16(0, packed_words)?
+        xb.write_u16(0, xin)?
+
+        let rates: [u64; 4] = [8, 10, 12, 14]
+        let batches: [u64; 8] = [2, 3, 4, 7, 8, 9, 16, 17]
+        for rate2 in rates {
+            let m = Matrix.new(QMM_PARITY_ROWS, QMM_PARITY_COLS, rate2, .Mcg)?
+            for batch in batches {
+                let cb = q.new_command_buffer()?
+                let enc = cb.compute_encoder()?
+                k.qmm(enc, m, packed, xb, yb, batch)?
+                for b in 0..batch {
+                    let shape: [u32; 4] = [QMM_PARITY_ROWS.to_u32(), QMM_PARITY_COLS.to_u32(), rate2.to_u32(), 1u32]
+                    enc.set_pipeline(prior)?
+                    enc.set_buffer(0, packed, 0)?
+                    enc.set_buffer(1, xb, b * QMM_PARITY_ROWS * 2)?
+                    enc.set_buffer(2, yall, b * QMM_PARITY_COLS * 2)?
+                    enc.set_u32s(3, shape)?
+                    enc.dispatch(QMM_PARITY_COLS / 8, 1, 1, 128, 1, 1)?
+                }
+                enc.end()?
+                cb.commit()?
+                cb.wait()?
+                enc.close()
+                cb.close()
+                let got: [u16; 544] = [0; 544]
+                let want: [u16; 544] = [0; 544]
+                yb.read_u16(0, mut got)?
+                yall.read_u16(0, mut want)?
+                for i in 0..(batch * QMM_PARITY_COLS) {
+                    assert got[i] == want[i]
+                }
+            }
+        }
+        ()
+    }
+}
+
+test "coalesced wide qmm and K7 parity match prior qmv bit-for-bit" {
+    provide { metal.MetalSys } {
+        let dev = metal.Device.system_default()?
+        defer dev.close()
+        let q = dev.new_queue()?
+        defer q.close()
+        let k = Kernels.new(dev)?
+        defer k.close()
+        let lib = dev.new_library(PRIOR_QMV_MSL)?
+        defer lib.close()
+        let f = lib.new_function("qmv_prior")?
+        defer f.close()
+        let prior = dev.new_pipeline(f)?
+        defer prior.close()
+        let packed = dev.new_buffer(28672)?
+        defer packed.close()
+        let xb = dev.new_buffer(16 * 32 * 2)?
+        defer xb.close()
+        let yb = dev.new_buffer(16 * 1024 * 2)?
+        defer yb.close()
+        let yall = dev.new_buffer(16 * 1024 * 2)?
+        defer yall.close()
+        let packed_words: [u16; 14336] = [0; 14336]
+        for i in 0..14336u64 {
+            packed_words[i] = ((i * 40503 + i * i * 17 + (i / 11) * 331 + 911) % 65536).to_u16()
+        }
+        let xin: [u16; 512] = [0; 512]
+        for i in 0..512u64 {
+            let units = (((i * 7 + 3) % 13).to_i64() - 6) * 1048576i64
+            xin[i] = rounded(units)
+        }
+        packed.write_u16(0, packed_words)?
+        xb.write_u16(0, xin)?
+        let batches: [u64; 5] = [2, 3, 4, 8, 16]
+        for rate2 in [10u64, 14u64] {
+            let m = Matrix.new(32, 1024, rate2, .Mcg)?
+            for batch in batches {
+                let cb = q.new_command_buffer()?
+                let enc = cb.compute_encoder()?
+                k.qmm(enc, m, packed, xb, yb, batch)?
+                for b in 0..batch {
+                    let shape: [u32; 4] = [32u32, 1024u32, rate2.to_u32(), 1u32]
+                    enc.set_pipeline(prior)?
+                    enc.set_buffer(0, packed, 0)?
+                    enc.set_buffer(1, xb, b * 32 * 2)?
+                    enc.set_buffer(2, yall, b * 1024 * 2)?
+                    enc.set_u32s(3, shape)?
+                    enc.dispatch(128, 1, 1, 128, 1, 1)?
+                }
+                enc.end()?
+                cb.commit()?
+                cb.wait()?
+                enc.close()
+                cb.close()
+                let got: [u16; 1024] = [0; 1024]
+                let want: [u16; 1024] = [0; 1024]
+                for b in 0..batch {
+                    yb.read_u16(b * 1024, mut got)?
+                    yall.read_u16(b * 1024, mut want)?
+                    for c in 0..1024u64 {
+                        assert got[c] == want[c]
+                    }
+                }
+            }
+        }
+        ()
+    }
+}
+
+test "MPP qmm and project_batch match baseline on synthetic EXL3 data" {
+    provide { metal.MetalSys } {
+        let dev = metal.Device.system_default()?
+        defer dev.close()
+        let q = dev.new_queue()?
+        defer q.close()
+        let k = Kernels.new(dev)?
+        defer k.close()
+        match move Mpp.new(dev) {
+            .None => (),
+            .Some(mpp) => {
+                defer mpp.close()
+                let rows = 128u64
+                let cols = 256u64
+                let packed = dev.new_buffer(rows * cols / 16 * 14)?
+                defer packed.close()
+                let packed_words: [u16; 14336] = [0; 14336]
+                for i in 0..14336u64 {
+                    packed_words[i] = ((i * 40503 + i * i * 17 + (i / 11) * 331 + 911) % 65536).to_u16()
+                }
+                packed.write_u16(0, packed_words)?
+                let xb = dev.new_buffer(16 * rows * 2)?
+                defer xb.close()
+                let xin: [u16; 2048] = [0; 2048]
+                for i in 0..2048u64 {
+                    let code = (i * 13 + 5) % 8
+                    xin[i] = if code == 0 { 0u16 } else if code == 1 { 0x3c00u16 } else if code == 2 { 0xbc00u16 } else if code == 3 { 0x3800u16 } else if code == 4 { 0xb800u16 } else if code == 5 { 0x3400u16 } else if code == 6 { 0xb400u16 } else { 0x3a00u16 }
+                }
+                xb.write_u16(0, xin)?
+                let yref = dev.new_buffer(16 * cols * 2)?
+                defer yref.close()
+                let ympp = dev.new_buffer(16 * cols * 2)?
+                defer ympp.close()
+                let got: [u16; 4096] = [0; 4096]
+                let want: [u16; 4096] = [0; 4096]
+                for rate2 in [8u64, 10u64, 12u64, 14u64] {
+                    let m = Matrix.new(rows, cols, rate2, .Mcg)?
+                    for batch in [8u64, 16u64] {
+                        for splits in [1u64, 2u64, 4u64, 8u64] {
+                            let cb = q.new_command_buffer()?
+                            let enc = cb.compute_encoder()?
+                            k.qmm(enc, m, packed, xb, yref, batch)?
+                            mpp.qmm_splits(enc, m, packed, xb, ympp, batch, splits)?
+                            enc.end()?
+                            cb.commit()?
+                            cb.wait()?
+                            enc.close()
+                            cb.close()
+                            yref.read_u16(0, mut got)?
+                            ympp.read_u16(0, mut want)?
+                            for i in 0..(batch * cols) {
+                                assert got[i] == want[i]
+                            }
+                        }
+                    }
+                    let cb = q.new_command_buffer()?
+                    let enc = cb.compute_encoder()?
+                    k.qmm(enc, m, packed, xb, yref, 16)?
+                    mpp.qmm(enc, m, packed, xb, ympp, 16)?
+                    enc.end()?
+                    cb.commit()?
+                    cb.wait()?
+                    enc.close()
+                    cb.close()
+                    yref.read_u16(0, mut got)?
+                    ympp.read_u16(0, mut want)?
+                    for i in 0..(16 * cols) {
+                        assert got[i] == want[i]
+                    }
+                }
+                // Complete projection path (Hadamard prologue/epilogue + MPP qmm).
+                let mproj = Matrix.new(128, 128, 10, .Mcg)?
+                let xp = dev.new_buffer(16 * 128 * 4)?
+                defer xp.close()
+                let yp_ref = dev.new_buffer(16 * 128 * 4)?
+                defer yp_ref.close()
+                let yp_mpp = dev.new_buffer(16 * 128 * 4)?
+                defer yp_mpp.close()
+                let suh = dev.new_buffer(128 * 2)?
+                defer suh.close()
+                let svh = dev.new_buffer(128 * 2)?
+                defer svh.close()
+                let ti = dev.new_buffer(16 * 128 * 2)?
+                defer ti.close()
+                let to = dev.new_buffer(16 * 128 * 2)?
+                defer to.close()
+                let xvals: [f32; 2048] = [0.0; 2048]
+                for i in 0..2048u64 {
+                    xvals[i] = (((i * 7 + 3) % 19).to_i64() - 9).to_f32() * 0.0625f32
+                }
+                xp.write_f32(0, xvals)?
+                let scales: [u16; 128] = [0; 128]
+                for i in 0..128u64 {
+                    scales[i] = if i % 3 == 0 { 0x3800u16 } else if i % 3 == 1 { 0x3400u16 } else { 0xb800u16 }
+                }
+                suh.write_u16(0, scales)?
+                svh.write_u16(0, scales)?
+                let out_ref: [f32; 2048] = [0.0; 2048]
+                let out_mpp: [f32; 2048] = [0.0; 2048]
+                for batch in [8u64, 16u64] {
+                    let cb = q.new_command_buffer()?
+                    let enc = cb.compute_encoder()?
+                    k.project_batch(enc, mproj, packed, suh, svh, xp, yp_ref, ti, to, batch)?
+                    mpp.project_batch(k, enc, mproj, packed, suh, svh, xp, yp_mpp, ti, to, batch, 8)?
+                    enc.end()?
+                    cb.commit()?
+                    cb.wait()?
+                    enc.close()
+                    cb.close()
+                    yp_ref.read_f32(0, mut out_ref)?
+                    yp_mpp.read_f32(0, mut out_mpp)?
+                    for i in 0..(batch * 128) {
+                        let diff = (out_ref[i] - out_mpp[i]).abs()
+                        assert diff <= 0.01f32 + out_ref[i].abs() * 0.005f32
+                    }
+                }
+            }
+        }
+        ()
+    }
+}
+
+test "MPP validation rejects invalid shapes, buffers and splits" {
+    provide { metal.MetalSys } {
+        let dev = metal.Device.system_default()?
+        defer dev.close()
+        let q = dev.new_queue()?
+        defer q.close()
+        let k = Kernels.new(dev)?
+        defer k.close()
+        match move Mpp.new(dev) {
+            .None => (),
+            .Some(mpp) => {
+                defer mpp.close()
+                let m = Matrix.new(128, 128, 10, .Mcg)?
+                let bad_book = Matrix.new(128, 128, 10, .Default)?
+                let bad_mul = Matrix.new(128, 128, 8, .Mul1)?
+                let bad_rate = Matrix.new(128, 128, 6, .Mcg)?
+                let bad_rows = Matrix.new(48, 128, 10, .Mcg)?
+                let bad_cols = Matrix.new(128, 144, 10, .Mcg)?
+                let bad_project = Matrix.new(64, 128, 10, .Mcg)?
+                let packed = dev.new_buffer(128 * 128 / 16 * 10)?
+                defer packed.close()
+                let small_packed = dev.new_buffer(1024)?
+                defer small_packed.close()
+                let x = dev.new_buffer(16 * 128 * 2)?
+                defer x.close()
+                let small_x = dev.new_buffer(8 * 128 * 2)?
+                defer small_x.close()
+                let y = dev.new_buffer(16 * 128 * 2)?
+                defer y.close()
+                let f32buf = dev.new_buffer(16 * 128 * 4)?
+                defer f32buf.close()
+                let tiny_f32 = dev.new_buffer(8 * 128 * 4)?
+                defer tiny_f32.close()
+                let suh = dev.new_buffer(128 * 2)?
+                defer suh.close()
+                let svh = dev.new_buffer(128 * 2)?
+                defer svh.close()
+                let tmp16 = dev.new_buffer(16 * 128 * 2)?
+                defer tmp16.close()
+                let tmp8 = dev.new_buffer(8 * 128 * 2)?
+                defer tmp8.close()
+                let cb = q.new_command_buffer()?
+                defer cb.close()
+                let enc = cb.compute_encoder()?
+                defer enc.close()
+                let zero_batch = try {
+                    mpp.qmm_splits(enc, m, packed, x, y, 0, 8)?
+                    false
+                } catch { metal.Error { message } => message.contains("MPP qmm batch") }
+                assert zero_batch
+                let big_batch = try {
+                    mpp.qmm_splits(enc, m, packed, x, y, 17, 8)?
+                    false
+                } catch { metal.Error { message } => message.contains("MPP qmm batch") }
+                assert big_batch
+                let default_book = try {
+                    mpp.qmm_splits(enc, bad_book, packed, x, y, 8, 8)?
+                    false
+                } catch { metal.Error { message } => message.contains("requires MCG") }
+                assert default_book
+                let mul1_book = try {
+                    mpp.qmm_splits(enc, bad_mul, packed, x, y, 8, 8)?
+                    false
+                } catch { metal.Error { message } => message.contains("requires MCG") }
+                assert mul1_book
+                let rate = try {
+                    mpp.qmm_splits(enc, bad_rate, packed, x, y, 8, 8)?
+                    false
+                } catch { metal.Error { message } => message.contains("requires MCG") }
+                assert rate
+                let bad_split = try {
+                    mpp.qmm_splits(enc, m, packed, x, y, 8, 3)?
+                    false
+                } catch { metal.Error { message } => message.contains("splits") }
+                assert bad_split
+                let tiling = try {
+                    mpp.qmm_splits(enc, bad_rows, packed, x, y, 8, 8)?
+                    false
+                } catch { metal.Error { message } => message.contains("16*splits") }
+                assert tiling
+                let columns = try {
+                    mpp.qmm_splits(enc, bad_cols, packed, x, y, 8, 8)?
+                    false
+                } catch { metal.Error { message } => message.contains("32-column") }
+                assert columns
+                let short_x = try {
+                    mpp.qmm_splits(enc, m, packed, small_x, y, 8, 8)?
+                    false
+                } catch { metal.Error { message } => message.contains("qmm buffer too small") }
+                assert short_x
+                let short_packed = try {
+                    mpp.qmm_splits(enc, m, small_packed, x, y, 8, 8)?
+                    false
+                } catch { metal.Error { message } => message.contains("qmm buffer too small") }
+                assert short_packed
+                let unaligned = try {
+                    mpp.project_batch(k, enc, bad_project, packed, suh, svh, f32buf, f32buf, tmp16, tmp16, 8, 8)?
+                    false
+                } catch { metal.Error { message } => message.contains("128-aligned") }
+                assert unaligned
+                let project_batch = try {
+                    mpp.project_batch(k, enc, m, packed, suh, svh, f32buf, f32buf, tmp16, tmp16, 17, 8)?
+                    false
+                } catch { metal.Error { message } => message.contains("MPP project batch") }
+                assert project_batch
+                let short_tmp = try {
+                    mpp.project_batch(k, enc, m, packed, suh, svh, f32buf, f32buf, tmp8, tmp16, 8, 8)?
+                    false
+                } catch { metal.Error { message } => message.contains("MPP project buffer too small") }
+                assert short_tmp
+                let short_input = try {
+                    mpp.project_batch(k, enc, m, packed, suh, svh, tiny_f32, f32buf, tmp16, tmp16, 16, 8)?
+                    false
+                } catch { metal.Error { message } => message.contains("MPP project buffer too small") }
+                assert short_input
+                enc.end()?
+                cb.commit()?
+                cb.wait()?
+                ()
+            }
+        }
+        ()
+    }
+}
+
+test "MPP wide shared-tile qmm and project_batch match baseline" {
+    provide { metal.MetalSys } {
+        let dev = metal.Device.system_default()?
+        defer dev.close()
+        let q = dev.new_queue()?
+        defer q.close()
+        let k = Kernels.new(dev)?
+        defer k.close()
+        match move Mpp.new(dev) {
+            .None => (),
+            .Some(mpp) => {
+                defer mpp.close()
+                let rows = 128u64
+                let cols = 640u64
+                let packed = dev.new_buffer(rows * cols / 16 * 14)?
+                defer packed.close()
+                let pchunk: [u16; 256] = [0; 256]
+                for i in 0..256u64 {
+                    pchunk[i] = ((i * 40503u64 + i * i * 17u64 + (i / 11u64) * 331u64 + 911u64) % 65536u64).to_u16()
+                }
+                for b in 0..(packed.length() / 512u64) {
+                    packed.write_u16(b * 256u64, pchunk)?
+                }
+                let xh = dev.new_buffer(128u64 * rows * 2)?
+                defer xh.close()
+                let xchunk: [u16; 256] = [0; 256]
+                for i in 0..256u64 {
+                    let code = (i * 13u64 + 5u64) % 8u64
+                    xchunk[i] = if code == 0u64 { 0u16 } else if code == 1u64 { 0x3c00u16 } else if code == 2u64 { 0xbc00u16 } else if code == 3u64 { 0x3800u16 } else if code == 4u64 { 0xb800u16 } else if code == 5u64 { 0x3400u16 } else if code == 6u64 { 0xb400u16 } else { 0x3a00u16 }
+                }
+                for b in 0..(128u64 * rows / 256u64) {
+                    xh.write_u16(b * 256u64, xchunk)?
+                }
+                let xf = dev.new_buffer(128u64 * rows * 4)?
+                defer xf.close()
+                let xfchunk: [f32; 256] = [0.0; 256]
+                for i in 0..256u64 {
+                    xfchunk[i] = (((i * 7u64 + 3u64) % 19u64).to_i64() - 9i64).to_f32() * 0.0625f32
+                }
+                for b in 0..(128u64 * rows / 256u64) {
+                    xf.write_f32(b * 256u64, xfchunk)?
+                }
+                let suh = dev.new_buffer(rows * 2)?
+                defer suh.close()
+                let schunk: [u16; 128] = [0; 128]
+                for i in 0..128u64 {
+                    schunk[i] = if i % 3u64 == 0u64 { 0x3800u16 } else if i % 3u64 == 1u64 { 0x3400u16 } else { 0xb800u16 }
+                }
+                for b in 0..(rows / 128u64) {
+                    suh.write_u16(b * 128u64, schunk)?
+                }
+                let svh = dev.new_buffer(cols * 2)?
+                defer svh.close()
+                for b in 0..(cols / 128u64) {
+                    svh.write_u16(b * 128u64, schunk)?
+                }
+                let yqref = dev.new_buffer(128u64 * cols * 2)?
+                defer yqref.close()
+                let yqc = dev.new_buffer(128u64 * cols * 2)?
+                defer yqc.close()
+                let ypref = dev.new_buffer(128u64 * cols * 4)?
+                defer ypref.close()
+                let ypc = dev.new_buffer(128u64 * cols * 4)?
+                defer ypc.close()
+                let tir = dev.new_buffer(128u64 * rows * 2)?
+                defer tir.close()
+                let tor = dev.new_buffer(128u64 * cols * 2)?
+                defer tor.close()
+                let tic = dev.new_buffer(128u64 * rows * 2)?
+                defer tic.close()
+                let toc = dev.new_buffer(128u64 * cols * 2)?
+                defer toc.close()
+                let got_h: [u16; 640] = [0; 640]
+                let want_h: [u16; 640] = [0; 640]
+                let got_f: [f32; 640] = [0.0; 640]
+                let want_f: [f32; 640] = [0.0; 640]
+                for rate in [8u64, 10u64, 12u64, 14u64] {
+                    let m = Matrix.new(rows, cols, rate, .Mcg)?
+                    for batch in [32u64, 64u64, 128u64] {
+                        let cb = q.new_command_buffer()?
+                        let enc = cb.compute_encoder()?
+                        k.qmm(enc, m, packed, xh, yqref, batch)?
+                        mpp.qmm_wide(enc, m, packed, xh, yqc, batch)?
+                        enc.end()?
+                        cb.commit()?
+                        cb.wait()?
+                        enc.close()
+                        cb.close()
+                        for r in 0..batch {
+                            yqref.read_u16(r * cols, mut want_h)?
+                            yqc.read_u16(r * cols, mut got_h)?
+                            for c in 0..cols {
+                                let gv = half_f32(got_h[c])
+                                let wv = half_f32(want_h[c])
+                                let diff = (gv - wv).abs()
+                                assert diff <= 0.01f32 + wv.abs() * 0.005f32
+                            }
+                        }
+                        let cb2 = q.new_command_buffer()?
+                        let enc2 = cb2.compute_encoder()?
+                        k.project_batch(enc2, m, packed, suh, svh, xf, ypref, tir, tor, batch)?
+                        mpp.project_batch_wide(k, enc2, m, packed, suh, svh, xf, ypc, tic, toc, batch)?
+                        enc2.end()?
+                        cb2.commit()?
+                        cb2.wait()?
+                        enc2.close()
+                        cb2.close()
+                        for r in 0..batch {
+                            ypref.read_f32(r * cols, mut want_f)?
+                            ypc.read_f32(r * cols, mut got_f)?
+                            for c in 0..cols {
+                                let diff = (want_f[c] - got_f[c]).abs()
+                                assert diff <= 0.01f32 + want_f[c].abs() * 0.005f32
+                            }
+                        }
+                    }
+                }
+                ()
+            }
+        }
+        ()
+    }
+}
+
+test "MPP wide partial batches respect row bounds and padding" {
+    provide { metal.MetalSys } {
+        let dev = metal.Device.system_default()?
+        defer dev.close()
+        let q = dev.new_queue()?
+        defer q.close()
+        let k = Kernels.new(dev)?
+        defer k.close()
+        match move Mpp.new(dev) {
+            .None => (),
+            .Some(mpp) => {
+                defer mpp.close()
+                let rows = 128u64
+                let cols = 256u64
+                let rate = 10u64
+                let m = Matrix.new(rows, cols, rate, .Mcg)?
+                let packed = dev.new_buffer(m.packed_bytes())?
+                defer packed.close()
+                let pchunk: [u16; 256] = [0; 256]
+                for i in 0..256u64 {
+                    pchunk[i] = ((i * 40503u64 + i * i * 17u64 + (i / 11u64) * 331u64 + 911u64) % 65536u64).to_u16()
+                }
+                for b in 0..(packed.length() / 512u64) {
+                    packed.write_u16(b * 256u64, pchunk)?
+                }
+                let xh = dev.new_buffer(128u64 * rows * 2)?
+                defer xh.close()
+                let xchunk: [u16; 256] = [0; 256]
+                for i in 0..256u64 {
+                    xchunk[i] = if (i * 13u64 + 5u64) % 17u64 < 8u64 { 0x3c00u16 } else { 0xbc00u16 }
+                }
+                for b in 0..(128u64 * rows / 256u64) {
+                    xh.write_u16(b * 256u64, xchunk)?
+                }
+                let xf = dev.new_buffer(128u64 * rows * 4)?
+                defer xf.close()
+                let xfchunk: [f32; 256] = [0.0; 256]
+                for i in 0..256u64 {
+                    xfchunk[i] = (((i * 11u64 + 1u64) % 13u64).to_i64() - 6i64).to_f32() * 0.0625f32
+                }
+                for b in 0..(128u64 * rows / 256u64) {
+                    xf.write_f32(b * 256u64, xfchunk)?
+                }
+                let suh = dev.new_buffer(rows * 2)?
+                defer suh.close()
+                let svh = dev.new_buffer(cols * 2)?
+                defer svh.close()
+                let scales: [u16; 256] = [0; 256]
+                for i in 0..256u64 {
+                    scales[i] = if i % 3u64 == 0u64 { 0x3800u16 } else if i % 3u64 == 1u64 { 0x3400u16 } else { 0xb800u16 }
+                }
+                suh.write_u16(0, scales[0..128])?
+                svh.write_u16(0, scales)?
+                let yref = dev.new_buffer(128u64 * cols * 2)?
+                defer yref.close()
+                let ycand = dev.new_buffer(128u64 * cols * 2)?
+                defer ycand.close()
+                let pref = dev.new_buffer(128u64 * cols * 4)?
+                defer pref.close()
+                let pcand = dev.new_buffer(128u64 * cols * 4)?
+                defer pcand.close()
+                let tir = dev.new_buffer(128u64 * rows * 2)?
+                defer tir.close()
+                let tor = dev.new_buffer(128u64 * cols * 2)?
+                defer tor.close()
+                let tic = dev.new_buffer(128u64 * rows * 2)?
+                defer tic.close()
+                let toc = dev.new_buffer(128u64 * cols * 2)?
+                defer toc.close()
+                let sentinel_h: [u16; 256] = [0; 256]
+                for i in 0..256u64 { sentinel_h[i] = 0x1234u16 }
+                let sentinel_f: [f32; 256] = [0.0; 256]
+                for i in 0..256u64 { sentinel_f[i] = 12345.0f32 }
+                let got_h: [u16; 256] = [0; 256]
+                let want_h: [u16; 256] = [0; 256]
+                let got_f: [f32; 256] = [0.0; 256]
+                let want_f: [f32; 256] = [0.0; 256]
+                for batch in [17u64, 33u64, 65u64] {
+                    let pad: u64 = if batch <= 32u64 { 32u64 } else if batch <= 64u64 { 64u64 } else { 128u64 }
+                    // Sentinel-fill entire candidate qmm output.
+                    for r in 0..(pad * cols / 256u64) {
+                        ycand.write_u16(r * 256u64, sentinel_h)?
+                    }
+                    let cb = q.new_command_buffer()?
+                    let enc = cb.compute_encoder()?
+                    k.qmm(enc, m, packed, xh, yref, batch)?
+                    mpp.qmm_wide(enc, m, packed, xh, ycand, batch)?
+                    enc.end()?
+                    cb.commit()?
+                    cb.wait()?
+                    enc.close()
+                    cb.close()
+                    for r in 0..batch {
+                        yref.read_u16(r * cols, mut want_h)?
+                        ycand.read_u16(r * cols, mut got_h)?
+                        for c in 0..cols {
+                            let gv = half_f32(got_h[c])
+                            let wv = half_f32(want_h[c])
+                            let diff = (gv - wv).abs()
+                            assert diff <= 0.01f32 + wv.abs() * 0.005f32
+                        }
+                    }
+                    for r in batch..pad {
+                        ycand.read_u16(r * cols, mut got_h)?
+                        for c in 0..cols { assert got_h[c] == 0x1234u16 }
+                    }
+                    for r in 0..(pad * cols / 256u64) {
+                        pcand.write_f32(r * 256u64, sentinel_f)?
+                    }
+                    let cb2 = q.new_command_buffer()?
+                    let enc2 = cb2.compute_encoder()?
+                    k.project_batch(enc2, m, packed, suh, svh, xf, pref, tir, tor, batch)?
+                    mpp.project_batch_wide(k, enc2, m, packed, suh, svh, xf, pcand, tic, toc, batch)?
+                    enc2.end()?
+                    cb2.commit()?
+                    cb2.wait()?
+                    enc2.close()
+                    cb2.close()
+                    for r in 0..batch {
+                        pref.read_f32(r * cols, mut want_f)?
+                        pcand.read_f32(r * cols, mut got_f)?
+                        for c in 0..cols {
+                            let diff = (want_f[c] - got_f[c]).abs()
+                            assert diff <= 0.01f32 + want_f[c].abs() * 0.005f32
+                        }
+                    }
+                    for r in batch..pad {
+                        pcand.read_f32(r * cols, mut got_f)?
+                        for c in 0..cols { assert got_f[c] == 12345.0f32 }
+                    }
+                }
+                ()
+            }
+        }
+        ()
+    }
+}
+
+test "MPP wide validation rejects invalid shapes, buffers and splits" {
+    provide { metal.MetalSys } {
+        let dev = metal.Device.system_default()?
+        defer dev.close()
+        let q = dev.new_queue()?
+        defer q.close()
+        let k = Kernels.new(dev)?
+        defer k.close()
+        match move Mpp.new(dev) {
+            .None => (),
+            .Some(mpp) => {
+                defer mpp.close()
+                let m = Matrix.new(128, 128, 10, .Mcg)?
+                let bad_book = Matrix.new(128, 128, 10, .Default)?
+                let bad_rate = Matrix.new(128, 128, 6, .Mcg)?
+                let bad_rows = Matrix.new(64, 128, 10, .Mcg)?
+                let bad_cols = Matrix.new(128, 144, 10, .Mcg)?
+                let packed = dev.new_buffer(128 * 128 / 16 * 14)?
+                defer packed.close()
+                let small_packed = dev.new_buffer(1024)?
+                defer small_packed.close()
+                let xh = dev.new_buffer(128 * 128 * 2)?
+                defer xh.close()
+                let small_xh = dev.new_buffer(16 * 128 * 2)?
+                defer small_xh.close()
+                let yh = dev.new_buffer(128 * 128 * 2)?
+                defer yh.close()
+                let xf = dev.new_buffer(128 * 128 * 4)?
+                defer xf.close()
+                let small_xf = dev.new_buffer(32 * 128 * 4)?
+                defer small_xf.close()
+                let yf = dev.new_buffer(128 * 128 * 4)?
+                defer yf.close()
+                let suh = dev.new_buffer(128 * 2)?
+                defer suh.close()
+                let svh = dev.new_buffer(128 * 2)?
+                defer svh.close()
+                let tmp_in = dev.new_buffer(128 * 128 * 2)?
+                defer tmp_in.close()
+                let small_tmp_in = dev.new_buffer(32 * 128 * 2)?
+                defer small_tmp_in.close()
+                let tmp_out = dev.new_buffer(128 * 128 * 2)?
+                defer tmp_out.close()
+                let cb = q.new_command_buffer()?
+                defer cb.close()
+                let enc = cb.compute_encoder()?
+                defer enc.close()
+                let zero_batch = try { mpp.qmm_wide(enc, m, packed, xh, yh, 0)?; false } catch { metal.Error { message } => message.contains("wide qmm batch") }
+                assert zero_batch
+                let big_batch = try { mpp.qmm_wide(enc, m, packed, xh, yh, 129)?; false } catch { metal.Error { message } => message.contains("wide qmm batch") }
+                assert big_batch
+                let book = try { mpp.qmm_wide(enc, bad_book, packed, xh, yh, 32)?; false } catch { metal.Error { message } => message.contains("requires MCG") }
+                assert book
+                let rate = try { mpp.qmm_wide(enc, bad_rate, packed, xh, yh, 32)?; false } catch { metal.Error { message } => message.contains("requires MCG") }
+                assert rate
+                let rows_bad = try { mpp.qmm_wide(enc, bad_rows, packed, xh, yh, 32)?; false } catch { metal.Error { message } => message.contains("128-row and 32-column") }
+                assert rows_bad
+                let cols_bad = try { mpp.qmm_wide(enc, bad_cols, packed, xh, yh, 32)?; false } catch { metal.Error { message } => message.contains("128-row and 32-column") }
+                assert cols_bad
+                let split_bad = try { mpp.qmm_wide_splits(enc, m, packed, xh, yh, 32, 2)?; false } catch { metal.Error { message } => message.contains("unsupported splits") }
+                assert split_bad
+                let split_bad2 = try { mpp.qmm_wide_splits(enc, m, packed, xh, yh, 64, 2)?; false } catch { metal.Error { message } => message.contains("unsupported splits") }
+                assert split_bad2
+                let split_bad3 = try { mpp.qmm_wide_splits(enc, m, packed, xh, yh, 128, 4)?; false } catch { metal.Error { message } => message.contains("unsupported splits") }
+                assert split_bad3
+                let short_x = try { mpp.qmm_wide(enc, m, packed, small_xh, yh, 32)?; false } catch { metal.Error { message } => message.contains("wide qmm buffer too small") }
+                assert short_x
+                let short_packed = try { mpp.qmm_wide(enc, m, small_packed, xh, yh, 32)?; false } catch { metal.Error { message } => message.contains("wide qmm buffer too small") }
+                assert short_packed
+                let proj_batch = try { mpp.project_batch_wide(k, enc, m, packed, suh, svh, xf, yf, tmp_in, tmp_out, 129)?; false } catch { metal.Error { message } => message.contains("wide project batch") }
+                assert proj_batch
+                let proj_rows = try { mpp.project_batch_wide(k, enc, bad_rows, packed, suh, svh, xf, yf, tmp_in, tmp_out, 32)?; false } catch { metal.Error { message } => message.contains("128-aligned rows and cols") }
+                assert proj_rows
+                let proj_cols = try { mpp.project_batch_wide(k, enc, bad_cols, packed, suh, svh, xf, yf, tmp_in, tmp_out, 32)?; false } catch { metal.Error { message } => message.contains("128-aligned rows and cols") }
+                assert proj_cols
+                let proj_x = try { mpp.project_batch_wide(k, enc, m, packed, suh, svh, small_xf, yf, tmp_in, tmp_out, 64)?; false } catch { metal.Error { message } => message.contains("wide project buffer too small") }
+                assert proj_x
+                let proj_tmp = try { mpp.project_batch_wide(k, enc, m, packed, suh, svh, xf, yf, small_tmp_in, tmp_out, 64)?; false } catch { metal.Error { message } => message.contains("wide project buffer too small") }
+                assert proj_tmp
+                let proj_splits = try { mpp.project_batch_wide_splits(k, enc, m, packed, suh, svh, xf, yf, tmp_in, tmp_out, 64, 2)?; false } catch { metal.Error { message } => message.contains("unsupported splits") }
+                assert proj_splits
+                let old_splits = try { mpp.qmm_wide_splits(enc, m, packed, xh, yh, 8, 3)?; false } catch { metal.Error { message } => message.contains("splits must be") }
+                assert old_splits
+                enc.end()?
+                cb.commit()?
+                cb.wait()?
+                ()
+            }
+        }
+        ()
+    }
+}
+
+test "Kernels.new and project_batch work without creating Mpp" {
+    provide { metal.MetalSys } {
+        let dev = metal.Device.system_default()?
+        defer dev.close()
+        let q = dev.new_queue()?
+        defer q.close()
+        let k = Kernels.new(dev)?
+        defer k.close()
+        let m = Matrix.new(128, 128, 10, .Mcg)?
+        let packed = dev.new_buffer(m.packed_bytes())?
+        defer packed.close()
+        let packed_words: [u16; 5120] = [0; 5120]
+        for i in 0..5120u64 {
+            packed_words[i] = ((i * 40503 + i * i * 17 + (i / 11) * 331 + 911) % 65536).to_u16()
+        }
+        packed.write_u16(0, packed_words)?
+        let x = dev.new_buffer(16 * 128 * 4)?
+        defer x.close()
+        let yb = dev.new_buffer(16 * 128 * 4)?
+        defer yb.close()
+        let y1 = dev.new_buffer(128 * 4)?
+        defer y1.close()
+        let suh = dev.new_buffer(128 * 2)?
+        defer suh.close()
+        let svh = dev.new_buffer(128 * 2)?
+        defer svh.close()
+        let ti = dev.new_buffer(16 * 128 * 2)?
+        defer ti.close()
+        let to_in = dev.new_buffer(16 * 128 * 2)?
+        defer to_in.close()
+        let to_out = dev.new_buffer(16 * 128 * 2)?
+        defer to_out.close()
+        let xvals: [f32; 2048] = [0.0; 2048]
+        for i in 0..2048u64 {
+            xvals[i] = (((i * 5 + 1) % 17).to_i64() - 8).to_f32() * 0.0625f32
+        }
+        x.write_f32(0, xvals)?
+        let scales: [u16; 128] = [0; 128]
+        for i in 0..128u64 { scales[i] = 0x3800u16 }
+        suh.write_u16(0, scales)?
+        svh.write_u16(0, scales)?
+        let cb = q.new_command_buffer()?
+        let enc = cb.compute_encoder()?
+        k.project_batch(enc, m, packed, suh, svh, x, yb, ti, to_in, 16)?
+        // One row through the single-project path on the same scratch layout.
+        let row_x = dev.new_buffer(128 * 4)?
+        defer row_x.close()
+        let row_ti = dev.new_buffer(128 * 2)?
+        defer row_ti.close()
+        let row_to = dev.new_buffer(128 * 2)?
+        defer row_to.close()
+        let row_vals: [f32; 128] = [0.0; 128]
+        for i in 0..128u64 { row_vals[i] = xvals[i] }
+        row_x.write_f32(0, row_vals)?
+        k.project(enc, m, packed, suh, svh, row_x, y1, row_ti, row_to)?
+        enc.end()?
+        cb.commit()?
+        cb.wait()?
+        enc.close()
+        cb.close()
+        let got_batch: [f32; 256] = [0.0; 256]
+        let got_one: [f32; 128] = [0.0; 128]
+        yb.read_f32(0, mut got_batch)?
+        y1.read_f32(0, mut got_one)?
+        for c in 0..128u64 {
+            assert got_batch[c] == got_one[c]
+        }
+        ()
+    }
+}

@@ -128,11 +128,9 @@ Binary discovery tries `MLXL3_LFM3_BLOOD`, then `lfm3_blood` beside the
 current executable, beside its parent directory (for example the bundled
 `Contents/Resources/runtime/mlxl3` finds `Contents/Resources/lfm3_blood`),
 two levels up, and finally `../trellis-blood/lfm3_blood` relative to the
-working directory and repository ancestors. `scripts/build-macos-app.sh` and
-`scripts/build-rune-app.sh` copy and ad-hoc sign the sidecar into
-`Contents/Resources/lfm3_blood` when `MLXL3_LFM3_BLOOD` points to it or the
-sibling checkout exists; it is deliberately kept outside the managed 4-file
-engine archive.
+working directory and repository ancestors. Desktop packages the executable
+at `Contents/Resources/lfm3_blood`. Existing engine updaters accept only
+the four MLX runtime files and their manifest.
 
 The bundled bridge supports greedy and sampled DFlash2. For `top_k` 1–128
 it ranks penalized target scores on Metal; other supported values use the
@@ -145,6 +143,52 @@ The plain bridge does not accept tools. Agent supports client tools via
 the private adapter. Images, response schemas, nonzero frequency penalties,
 MTP and native memory-saver controls remain outside Blood's scope. Blood
 uses its own prefix cache and omits `token_hash`.
+
+### Building the Blood sidecar
+
+[The workspace](blood/workspace.blood) contains the source snapshot used
+to build `lfm3_blood` for Desktop 3.0.9: 66 Blood files across 13 packages
+and the [Objective-C Metal shim](blood/metal/shim/). All package dependencies
+resolve locally. The compiler, Apple SDK and model weights are external.
+The original `v3.0.9` and `engine-v3.0.6` tags predate this source import.
+Use the source revision linked in the release notes to reproduce it.
+
+On Apple Silicon, install Xcode and [Blood 0.0.19](https://github.com/anomalyco/blood/releases/tag/v0.0.19)
+(compiler `54f5e63e`, store `c0ae8ad1`). Keep the toolchain files together
+and put `blood` on `PATH`. The [CI setup](../.github/workflows/blood.yml)
+pins the arm64 archive and its checksum. Run from the Trellis root:
+
+```sh
+(cd native/blood && shasum -a 256 -c SHA256SUMS)
+scripts/build-lfm3-blood.sh
+build/blood/lfm3_blood runtime-info
+```
+
+For comparison with the 3.0.9 binary, the original build used the macOS
+27.2 Command Line Tools (`DEVELOPER_DIR=/Library/Developer/CommandLineTools`,
+linker 27106.1). Copy the result to a file named `lfm3_blood` and sign it
+with `codesign --force --sign - lfm3_blood`. A different linker or link
+output name can change the UUID and the signature.
+
+The Desktop packagers build this workspace by default and ad-hoc sign the
+result. To use an already compiled executable, set `MLXL3_LFM3_BLOOD` to
+its absolute path. See the [complete DMG build](../CONTRIBUTING.md#macos).
+For standalone use, put `lfm3_blood` beside `mlxl3` or set the same variable.
+The [Rust adapter](src/blood_lfm3.rs) negotiates capabilities at startup.
+
+The host tests exercise request parsing, seeds, rejection and sampling.
+The second suite requires a physical Apple GPU:
+
+```sh
+cd native/blood
+blood test lfm3 --release
+blood test sampling_metal --release
+```
+
+The separate upstream tokenizer and safetensors test suites refer to fixtures
+outside the build snapshot. See [component notices](../THIRD_PARTY_NOTICES.md)
+and the [Unicode license](../LICENSES/Unicode-V3.txt). Measurements and
+validation limits are in the [research log](../docs/research/2026-12-23/blood-sampling.md).
 
 ## Acceleration and state reuse
 

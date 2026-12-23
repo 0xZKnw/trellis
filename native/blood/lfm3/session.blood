@@ -1,0 +1,466 @@
+/// Shared text-only, no-thinking LFM3 template. Message bodies are data, never
+/// template source. The full checkpoint template also has tool and media modes
+/// which this runner does not advertise.
+namespace lfm3
+
+const CHAT_FORMAT: str = "<|startoftext|>{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}<|im_start|>assistant\n<think></think>"
+
+priv fn js_text(s: str) -> std.json.Value {
+    std.json.Value.Str { value: s.clone() }
+}
+
+priv fn chat_message(role: str, content: str) -> std.json.Value {
+    let m = std.json.object()
+    m.push("role", js_text(role))
+    m.push("content", js_text(content))
+    m.finish()
+}
+
+priv fn format_chat(move items: buf<std.json.Value>) -> str fails { CliError } {
+    // Keep the generic interpreter's 256 KiB output bound intact. For long
+    // documents, concatenate the same fixed delimiters with literal data.
+    let messages = std.json.Value.List { items }
+    let size: u64 = 0
+    for i in 0..messages.len() {
+        let .Some(m) = messages.at_view(i) else { fail CliError { message: "invalid chat data" } }
+        size += req_string(m, "content")?.len() + 48
+    }
+    if size + 64 > jinja.MAX_OUTPUT_BYTES {
+        let text = "<|startoftext|>"
+        for i in 0..messages.len() {
+            let .Some(m) = messages.at_view(i) else { fail CliError { message: "invalid chat data" } }
+            text.push("<|im_start|>")
+            text.push(req_string(m, "role")?)
+            text.push("\n")
+            text.push(req_string(m, "content")?)
+            text.push("<|im_end|>\n")
+        }
+        text.push("<|im_start|>assistant\n<think></think>")
+        return text
+    }
+    let context = std.json.object()
+    context.push("messages", messages)
+    try { jinja.render(CHAT_FORMAT, context.finish())? } catch {
+        jinja.Error { message } => fail CliError { message: "chat template: $message" },
+    }
+}
+
+priv fn render_prompt(text: str) -> str fails { CliError } {
+    format_chat(std.buf.one(chat_message("user", text)))?
+}
+
+priv fn prefill_plan(start: u64, end: u64) -> Vec<compute_graph.Chunk> fails { CliError } {
+    let raw = try { compute_graph.chunks(start, end, PREFILL_CHUNK)? } catch {
+        compute_graph.Error { message } => fail CliError { message },
+    }
+    // Keep the 16-row MPP granularity for a small final remainder: a wide final
+    // chunk with 1..7 extra rows splits off those rows as their own chunk so
+    // the exact small-batch projection/attention path matches the 16-row plan.
+    if raw.len() == 0 {
+        return raw
+    }
+    let out: Vec<compute_graph.Chunk> = Vec.with_capacity(raw.len() + 1u64)
+    for i in 0..raw.len() {
+        let c = raw[i]
+        let len = c.end - c.start
+        let rem = len % 16u64
+        if i + 1u64 == raw.len() && len > 16u64 && rem >= 1u64 && rem <= 7u64 {
+            let split = c.end - rem
+            out.push(compute_graph.Chunk { start: c.start, end: split })
+            out.push(compute_graph.Chunk { start: split, end: c.end })
+        } else {
+            out.push(c)
+        }
+    }
+    out
+}
+
+priv fn make_budget(prompt: u64, max_new: u64, capacity: u64) -> generation.Budget fails { CliError } {
+    try { generation.Budget.new(prompt, max_new, capacity, CLI_EOS_ID)? } catch {
+        generation.Error { message } => fail CliError { message },
+    }
+}
+
+priv fn accept_token(mut budget: generation.Budget, token: u32) -> bool fails { CliError } {
+    try { budget.push(token)? } catch {
+        generation.Error { message } => fail CliError { message },
+    }
+}
+
+priv fn req_string(obj: std.json.Value, field: str) -> str fails { CliError } {
+    if obj.get_view(field) is .Some(v) {
+        if v.as_str() is .Some(s) { return s }
+    }
+    fail CliError { message: "expected a string for $field" }
+}
+
+priv fn req_number(obj: std.json.Value, field: str, fallback: f64) -> f64 fails { CliError } {
+    if obj.get_view(field) is .Some(v) {
+        if v.as_f64() is .Some(n) && n.is_finite() { return n }
+        fail CliError { message: "expected a finite number for $field" }
+    }
+    fallback
+}
+
+priv fn req_integer(obj: std.json.Value, field: str, fallback: i64) -> i64 fails { CliError } {
+    if obj.get_view(field) is .Some(v) {
+        if v.as_i64() is .Some(n) { return n }
+        fail CliError { message: "expected an integer for $field" }
+    }
+    fallback
+}
+
+// Full unsigned 64-bit range, following std.json.Value.as_u64's exact integer contract.
+priv fn req_u64(obj: std.json.Value, field: str, fallback: u64) -> u64 fails { CliError } {
+    if obj.get_view(field) is .Some(v) {
+        if v.as_u64() is .Some(n) { return n }
+        fail CliError { message: "expected an integer for $field" }
+    }
+    fallback
+}
+
+// Internal host-validated rendered prompt. When present it is used verbatim
+// instead of rendering `messages`; absent requests keep the public turn path.
+priv fn render_request(request: std.json.Value) -> str fails { CliError } {
+    if request.get_view("rendered_prompt") is .Some(value) {
+        let .Some(text) = value.as_str() else {
+            fail CliError { message: "rendered_prompt must be a non-empty string" }
+        }
+        if text.len() == 0 {
+            fail CliError { message: "rendered_prompt must be a non-empty string" }
+        }
+        return text
+    }
+    render_turn(request)?
+}
+
+priv fn render_turn(request: std.json.Value) -> str fails { CliError } {
+    let .Some(messages) = request.get_view("messages") else {
+        fail CliError { message: "missing messages" }
+    }
+    if !messages.is_array() || messages.len() == 0 || messages.len() > 512 {
+        fail CliError { message: "expected 1..512 text messages" }
+    }
+    let items = std.buf.new<std.json.Value>()
+    for i in 0..messages.len() {
+        let .Some(m) = messages.at_view(i) else {
+            fail CliError { message: "invalid message" }
+        }
+        let role = req_string(m, "role")?
+        let content = req_string(m, "content")?
+        if role == "assistant" {
+            let parts = content.split("</think>")
+            let visible = if parts.len() > 1 { parts[parts.len() - 1].trim() } else { content.clone() }
+            items.push(chat_message(role, "<think></think>$visible"))
+        } else if role == "user" || (i == 0 && role == "system") {
+            if role == "user" || content.len() > 0 { items.push(chat_message(role, content)) }
+        } else {
+            fail CliError { message: "only initial system, user and assistant text messages are supported" }
+        }
+        if i + 1 == messages.len() && role != "user" {
+            fail CliError { message: "expected a final user message" }
+        }
+    }
+    format_chat(move items)?
+}
+
+@derive(Copy)
+priv struct TurnOptions {
+    sampling_options: sampling.Options,
+    presence: f32,
+    seed: u64,
+    limit: u64,
+}
+
+priv fn turn_options(req: std.json.Value, available: u64) -> TurnOptions fails { CliError } {
+    let temp = req_number(req, "temperature", 0.0)?
+    let top_k = req_integer(req, "top_k", 0)?
+    let top_p = req_number(req, "top_p", 1.0)?
+    let min_p = req_number(req, "min_p", 0.0)?
+    let penalty = req_number(req, "repetition_penalty", 1.0)?
+    let presence = req_number(req, "presence_penalty", 0.0)?
+    let max_tokens = req_integer(req, "max_tokens", -1)?
+    let seed = req_u64(req, "seed", 0)?
+    if temp < 0.0 || temp > 100.0 || top_k < 0 || top_k > 128000 || top_p <= 0.0 || top_p > 1.0
+        || min_p < 0.0 || min_p > 1.0 || penalty <= 0.0 || penalty > 100.0 || presence < -2.0 || presence > 2.0
+        || max_tokens < -1 || (temp > 0.0 && temp.to_f32() == 0.0f32)
+        || top_p.to_f32() == 0.0f32 || penalty.to_f32() == 0.0f32 {
+        fail CliError { message: "invalid generation options" }
+    }
+    let limit = if max_tokens == -1 || max_tokens.to_u64() > available { available } else { max_tokens.to_u64() }
+    let sampling_options = sampling.Options {
+        temperature: temp.to_f32(), top_k: top_k.to_u32(), top_p: top_p.to_f32(),
+        min_p: min_p.to_f32(), repetition_penalty: penalty.to_f32(),
+    }
+    TurnOptions { sampling_options, presence: presence.to_f32(), seed, limit }
+}
+
+priv fn turn_stops(request: std.json.Value) -> generation.StopStream fails { CliError } {
+    let stops: Vec<str> = []
+    if request.get_view("stop") is .Some(value) {
+        if value.as_str() is .Some(text) {
+            stops.push(text)
+        } else if value.is_array() && value.len() <= 16 {
+            for i in 0..value.len() {
+                let .Some(item) = value.at_view(i) else { fail CliError { message: "invalid stop sequence" } }
+                let .Some(text) = item.as_str() else { fail CliError { message: "expected a string stop sequence" } }
+                stops.push(text)
+            }
+        } else if !value.is_null() {
+            fail CliError { message: "stop must be a string or up to 16 strings" }
+        }
+    }
+    for text in stops {
+        if text.len() > 256 { fail CliError { message: "stop sequence exceeds 256 bytes" } }
+    }
+    try { generation.StopStream.new(stops.view_of())? } catch {
+        generation.Error { message } => fail CliError { message },
+    }
+}
+
+priv fn sampling_mode(settings: TurnOptions) -> Output {
+    let opts = settings.sampling_options
+    if opts.temperature == 0.0f32 && opts.repetition_penalty == 1.0f32 && settings.presence == 0.0f32 {
+        return Output.Greedy
+    }
+    let k = if opts.temperature == 0.0f32 { 1u64 } else { opts.top_k.to_u64() }
+    if k > 0 && k <= 128 {
+        return Output.Ranked { k, repetition: opts.repetition_penalty, presence: settings.presence }
+    }
+    Output.Logits
+}
+
+@derive(Copy)
+priv struct RankDecision {
+    token: u32,
+    matched: bool,
+    done: bool,
+}
+
+// For bounded top-k, penalties and ranking run directly after the vocabulary
+// projection. The host samples only the surviving scores, in descending order.
+// Rank one is deterministic and consumes no RNG draw.
+priv fn sample_ranked_token(ids: [u32], scores: [f32], options: sampling.Options, mut rng: sampling.Rng) -> u32
+    fails { sampling.Error } {
+    if ids.len() == 0 || ids.len() != scores.len() {
+        fail sampling.Error { message: "ranked candidates must be nonempty and aligned" }
+    }
+    if ids.len() == 1 {
+        return ids[0]
+    }
+    let filtered = sampling.Options { temperature: options.temperature, top_p: options.top_p, min_p: options.min_p }
+    let index = sampling.sample_with_rng(scores, filtered, mut rng)?
+    if index.to_u64() >= ids.len() {
+        fail sampling.Error { message: "sampled rank index is out of range" }
+    }
+    ids[index.to_u64()]
+}
+
+// Compare one target draw against the draft proposal. A mismatch emits the
+// target token and ends the block; a bonus row (no proposal) always ends it.
+priv fn ranked_decision(ids: [u32], scores: [f32], options: sampling.Options, mut rng: sampling.Rng, proposed: Option<u32>)
+    -> RankDecision fails { sampling.Error } {
+    let token = sample_ranked_token(ids, scores, options, mut rng)?
+    match proposed {
+        .Some(want) => {
+            let matched = token == want
+            RankDecision { token, matched, done: !matched || token == CLI_EOS_ID }
+        }
+        .None => RankDecision { token, matched: false, done: true },
+    }
+}
+
+// Full-vocabulary logits sampling shared by the target-only and DFlash2 paths:
+// apply presence once per distinct recent id, then sample with the same
+// temperature/top-k/top-p/min-p/repetition options and one RNG draw.
+priv fn sample_logits_full(mut logits: Vec<f32>, options: sampling.Options, recent: [u32], presence: f32, mut rng: sampling.Rng)
+    -> u32 fails { sampling.Error } {
+    if presence != 0.0f32 {
+        for i in 0..recent.len() {
+            let id = recent[i].to_u64()
+            if id >= logits.len() {
+                fail sampling.Error { message: "recent token index is out of range" }
+            }
+            let seen = false
+            for j in 0..i {
+                if recent[j] == recent[i] { seen = true }
+            }
+            if !seen {
+                logits[id] -= presence
+            }
+        }
+    }
+    sampling.sample_filtered_with_rng(logits.view_of(), options, recent, [], mut rng)?
+}
+
+priv fn choose_token(model: Model, mut logits: Vec<f32>, mode: Output, settings: TurnOptions, mut rng: sampling.Rng) -> u32
+    needs { metal.MetalSys } fails { metal.Error, sampling.Error } {
+    if mode == .Greedy { return model.selector.read()? }
+    let opts = settings.sampling_options
+    if mode is .Ranked { k, .. } {
+        let ranked = model.ranker.read(k)?
+        return sample_ranked_token(ranked.ids.view_of(), ranked.scores.view_of(), opts, mut rng)?
+    }
+    let count = model.history.len()
+    let start = if count > 20 { count - 20 } else { 0u64 }
+    let recent = model.history[start..count]
+    sample_logits_full(mut logits, opts, recent, settings.presence, mut rng)?
+}
+
+priv fn turn_event(kind: str, rid: str) -> std.json.ObjectBuilder {
+    let o = std.json.object()
+    o.push("type", js_text(kind))
+    o.push("request_id", js_text(rid))
+    o
+}
+
+priv fn send_delta(rid: str, text: str, mut answer: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if text.len() == 0 { return }
+    answer.push(text)
+    let delta = turn_event("delta", rid)
+    delta.push("phase", js_text("answer"))
+    delta.push("text", js_text(text))
+    bridge_send(delta.finish())?
+}
+
+priv fn bridge_generate(mut model: Model, tokenizer: tokenizers.Tokenizer, request: std.json.Value, capacity: u64, watcher: std.sys.SignalWatcher)
+    needs { std.sys.Stdio, metal.MetalSys, std.sys.Signals } fails { CliError, metal.Error, tokenizers.Error, std.sys.IoError, sampling.Error } {
+    let begin = std.perf.now_ns()
+    let rid = req_string(request, "request_id")?
+    if rid.len() == 0 || rid.len() > 512 { fail CliError { message: "expected a nonempty request_id up to 512 bytes" } }
+    if request.get_view("tools") is .Some(tools) && !tools.is_null() && (!tools.is_array() || tools.len() != 0) {
+        fail CliError { message: "tool calling is unavailable on this text-only engine" }
+    }
+    let stops = turn_stops(request)?
+    let rendered = render_request(request)?
+    if rendered.len() > bridge_MAX_LINE_BYTES { fail CliError { message: "rendered prompt exceeds byte limit" } }
+    let ids = tokenizer.encode(rendered)?
+    if ids.len() >= capacity { fail CliError { message: "prompt fills the available context" } }
+    let settings = turn_options(request, capacity - ids.len())?
+    let budget = make_budget(ids.len(), settings.limit, capacity)?
+    let mode = sampling_mode(settings)
+    let enabled = model.speculation is .Some(_)
+    if request.get_view("dflash2") is .Some(flag) {
+        let .Some(on) = flag.as_bool() else { fail CliError { message: "dflash2 must be a boolean" } }
+        if on && !enabled { fail CliError { message: "start the bridge with --dflash2 DIR first" } }
+        enabled = on
+    }
+    let drafting = enabled && ids.len() < DRAFT_CONTEXT && settings.limit > 2
+    if drafting && !model.drafting { model.valid = false }
+    model.drafting = drafting
+    model.counters = DraftCounters {}
+    let rng = sampling.Rng.seeded(settings.seed)
+    let sampled_draws = if mode is .Ranked { k, .. } { k > 1 } else { mode == .Logits }
+    let decoder = tokenizers.Decoder.new()
+    let answer = ""
+    let usage = turn_event("context_usage", rid)
+    usage.push("used_tokens", std.json.Value.from_u64(ids.len()))
+    usage.push("context_limit", std.json.Value.from_u64(capacity))
+    bridge_send(usage.finish())?
+
+    let cached = model.prepare(ids.view_of())?
+    let logits: Vec<f32> = []
+    let prefill_start = std.perf.now_ns()
+    for chunk in prefill_plan(cached, ids.len())? {
+        if bridge_cancelled(watcher)? {
+            model.valid = false
+            bridge_send(turn_event("cancelled", rid).finish())?
+            return
+        }
+        let output = if chunk.end == ids.len() && !budget.done() { mode } else { Output.Hidden }
+        logits = model.forward(ids[chunk.start..chunk.end], output)?
+    }
+    let prefill_end = std.perf.now_ns()
+    let first = prefill_end
+    let last = prefill_end
+    let pending: Vec<u32> = []
+    let cursor: u64 = 0
+    let block_rng_start = sampling.Rng.seeded(0)
+    let block_rng_active = false
+    while !budget.done() {
+        if bridge_cancelled(watcher)? {
+            budget.cancel()
+            model.valid = false
+            bridge_send(turn_event("cancelled", rid).finish())?
+            return
+        }
+        let id = if cursor < pending.len() {
+            let next = pending[cursor]
+            cursor += 1
+            next
+        } else {
+            choose_token(model, mut logits, mode, settings, mut rng)?
+        }
+        last = std.perf.now_ns()
+        if budget.count() == 0 { first = last }
+        let more = accept_token(mut budget, id)?
+        if id != CLI_EOS_ID {
+            send_delta(rid, stops.feed(decoder.push(tokenizer, id)?), mut answer)?
+        }
+        if !more || stops.stopped() {
+            if cursor < pending.len() {
+                model.valid = false
+                if block_rng_active && sampled_draws {
+                    // Unconsumed pending rows must not advance the turn RNG.
+                    rng = block_rng_start
+                    let draws: u64 = 0
+                    while draws < cursor {
+                        let _ = rng.next_unit()
+                        draws += 1
+                    }
+                }
+            }
+            break
+        }
+        if cursor == pending.len() {
+            if drafting && model.pos < DRAFT_CONTEXT {
+                if mode == .Greedy {
+                    block_rng_active = false
+                    pending = greedy_block(mut model, id, settings.limit - budget.count())?
+                    cursor = 0
+                } else {
+                    block_rng_start = rng
+                    block_rng_active = false
+                    pending = sampled_block(mut model, id, settings.limit - budget.count(), mode, settings, mut rng)?
+                    cursor = 0
+                    if pending.len() == 0 {
+                        logits = model.forward([id], mode)?
+                    } else {
+                        block_rng_active = true
+                    }
+                }
+            } else {
+                block_rng_active = false
+                logits = model.forward([id], mode)?
+            }
+        }
+    }
+    send_delta(rid, stops.feed(decoder.finish()), mut answer)?
+    send_delta(rid, stops.finish(), mut answer)?
+    let n = budget.count()
+    let elapsed = std.perf.now_ns() - begin
+    let ttft = if n > 0 { (first - begin).to_f64() / 1e9 } else { 0.0 }
+    let decode = if last > first { (n - 1).to_f64() * 1e9 / (last - first).to_f64() } else { 0.0 }
+    let prefill = (ids.len() - cached).to_f64() * 1e9 / (prefill_end - prefill_start).to_f64()
+    let stats = std.json.object()
+    stats.push("prompt_tokens", std.json.Value.from_u64(ids.len()))
+    stats.push("cached_prompt_tokens", std.json.Value.from_u64(cached))
+    stats.push("evaluated_prompt_tokens", std.json.Value.from_u64(ids.len() - cached))
+    stats.push("generated_tokens", std.json.Value.from_u64(n))
+    stats.push("context_used", std.json.Value.from_u64(ids.len() + n))
+    stats.push("context_limit", std.json.Value.from_u64(capacity))
+    stats.push("ttft_seconds", std.json.Value.from_f64(ttft))
+    stats.push("elapsed_seconds", std.json.Value.from_f64(elapsed.to_f64() / 1e9))
+    stats.push("prefill_tps", std.json.Value.from_f64(prefill))
+    stats.push("decode_tps", std.json.Value.from_f64(decode))
+    stats.push("dflash_blocks", std.json.Value.from_u64(model.counters.blocks))
+    stats.push("dflash_proposed", std.json.Value.from_u64(model.counters.proposed))
+    stats.push("dflash_accepted", std.json.Value.from_u64(model.counters.accepted))
+    let complete = turn_event("complete", rid)
+    complete.push("stats", stats.finish())
+    complete.push("stop_reason", js_text(if stops.stopped() { "stop" } else { budget.reason() }))
+    complete.push("assistant_context", js_text(answer))
+    complete.push("cache_context", js_text(answer))
+    complete.push("context_full", std.json.Value.Bool { value: ids.len() + n >= capacity })
+    bridge_send(complete.finish())?
+}

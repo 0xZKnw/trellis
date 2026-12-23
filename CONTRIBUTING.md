@@ -43,6 +43,9 @@ fixtures. Keep credentials, personal conversations and model weights out of comm
 
 From the checkout above, install the bundle dependencies in the same environment.
 The default build creates a local disk image without replacing your installed app.
+Install Blood 0.0.19 for Apple Silicon to build the [LFM3 executable](native/README.md#building-the-blood-sidecar)
+from this checkout. `scripts/build-engine.sh` alone builds the MLX updater
+archive, whose file list is fixed by existing Desktop clients.
 
 ```sh
 .venv/bin/python -m pip install -e '.[dev,bundle]' -c packaging/constraints-macos.txt

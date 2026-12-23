@@ -7,6 +7,7 @@ The check workflows (`check.yml`, `rust.yml`, `kani.yml`, `desktop.yml`, `quanti
 - `kani.yml`: every Kani proof in 6 parts balanced by recorded durations (`scripts/kani_durations.json`), each running 3 proofs at a time in separate copies of the build, longest first; a proof recorded at 200 s or more runs alone.
 - `desktop.yml`: the macOS Desktop app on the Xcode 27 SDK, its preferences and image checks, and the other Desktop, studio and protocol checks (`scripts/check-desktop.sh`).
 - `rune-desktop.yml`: the Rune port of the Desktop app (`apps/MLXL3Rune`, see `docs/rune-desktop-port.md`) on the Xcode 27 runner: its build and its unit and integration tests, and a syntax check of `scripts/build-rune-app.sh` and `scripts/build-rune-dmg.sh`. Its Swift oracles and GPU runs stay local.
+- `blood.yml`: verifies the `native/blood` file list and checksums, builds `lfm3_blood` with the pinned Blood toolchain on macOS arm64 and runs the CPU-only suites. Triggered by source, builder or workflow changes and by manual dispatch. Metal validation requires a physical Mac.
 - `windows-desktop.yml`: Windows core/UI checks and the NSIS installer, attached to Desktop releases.
 - `quantization.yml`: conversion and quantization contracts.
 - `website.yml`: checks of the project website (`website/`).

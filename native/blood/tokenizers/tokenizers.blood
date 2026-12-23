@@ -1,0 +1,615 @@
+// A reusable byte-level / character-level BPE tokenizer for a documented subset of
+// Hugging Face `tokenizer.json`. See README.md for the exact contract and limits.
+namespace tokenizers
+
+/// A tokenizer failure: malformed or unsupported model JSON, unknown token id, or
+/// input that cannot be segmented under the loaded model.
+pub struct Error {
+    pub message: str
+}
+
+/// Options for [[Tokenizer.decode_with]].
+@derive(Copy)
+pub struct DecodeOptions {
+    /// Drop ids that belong to added tokens marked `"special": true`.
+    pub skip_special: bool = false
+}
+
+/// One entry of `added_tokens`.
+priv struct AddedToken {
+    id: u32,
+    content: str,
+    special: bool,
+}
+
+/// A parsed tokenizer model. Build it with [[parse]].
+pub struct Tokenizer {
+    priv vocab: Map<str, u32>,
+    priv id_to_token: Map<u32, str>,
+    // Packed merge lookup: (left_id << 32 | right_id) -> (rank << 32 | merged_id).
+    priv merges: Map<u64, u64>,
+    priv unk_id: Option<u32>,
+    priv byte_level: bool,
+    priv cl100k_split: bool,
+    priv add_prefix_space: bool,
+    priv use_regex: bool,
+    priv ignore_merges: bool,
+    priv byte_chars: Vec<str>,
+    priv byte_ids: Vec<u32>,
+    priv added: Vec<AddedToken>,
+    priv added_by_id: Map<u32, str>,
+    priv special_ids: Set<u32>,
+}
+
+// --- Introspection --------------------------------------------------------
+
+/// Number of entries in the BPE vocabulary (added tokens outside it are not counted).
+pub fn Tokenizer.vocab_size(t: Tokenizer) -> u64 {
+    t.vocab.len()
+}
+
+/// Merge rank of an ordered symbol pair, if both symbols are in the vocabulary and
+/// the pair is a configured merge.
+pub fn Tokenizer.merge_rank(t: Tokenizer, left: str, right: str) -> Option<u64> {
+    match t.vocab.lookup_str(left) {
+        .None => .None,
+        .Some(lid) => match t.vocab.lookup_str(right) {
+            .None => .None,
+            .Some(rid) => match merge_packed(t, lid, rid) {
+                .Some(packed) => .Some(packed >> 32),
+                .None => .None,
+            },
+        },
+    }
+}
+
+/// Whether `id` is an added token marked special.
+pub fn Tokenizer.is_special(t: Tokenizer, id: u32) -> bool {
+    t.special_ids.contains(id)
+}
+
+/// Raw token text for a model vocabulary id (added tokens outside the vocabulary are
+/// not resolved here).
+pub fn Tokenizer.id_to_token(t: Tokenizer, id: u32) -> Option<str> {
+    t.id_to_token.lookup(id)
+}
+
+/// Vocabulary id for a token string, if present.
+pub fn Tokenizer.token_to_id(t: Tokenizer, token: str) -> Option<u32> {
+    t.vocab.lookup_str(token)
+}
+
+// --- Encoding -------------------------------------------------------------
+
+/// Encode UTF-8 `text` into token ids.
+///
+/// Added tokens are matched literally first (leftmost, then longest). Each remaining
+/// segment is split by the configured pre-tokenizer and merged independently by the
+// updated BPE ranks. Fails instead of dropping characters that are in neither the
+/// vocabulary nor `unk_token`.
+pub fn Tokenizer.encode(t: Tokenizer, text: str) -> Vec<u32> fails { Error } {
+    let out: Vec<u32> = []
+    let n = text.len()
+    let start: u64 = 0
+    let at: u64 = 0
+    while at < n {
+        let best: i64 = -1
+        let best_len: u64 = 0
+        let i: u64 = 0
+        while i < t.added.len() {
+            let clen = t.added[i].content.len()
+            if clen > best_len && std.text.matches_at(text, at, t.added[i].content) {
+                best = i.to_i64()
+                best_len = clen
+            }
+            i += 1
+        }
+        if best >= 0 {
+            let bi = best.to_u64()
+            if at > start {
+                t.encode_plain(text[start..at], mut out)?
+            }
+            out.push(t.added[bi].id)
+            at += t.added[bi].content.len()
+            start = at
+        } else {
+            at += 1
+        }
+    }
+    if start < n {
+        t.encode_plain(text[start..n], mut out)?
+    }
+    out
+}
+
+priv fn Tokenizer.encode_plain(t: Tokenizer, text: str, mut out: Vec<u32>) fails { Error } {
+    if text.len() == 0 { return }
+    if !t.byte_level {
+        bpe_piece(t, text, mut out)?
+        return
+    }
+    if t.cl100k_split {
+        // Sequence(Split(cl100k regex, Isolated), ByteLevel): each Split piece is then
+        // handled by the ByteLevel stage independently.
+        let ranges = cl100k_ranges(text)
+        let i: u64 = 0
+        while i < ranges.len() {
+            let a = ranges[i].0
+            let b = ranges[i].1
+            let piece = text[a..b]
+            if t.add_prefix_space && piece.byte(0) != 32u8 {
+                let prefixed = std.text.concat(" ", piece)
+                encode_byte_pieces(t, prefixed, mut out)?
+            } else {
+                encode_byte_pieces(t, piece, mut out)?
+            }
+            i += 1
+        }
+        return
+    }
+    // Standalone ByteLevel: optionally prepend one ASCII space, then optionally split
+    // with the GPT-2 regex before mapping UTF-8 bytes to the byte-level alphabet.
+    if t.add_prefix_space && text.byte(0) != 32u8 {
+        let prefixed = std.text.concat(" ", text)
+        encode_byte_pieces(t, prefixed, mut out)?
+    } else {
+        encode_byte_pieces(t, text, mut out)?
+    }
+}
+
+priv fn encode_byte_pieces(t: Tokenizer, text: str, mut out: Vec<u32>) fails { Error } {
+    if t.use_regex {
+        let ranges = gpt2_ranges(text)
+        let i: u64 = 0
+        while i < ranges.len() {
+            let a = ranges[i].0
+            let b = ranges[i].1
+            bpe_piece(t, text[a..b], mut out)?
+            i += 1
+        }
+    } else {
+        bpe_piece(t, text, mut out)?
+    }
+}
+
+// --- BPE core -------------------------------------------------------------
+
+// Packed merge value (rank << 32 | merged_id) for token ids `left` and `right`.
+priv fn merge_packed(t: Tokenizer, left: u32, right: u32) -> Option<u64> {
+    let key = (left.to_u64() << 32) | right.to_u64()
+    t.merges.lookup(key)
+}
+
+// A live symbol in a merge chain. Nodes are addressed by their original index; a merge
+// keeps the left node alive, updates its token id and version, and unlinks the right node.
+@derive(Copy)
+priv struct BpeNode {
+    token: u32,
+    prev: i64,
+    next: i64,
+    alive: bool,
+    version: u64,
+}
+
+// Candidate merge ordered by (rank ascending, left position ascending).
+@derive(Copy)
+priv struct HeapEntry {
+    rank: u64,
+    left: u64,
+    right: u64,
+    left_ver: u64,
+    right_ver: u64,
+    merged: u32,
+}
+
+priv fn heap_less(a: HeapEntry, b: HeapEntry) -> bool {
+    a.rank < b.rank || (a.rank == b.rank && a.left < b.left)
+}
+
+priv fn heap_push(mut heap: Vec<HeapEntry>, move entry: HeapEntry) {
+    heap.push(move entry)
+    let i = heap.len() - 1
+    while i > 0 {
+        let p = (i - 1) / 2
+        if !heap_less(heap[i], heap[p]) { break }
+        let tmp = heap[i]
+        heap[i] = heap[p]
+        heap[p] = tmp
+        i = p
+    }
+}
+
+priv fn heap_pop(mut heap: Vec<HeapEntry>) -> Option<HeapEntry> {
+    if heap.len() == 0 { return .None }
+    let top = heap[0]
+    let last = heap.try_pop() ?? top
+    if heap.len() == 0 { return .Some(top) }
+    heap[0] = last
+    let n = heap.len()
+    let i: u64 = 0
+    loop {
+        let l = i * 2 + 1
+        if l >= n { break }
+        let r = l + 1
+        let m = if r < n && heap_less(heap[r], heap[l]) { r } else { l }
+        if !heap_less(heap[m], heap[i]) { break }
+        let tmp = heap[i]
+        heap[i] = heap[m]
+        heap[m] = tmp
+        i = m
+    }
+    .Some(top)
+}
+
+priv fn push_node(mut nodes: Vec<BpeNode>, token: u32) {
+    let i = nodes.len()
+    let prev = if i == 0 { -1i64 } else { (i - 1).to_i64() }
+    let next = (i + 1).to_i64()
+    nodes.push(BpeNode { token: token, prev: prev, next: next, alive: true, version: 0 })
+}
+
+priv fn bpe_piece(t: Tokenizer, piece: str, mut out: Vec<u32>) fails { Error } {
+    if piece.len() == 0 { return }
+    let nodes: Vec<BpeNode> = []
+
+    if t.byte_level {
+        let mapped = std.text.with_capacity(piece.len() * 2)
+        let nbytes = piece.len()
+        let i: u64 = 0
+        while i < nbytes {
+            let b = piece.byte(i).to_u64()
+            push_node(mut nodes, t.byte_ids[b])
+            if t.ignore_merges {
+                mapped.push(t.byte_chars[b])
+            }
+            i += 1
+        }
+        // With ignore_merges, a pretokenized piece that is itself a vocabulary token
+        // is emitted directly, before any merge is attempted.
+        if t.ignore_merges {
+            match t.vocab.lookup_str(mapped) {
+                .Some(id) => {
+                    out.push(id)
+                    return
+                }
+                .None => {}
+            }
+        }
+    } else {
+        if t.ignore_merges {
+            match t.vocab.lookup_str(piece) {
+                .Some(id) => {
+                    out.push(id)
+                    return
+                }
+                .None => {}
+            }
+        }
+        for c in piece.chars() {
+            let cp: u32 = c
+            let sym = std.text.from_scalar(cp)
+            match t.vocab.lookup_str(sym) {
+                .Some(id) => push_node(mut nodes, id),
+                .None => match t.unk_id {
+                    .Some(uid) => push_node(mut nodes, uid),
+                    .None => fail Error { message: "character U+${std.text.fmt_hex_u64_upper(cp.to_u64(), 4)} is not in the vocabulary and no unk_token is configured" },
+                },
+            }
+        }
+    }
+
+    let count = nodes.len()
+    if count == 0 { return }
+    // Link the last node to the end of the chain.
+    nodes[count - 1].next = -1
+    // Build the initial candidate heap over all adjacent pairs.
+    let heap: Vec<HeapEntry> = []
+    let i: u64 = 0
+    while i + 1 < count {
+        match merge_packed(t, nodes[i].token, nodes[i + 1].token) {
+            .Some(packed) => heap_push(mut heap, HeapEntry {
+                rank: packed >> 32,
+                left: i,
+                right: i + 1,
+                left_ver: nodes[i].version,
+                right_ver: nodes[i + 1].version,
+                merged: (packed & 0xffffffffu64).to_u32(),
+            }),
+            .None => {}
+        }
+        i += 1
+    }
+
+    // Apply the best-ranked merge until no valid candidate remains. Stale heap entries
+    // (whose nodes changed, merged, or unlinked) are discarded when popped.
+    loop {
+        let next_entry = heap_pop(mut heap)
+        let entry = match next_entry {
+            .Some(e) => e,
+            .None => break,
+        }
+        let li = entry.left
+        let ri = entry.right
+        if li >= count || ri >= count { continue }
+        if !nodes[li].alive || !nodes[ri].alive { continue }
+        if nodes[li].version != entry.left_ver || nodes[ri].version != entry.right_ver { continue }
+        if nodes[li].next != ri.to_i64() || nodes[ri].prev != li.to_i64() { continue }
+
+        nodes[li].token = entry.merged
+        nodes[li].version += 1
+        nodes[ri].alive = false
+        let after = nodes[ri].next
+        nodes[li].next = after
+        if after >= 0 {
+            let ai = after.to_u64()
+            nodes[ai].prev = li.to_i64()
+        }
+
+        // New pairs touching the merged symbol: (prev, left) and (left, after).
+        let prev = nodes[li].prev
+        if prev >= 0 {
+            let pi = prev.to_u64()
+            match merge_packed(t, nodes[pi].token, nodes[li].token) {
+                .Some(packed) => heap_push(mut heap, HeapEntry {
+                    rank: packed >> 32,
+                    left: pi,
+                    right: li,
+                    left_ver: nodes[pi].version,
+                    right_ver: nodes[li].version,
+                    merged: (packed & 0xffffffffu64).to_u32(),
+                }),
+                .None => {}
+            }
+        }
+        if after >= 0 {
+            let ai = after.to_u64()
+            match merge_packed(t, nodes[li].token, nodes[ai].token) {
+                .Some(packed) => heap_push(mut heap, HeapEntry {
+                    rank: packed >> 32,
+                    left: li,
+                    right: ai,
+                    left_ver: nodes[li].version,
+                    right_ver: nodes[ai].version,
+                    merged: (packed & 0xffffffffu64).to_u32(),
+                }),
+                .None => {}
+            }
+        }
+    }
+
+    // Collect ids left to right.
+    let idx: i64 = 0
+    while idx >= 0 {
+        let ui = idx.to_u64()
+        out.push(nodes[ui].token)
+        idx = nodes[ui].next
+    }
+}
+
+// --- Decoding -------------------------------------------------------------
+
+priv struct TokenPiece {
+    text: str,
+    added: bool,
+}
+
+// Resolve an id the way both full and incremental decoding see it: added tokens
+// first, then model vocabulary entries.
+priv fn resolve_piece(t: Tokenizer, id: u32) -> TokenPiece fails { Error } {
+    match t.added_by_id.lookup(id) {
+        .Some(content) => TokenPiece { text: content, added: true },
+        .None => match t.id_to_token.lookup(id) {
+            .Some(text) => TokenPiece { text: text, added: false },
+            .None => fail Error { message: "unknown token id $id" },
+        },
+    }
+}
+
+// Append a resolved token's raw UTF-8 bytes. Byte-level model tokens map their
+// scalar symbols through the inverse byte table; literal characters outside that
+// table (and all added tokens) contribute their own UTF-8 bytes.
+priv fn append_piece_bytes(t: Tokenizer, piece: TokenPiece, mut out: std.bytes.Bytes) {
+    if t.byte_level && !piece.added {
+        for c in piece.text.chars() {
+            let cp: u32 = c
+            match scalar_byte(cp) {
+                .Some(b) => out.push_byte(b),
+                .None => out.push_str(std.text.from_scalar(cp)),
+            }
+        }
+    } else {
+        out.push_str(piece.text)
+    }
+}
+
+/// Decode token ids back to text. Added tokens (including special ones) are emitted
+/// literally, so `decode(encode(text)) == text` for supported inputs. Use
+/// [[Tokenizer.decode_with]] to drop special tokens and [[Decoder]] to decode
+/// streamed ids incrementally with U+FFFD replacement for invalid UTF-8.
+pub fn Tokenizer.decode(t: Tokenizer, ids: [u32]) -> str fails { Error } {
+    t.decode_with(ids, DecodeOptions { skip_special: false })?
+}
+
+/// Decode token ids with explicit options.
+///
+/// With a ByteLevel model, byte-level tokens are accumulated as bytes and validated
+/// as UTF-8 whenever an added token interrupts the byte run and at the end. Invalid
+/// UTF-8 or an unknown id fails with [[Error]]. For incremental replacement-based
+/// decoding, use [[Decoder]].
+pub fn Tokenizer.decode_with(t: Tokenizer, ids: [u32], options: DecodeOptions) -> str fails { Error } {
+    let result: str = ""
+    let pending = std.bytes.Bytes.new()
+    for id in ids {
+        if options.skip_special && t.special_ids.contains(id) {
+            continue
+        }
+        let piece = resolve_piece(t, id)?
+        if t.byte_level {
+            if piece.added {
+                flush_pending(mut pending, mut result)?
+            }
+            append_piece_bytes(t, piece, mut pending)
+        } else {
+            result.push(piece.text)
+        }
+    }
+    if t.byte_level {
+        flush_pending(mut pending, mut result)?
+    }
+    result
+}
+
+priv fn flush_pending(mut pending: std.bytes.Bytes, mut result: str) fails { Error } {
+    if pending.is_empty() { return }
+    let piece = try {
+        pending.to_str()?
+    } catch {
+        std.Malformed { .. } => fail Error { message: "decoded token bytes are not valid UTF-8" },
+    }
+    result.push(piece)
+    pending.clear()
+}
+
+// --- Incremental decoding -------------------------------------------------
+
+const REPLACEMENT: str = "\u{fffd}"
+
+/// Reusable incremental UTF-8 detokenizer for streamed output. It stores only an
+/// unfinished UTF-8 prefix (at most 3 bytes), never the tokenizer or token history.
+/// Build one with [[Decoder.new]].
+pub struct Decoder {
+    priv pending: std.bytes.Bytes,
+}
+
+/// Create an empty incremental decoder.
+pub fn Decoder.new() -> Decoder {
+    Decoder { pending: std.bytes.Bytes.new() }
+}
+
+/// Decode one token id and return only the newly completed text.
+///
+/// Added tokens are emitted literally and interrupt the pending byte run: an
+/// unfinished UTF-8 prefix is replaced with U+FFFD first. Complete UTF-8 scalars are
+/// emitted immediately; an incomplete valid trailing prefix is retained for the next
+/// call. Invalid UTF-8 is replaced with U+FFFD using the standard maximal-subpart
+/// rule (one replacement per ill-formed subsequence, matching
+/// `std.text.from_utf8_lossy`). Unknown ids fail with [[Error]] and leave the
+/// decoder state unchanged.
+pub fn Decoder.push(mut d: Decoder, t: Tokenizer, id: u32) -> str fails { Error } {
+    let piece = resolve_piece(t, id)?
+    let out: str = ""
+    if piece.added {
+        flush_unfinished(mut d.pending, mut out)
+    }
+    append_piece_bytes(t, piece, mut d.pending)
+    drain_utf8(mut d.pending, mut out)
+    out
+}
+
+/// Flush an unfinished trailing UTF-8 prefix with one U+FFFD if present, then reset
+/// the decoder so it can be reused for another stream.
+pub fn Decoder.finish(mut d: Decoder) -> str {
+    let out: str = ""
+    flush_unfinished(mut d.pending, mut out)
+    d.pending.clear()
+    out
+}
+
+priv fn flush_unfinished(mut pending: std.bytes.Bytes, mut out: str) {
+    if pending.is_empty() { return }
+    out.push(REPLACEMENT)
+    pending.clear()
+}
+
+// UTF-8 sequence length for a lead byte, or 0 when the byte cannot lead a scalar.
+priv fn utf8_seq_len(b: u8) -> u64 {
+    if b < 0x80u8 {
+        1
+    } else if b >= 0xc2u8 && b <= 0xdfu8 {
+        2
+    } else if b >= 0xe0u8 && b <= 0xefu8 {
+        3
+    } else if b >= 0xf0u8 && b <= 0xf4u8 {
+        4
+    } else {
+        0
+    }
+}
+
+// Validate a continuation byte at 1-based offset `idx` for lead byte `lead`.
+priv fn utf8_cont_ok(lead: u8, idx: u64, b: u8) -> bool {
+    if idx == 1 {
+        if lead == 0xe0u8 { return b >= 0xa0u8 && b <= 0xbfu8 }
+        if lead == 0xedu8 { return b >= 0x80u8 && b <= 0x9fu8 }
+        if lead == 0xf0u8 { return b >= 0x90u8 && b <= 0xbfu8 }
+        if lead == 0xf4u8 { return b >= 0x80u8 && b <= 0x8fu8 }
+    }
+    b >= 0x80u8 && b <= 0xbfu8
+}
+
+// Decode an already validated UTF-8 scalar of `len` bytes at `at`.
+priv fn utf8_scalar(data: [u8], at: u64, len: u64) -> u32 {
+    let b0 = data[at].to_u32()
+    if len == 1 { return b0 }
+    let b1 = data[at + 1].to_u32()
+    if len == 2 { return ((b0 & 0x1fu32) << 6) | (b1 & 0x3fu32) }
+    let b2 = data[at + 2].to_u32()
+    if len == 3 {
+        return ((b0 & 0x0fu32) << 12) | ((b1 & 0x3fu32) << 6) | (b2 & 0x3fu32)
+    }
+    let b3 = data[at + 3].to_u32()
+    ((b0 & 0x07u32) << 18) | ((b1 & 0x3fu32) << 12) | ((b2 & 0x3fu32) << 6) | (b3 & 0x3fu32)
+}
+
+// Emit every complete scalar from `pending`, replacing ill-formed maximal subparts
+// with U+FFFD. A valid-but-incomplete trailing prefix stays in `pending` for the
+// next call. Consumes only the prefix that has been decided, so buffered history
+// never grows beyond an unfinished scalar.
+priv fn drain_utf8(mut pending: std.bytes.Bytes, mut out: str) {
+    let data = pending.view_of()
+    let n = data.len()
+    let at: u64 = 0
+    let incomplete = false
+    while at < n {
+        let b0 = data[at]
+        if b0 < 0x80u8 {
+            out.push(std.text.from_scalar(b0.to_u32()))
+            at += 1
+            continue
+        }
+        let len = utf8_seq_len(b0)
+        if len == 0 {
+            out.push(REPLACEMENT)
+            at += 1
+            continue
+        }
+        let idx: u64 = 1
+        let bad = false
+        while idx < len {
+            if at + idx >= n {
+                incomplete = true
+                break
+            }
+            if !utf8_cont_ok(b0, idx, data[at + idx]) {
+                bad = true
+                break
+            }
+            idx += 1
+        }
+        if incomplete { break }
+        if bad {
+            // One U+FFFD covers the valid lead plus continuation prefix that came
+            // before the offending byte; that byte is reprocessed as a new lead.
+            out.push(REPLACEMENT)
+            at += idx
+            continue
+        }
+        out.push(std.text.from_scalar(utf8_scalar(data, at, len)))
+        at += len
+    }
+    if incomplete {
+        if at > 0 { pending.consume(at) }
+    } else {
+        pending.clear()
+    }
+}

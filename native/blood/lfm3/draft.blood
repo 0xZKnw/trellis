@@ -1,0 +1,1127 @@
+/// LiquidAI/LFM3-1.7B-DFlash2 draft forward (5 FC-context layers + candidate selector).
+///
+/// The model is a proposer only: `Draft.append` commits target context taps into
+/// the per-layer KV cache, and `Draft.propose` returns the greedy selector path
+/// synchronously. Proposal matrices are packed once during startup.
+namespace lfm3
+
+const DF_HIDDEN: u64 = 2048
+const DF_VOCAB: u64 = 128000
+const DF_LAYERS: u64 = 5
+const DF_FFN: u64 = 6144
+const DF_HEADS: u64 = 16
+const DF_KV_HEADS: u64 = 4
+const DF_HEAD_DIM: u64 = 128
+const DF_KV_DIM: u64 = 512
+const DF_SELECTOR: u64 = 256
+const DF_TOP_K: u64 = 16
+const DF_FC_IN: u64 = 10240
+const DF_CONV_WIDTH: u64 = 2
+const DF_CONV_GROUPS: u64 = 16
+const DF_MAX_ROWS: u64 = 16
+const DF_MAX_WIDTH: u64 = 15
+const DF_MAX_CAPACITY: u64 = 32768
+const DF_MASK_TOKEN: u32 = 124893u32
+const DF_EPS: f32 = 1.0e-5f32
+
+const DF_MSL: str = """
+#include <metal_stdlib>
+using namespace metal;
+
+inline float df_bf16_to_f32(ushort b) {
+    return as_type<float>(uint(b) << 16);
+}
+
+inline float df_bf16_round(float x) {
+    uint u = as_type<uint>(x);
+    uint lsb = (u >> 16) & 1u;
+    u += 0x7fffu + lsb;
+    u &= 0xffff0000u;
+    return as_type<float>(u);
+}
+
+inline bool df_beats(float value, uint id, float other, uint other_id) {
+    return value > other || (value == other && id < other_id);
+}
+
+kernel void df_embed(
+    device const ushort* table [[buffer(0)]],
+    device float* x [[buffer(1)]],
+    constant uint* p [[buffer(2)]],
+    uint i [[thread_position_in_grid]]) {
+    uint rows = p[0];
+    uint total = rows * 2048u;
+    if (i >= total) return;
+    uint r = i >> 11u;
+    uint d = i & 2047u;
+    uint token = (r == 0u) ? p[1] : 124893u;
+    x[i] = df_bf16_to_f32(table[ulong(token) * 2048ul + ulong(d)]);
+}
+
+// RMSNorm over 2048 with raw BF16 weight, eps in p[1] bits.
+kernel void df_norm(
+    device const float* x [[buffer(0)]],
+    device const ushort* w [[buffer(1)]],
+    device float* y [[buffer(2)]],
+    constant uint* p [[buffer(3)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_threadgroup]]) {
+    if (row >= p[0]) return;
+    float eps = as_type<float>(p[1]);
+    device const float* xr = x + ulong(row) * 2048ul;
+    float sum = 0.0f;
+    for (uint d = lane; d < 2048u; d += 32u) {
+        float v = xr[d];
+        sum += v * v;
+    }
+    sum = simd_sum(sum);
+    float inv = metal::precise::rsqrt(sum * (1.0f / 2048.0f) + eps);
+    device float* yr = y + ulong(row) * 2048ul;
+    for (uint d = lane; d < 2048u; d += 32u) {
+        yr[d] = xr[d] * inv * df_bf16_to_f32(w[d]);
+    }
+}
+
+kernel void df_pack_capture(
+    device const float* taps [[buffer(0)]],
+    device float* out [[buffer(1)]],
+    constant uint* p [[buffer(2)]],
+    uint i [[thread_position_in_grid]]) {
+    uint total = p[0] * 10240u;
+    if (i >= total) return;
+    uint r = i / 10240u;
+    uint kk = i - r * 10240u;
+    uint plane = kk >> 11u;
+    uint d = kk & 2047u;
+    out[i] = taps[(ulong(plane) * ulong(p[2]) + ulong(p[1]) + ulong(r)) * 2048ul + ulong(d)];
+}
+
+kernel void df_conv0(
+    device const float* x [[buffer(0)]],
+    device const float* dyn [[buffer(1)]],
+    device const ushort* base [[buffer(2)]],
+    device float* out [[buffer(3)]],
+    constant uint* p [[buffer(4)]],
+    uint i [[thread_position_in_grid]]) {
+    uint total = p[0] * 2048u;
+    if (i >= total) return;
+    uint r = i >> 11u;
+    uint d = i & 2047u;
+    uint g = d >> 4u;
+    float c0 = dyn[r * 512u + g];
+    float c1 = dyn[r * 512u + 128u + g];
+    float b0 = df_bf16_to_f32(base[d]);
+    float b1 = df_bf16_to_f32(base[2048u + d]);
+    float prev = (r > 0u) ? x[i - 2048u] : 0.0f;
+    out[i] = x[i] * (c0 + b0) + prev * (c1 + b1);
+}
+
+kernel void df_conv1_add(
+    device float* h [[buffer(0)]],
+    device const float* y [[buffer(1)]],
+    device const float* dyn [[buffer(2)]],
+    device const ushort* base [[buffer(3)]],
+    constant uint* p [[buffer(4)]],
+    uint i [[thread_position_in_grid]]) {
+    uint total = p[0] * 2048u;
+    if (i >= total) return;
+    uint r = i >> 11u;
+    uint d = i & 2047u;
+    uint g = d >> 4u;
+    float c0 = dyn[r * 512u + 256u + g];
+    float c1 = dyn[r * 512u + 384u + g];
+    float b0 = df_bf16_to_f32(base[4096u + d]);
+    float b1 = df_bf16_to_f32(base[6144u + d]);
+    float yv = y[i];
+    float prev = (r > 0u) ? y[i - 2048u] : 0.0f;
+    h[i] = h[i] + yv * (c0 + b0) + prev * (c1 + b1);
+}
+
+kernel void df_swiglu(
+    device float* gate [[buffer(0)]],
+    device const float* up [[buffer(1)]],
+    constant uint* p [[buffer(2)]],
+    uint i [[thread_position_in_grid]]) {
+    uint total = p[0] * 6144u;
+    if (i >= total) return;
+    float g = gate[i];
+    float s = g / (1.0f + metal::precise::exp(-g));
+    gate[i] = s * up[i];
+}
+
+// Per-head RMSNorm + interleaved RoPE on Q.
+kernel void df_q_prepare(
+    device float* q [[buffer(0)]],
+    device const ushort* norm [[buffer(1)]],
+    constant uint* p [[buffer(2)]],
+    uint gid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_threadgroup]]) {
+    uint rows = p[0];
+    uint start = p[1];
+    uint r = gid >> 4u;
+    uint head = gid & 15u;
+    if (r >= rows) return;
+    uint c0 = lane * 2u;
+    uint c1 = c0 + 1u;
+    uint c2 = c0 + 64u;
+    uint c3 = c1 + 64u;
+    device float* h = q + ulong(r) * 2048ul + ulong(head) * 128ul;
+    float x0 = h[c0];
+    float x1 = h[c1];
+    float x2 = h[c2];
+    float x3 = h[c3];
+    float ss = x0 * x0 + x1 * x1 + x2 * x2 + x3 * x3;
+    ss = simd_sum(ss);
+    float inv = metal::precise::rsqrt(ss * (1.0f / 128.0f) + 1.0e-5f);
+    float a0 = x0 * inv * df_bf16_to_f32(norm[c0]);
+    float a1 = x1 * inv * df_bf16_to_f32(norm[c1]);
+    float a2 = x2 * inv * df_bf16_to_f32(norm[c2]);
+    float a3 = x3 * inv * df_bf16_to_f32(norm[c3]);
+    float pos = float(start + r);
+    float f1 = exp2(-0.3114307588956902f * float(lane));
+    float f2 = exp2(-0.3114307588956902f * float(lane + 32u));
+    float ang1 = pos * f1;
+    float ang2 = pos * f2;
+    float cs1 = metal::precise::cos(ang1);
+    float sn1 = metal::precise::sin(ang1);
+    float cs2 = metal::precise::cos(ang2);
+    float sn2 = metal::precise::sin(ang2);
+    h[c0] = a0 * cs1 - a1 * sn1;
+    h[c1] = a0 * sn1 + a1 * cs1;
+    h[c2] = a2 * cs2 - a3 * sn2;
+    h[c3] = a2 * sn2 + a3 * cs2;
+}
+
+// Per-head K RMSNorm + RoPE, store K/V rows into the layer cache at start+row.
+kernel void df_kv_prepare(
+    device const float* k [[buffer(0)]],
+    device const float* v [[buffer(1)]],
+    device const ushort* norm [[buffer(2)]],
+    device half* ck [[buffer(3)]],
+    device half* cv [[buffer(4)]],
+    constant uint* p [[buffer(5)]],
+    uint gid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_threadgroup]]) {
+    uint rows = p[0];
+    uint start = p[1];
+    uint r = gid >> 2u;
+    uint head = gid & 3u;
+    if (r >= rows) return;
+    uint c0 = lane * 2u;
+    uint c1 = c0 + 1u;
+    uint c2 = c0 + 64u;
+    uint c3 = c1 + 64u;
+    device const float* kh = k + ulong(r) * 512ul + ulong(head) * 128ul;
+    device const float* vh = v + ulong(r) * 512ul + ulong(head) * 128ul;
+    float x0 = kh[c0];
+    float x1 = kh[c1];
+    float x2 = kh[c2];
+    float x3 = kh[c3];
+    float ss = x0 * x0 + x1 * x1 + x2 * x2 + x3 * x3;
+    ss = simd_sum(ss);
+    float inv = metal::precise::rsqrt(ss * (1.0f / 128.0f) + 1.0e-5f);
+    float a0 = x0 * inv * df_bf16_to_f32(norm[c0]);
+    float a1 = x1 * inv * df_bf16_to_f32(norm[c1]);
+    float a2 = x2 * inv * df_bf16_to_f32(norm[c2]);
+    float a3 = x3 * inv * df_bf16_to_f32(norm[c3]);
+    float pos = float(start + r);
+    float f1 = exp2(-0.3114307588956902f * float(lane));
+    float f2 = exp2(-0.3114307588956902f * float(lane + 32u));
+    float ang1 = pos * f1;
+    float ang2 = pos * f2;
+    float cs1 = metal::precise::cos(ang1);
+    float sn1 = metal::precise::sin(ang1);
+    float cs2 = metal::precise::cos(ang2);
+    float sn2 = metal::precise::sin(ang2);
+    ulong cb = ulong(start + r) * 512ul + ulong(head) * 128ul;
+    ck[cb + c0] = half(a0 * cs1 - a1 * sn1);
+    ck[cb + c1] = half(a0 * sn1 + a1 * cs1);
+    ck[cb + c2] = half(a2 * cs2 - a3 * sn2);
+    ck[cb + c3] = half(a2 * sn2 + a3 * cs2);
+    cv[cb + c0] = half(vh[c0]);
+    cv[cb + c1] = half(vh[c1]);
+    cv[cb + c2] = half(vh[c2]);
+    cv[cb + c3] = half(vh[c3]);
+}
+
+// One threadgroup per query row and head. Every key contributes to that
+// query; each SIMD group visits one stripe, then the eight online softmax
+// states are rescaled to a common maximum before the final reduction.
+kernel void df_attention(
+    device const float4 *q [[buffer(0)]],
+    device const half4 *ck [[buffer(1)]],
+    device const half4 *cv [[buffer(2)]],
+    device float4 *out [[buffer(3)]],
+    constant uint *p [[buffer(4)]],
+    uint group [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    uint lane = tid & 31u, warp = tid >> 5;
+    uint kvh = (group & 15u) >> 2;
+    float4 query = q[group * 32 + lane];
+    float4 acc = 0.f;
+    float maxv = -INFINITY, mass = 0.f;
+    for (uint t = warp; t < p[2]; t += 8u) {
+        uint k = t * 128 + kvh * 32 + lane;
+        float score = simd_sum(dot(query, float4(ck[k]))) * 0.08838834764831845f;
+        float next = max(score, maxv);
+        float a = precise::exp(maxv - next), b = precise::exp(score - next);
+        acc = acc * a + float4(cv[k]) * b;
+        mass = mass * a + b;
+        maxv = next;
+    }
+    threadgroup float4 sums[256];
+    threadgroup float2 stats[8];
+    sums[tid] = acc;
+    if (!lane) stats[warp] = float2(maxv, mass);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (!warp) {
+        float peak = simd_max(lane < 8 ? stats[lane].x : -INFINITY);
+        float4 value = 0.f;
+        float denom = 0.f;
+        for (uint i = 0; i < 8; ++i) {
+            float scale = precise::exp(stats[i].x - peak);
+            value += sums[i * 32 + lane] * scale;
+            denom += stats[i].y * scale;
+        }
+        out[group * 32 + lane] = value / denom;
+    }
+}
+
+
+// Top-16 shard pass: each of 256 threads keeps a sorted top-16 of its slice of
+// the BF16-rounded logits row.
+kernel void df_top_shard(
+    device const float* logits [[buffer(0)]],
+    device float* shard_val [[buffer(1)]],
+    device uint* shard_id [[buffer(2)]],
+    uint pos [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    device const float* row = logits + ulong(pos) * 128000ul;
+    float lv[16];
+    uint li[16];
+#pragma unroll
+    for (uint i = 0; i < 16u; ++i) {
+        lv[i] = -INFINITY;
+        li[i] = 0xffffffffu;
+    }
+    float thresh = -INFINITY;
+    uint thresh_id = 0xffffffffu;
+    for (uint tok = tid; tok < 128000u; tok += 256u) {
+        float v = df_bf16_round(row[tok]);
+        if (v > thresh || (v == thresh && tok < thresh_id)) {
+#pragma unroll
+            for (int s = 15; s > 0; --s) {
+                bool here = df_beats(v, tok, lv[s], li[s]);
+                bool above = df_beats(v, tok, lv[s - 1], li[s - 1]);
+                if (here) {
+                    lv[s] = above ? lv[s - 1] : v;
+                    li[s] = above ? li[s - 1] : tok;
+                }
+            }
+            if (df_beats(v, tok, lv[0], li[0])) {
+                lv[0] = v;
+                li[0] = tok;
+            }
+            thresh = lv[15];
+            thresh_id = li[15];
+        }
+    }
+    ulong base = (ulong(pos) * 256ul + ulong(tid)) * 16ul;
+#pragma unroll
+    for (uint i = 0; i < 16u; ++i) {
+        shard_val[base + i] = lv[i];
+        shard_id[base + i] = li[i];
+    }
+}
+
+kernel void df_top_merge(
+    device const float* shard_val [[buffer(0)]],
+    device const uint* shard_id [[buffer(1)]],
+    device uint* candidates [[buffer(2)]],
+    device float* unary [[buffer(3)]],
+    uint pos [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    uint lane = tid & 31u;
+    uint warp = tid >> 5u;
+    threadgroup float wv[8];
+    threadgroup uint wi[8];
+    threadgroup float bestv;
+    threadgroup uint besti;
+    ulong base = (ulong(pos) * 256ul + ulong(tid)) * 16ul;
+    uint ptr = 0u;
+    for (uint round = 0; round < 16u; ++round) {
+        float v = (ptr < 16u) ? shard_val[base + ptr] : -INFINITY;
+        uint id = (ptr < 16u) ? shard_id[base + ptr] : 0xffffffffu;
+        float mv = simd_max(v);
+        uint mi = simd_min((v == mv) ? id : 0xffffffffu);
+        if (lane == 0u) {
+            wv[warp] = mv;
+            wi[warp] = mi;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+            float bv = wv[0];
+            uint bi = wi[0];
+            for (uint w = 1u; w < 8u; ++w) {
+                if (df_beats(wv[w], wi[w], bv, bi)) {
+                    bv = wv[w];
+                    bi = wi[w];
+                }
+            }
+            bestv = bv;
+            besti = bi;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint sel_id = besti;
+        float sel_v = bestv;
+        if (ptr < 16u && id == sel_id) {
+            ptr += 1u;
+        }
+        if (tid == 0u) {
+            candidates[ulong(pos) * 16ul + ulong(round)] = sel_id;
+            unary[ulong(pos) * 16ul + ulong(round)] = sel_v;
+        }
+    }
+}
+
+// Selector transition scores: edges[p][k][c] = dot(pred[u]*sel[p], succ[v]).
+kernel void df_edges(
+    device const float* sel [[buffer(0)]],
+    device const ushort* pred [[buffer(1)]],
+    device const ushort* succ [[buffer(2)]],
+    device const uint* cand [[buffer(3)]],
+    device float* edges [[buffer(4)]],
+    constant uint* p [[buffer(5)]],
+    uint gid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_threadgroup]]) {
+    uint width = p[0];
+    uint anchor = p[1];
+    uint pos = gid >> 4u;
+    uint k = gid & 15u;
+    if (pos >= width) return;
+    uint pred_tok = (pos == 0u) ? anchor : cand[(pos - 1u) * 16u + k];
+    if (pred_tok >= 128000u) pred_tok = 127999u;
+    device const float* sh = sel + ulong(pos) * 256ul;
+    device const ushort* pr = pred + ulong(pred_tok) * 256ul;
+    uint tokens[16];
+#pragma unroll
+    for (uint c = 0; c < 16u; ++c) {
+        uint t = cand[pos * 16u + c];
+        tokens[c] = (t < 128000u) ? t : 127999u;
+    }
+    float acc[16];
+#pragma unroll
+    for (uint c = 0; c < 16u; ++c) acc[c] = 0.0f;
+    for (uint i = 0; i < 8u; ++i) {
+        uint d = lane + i * 32u;
+        float ctx = df_bf16_to_f32(pr[d]) * df_bf16_round(sh[d]);
+#pragma unroll
+        for (uint c = 0; c < 16u; ++c) {
+            acc[c] += ctx * df_bf16_to_f32(succ[ulong(tokens[c]) * 256ul + ulong(d)]);
+        }
+    }
+#pragma unroll
+    for (uint c = 0; c < 16u; ++c) {
+        float s = simd_sum(acc[c]);
+        if (lane == 0u) {
+            edges[(ulong(pos) * 16ul + ulong(k)) * 16ul + ulong(c)] = s;
+        }
+    }
+}
+
+kernel void df_greedy(
+    device const uint* cand [[buffer(0)]],
+    device const float* unary [[buffer(1)]],
+    device const float* edges [[buffer(2)]],
+    device uint* out [[buffer(3)]],
+    constant uint* p [[buffer(4)]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    if (tid != 0u) return;
+    uint width = p[0];
+    uint pred = 0u;
+    for (uint pos = 0; pos < width; ++pos) {
+        uint base = pos * 16u;
+        uint sel = 0u;
+        // Down-weight the selector transition against the unary draft score;
+        // proposals remain advisory, and 0.75 raised chain acceptance.
+        float best = unary[base] + 0.75f * edges[(base + pred) * 16u];
+        for (uint c = 1u; c < 16u; ++c) {
+            float s = unary[base + c] + 0.75f * edges[(base + pred) * 16u + c];
+            if (s > best) {
+                best = s;
+                sel = c;
+            }
+        }
+        out[pos] = cand[base + sel];
+        pred = sel;
+    }
+}
+"""
+
+/// Shape and borrowed packed matrix for one projection.
+priv struct DfDense {
+    weight: metal.Buffer,
+    out_dim: u64,
+    in_dim: u64,
+}
+
+/// Affine Q4 TensorOps/MPP copy of a projection (weights and BF16 params).
+priv struct DfMppDense {
+    weights: metal.Buffer,
+    scales: metal.Buffer,
+    biases: metal.Buffer,
+    out_dim: u64,
+    in_dim: u64,
+}
+
+priv struct DfPipes {
+    embed: metal.Pipeline,
+    compact: Compact,
+    norm: metal.Pipeline,
+    pack: metal.Pipeline,
+    conv0: metal.Pipeline,
+    conv1: metal.Pipeline,
+    swiglu: metal.Pipeline,
+    q_prepare: metal.Pipeline,
+    kv_prepare: metal.Pipeline,
+    attention: metal.Pipeline,
+    top_shard: metal.Pipeline,
+    top_merge: metal.Pipeline,
+    edges: metal.Pipeline,
+    greedy: metal.Pipeline,
+}
+
+priv fn df_pipeline(dev: metal.Device, lib: metal.Library, name: str) -> metal.Pipeline needs { metal.MetalSys } fails { metal.Error } {
+    let f = lib.new_function(name)?
+    defer f.close()
+    dev.new_pipeline(f)?
+}
+
+priv fn DfPipes.new(dev: metal.Device) -> DfPipes needs { metal.MetalSys } fails { metal.Error } {
+    let opts = metal.CompileOptions.new()
+    opts.set_fast_math(false)
+    defer opts.close()
+    let lib = dev.new_library_with_options(DF_MSL, opts)?
+    defer lib.close()
+    let embed = df_pipeline(dev, lib, "df_embed")?
+    errdefer embed.close()
+    let compact = new_compact(dev)?
+    errdefer compact_close(move compact)
+    let norm = df_pipeline(dev, lib, "df_norm")?
+    errdefer norm.close()
+    let pack = df_pipeline(dev, lib, "df_pack_capture")?
+    errdefer pack.close()
+    let conv0 = df_pipeline(dev, lib, "df_conv0")?
+    errdefer conv0.close()
+    let conv1 = df_pipeline(dev, lib, "df_conv1_add")?
+    errdefer conv1.close()
+    let swiglu = df_pipeline(dev, lib, "df_swiglu")?
+    errdefer swiglu.close()
+    let q_prepare = df_pipeline(dev, lib, "df_q_prepare")?
+    errdefer q_prepare.close()
+    let kv_prepare = df_pipeline(dev, lib, "df_kv_prepare")?
+    errdefer kv_prepare.close()
+    let attention = df_pipeline(dev, lib, "df_attention")?
+    errdefer attention.close()
+    let top_shard = df_pipeline(dev, lib, "df_top_shard")?
+    errdefer top_shard.close()
+    let top_merge = df_pipeline(dev, lib, "df_top_merge")?
+    errdefer top_merge.close()
+    let edges = df_pipeline(dev, lib, "df_edges")?
+    errdefer edges.close()
+    let greedy = df_pipeline(dev, lib, "df_greedy")?
+    errdefer greedy.close()
+    DfPipes {
+        embed, compact, norm, pack, conv0, conv1, swiglu,
+        q_prepare, kv_prepare, attention, top_shard, top_merge, edges, greedy,
+    }
+}
+
+priv fn DfPipes.close(move p: DfPipes) needs { metal.MetalSys } {
+    p.embed.close()
+    compact_close(move p.compact)
+    p.norm.close()
+    p.pack.close()
+    p.conv0.close()
+    p.conv1.close()
+    p.swiglu.close()
+    p.q_prepare.close()
+    p.kv_prepare.close()
+    p.attention.close()
+    p.top_shard.close()
+    p.top_merge.close()
+    p.edges.close()
+    p.greedy.close()
+}
+
+priv struct DfLayer {
+    input_norm: metal.Buffer,
+    attn_conv_base: metal.Buffer,
+    attn_conv: DfDense,
+    q_proj: DfDense,
+    k_proj: DfDense,
+    v_proj: DfDense,
+    q_norm: metal.Buffer,
+    k_norm: metal.Buffer,
+    out_proj: DfDense,
+    post_norm: metal.Buffer,
+    mlp_conv_base: metal.Buffer,
+    mlp_conv: DfDense,
+    w1: DfDense,
+    w2: DfDense,
+    w3: DfDense,
+}
+
+priv struct DfScratch {
+    app_cap: metal.Buffer,
+    app_bf16: metal.Buffer,
+    app_ctx: metal.Buffer,
+    app_norm: metal.Buffer,
+    app_k: metal.Buffer,
+    app_v: metal.Buffer,
+    h: metal.Buffer,
+    nrm: metal.Buffer,
+    x: metal.Buffer,
+    y: metal.Buffer,
+    p1: metal.Buffer,
+    p2: metal.Buffer,
+    k: metal.Buffer,
+    v: metal.Buffer,
+    dyn: metal.Buffer,
+    logits: metal.Buffer,
+    sel: metal.Buffer,
+    shard_val: metal.Buffer,
+    shard_id: metal.Buffer,
+    cand: metal.Buffer,
+    unary: metal.Buffer,
+    edges: metal.Buffer,
+    prop: metal.Buffer,
+}
+
+priv fn DfScratch.new(dev: metal.Device) -> DfScratch needs { metal.MetalSys } fails { metal.Error } {
+    let app_cap = dev.new_buffer(16 * 10240 * 4)?
+    errdefer app_cap.close()
+    let app_bf16 = dev.new_buffer(16 * 10240 * 2)?
+    errdefer app_bf16.close()
+    let app_ctx = dev.new_buffer(16 * 2048 * 4)?
+    errdefer app_ctx.close()
+    let app_norm = dev.new_buffer(16 * 2048 * 4)?
+    errdefer app_norm.close()
+    let app_k = dev.new_buffer(16 * 512 * 4)?
+    errdefer app_k.close()
+    let app_v = dev.new_buffer(16 * 512 * 4)?
+    errdefer app_v.close()
+    let h = dev.new_buffer(16 * 2048 * 4)?
+    errdefer h.close()
+    let nrm = dev.new_buffer(16 * 2048 * 4)?
+    errdefer nrm.close()
+    let x = dev.new_buffer(16 * 2048 * 4)?
+    errdefer x.close()
+    let y = dev.new_buffer(16 * 2048 * 4)?
+    errdefer y.close()
+    let p1 = dev.new_buffer(16 * 6144 * 4)?
+    errdefer p1.close()
+    let p2 = dev.new_buffer(16 * 6144 * 4)?
+    errdefer p2.close()
+    let k = dev.new_buffer(16 * 512 * 4)?
+    errdefer k.close()
+    let v = dev.new_buffer(16 * 512 * 4)?
+    errdefer v.close()
+    let dyn = dev.new_buffer(16 * 512 * 4)?
+    errdefer dyn.close()
+    let logits = dev.new_buffer(16 * 128000 * 4)?
+    errdefer logits.close()
+    let sel = dev.new_buffer(16 * 256 * 4)?
+    errdefer sel.close()
+    let shard_val = dev.new_buffer(16 * 4096 * 4)?
+    errdefer shard_val.close()
+    let shard_id = dev.new_buffer(16 * 4096 * 4)?
+    errdefer shard_id.close()
+    let cand = dev.new_buffer(16 * 16 * 4)?
+    errdefer cand.close()
+    let unary = dev.new_buffer(16 * 16 * 4)?
+    errdefer unary.close()
+    let edges = dev.new_buffer(16 * 256 * 4)?
+    errdefer edges.close()
+    let prop = dev.new_buffer(16 * 4)?
+    errdefer prop.close()
+    DfScratch {
+        app_cap, app_bf16, app_ctx, app_norm, app_k, app_v,
+        h, nrm, x, y, p1, p2, k, v, dyn,
+        logits, sel, shard_val, shard_id, cand, unary, edges, prop,
+    }
+}
+
+priv fn DfScratch.close(move s: DfScratch) needs { metal.MetalSys } {
+    s.app_cap.close()
+    s.app_bf16.close()
+    s.app_ctx.close()
+    s.app_norm.close()
+    s.app_k.close()
+    s.app_v.close()
+    s.h.close()
+    s.nrm.close()
+    s.x.close()
+    s.y.close()
+    s.p1.close()
+    s.p2.close()
+    s.k.close()
+    s.v.close()
+    s.dyn.close()
+    s.logits.close()
+    s.sel.close()
+    s.shard_val.close()
+    s.shard_id.close()
+    s.cand.close()
+    s.unary.close()
+    s.edges.close()
+    s.prop.close()
+}
+
+priv fn df_close_buffers(move buffers: Vec<metal.Buffer>) needs { metal.MetalSys } {
+    while buffers.len() > 0 {
+        let next = try { buffers.pop()? } catch {
+            std.NotFound { .. } => break
+        }
+        next.close()
+    }
+}
+
+priv fn df_alloc_vec(dev: metal.Device, count: u64, bytes: u64) -> Vec<metal.Buffer> needs { metal.MetalSys } fails { metal.Error } {
+    let buffers: Vec<metal.Buffer> = Vec.with_capacity(count)
+    let i = 0u64
+    while i < count {
+        let b = try {
+            dev.new_buffer(bytes)?
+        } catch {
+            metal.Error { message } => {
+                df_close_buffers(move buffers)
+                fail metal.Error { message }
+            }
+        }
+        buffers.push(b)
+        i += 1
+    }
+    buffers
+}
+
+priv fn df_dense_load(w: DraftWeights, name: str, out_dim: u64, in_dim: u64) -> DfDense fails { metal.Error } {
+    let weight = w.get(name)?
+    DfDense { weight, out_dim, in_dim }
+}
+
+// Single dense projection helper: y[rows, out_dim] = x[xrow.., in_dim] @ w^T.
+// This is the only place linear matmuls are dispatched.
+priv fn df_dense_apply(
+    pipes: DfPipes,
+    enc: metal.Encoder,
+    w: DfDense,
+    x: metal.Buffer,
+    xrow: u64,
+    rows: u64,
+    y: metal.Buffer,
+) needs { metal.MetalSys } fails { metal.Error } {
+    compact_project(pipes.compact, enc, x, w.weight, y, w.in_dim, w.out_dim, rows, xrow)?
+}
+
+priv fn df_embed(enc: metal.Encoder, pipes: DfPipes, table: metal.Buffer, x: metal.Buffer, anchor: u32, rows: u64) needs { metal.MetalSys } fails { metal.Error } {
+    let p: [u32; 2] = [rows.to_u32(), anchor]
+    enc.set_pipeline(pipes.embed)?
+    enc.set_buffer(0, table, 0)?
+    enc.set_buffer(1, x, 0)?
+    enc.set_u32s(2, p)?
+    enc.dispatch((rows * 2048 + 255) / 256, 1, 1, 256, 1, 1)?
+    enc.memory_barrier(.Buffers)?
+}
+
+priv fn df_norm(enc: metal.Encoder, pipes: DfPipes, x: metal.Buffer, weight: metal.Buffer, y: metal.Buffer, rows: u64) needs { metal.MetalSys } fails { metal.Error } {
+    let eps: f32 = DF_EPS
+    let p: [u32; 2] = [rows.to_u32(), eps.to_bits()]
+    enc.set_pipeline(pipes.norm)?
+    enc.set_buffer(0, x, 0)?
+    enc.set_buffer(1, weight, 0)?
+    enc.set_buffer(2, y, 0)?
+    enc.set_u32s(3, p)?
+    enc.dispatch(rows, 1, 1, 32, 1, 1)?
+    enc.memory_barrier(.Buffers)?
+}
+
+priv fn df_pack(enc: metal.Encoder, pipes: DfPipes, taps: metal.Buffer, cap: metal.Buffer, rows: u64, row_start: u64, plane_stride: u64) needs { metal.MetalSys } fails { metal.Error } {
+    let p: [u32; 3] = [rows.to_u32(), row_start.to_u32(), plane_stride.to_u32()]
+    enc.set_pipeline(pipes.pack)?
+    enc.set_buffer(0, taps, 0)?
+    enc.set_buffer(1, cap, 0)?
+    enc.set_u32s(2, p)?
+    enc.dispatch((rows * 10240 + 255) / 256, 1, 1, 256, 1, 1)?
+    enc.memory_barrier(.Buffers)?
+}
+
+priv fn df_conv0(enc: metal.Encoder, pipes: DfPipes, x: metal.Buffer, dyn: metal.Buffer, base: metal.Buffer, out: metal.Buffer, rows: u64) needs { metal.MetalSys } fails { metal.Error } {
+    let p: [u32; 1] = [rows.to_u32()]
+    enc.set_pipeline(pipes.conv0)?
+    enc.set_buffer(0, x, 0)?
+    enc.set_buffer(1, dyn, 0)?
+    enc.set_buffer(2, base, 0)?
+    enc.set_buffer(3, out, 0)?
+    enc.set_u32s(4, p)?
+    enc.dispatch((rows * 2048 + 255) / 256, 1, 1, 256, 1, 1)?
+    enc.memory_barrier(.Buffers)?
+}
+
+priv fn df_conv1(enc: metal.Encoder, pipes: DfPipes, h: metal.Buffer, y: metal.Buffer, dyn: metal.Buffer, base: metal.Buffer, rows: u64) needs { metal.MetalSys } fails { metal.Error } {
+    let p: [u32; 1] = [rows.to_u32()]
+    enc.set_pipeline(pipes.conv1)?
+    enc.set_buffer(0, h, 0)?
+    enc.set_buffer(1, y, 0)?
+    enc.set_buffer(2, dyn, 0)?
+    enc.set_buffer(3, base, 0)?
+    enc.set_u32s(4, p)?
+    enc.dispatch((rows * 2048 + 255) / 256, 1, 1, 256, 1, 1)?
+    enc.memory_barrier(.Buffers)?
+}
+
+priv fn df_swiglu(enc: metal.Encoder, pipes: DfPipes, gate: metal.Buffer, up: metal.Buffer, rows: u64) needs { metal.MetalSys } fails { metal.Error } {
+    let p: [u32; 1] = [rows.to_u32()]
+    enc.set_pipeline(pipes.swiglu)?
+    enc.set_buffer(0, gate, 0)?
+    enc.set_buffer(1, up, 0)?
+    enc.set_u32s(2, p)?
+    enc.dispatch((rows * 6144 + 255) / 256, 1, 1, 256, 1, 1)?
+    enc.memory_barrier(.Buffers)?
+}
+
+priv fn df_q_prepare(enc: metal.Encoder, pipes: DfPipes, q: metal.Buffer, norm: metal.Buffer, rows: u64, start: u64) needs { metal.MetalSys } fails { metal.Error } {
+    let p: [u32; 2] = [rows.to_u32(), start.to_u32()]
+    enc.set_pipeline(pipes.q_prepare)?
+    enc.set_buffer(0, q, 0)?
+    enc.set_buffer(1, norm, 0)?
+    enc.set_u32s(2, p)?
+    enc.dispatch(rows * 16, 1, 1, 32, 1, 1)?
+    enc.memory_barrier(.Buffers)?
+}
+
+priv fn df_kv_prepare(enc: metal.Encoder, pipes: DfPipes, k: metal.Buffer, v: metal.Buffer, norm: metal.Buffer, ck: metal.Buffer, cv: metal.Buffer, rows: u64, start: u64) needs { metal.MetalSys } fails { metal.Error } {
+    let p: [u32; 2] = [rows.to_u32(), start.to_u32()]
+    enc.set_pipeline(pipes.kv_prepare)?
+    enc.set_buffer(0, k, 0)?
+    enc.set_buffer(1, v, 0)?
+    enc.set_buffer(2, norm, 0)?
+    enc.set_buffer(3, ck, 0)?
+    enc.set_buffer(4, cv, 0)?
+    enc.set_u32s(5, p)?
+    enc.dispatch(rows * 4, 1, 1, 32, 1, 1)?
+    enc.memory_barrier(.Buffers)?
+}
+
+priv fn df_attention(enc: metal.Encoder, pipes: DfPipes, q: metal.Buffer, ck: metal.Buffer, cv: metal.Buffer, out: metal.Buffer, rows: u64, start: u64) needs { metal.MetalSys } fails { metal.Error } {
+    let p: [u32; 3] = [rows.to_u32(), start.to_u32(), (start + rows).to_u32()]
+    enc.set_pipeline(pipes.attention)?
+    enc.set_buffer(0, q, 0)?
+    enc.set_buffer(1, ck, 0)?
+    enc.set_buffer(2, cv, 0)?
+    enc.set_buffer(3, out, 0)?
+    enc.set_u32s(4, p)?
+    enc.dispatch(rows * 16, 1, 1, 256, 1, 1)?
+    enc.memory_barrier(.Buffers)?
+}
+
+priv fn df_top_shard(enc: metal.Encoder, pipes: DfPipes, logits: metal.Buffer, shard_val: metal.Buffer, shard_id: metal.Buffer, width: u64) needs { metal.MetalSys } fails { metal.Error } {
+    enc.set_pipeline(pipes.top_shard)?
+    enc.set_buffer(0, logits, 0)?
+    enc.set_buffer(1, shard_val, 0)?
+    enc.set_buffer(2, shard_id, 0)?
+    enc.dispatch(width, 1, 1, 256, 1, 1)?
+    enc.memory_barrier(.Buffers)?
+}
+
+priv fn df_top_merge(enc: metal.Encoder, pipes: DfPipes, shard_val: metal.Buffer, shard_id: metal.Buffer, cand: metal.Buffer, unary: metal.Buffer, width: u64) needs { metal.MetalSys } fails { metal.Error } {
+    enc.set_pipeline(pipes.top_merge)?
+    enc.set_buffer(0, shard_val, 0)?
+    enc.set_buffer(1, shard_id, 0)?
+    enc.set_buffer(2, cand, 0)?
+    enc.set_buffer(3, unary, 0)?
+    enc.dispatch(width, 1, 1, 256, 1, 1)?
+    enc.memory_barrier(.Buffers)?
+}
+
+priv fn df_edges(enc: metal.Encoder, pipes: DfPipes, sel: metal.Buffer, pred: metal.Buffer, succ: metal.Buffer, cand: metal.Buffer, edges: metal.Buffer, width: u64, anchor: u32) needs { metal.MetalSys } fails { metal.Error } {
+    let p: [u32; 2] = [width.to_u32(), anchor]
+    enc.set_pipeline(pipes.edges)?
+    enc.set_buffer(0, sel, 0)?
+    enc.set_buffer(1, pred, 0)?
+    enc.set_buffer(2, succ, 0)?
+    enc.set_buffer(3, cand, 0)?
+    enc.set_buffer(4, edges, 0)?
+    enc.set_u32s(5, p)?
+    enc.dispatch(width * 16, 1, 1, 32, 1, 1)?
+    enc.memory_barrier(.Buffers)?
+}
+
+priv fn df_greedy(enc: metal.Encoder, pipes: DfPipes, cand: metal.Buffer, unary: metal.Buffer, edges: metal.Buffer, out: metal.Buffer, width: u64) needs { metal.MetalSys } fails { metal.Error } {
+    let p: [u32; 1] = [width.to_u32()]
+    enc.set_pipeline(pipes.greedy)?
+    enc.set_buffer(0, cand, 0)?
+    enc.set_buffer(1, unary, 0)?
+    enc.set_buffer(2, edges, 0)?
+    enc.set_buffer(3, out, 0)?
+    enc.set_u32s(4, p)?
+    enc.dispatch(1, 1, 1, 1, 1, 1)?
+    enc.memory_barrier(.Buffers)?
+}
+
+/// Loaded DFlash2 draft: weights, compiled pipelines, layer caches and scratch.
+pub struct Draft {
+    weights: DraftWeights,
+    head: DfDense,
+    pipes: DfPipes,
+    q4: Option<nn_metal.Q4>,
+    fc: DfDense,
+    fc_mpp: Option<DfMppDense>,
+    hidden_norm: metal.Buffer,
+    final_norm: metal.Buffer,
+    sel_proj: DfDense,
+    pred: metal.Buffer,
+    succ: metal.Buffer,
+    layers: Vec<DfLayer>,
+    cache_k: Vec<metal.Buffer>,
+    cache_v: Vec<metal.Buffer>,
+    scratch: DfScratch,
+    capacity: u64,
+}
+
+priv fn df_load_layer(w: DraftWeights, i: u64) -> DfLayer fails { metal.Error } {
+    let p = "layers.${i}"
+    let a = "$p.self_attn"
+    let input_norm = w.get("$p.input_layernorm.weight")?
+    let attn_conv_base = w.get("$p.attention_conv.base_kernel")?
+    let attn_conv = df_dense_load(w, "$p.attention_conv.kernel_projection.weight", 512, 2048)?
+    let q_proj = df_dense_load(w, "$a.q_proj.weight", 2048, 2048)?
+    let k_proj = df_dense_load(w, "$a.k_proj.weight", 512, 2048)?
+    let v_proj = df_dense_load(w, "$a.v_proj.weight", 512, 2048)?
+    let q_norm = w.get("$a.q_layernorm.weight")?
+    let k_norm = w.get("$a.k_layernorm.weight")?
+    let out_proj = df_dense_load(w, "$a.out_proj.weight", 2048, 2048)?
+    let post_norm = w.get("$p.post_attention_layernorm.weight")?
+    let mlp_conv_base = w.get("$p.mlp_conv.base_kernel")?
+    let mlp_conv = df_dense_load(w, "$p.mlp_conv.kernel_projection.weight", 512, 2048)?
+    let w1 = df_dense_load(w, "$p.mlp.w1.weight", 6144, 2048)?
+    let w2 = df_dense_load(w, "$p.mlp.w2.weight", 2048, 6144)?
+    let w3 = df_dense_load(w, "$p.mlp.w3.weight", 6144, 2048)?
+    DfLayer {
+        input_norm, attn_conv_base, attn_conv, q_proj, k_proj, v_proj,
+        q_norm, k_norm, out_proj, post_norm, mlp_conv_base, mlp_conv,
+        w1, w2, w3,
+    }
+}
+
+/// Load the draft checkpoint and allocate all caches/scratch for `capacity`.
+/// Affine Q4 TensorOps/MPP is optional: it is skipped when
+/// `TRELLIS_BLOOD_NO_MPP=1` or when Metal 4 TensorOps is unavailable, and
+/// `Draft.append` then uses the compact `fc` projection instead.
+pub fn Draft.load(dev: metal.Device, dir: str, table: metal.Buffer, capacity: u64) -> Draft needs { metal.MetalSys, std.sys.Fs, std.sys.Env } fails { metal.Error } {
+    if capacity == 0 || capacity > DF_MAX_CAPACITY {
+        fail metal.Error { message: "DFlash2 capacity must be in 1..=$DF_MAX_CAPACITY" }
+    }
+    let pipes = DfPipes.new(dev)?
+    errdefer pipes.close()
+    let no_mpp = match std.sys.Env.var("TRELLIS_BLOOD_NO_MPP") {
+        .Some(value) => value == "1",
+        .None => false,
+    }
+    let q4: Option<nn_metal.Q4> = if no_mpp {
+        Option<nn_metal.Q4>.None
+    } else {
+        let attempt: Option<nn_metal.Q4> = try {
+            let q = nn_metal.Q4.new(dev)?
+            Option<nn_metal.Q4>.Some(q)
+        } catch {
+            metal.Error { message } => Option<nn_metal.Q4>.None,
+        }
+        attempt
+    }
+    errdefer {
+        match move q4 {
+            .Some(q) => nn_metal.Q4.close(move q),
+            .None => {}
+        }
+    }
+    let weights = load_draft_weights(dev, dir, pipes.compact, q4, table)?
+    errdefer weights.close()
+    let head = df_dense_load(weights, "lm_head.weight", DF_VOCAB, DF_HIDDEN)?
+    let fc = df_dense_load(weights, "fc.weight", 2048, 10240)?
+    let fc_mpp: Option<DfMppDense> = match q4 {
+        .Some(q) => .Some(DfMppDense {
+            weights: weights.get("fc.weight.mpp.weights")?,
+            scales: weights.get("fc.weight.mpp.scales")?,
+            biases: weights.get("fc.weight.mpp.biases")?,
+            out_dim: 2048,
+            in_dim: 10240,
+        }),
+        .None => Option<DfMppDense>.None,
+    }
+    let hidden_norm = weights.get("hidden_norm.weight")?
+    let final_norm = weights.get("norm.weight")?
+    let sel_proj = df_dense_load(weights, "candidate_selector.hidden_projection.weight", 256, 2048)?
+    let pred = weights.get("candidate_selector.predecessor_codebook")?
+    let succ = weights.get("candidate_selector.successor_codebook")?
+
+    let layers: Vec<DfLayer> = Vec.with_capacity(DF_LAYERS)
+    for i in 0..DF_LAYERS {
+        layers.push(df_load_layer(weights, i)?)
+    }
+
+    let cache_bytes = capacity * 512 * 2
+    let cache_k = df_alloc_vec(dev, DF_LAYERS, cache_bytes)?
+    errdefer df_close_buffers(move cache_k)
+    let cache_v = df_alloc_vec(dev, DF_LAYERS, cache_bytes)?
+    errdefer df_close_buffers(move cache_v)
+    let scratch = DfScratch.new(dev)?
+    errdefer DfScratch.close(move scratch)
+
+    Draft {
+        weights, head, pipes, q4, fc, fc_mpp, hidden_norm, final_norm, sel_proj, pred, succ,
+        layers, cache_k, cache_v, scratch, capacity,
+    }
+}
+
+/// Close every compiled pipeline, scratch/cache buffer and the weight bundle.
+pub fn Draft.close(move d: Draft) needs { metal.MetalSys } {
+    d.scratch.close()
+    df_close_buffers(move d.cache_v)
+    df_close_buffers(move d.cache_k)
+    match move d.q4 {
+        .Some(q) => nn_metal.Q4.close(move q),
+        .None => {}
+    }
+    d.pipes.close()
+    d.weights.close()
+}
+
+// Apply the draft context projection for one <=16-row slice. The optional
+// TensorOps path casts to padded BF16 and projects from the MPP Q4 copy; any
+// disabled/unavailable Q4 falls back bit-for-bit to the compact projection.
+priv fn df_fc_project(d: Draft, enc: metal.Encoder, x: metal.Buffer, y: metal.Buffer, rows: u64)
+    needs { metal.MetalSys } fails { metal.Error } {
+    if rows <= 16u64 {
+        match d.q4 {
+            .Some(q) => match d.fc_mpp {
+                .Some(m) => {
+                    nn_metal.Q4.cast_activation(q, enc, x, d.scratch.app_bf16, 10240, rows)?
+                    nn_metal.Q4.project(q, enc, d.scratch.app_bf16, m.weights, m.scales, m.biases, y, rows, 2048, 10240)?
+                    return ()
+                }
+                .None => {}
+            },
+            .None => {}
+        }
+    }
+    df_dense_apply(d.pipes, enc, d.fc, x, 0, rows, y)?
+}
+
+/// Commit target context taps [5,PREFILL_CHUNK,2048] (planes 2,6,10,18,22;
+/// rows `0..count` of each plane) into the draft context KV at positions
+/// start..start+count. Rows are packed and applied in 16-row slices through
+/// the fixed 16-row draft scratch.
+pub fn Draft.append(
+    d: Draft,
+    enc: metal.Encoder,
+    taps: metal.Buffer,
+    start: u64,
+    count: u64,
+) needs { metal.MetalSys } fails { metal.Error } {
+    if count == 0 || count > PREFILL_CHUNK {
+        fail metal.Error { message: "DFlash2 append count must be in 1..=$PREFILL_CHUNK" }
+    }
+    if start > d.capacity || count > d.capacity - start {
+        fail metal.Error { message: "DFlash2 append beyond capacity" }
+    }
+    if taps.length() < 5 * PREFILL_CHUNK * 2048 * 4 {
+        fail metal.Error { message: "DFlash2 taps buffer too small" }
+    }
+    let s = d.scratch
+    let done: u64 = 0
+    while done < count {
+        let rows = if count - done > 16 { 16u64 } else { count - done }
+        df_pack(enc, d.pipes, taps, s.app_cap, rows, done, PREFILL_CHUNK)?
+        df_fc_project(d, enc, s.app_cap, s.app_ctx, rows)?
+        df_norm(enc, d.pipes, s.app_ctx, d.hidden_norm, s.app_norm, rows)?
+        for i in 0..DF_LAYERS {
+            df_dense_apply(d.pipes, enc, d.layers[i].k_proj, s.app_norm, 0, rows, s.app_k)?
+            df_dense_apply(d.pipes, enc, d.layers[i].v_proj, s.app_norm, 0, rows, s.app_v)?
+            df_kv_prepare(enc, d.pipes, s.app_k, s.app_v, d.layers[i].k_norm, d.cache_k[i], d.cache_v[i], rows, start + done)?
+        }
+        done += rows
+    }
+}
+
+/// Run one synchronous draft proposal block and return `width` greedy token IDs.
+pub fn Draft.propose(
+    d: Draft,
+    queue: metal.Queue,
+    embedding: metal.Buffer,
+    anchor: u32,
+    start: u64,
+    width: u64,
+) -> Vec<u32> needs { metal.MetalSys } fails { metal.Error } {
+    if width == 0 || width > DF_MAX_WIDTH {
+        fail metal.Error { message: "DFlash2 width must be in 1..=15" }
+    }
+    if anchor >= DF_VOCAB.to_u32() {
+        fail metal.Error { message: "DFlash2 anchor token out of range" }
+    }
+    if start > d.capacity || width + 1 > d.capacity - start {
+        fail metal.Error { message: "DFlash2 propose beyond capacity" }
+    }
+    if embedding.length() < DF_VOCAB * DF_HIDDEN * 2 {
+        fail metal.Error { message: "DFlash2 target embedding buffer too small" }
+    }
+    let rows = width + 1
+    let s = d.scratch
+    let cb = queue.new_command_buffer()?
+    defer cb.close()
+    let enc = cb.compute_encoder()?
+    defer enc.close()
+
+    df_embed(enc, d.pipes, embedding, s.h, anchor, rows)?
+    for i in 0..DF_LAYERS {
+        df_norm(enc, d.pipes, s.h, d.layers[i].input_norm, s.nrm, rows)?
+        df_dense_apply(d.pipes, enc, d.layers[i].attn_conv, s.nrm, 0, rows, s.dyn)?
+        df_conv0(enc, d.pipes, s.nrm, s.dyn, d.layers[i].attn_conv_base, s.x, rows)?
+        df_dense_apply(d.pipes, enc, d.layers[i].q_proj, s.x, 0, rows, s.p1)?
+        df_dense_apply(d.pipes, enc, d.layers[i].k_proj, s.x, 0, rows, s.k)?
+        df_dense_apply(d.pipes, enc, d.layers[i].v_proj, s.x, 0, rows, s.v)?
+        df_q_prepare(enc, d.pipes, s.p1, d.layers[i].q_norm, rows, start)?
+        df_kv_prepare(enc, d.pipes, s.k, s.v, d.layers[i].k_norm, d.cache_k[i], d.cache_v[i], rows, start)?
+        df_attention(enc, d.pipes, s.p1, d.cache_k[i], d.cache_v[i], s.nrm, rows, start)?
+        df_dense_apply(d.pipes, enc, d.layers[i].out_proj, s.nrm, 0, rows, s.y)?
+        df_conv1(enc, d.pipes, s.h, s.y, s.dyn, d.layers[i].attn_conv_base, rows)?
+
+        df_norm(enc, d.pipes, s.h, d.layers[i].post_norm, s.nrm, rows)?
+        df_dense_apply(d.pipes, enc, d.layers[i].mlp_conv, s.nrm, 0, rows, s.dyn)?
+        df_conv0(enc, d.pipes, s.nrm, s.dyn, d.layers[i].mlp_conv_base, s.x, rows)?
+        df_dense_apply(d.pipes, enc, d.layers[i].w1, s.x, 0, rows, s.p1)?
+        df_dense_apply(d.pipes, enc, d.layers[i].w3, s.x, 0, rows, s.p2)?
+        df_swiglu(enc, d.pipes, s.p1, s.p2, rows)?
+        df_dense_apply(d.pipes, enc, d.layers[i].w2, s.p1, 0, rows, s.y)?
+        df_conv1(enc, d.pipes, s.h, s.y, s.dyn, d.layers[i].mlp_conv_base, rows)?
+    }
+    df_norm(enc, d.pipes, s.h, d.final_norm, s.nrm, rows)?
+    df_dense_apply(d.pipes, enc, d.sel_proj, s.nrm, 1, width, s.sel)?
+    df_dense_apply(d.pipes, enc, d.head, s.nrm, 1, width, s.logits)?
+    df_top_shard(enc, d.pipes, s.logits, s.shard_val, s.shard_id, width)?
+    df_top_merge(enc, d.pipes, s.shard_val, s.shard_id, s.cand, s.unary, width)?
+    df_edges(enc, d.pipes, s.sel, d.pred, d.succ, s.cand, s.edges, width, anchor)?
+    df_greedy(enc, d.pipes, s.cand, s.unary, s.edges, s.prop, width)?
+
+    enc.end()?
+    cb.commit()?
+    cb.wait()?
+
+    let raw: [f32; 16] = [0.0f32; 16]
+    s.prop.read_f32(0, mut raw)?
+    let ids: Vec<u32> = Vec.with_capacity(width)
+    for i in 0..width {
+        ids.push(raw[i].to_bits())
+    }
+    ids
+}

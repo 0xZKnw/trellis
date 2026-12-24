@@ -76,6 +76,27 @@ With the desktop bundle built, run `python3 tools/check_moe.py --full "$MODEL_DI
 for a functional check under the shared GPU lock. For a standalone build, add
 `--engine ./lfm3_blood`. Muse runs the text-only checks. It checks the selected
 architecture, two short French answers, interruption and recovery.
+
+To check how many tokens the CLI actually processes, use the synthetic
+prefill diagnostic on macOS. Choose an unused output directory and set
+`--tokens` explicitly. Large inputs can occupy the GPU for hours.
+
+```sh
+python3 tools/check_moe_window.py ./lfm3_blood "$MODEL_DIR" .bench/window-01 \
+    --tokens 2048 --timeout 600 --authorize-gpu
+```
+
+The diagnostic acquires the shared GPU lock and stops if it is busy. It
+requests a context equal to the input length and generates zero tokens.
+Inspect `stderr` for live progress. `summary.json` records the last reported
+chunk even on timeout, a sampled process RSS peak when available, and the
+SHA-256 of the engine. A pass requires the correct token echo, increasing
+progress through the final chunk, consistent timings and a full finite logit
+vector. The default timeout is 6,900 seconds; the sampled RSS guard is
+12 GiB. RSS excludes some Metal allocations. This check covers prefill,
+leaving retrieval quality and performance qualification to separate tests.
+Run `python3 tools/test_check_moe_window.py` for CPU-only tests.
+
 To compare Qwen4 logits (`forward`) or Nano greedy IDs (`nemo`) using a
 compatible external reference executable, run
 `python3 tools/compare_moe.py --rust "$RUST_ORACLE" "$MODEL_DIR"` in an

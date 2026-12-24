@@ -1,4 +1,4 @@
-"""Functional (non-benchmark) check of local MoE chat and Agent on the bundled engine."""
+"""Functional (non-benchmark) check of sharded text models and supported Agent modes on the bundled engine."""
 
 import argparse
 import hashlib
@@ -158,7 +158,7 @@ def agent_turn(client, rid, arch, rendered, expected_marker):
 
 def run(engine, directory, full, allow_battery):
     arch = json.loads((directory / "config.json").read_bytes())["model_type"]
-    if arch not in {"nemochonk", "qwen4_moe"}:
+    if arch not in {"nemochonk", "qwen4_moe", "muse_glimmer"}:
         raise ValueError(arch)
     env = {
         k: os.environ[k] for k in ("PATH", "HOME", "USER", "TMPDIR") if k in os.environ
@@ -188,9 +188,9 @@ def run(engine, directory, full, allow_battery):
             raise ValueError("bridge does not advertise rendered_prompt_supported")
         for key in ("agent_loop_supported", "tool_rounds_supported", "workspace_features"):
             if ready.get(key) is not False:
-                raise ValueError(f"Blood MoE bridge: {key} must be false, got {ready.get(key)!r}")
+                raise ValueError(f"Blood bridge: {key} must be false, got {ready.get(key)!r}")
         turn(client, "fr", FRANCE, "Paris")
-        if full:
+        if full and arch != "muse_glimmer":
             # Real Agent scenario, desktop-side loop: tool call, tool result,
             # multi-turn rendered prompt in this architecture's own dialect.
             if arch == "nemochonk":
@@ -219,6 +219,7 @@ def run(engine, directory, full, allow_battery):
                 "alpha-42",
             )
             print(f"PASS Agent tool call/result: {marker} -> {result_answer!r}", flush=True)
+        if full:
             turn(client, "interrupt", FRANCE, "", cancel=True)
             turn(client, "pt", PORTUGAL, "Lisbonne")
     finally:

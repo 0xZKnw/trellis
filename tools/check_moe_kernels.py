@@ -1,4 +1,4 @@
-"""Run only the synthetic MoE Metal tests in a disposable Blood workspace."""
+"""Run only the synthetic MoE and Muse Metal tests in a disposable Blood workspace."""
 
 import argparse
 import shutil
@@ -19,10 +19,11 @@ def main():
         dest = Path(work)
         build_lfm3.stage_workspace(dest)
         suite = Path("lfm3/moe_gpu_tests.blood")
-        second = root / "tools/moe_projection_tests.blood"
         shutil.copyfile(root / "tools" / suite.name, dest / suite)
         with (dest / suite).open("a") as out:
-            out.write("\n" + second.read_text().split("namespace lfm3", 1)[1])
+            for name in ("moe_projection_tests.blood", "muse_gpu_tests.blood"):
+                source = (root / "tools" / name).read_text()
+                out.write("\n" + source.split("namespace lfm3", 1)[1])
         lock = qb.acquire_shared_lock(
             root.parent / "mix-stq1_0/build/lfm3-dflash2/gpu.lock", 0
         )

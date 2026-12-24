@@ -43,6 +43,10 @@ identifier `com.0xzknw.trellis-blood` are for local use. The build leaves
 - Select a local checkpoint on the Models page or set `TRELLIS_BLOOD_MODEL`.
   LFM3 1.7B EXL3 MCG (5 bpw v2 or 8 bpw) can use a LiquidAI BF16 draft
   via `TRELLIS_BLOOD_DFLASH2`. LFM3 takes priority during initial discovery.
+  Muse-Glimmer 1.5 30B EXL3 Mul1 3.0 bpw supports experimental text chat
+  on the Agent page, with up to 4,096 tokens for prompt and reply combined.
+  Select its local folder on the Models page. Media, project tools, MCP and
+  DFlash are unavailable for Muse. Its conversation is re-evaluated each turn.
   Mistral 5 Nano (NemoChonk turboderp or WynnD QAD), Qwen4 35B-A3B and
   Cyber-Frost 35B use sharded EXL3 Mul1 weights. The desktop does not hard-cap
   a family at 2,048 tokens: it passes the requested context to the engine,
@@ -55,7 +59,7 @@ identifier `com.0xzknw.trellis-blood` are for local use. The build leaves
   context for the same input. Full-length quality, peak memory and latency
   still require validation. History,
   drafts, attachments and tool results follow the negotiated limit. Drafts
-  are LFM3-only; Agent runs on every family through its own rendered prompt
+  are LFM3-only; LFM3, Nano and Qwen4 use model-specific Agent prompts
   (see Agent below).
   The Models page also accepts an absolute local folder path. Refresh scans
   the model registries and local directories, preserving valid selections.

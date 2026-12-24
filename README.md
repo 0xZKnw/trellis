@@ -13,7 +13,7 @@ This repository contains four programs:
 - **Local API:** [trellis-server](server/README.md) exposes the selected model
   through local OpenAI, Anthropic and Ollama text endpoints. It listens on
   loopback, requires an API key and supports streaming.
-- **Native LFM3, Mistral 5 Nano and Qwen4:** the Blood/Metal decoder in `lfm3/`, built as
+- **Native LFM3, Mistral 5 Nano, Qwen4 and Muse-Glimmer:** the Blood/Metal decoder in `lfm3/`, built as
   `./lfm3_blood`. It is native and runs without Python at runtime.
 - **Tiny CPU Trellis fixture:** the scalar CPU reference decoder in `runtime/`,
   built as `./trellis_decoder`. The **Trellis** sections below apply only to
@@ -26,6 +26,13 @@ For Mistral 5 Nano, the supported exports are NemoChonk EXL3 Mul1 2.12 bpw
 (turboderp and WynnD QAD) with `tekken.json`. For Qwen4 35B-A3B and
 Cyber-Frost 35B, the decoder expects `qwen4_moe`, EXL3 Mul1,
 `tokenizer.json` and the separate `ngram_embedding.safetensors` table.
+For **Muse-Glimmer 1.5 30B**, use the 3.0 bpw EXL3 Mul1 export
+[`Honkware/Muse-Glimmer-1.5-30B-exl3-3.0bpw`](https://huggingface.co/Honkware/Muse-Glimmer-1.5-30B-exl3-3.0bpw/tree/43024710a25b9aafbe4f226686bf0855ae89421f),
+including `config.json`, `generation_config.json` and `tokenizer.json`.
+This experimental decoder supports direct text replies and chat history.
+It has no image/video encoder, tool calls, MCP, DFlash or cross-turn KV reuse.
+The 4,096-token limit includes the formatted conversation and the reply.
+
 Keep the index and all its shards together. The engine validates headers,
 keeps the active expert weights in reusable Metal buffers and reads the
 required n-gram rows on demand. Leave `TRELLIS_BLOOD_DFLASH2` unset for these
@@ -39,6 +46,7 @@ and answer share this budget. Request a smaller allocation with
 | --- | ---: | --- |
 | Mistral 5 Nano | 327,680 | DSA |
 | Qwen4 and Cyber-Frost | 262,144 | QSA |
+| Muse-Glimmer 1.5 30B | 4,096 | 2,048-token sliding window; global every fourth layer |
 
 These limits describe allocation and admission. Quality, latency and peak
 Metal memory at the maximum lengths remain under evaluation. Above 61,440
@@ -65,7 +73,8 @@ python3 tools/build_lfm3.py --output ./lfm3_blood
 ```
 
 With the desktop bundle built, run `python3 tools/check_moe.py --full "$MODEL_DIR"`
-for a functional check under the shared GPU lock. It checks the selected
+for a functional check under the shared GPU lock. For a standalone build, add
+`--engine ./lfm3_blood`. Muse runs the text-only checks. It checks the selected
 architecture, two short French answers, interruption and recovery.
 To compare Qwen4 logits (`forward`) or Nano greedy IDs (`nemo`) using a
 compatible external reference executable, run

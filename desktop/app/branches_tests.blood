@@ -1,0 +1,167 @@
+namespace trellis
+
+priv fn branch_sample() -> App {
+    let s = App { active: 0i64, draft: "brouillon original", home_draft: "accueil", lab_period: LAB_PERIOD_ALL }
+    s.tasks.push(Task { id: "original", title: "Test", transcript: "privé", allowed_tools: ["bash"], turns: [
+        Turn { role: "user", content: "Bonjour", plan: true },
+        Turn { role: "assistant", content: "première réponse", reasoning: "note", metrics: r#"{"generated_tokens":3}"# },
+        Turn { role: "user", content: "suite" },
+        Turn { role: "assistant", content: "dernière réponse", metrics: r#"{"generated_tokens":4}"# },
+    ] })
+    s
+}
+
+test "Branche : préfixe isolé, sans privilèges, original et mesures conservés sur disque" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("trellis-branch")?
+        defer td.close_quiet()
+        let root = td.path()
+        let s = branch_sample()
+        s.project = root.clone()
+        s.tasks[0].project = root.clone()
+        s.allowed_tools = ["bash"]
+        s.propose_edits = true
+        s.store_path = "$root/workspace.json"
+        s.prefs.resume_task = true
+        s.expanded = true
+        s.inspector = true
+        let t = Transport {}
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut s, mut t, .Branch { ix: 1u64 }, mut cmds)
+        assert !t.running && !s.busy && s.tasks.len() == 2u64 && s.active == 1i64
+        assert s.tasks[0].turns.len() == 4u64 && s.tasks[0].draft == "brouillon original"
+        assert s.tasks[0].transcript == "privé" && s.tasks[0].allowed_tools.contains("bash")
+        assert s.tasks[1].parent_id == "original" && s.tasks[1].id != "original" && s.project == root
+        assert s.transcript.is_empty() && s.allowed_tools.is_empty() && !s.propose_edits
+        assert s.tasks[1].turns.len() == 2u64 && s.tasks[1].turns[1].content == "première réponse"
+        assert s.tasks[1].turns[1].inherited && !s.tasks[1].turns[1].metrics.is_empty()
+        assert !s.tasks[0].turns[1].inherited && ws_usage_period(s).total_tokens == 7u64
+        update(mut s, mut t, .Edit { text: "branche" }, mut cmds)
+        save_store(mut s)
+        assert !s.readonly && !s.dirty
+        let r = App { store_path: s.store_path.clone() }
+        load_store(mut r)
+        restore_session(mut r)
+        assert r.active == 1i64 && r.draft == "branche" && r.inspector && r.expanded
+        assert r.tasks[1].parent_id == "original" && r.tasks[0].draft == "brouillon original"
+        assert r.tasks[1].turns[1].inherited && ws_usage_period(r).total_tokens == 7u64
+        r.prefs.resume_task = false
+        restore_session(mut r)
+        assert r.active == -1i64 && r.draft == "accueil" && !r.inspector && r.expanded
+        assert r.project.is_empty() && r.tasks[1].draft == "branche" && !r.busy
+        select_task(mut r, 0i64)
+        assert r.draft == "brouillon original" && r.tasks[0].turns.len() == 4u64
+    }
+}
+
+test "Branche : garde-fous et reprise d’un flux interrompu sans soumission" {
+    let s = branch_sample()
+    s.busy = true
+    assert !branch_turn(mut s, 0u64, true)
+    s.busy = false
+    s.readonly = true
+    assert !branch_turn(mut s, 0u64, true)
+    s.readonly = false
+    s.serving = true
+    assert !branch_turn(mut s, 0u64, true)
+    s.serving = false
+    s.pending_call = "attente"
+    assert !branch_turn(mut s, 0u64, true)
+    s.pending_call = ""
+    assert !branch_turn(mut s, 1u64, true) && !branch_turn(mut s, 4u64, false)
+    assert s.tasks.len() == 1u64 && s.draft == "brouillon original"
+    s.tasks[0].turns[3].was_streaming = true
+    recover_interrupted_tasks(mut s)
+    restore_session(mut s)
+    assert s.active == 0i64 && agent_interrupted(s) && !s.submitted && !s.busy
+    assert s.tasks[0].turns[3].content == "dernière réponse" && !s.draft.is_empty()
+}
+
+test "Conversation : réflexion repliable, modification dans une branche et Plan via les boutons" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        let s = branch_sample()
+        let w = ui.Scene.open<Msg>(8318u64, 900.0, 900.0)
+        defer w.close()
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let thought = conv_test_msg_id(1u64).child("assistant").child("reasoning")
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_chat)
+        assert w.rect_of(thought.child("reasoning-text")).is_none()
+        click_id(mut w, mut s, thought.child("toggle"), draw_chat, interaction_on)
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_chat)
+        assert w.rect_of(thought.child("reasoning-text")).is_some()
+        click_id(mut w, mut s, conv_test_msg_id(0u64).child("user-row").child("edit"), draw_chat, interaction_on)
+        assert s.active == 1i64 && s.tasks[1].turns.is_empty() && s.draft == "Bonjour"
+        assert s.plan_draft && !s.busy && s.thought_open == -1i64
+        assert s.tasks[0].draft == "brouillon original" && s.tasks[0].turns.len() == 4u64
+    }
+}
+
+test "Conversation : régénérer une ancienne réponse et réessayer préservent les originaux" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("trellis-regenerate")?
+        defer td.close_quiet()
+        let retry_script = FIXTURE_SCRIPT.replace(r#""content":"Bonjour !"'*'"content":"Encore""#, r#""content":"Bonjour""#)
+        let (root, exe) = amt_setup(td.path(), retry_script)?
+        let s = branch_sample()
+        s.store_path = "$root/workspace.json"
+        s.engine_path = exe
+        s.prefs.model = "/test model"
+        let t = Transport {}
+        defer transport_close(mut t)
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut s, mut t, .Regenerate { ix: 1u64 }, mut cmds)
+        assert s.busy && s.active == 1i64 && s.tasks[1].turns.len() == 2u64
+        assert s.tasks[1].turns[0].content == "Bonjour" && s.tasks[1].turns[0].plan
+        fixture_drain(mut s, mut t)
+        assert !s.busy && s.error.is_empty() && s.tasks[1].turns[1].content == "Bonjour !"
+        assert s.tasks[0].turns[1].content == "première réponse" && s.tasks[0].turns[3].content == "dernière réponse"
+        update(mut s, mut t, .Retry, mut cmds)
+        assert s.active == 2i64 && s.tasks[2].parent_id == s.tasks[1].id
+        fixture_drain(mut s, mut t)
+        assert s.tasks[1].turns[1].content == "Bonjour !" && s.tasks[2].turns[1].content == "Deux" && s.error.is_empty()
+        assert s.tasks[0].draft == "brouillon original"
+    }
+}
+
+test "Mémoriser : confirmation explicite, annulation et restauration indépendante des brouillons" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("trellis-remember")?
+        defer td.close_quiet()
+        let root = td.path()
+        let s = branch_sample()
+        s.store_path = "$root/workspace.json"
+        s.memory_input = "autre saisie"
+        let w = ui.Scene.open<Msg>(8319u64, 820.0, 600.0)
+        defer w.close()
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let t = Transport {}
+        let cmds = ui.Cmds.new<Msg>()
+        let button = conv_test_msg_id(0u64).child("user-row").child("remember")
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_chat)
+        assert w.rect_of(button).is_none()
+        s.prefs.memories = true
+        update(mut s, mut t, .Remember { ix: 1u64 }, mut cmds)
+        assert s.overlay.is_empty()
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_chat)
+        click_id(mut w, mut s, button, draw_chat, interaction_on)
+        assert s.overlay == "remember" && s.remember_draft == "Bonjour"
+        update(mut s, mut t, .Escape, mut cmds)
+        assert s.remember_draft.is_empty() && s.memories.is_empty() && mem_load(s.store_path).is_empty()
+        update(mut s, mut t, .Remember { ix: 0u64 }, mut cmds)
+        update(mut s, mut t, .Set { key: "remember_draft", value: "  " }, mut cmds)
+        update(mut s, mut t, .Set { key: "remember_save", value: "" }, mut cmds)
+        assert !s.remember_error.is_empty() && s.overlay == "remember"
+        update(mut s, mut t, .Set { key: "remember_draft", value: "Écrire en français." }, mut cmds)
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_root)
+        let dialog = ui.key("root").child("popup").child("popup-position").child("remember-sheet")
+        click_id(mut w, mut s, dialog.child("actions").child("save"), draw_root, interaction_on)
+        assert s.overlay.is_empty() && s.remember_draft.is_empty()
+        assert s.memories.len() == 1u64 && mem_load(s.store_path)[0].text == "Écrire en français."
+        assert s.draft == "brouillon original" && s.memory_input == "autre saisie" && !t.running
+    }
+}

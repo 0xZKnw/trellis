@@ -1,5 +1,11 @@
 namespace trellis
 
+priv fn buf_from(items: Vec<std.json.Value>) -> buf<std.json.Value> {
+    let b: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..items.len() { b.push(items[i].clone()) }
+    b
+}
+
 priv fn wire_str(value: str) -> std.json.Value {
     std.json.Value.Str { value: value.clone() }
 }
@@ -26,11 +32,18 @@ fn request_line(s: App, rendered: str) -> str {
     let req = std.json.object()
     req.push("type", wire_str("generate"))
     req.push("request_id", wire_str(s.request_id))
+    if s.model_family == MODEL_FAMILY_QWEN4 || s.model_family == MODEL_FAMILY_NANO {
+        req.push("prefill_progress", std.json.Value.Bool { value: true })
+    }
+    if s.model_family == MODEL_FAMILY_NANO && !s.prefs.memory_saver && !s.tasks[ix].id.is_empty() && !s.compacting {
+        req.push("conversation_id", wire_str(s.tasks[ix].id))
+        req.push("reuse_prompt_cache", std.json.Value.Bool { value: true })
+    }
     if !rendered.is_empty() {
         req.push("rendered_prompt", wire_str(rendered))
     } else {
         let items = std.buf.new<std.json.Value>()
-        let system = s.prefs.system_prompt.clone()
+        let system = project_system_prompt(s)
         if !system.is_empty() { items.push(wire_message("system", system)) }
         for i in 0..(count - 1) {
             let role = s.tasks[ix].turns[i].role
@@ -47,10 +60,18 @@ fn request_line(s: App, rendered: str) -> str {
     req.push("repetition_penalty", std.json.Value.from_f64(s.prefs.repetition))
     req.push("presence_penalty", std.json.Value.from_f64(s.prefs.presence))
     req.push("max_tokens", std.json.Value.from_u64(s.prefs.max_tokens))
+    req.push("mcp_enabled", std.json.Value.Bool { value: !s.compacting && agent_tools_enabled(s) && !s.project.is_empty() && s.prefs.mcp && mcp_available(s) })
+    let allowed_items: Vec<std.json.Value> = []
+    let allowed = mcp_allowed_tools(s)
+    for i in 0..allowed.len() { allowed_items.push(std.json.Value.Str { value: allowed[i].public_name.clone() }) }
+    req.push("allowed_tools", std.json.Value.List { items: buf_from(allowed_items) })
     req.push("dflash2", std.json.Value.Bool { value: draft_enabled(s) })
     std.json.encode<std.json.Value>(req.finish())
 }
 
+/// Clôt le tour en cours. Le transcript d'outils de la tâche est PERSISTÉ
+/// (jamais vidé ici) ; le marqueur `was_streaming` du tour assistant est
+/// retiré et les compteurs de tour sont remis à zéro pour le tour suivant.
 fn finish_turn(mut s: App, reason: str) {
     s.busy = false
     s.submitted = false
@@ -58,8 +79,23 @@ fn finish_turn(mut s: App, reason: str) {
     s.request_id = ""
     s.pending_call = ""
     s.edit_review = .None
-    s.transcript = ""
+    if has_task(s) {
+        let t = s.active.to_u64()
+        let n = s.tasks[t].turns.len()
+        if n > 0u64 && s.tasks[t].turns[n - 1u64].role == "assistant" {
+            s.tasks[t].turns[n - 1u64].was_streaming = false
+        }
+        s.tasks[t].transcript = s.transcript.clone()
+    }
     s.tool_round = 0u64
+    s.repeat_hash = 0u64
+    s.repeat_count = 0u64
+    s.repeat_tripped = false
+    s.compacting = false
+    s.compact_start = 0u64
+    s.compact_end = 0u64
+    s.compact_failed = false
+    s.compact_summary = ""
     s.status = ""
     // A delayed save can fail while tokens are still arriving. Completion
     // must not erase the only explanation for the resulting read-only state.
@@ -90,20 +126,41 @@ fn select_task(mut s: App, ix: i64) {
     s.editor = ConvEditor {}
     s.propose_edits = false
     s.edit_review = .None
+    s.pending_call = ""
     s.active = ix
+    s.stats_open.clear()
+    s.thought_open = -1i64
+    s.code = CodeView {}
+    s.plan_draft = false
     s.page = "agent"
     s.query = ""
     s.overlay = ""
     s.error = ""
+    s.tool_round = 0u64
+    s.repeat_hash = 0u64
+    s.repeat_count = 0u64
+    s.repeat_tripped = false
+    s.compacting = false
+    s.compact_failed = false
+    s.compact_summary = ""
     if ix >= 0 {
-        s.draft = s.tasks[ix.to_u64()].draft.clone()
-        s.project = s.tasks[ix.to_u64()].project.clone()
-    } else { s.draft = s.home_draft.clone() }
+        let t = ix.to_u64()
+        s.draft = s.tasks[t].draft.clone()
+        s.project = s.tasks[t].project.clone()
+        s.transcript = s.tasks[t].transcript.clone()
+        s.allowed_tools = s.tasks[t].allowed_tools.clone()
+    } else {
+        s.allowed_tools = []
+        s.draft = s.home_draft.clone()
+        s.transcript = ""
+    }
 }
 
 fn next_request(mut s: App) {
     s.serial += 1
     s.request_id = "turn-${s.serial}"
+    s.request_started_ns = std.perf.now_ns()
+    s.first_text_ns = 0u64
     s.submitted = false
     s.last_event = std.perf.now_ns()
 }
@@ -120,18 +177,32 @@ fn start_turn(mut s: App, retry: bool) -> bool {
         let t = s.active.to_u64()
         let n = s.tasks[t].turns.len()
         if n < 2 || s.tasks[t].turns[n - 1].role != "assistant" || s.tasks[t].turns[n - 2].role != "user" { return false }
-        s.tasks[t].turns[n - 1] = Turn { role: "assistant" }
+        s.tasks[t].turns[n - 1] = Turn { role: "assistant", was_streaming: true }
+        s.transcript = s.tasks[t].transcript.clone()
+        s.allowed_tools = s.tasks[t].allowed_tools.clone()
+        s.plan_draft = false
     } else {
         if s.draft.trim().is_empty() { return false }
         if !has_task(s) {
             let stamp = std.perf.now_ns()
             s.active = s.tasks.len().to_i64()
-            s.tasks.push(Task { id: "task-$stamp", title: short_title(s.draft), project: s.project.clone() })
+            s.tasks.push(Task {
+                id: "task-$stamp",
+                title: short_title(s.draft),
+                project: s.project.clone(),
+                allowed_tools: s.allowed_tools.clone(),
+            })
             s.home_draft = ""
+        } else {
+            let t = s.active.to_u64()
+            s.transcript = s.tasks[t].transcript.clone()
+            s.allowed_tools = s.tasks[t].allowed_tools.clone()
         }
         let t = s.active.to_u64()
-        s.tasks[t].turns.push(Turn { role: "user", content: s.draft.clone() })
-        s.tasks[t].turns.push(Turn { role: "assistant" })
+        let plan = s.plan_draft
+        s.tasks[t].turns.push(Turn { role: "user", content: s.draft.clone(), plan })
+        s.tasks[t].turns.push(Turn { role: "assistant", was_streaming: true })
+        s.plan_draft = false
         s.draft = ""
         s.editor = ConvEditor {}
         sync_draft(mut s)
@@ -141,6 +212,17 @@ fn start_turn(mut s: App, retry: bool) -> bool {
     s.error = ""
     s.overlay = ""
     s.page = "agent"
+    s.tool_round = 0u64
+    s.repeat_hash = 0u64
+    s.repeat_count = 0u64
+    s.repeat_tripped = false
+    s.compacting = false
+    s.compact_start = 0u64
+    s.compact_end = 0u64
+    s.compact_failed = false
+    s.compact_summary = ""
+    s.pending_call = ""
+    s.edit_review = .None
     s.status = tr(s, "Préparation…", "Preparing…")
     next_request(mut s)
     true
@@ -167,6 +249,58 @@ priv fn wire_stats(obj: std.json.Value) -> str {
         text.push("${scaled / 10}.${scaled % 10} tok/s")
     }
     text
+}
+
+priv fn mcp_event_num(pairs: Vec<(str, std.json.Value)>, key: str) -> u64 {
+    match get_pair(pairs, key) {
+        .Some(.Number { value }) => {
+            let parsed: std.Result<u64, u64> = try { .Ok(std.num.parse_u64(value.text.clone())?) } catch {
+                std.Malformed { .. } => .Err(0u64),
+                std.Overflow { .. } => .Err(0u64),
+            }
+            match parsed { .Ok(n) => n, .Err(_) => 0u64 }
+        }
+        .Some(.Str { value }) => {
+            let parsed: std.Result<u64, u64> = try { .Ok(std.num.parse_u64(value.clone())?) } catch {
+                std.Malformed { .. } => .Err(0u64),
+                std.Overflow { .. } => .Err(0u64),
+            }
+            match parsed { .Ok(n) => n, .Err(_) => 0u64 }
+        }
+        _ => 0u64,
+    }
+}
+
+priv fn mcp_status_event(mut s: App, evt: std.json.Value) -> bool {
+    let .Some(pairs) = object_of(evt.clone()) else { return false }
+    let request_id: Option<str> = match get_pair(pairs.clone(), "request_id") {
+        .Some(.Str { value }) => .Some(value),
+        _ => .None,
+    }
+    let servers = mcp_event_num(pairs.clone(), "mcp_servers".clone())
+    let tools = mcp_event_num(pairs.clone(), "mcp_tools".clone())
+    let errors: Vec<(str, str)> = []
+    match get_pair(pairs.clone(), "mcp_errors") {
+        .Some(ev) => {
+            let .Some(ep) = object_of(ev) else { return false }
+            for i in 0..ep.len() {
+                match ep[i].1 {
+                    .Str { value } => errors.push((ep[i].0.clone(), value.clone())),
+                    _ => {}
+                }
+            }
+        }
+        .None => {}
+    }
+    let catalog: Option<Vec<McpTool>> = match get_pair(pairs, "mcp_tool_catalog") {
+        .Some(tv) => match tv {
+            .List { .. } => .Some(tools_of(tv)),
+            _ => .None,
+        },
+        .None => .None,
+    }
+    mcp_apply_status(mut s, request_id, servers, tools, errors, catalog)
+    true
 }
 
 /// Return an action for the transport owner. A stale event must never write
@@ -201,6 +335,10 @@ fn receive_line(mut s: App, line: str) -> str {
         s.ready = true
         return "ready"
     }
+    if kind == "mcp_status" {
+        if mcp_status_event(mut s, evt.clone()) { return "mcp" }
+        return "invalid"
+    }
     let rid = wire_text(evt, "request_id")
     if !rid.is_empty() && rid != s.request_id { return "stale" }
     if kind == "error" {
@@ -220,7 +358,15 @@ fn receive_line(mut s: App, line: str) -> str {
         }
         return "context"
     }
+    if kind == "generation_status" && wire_text(evt, "phase") == "prefill" {
+        let .Some(done) = wire_u64_opt(evt, "completed") else { return "invalid" }
+        let .Some(total) = wire_u64_opt(evt, "total") else { return "invalid" }
+        if total == 0u64 || done > total || (s.context_limit > 0u64 && total > s.context_limit) { return "invalid" }
+        if !s.stopping && !s.compacting { s.status = tr(s, "Lecture : $done / $total jetons", "Reading: $done / $total tokens") }
+        return "progress"
+    }
     if kind == "cancelled" {
+        if n > 0u64 && s.tasks[t].turns[n - 1u64].role == "assistant" { s.tasks[t].turns[n - 1u64].interrupted = true }
         finish_turn(mut s, "")
         return "cancelled"
     }
@@ -228,8 +374,14 @@ fn receive_line(mut s: App, line: str) -> str {
         let part = wire_text(evt, "text")
         if part.is_empty() { return "invalid" }
         if !s.stopping {
-            if wire_text(evt, "phase") == "reasoning" { s.tasks[t].turns[n - 1].reasoning.push(part) }
-            else { s.tasks[t].turns[n - 1].content.push(part) }
+            if s.compacting {
+                // Résumé de compaction : tamponné à part, jamais dans le tour.
+                s.compact_summary.push(part.clone())
+            } else if wire_text(evt, "phase") == "reasoning" {
+                s.tasks[t].turns[n - 1].reasoning.push(part)
+            } else {
+                s.tasks[t].turns[n - 1].content.push(part)
+            }
             s.status = ""
             s.dirty = true
         }
@@ -237,6 +389,7 @@ fn receive_line(mut s: App, line: str) -> str {
     }
     if kind != "complete" { return "invalid" }
     if s.stopping {
+        if n > 0u64 && s.tasks[t].turns[n - 1u64].role == "assistant" { s.tasks[t].turns[n - 1u64].interrupted = true }
         finish_turn(mut s, "")
         return "cancelled"
     }
@@ -244,6 +397,22 @@ fn receive_line(mut s: App, line: str) -> str {
     if !(stats.get_view("generated_tokens") is .Some(tokens) && tokens.as_u64().is_some()) { return "invalid" }
     let .Some(final_text) = evt.get_view("assistant_context") else { return "invalid" }
     let .Some(answer) = final_text.as_str() else { return "invalid" }
+    if s.compacting {
+        // Fin de l'appel de résumé : remplace atomiquement la plage si le
+        // résumé est valide et plus court ; sinon le tour normal continue.
+        let applied = agent_compaction_apply(s.transcript.clone(), s.compact_start, s.compact_end, answer.clone())
+        s.compacting = false
+        s.compact_failed = true
+        s.compact_summary = ""
+        s.submitted = false
+        if !applied.is_empty() {
+            s.transcript = applied.clone()
+            s.tasks[t].transcript = applied
+            s.status = tr(s, "Contexte résumé.", "Context summarized.")
+            s.dirty = true
+        }
+        return "compact_complete"
+    }
     if answer != s.tasks[t].turns[n - 1].content { return "invalid" }
     if wire_u64_opt(stats, "context_limit") is .Some(limit) && limit > 0u64 {
         s.context_limit = if s.model_context_limit > 0u64 && limit > s.model_context_limit { s.model_context_limit } else { limit }

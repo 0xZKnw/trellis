@@ -1,0 +1,1395 @@
+/// MCP client (stdio NDJSON and HTTP JSON/SSE via curl), catalogue and manager.
+/// Ported from release-309 native/src/mcp.rs semantics:
+/// - protocol 2025-11-25, initialize + notifications/initialized + paginated tools/list
+/// - 4096 tools / 8 MiB tool metadata / 8 MiB response budget, 64 KiB headers
+/// - deadline per request: callTimeoutSeconds (1..120) else 12 s; process-group kill
+/// - transport failure drops the connection; the next call restarts the server;
+///   a JSON-RPC error answered by the server keeps the connection
+namespace trellis
+
+pub const MCP_PROTOCOL_VERSION: str = "2025-11-25"
+pub const MCP_MAX_RESPONSE: u64 = 8_388_608u64
+pub const MCP_MAX_HEADERS: u64 = 65_536u64
+const MCP_MAX_TOOLS: u64 = 4096u64
+const MCP_MAX_PAGES: u64 = 128u64
+const MCP_POLL_NS: u64 = 5_000_000u64
+const MCP_IO_CHUNK: u64 = 16_384u64
+
+pub struct McpErr {
+    pub text: str = ""
+    pub fatal: bool = true
+}
+
+pub struct McpProc {
+    priv pid: u32 = 0u32
+    priv in_fd: i32 = -1i32
+    priv out_fd: i32 = -1i32
+    priv err_fd: i32 = -1i32
+    priv inbox: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv in_pos: u64 = 0u64
+    priv eof: bool = false
+}
+
+pub struct McpConnection {
+    pub kind: u8 = 0u8
+    pub proc: McpProc = McpProc {}
+    pub config: McpServerConfig = McpServerConfig {}
+    pub session_id: str = ""
+    pub protocol_version: str = "2025-11-25"
+    pub next_id: u64 = 1u64
+}
+
+pub struct McpManager {
+    pub enabled: bool = false
+    pub path: str = ""
+    pub clients: Vec<(str, McpConnection)> = []
+    pub configs: Vec<(str, McpServerConfig)> = []
+    pub tools: Vec<McpTool> = []
+    pub errors: Vec<(str, str)> = []
+}
+
+pub struct McpToolResult {
+    pub text: str = ""
+    pub is_error: bool = false
+}
+
+pub struct McpCheckSnapshot {
+    pub servers: u64 = 0u64
+    pub tools: Vec<McpTool> = []
+    pub errors: Vec<(str, str)> = []
+}
+
+fn err_of(text: str) -> std.Result<(), str> { .Err(text.clone()) }
+
+pub fn deadline_after(seconds: u64) -> u64 {
+    let add = if seconds > 9_000_000_000u64 { std.u64.MAX / 2u64 } else { seconds * 1_000_000_000u64 }
+    std.perf.now_ns() + add
+}
+
+pub fn deadline_min(a: u64, b: u64) -> u64 {
+    if a == 0u64 { return b }
+    if b == 0u64 { return a }
+    if a < b { a } else { b }
+}
+
+pub fn server_timeout_seconds(cfg: McpServerConfig) -> u64 {
+    match cfg.call_timeout_seconds {
+        .Some(s) => if s >= 1u64 && s <= MCP_MAX_CALL_TIMEOUT_SECONDS { s } else { MCP_DEFAULT_CALL_TIMEOUT_SECONDS },
+        .None => MCP_DEFAULT_CALL_TIMEOUT_SECONDS,
+    }
+}
+
+// ------------------------------------------------------------------ process --
+
+fn proc_close_fd(fd: i32) needs { std.os.Libc } {
+    if fd >= 0i32 { std.os.close_quiet(std.os.from_raw(fd)) }
+}
+
+fn proc_set_cloexec(fd: i32) -> bool needs { std.os.Libc } {
+    let rc: std.Result<i32, i32> = try {
+        .Ok(std.os.Libc.fcntl(fd, std.os.F_SETFD, std.os.FD_CLOEXEC)?)
+    } catch {
+        std.os.Errno { code } => .Err(code),
+    }
+    match rc { .Ok(value) => value == 0i32, .Err(_) => false }
+}
+
+fn proc_set_nonblocking(fd: i32) -> bool needs { std.os.Libc } {
+    let failed: bool = try {
+        std.os.fcntl_nonblocking(fd, true)?
+        false
+    } catch {
+        std.os.Errno { .. } => true,
+    }
+    !failed
+}
+
+fn proc_env_with(extra: Vec<(str, str)>) -> Vec<str> needs { std.sys.ProcSys } {
+    let parent = std.sys.inherited_env()
+    let out: Vec<str> = []
+    for i in 0..parent.len() {
+        let entry = parent[i].clone()
+        // Pass a minimal environment. Additional values belong in the explicit server config.
+        if !(entry.starts_with("PATH=") || entry.starts_with("HOME=") || entry.starts_with("USER=")
+            || entry.starts_with("TMPDIR=") || entry.starts_with("LANG=") || entry.starts_with("LC_")) { continue }
+        let replaced = false
+        for j in 0..extra.len() {
+            if entry.starts_with("${extra[j].0}=") { replaced = true }
+        }
+        if !replaced { out.push(entry) }
+    }
+    for j in 0..extra.len() {
+        out.push("${extra[j].0}=${extra[j].1}")
+    }
+    out
+}
+
+/// Spawn one child with piped stdin/stdout/stderr, its own process group, and the
+/// optional config env/cwd. Returns a nonblocking McpProc or a readable error.
+pub fn proc_spawn(
+    program: str,
+    argv: Vec<str>,
+    envp: Vec<str>,
+    cwd: str,
+) -> std.Result<McpProc, str> needs { std.os.Libc, std.sys.ProcSys, std.sys.Process } {
+    let in_pipe: std.sys.PipePair = std.sys.PipePair { read: -1i32, write: -1i32 }
+    let out_pipe: std.sys.PipePair = std.sys.PipePair { read: -1i32, write: -1i32 }
+    let err_pipe: std.sys.PipePair = std.sys.PipePair { read: -1i32, write: -1i32 }
+    let r1: std.Result<(), i32> = try {
+        std.sys.ProcSys.pipe(mut in_pipe)?
+        .Ok(())
+    } catch {
+        std.os.Errno { code } => .Err(code),
+    }
+    if r1 is .Err(_) { return .Err("cannot create MCP stdin pipe") }
+    let r2: std.Result<(), i32> = try {
+        std.sys.ProcSys.pipe(mut out_pipe)?
+        .Ok(())
+    } catch {
+        std.os.Errno { code } => .Err(code),
+    }
+    if r2 is .Err(_) {
+        proc_close_fd(in_pipe.read)
+        proc_close_fd(in_pipe.write)
+        return .Err("cannot create MCP stdout pipe")
+    }
+    let r3: std.Result<(), i32> = try {
+        std.sys.ProcSys.pipe(mut err_pipe)?
+        .Ok(())
+    } catch {
+        std.os.Errno { code } => .Err(code),
+    }
+    if r3 is .Err(_) {
+        proc_close_fd(in_pipe.read)
+        proc_close_fd(in_pipe.write)
+        proc_close_fd(out_pipe.read)
+        proc_close_fd(out_pipe.write)
+        return .Err("cannot create MCP stderr pipe")
+    }
+    let flags_ok = proc_set_cloexec(in_pipe.read) && proc_set_cloexec(in_pipe.write)
+        && proc_set_cloexec(out_pipe.read) && proc_set_cloexec(out_pipe.write)
+        && proc_set_cloexec(err_pipe.read) && proc_set_cloexec(err_pipe.write)
+    if !flags_ok || !proc_set_nonblocking(in_pipe.write) || !proc_set_nonblocking(out_pipe.read)
+        || !proc_set_nonblocking(err_pipe.read) {
+        proc_close_fd(in_pipe.read)
+        proc_close_fd(in_pipe.write)
+        proc_close_fd(out_pipe.read)
+        proc_close_fd(out_pipe.write)
+        proc_close_fd(err_pipe.read)
+        proc_close_fd(err_pipe.write)
+        return .Err("cannot configure MCP pipes")
+    }
+    let actions: std.sys.SpawnActions = std.sys.SpawnActions { words: [0u64; 12] }
+    let init = std.sys.ProcSys.actions_init(mut actions)
+    if init != 0i32 {
+        proc_close_fd(in_pipe.read)
+        proc_close_fd(in_pipe.write)
+        proc_close_fd(out_pipe.read)
+        proc_close_fd(out_pipe.write)
+        proc_close_fd(err_pipe.read)
+        proc_close_fd(err_pipe.write)
+        return .Err("cannot initialize MCP spawn actions")
+    }
+    defer { let _ = std.sys.ProcSys.actions_destroy(mut actions) }
+    let d0 = std.sys.ProcSys.actions_dup(mut actions, in_pipe.read, 0i32)
+    let d1 = std.sys.ProcSys.actions_dup(mut actions, out_pipe.write, 1i32)
+    let d2 = std.sys.ProcSys.actions_dup(mut actions, err_pipe.write, 2i32)
+    let cwd_rc = if cwd.is_empty() { 0i32 } else { std.sys.actions_dir(mut actions, cwd.clone()) }
+    if d0 != 0i32 || d1 != 0i32 || d2 != 0i32 || cwd_rc != 0i32 {
+        proc_close_fd(in_pipe.read)
+        proc_close_fd(in_pipe.write)
+        proc_close_fd(out_pipe.read)
+        proc_close_fd(out_pipe.write)
+        proc_close_fd(err_pipe.read)
+        proc_close_fd(err_pipe.write)
+        return .Err("cannot route MCP child pipes or cwd")
+    }
+    let attrs: std.sys.SpawnAttrs = std.sys.SpawnAttrs { words: [0u64; 48] }
+    let ainit = std.sys.ProcSys.attrs_init(mut attrs)
+    if ainit != 0i32 {
+        proc_close_fd(in_pipe.read)
+        proc_close_fd(in_pipe.write)
+        proc_close_fd(out_pipe.read)
+        proc_close_fd(out_pipe.write)
+        proc_close_fd(err_pipe.read)
+        proc_close_fd(err_pipe.write)
+        return .Err("cannot initialize MCP spawn attributes")
+    }
+    defer { let _ = std.sys.ProcSys.attrs_destroy(mut attrs) }
+    let f_rc = std.sys.ProcSys.attrs_flags(mut attrs, std.sys.SPAWN_SETPGROUP)
+    let g_rc = std.sys.ProcSys.attrs_pgroup(mut attrs, 0i32)
+    if f_rc != 0i32 || g_rc != 0i32 {
+        proc_close_fd(in_pipe.read)
+        proc_close_fd(in_pipe.write)
+        proc_close_fd(out_pipe.read)
+        proc_close_fd(out_pipe.write)
+        proc_close_fd(err_pipe.read)
+        proc_close_fd(err_pipe.write)
+        return .Err("cannot configure MCP process group")
+    }
+    let child_pid: std.sys.SpawnPid = std.sys.SpawnPid { value: 0i32 }
+    let spawn_res: std.Result<i32, i32> = try {
+        .Ok(std.sys.ProcSys.spawn_attrs(mut child_pid, program.clone(), .Some(actions), .Some(attrs), argv, envp)?)
+    } catch {
+        std.os.Errno { code } => .Err(code),
+    }
+    let rc = match spawn_res { .Ok(v) => v, .Err(c) => c }
+    if rc != 0i32 || child_pid.value <= 0i32 {
+        proc_close_fd(in_pipe.read)
+        proc_close_fd(in_pipe.write)
+        proc_close_fd(out_pipe.read)
+        proc_close_fd(out_pipe.write)
+        proc_close_fd(err_pipe.read)
+        proc_close_fd(err_pipe.write)
+        let code = if rc != 0i32 { rc } else { 1i32 }
+        return .Err("cannot start MCP process ${program} (errno ${code})")
+    }
+    proc_close_fd(in_pipe.read)
+    proc_close_fd(out_pipe.write)
+    proc_close_fd(err_pipe.write)
+    std.sys.Process.ignore_sigpipe()
+    .Ok(McpProc {
+        pid: child_pid.value.to_u32(),
+        in_fd: in_pipe.write,
+        out_fd: out_pipe.read,
+        err_fd: err_pipe.read,
+    })
+}
+
+fn proc_close_in(mut p: McpProc) needs { std.os.Libc } {
+    proc_close_fd(p.in_fd)
+    p.in_fd = -1i32
+}
+
+fn proc_poll_exit(mut p: McpProc) -> Option<std.sys.Exit> needs { std.os.Libc, std.sys.ProcSys } {
+    if p.pid == 0u32 { return .None }
+    let pid = p.pid.to_i32()
+    let status: std.sys.SpawnStatus = std.sys.SpawnStatus { value: 0i32 }
+    let res: std.Result<i32, i32> = try {
+        .Ok(std.sys.ProcSys.wait(pid, mut status, std.sys.WNOHANG)?)
+    } catch {
+        std.os.Errno { code } => .Err(code),
+    }
+    match res {
+        .Ok(rc) => {
+            if rc == pid {
+                p.pid = 0u32
+                return .Some(std.sys.wait_exit(status.value))
+            }
+            .None
+        }
+        .Err(code) => {
+            if code == std.os.ECHILD {
+                p.pid = 0u32
+                return .Some(std.sys.Exit.Unknown)
+            }
+            .None
+        }
+    }
+}
+
+fn proc_reap_blocking(mut p: McpProc) needs { std.os.Libc, std.sys.ProcSys, std.sys.Clock } {
+    if p.pid == 0u32 { return }
+    let pid = p.pid.to_i32()
+    let status: std.sys.SpawnStatus = std.sys.SpawnStatus { value: 0i32 }
+    let deadline = std.perf.now_ns() + 1_000_000_000u64
+    while std.perf.now_ns() < deadline {
+        let res: std.Result<i32, i32> = try {
+            .Ok(std.sys.ProcSys.wait(pid, mut status, std.sys.WNOHANG)?)
+        } catch {
+            std.os.Errno { code } => .Err(code),
+        }
+        match res {
+            .Ok(rc) => {
+                if rc == pid || rc < 0i32 { p.pid = 0u32; return }
+            }
+            .Err(code) => { if code == std.os.EINTR { continue } else { break } }
+        }
+        std.time.sleep(std.time.nanos(MCP_POLL_NS))
+    }
+    let _ = std.sys.ProcSys.kill(pid, std.sys.SIGKILL)
+    let _: std.Result<i32, i32> = try { .Ok(std.sys.ProcSys.wait(pid, mut status, 0i32)?) } catch { std.os.Errno { .. } => .Err(0i32) }
+    p.pid = 0u32
+}
+
+/// Kill the process group and close every pipe; bounded reap (idempotent).
+pub fn proc_close(mut p: McpProc) needs { std.os.Libc, std.sys.ProcSys, std.sys.Clock } {
+    if p.pid != 0u32 {
+        let group = -(p.pid.to_i32())
+        let _: std.Result<i32, i32> = try { .Ok(std.sys.ProcSys.send_signal(group, std.sys.SIGKILL)?) } catch { std.os.Errno { .. } => .Err(0i32) }
+        let _ = std.sys.ProcSys.kill(p.pid.to_i32(), std.sys.SIGKILL)
+        proc_reap_blocking(mut p)
+    }
+    proc_close_fd(p.in_fd)
+    p.in_fd = -1i32
+    proc_close_fd(p.out_fd)
+    p.out_fd = -1i32
+    proc_close_fd(p.err_fd)
+    p.err_fd = -1i32
+    p.inbox.clear()
+    p.in_pos = 0u64
+    p.eof = false
+}
+
+fn proc_drain_stderr(mut p: McpProc) needs { std.os.Libc } {
+    if p.err_fd < 0i32 { return }
+    let buf: [u8; 4096] = [0u8; 4096]
+    let rounds = 0u64
+    while rounds < 4u64 {
+        rounds += 1u64
+        let res: std.Result<i64, i32> = try { .Ok(std.os.Libc.read(p.err_fd, mut buf)?) } catch { std.os.Errno { code } => .Err(code) }
+        match res {
+            .Ok(n) => { if n <= 0i64 { break } }
+            .Err(code) => { if code == std.os.EAGAIN { break } else if code == std.os.EINTR { continue } else { break } }
+        }
+    }
+}
+
+fn proc_write_bytes(mut p: McpProc, bytes: [u8], deadline: u64, cancelled: bool) -> std.Result<(), str> needs { std.os.Libc, std.sys.Clock } {
+    if p.in_fd < 0i32 { return .Err("MCP stdin closed".clone()) }
+    let offset = 0u64
+    while offset < bytes.len() {
+        if cancelled { return .Err("MCP request cancelled".clone()) }
+        if std.perf.now_ns() >= deadline { return .Err("MCP request timed out".clone()) }
+        proc_drain_stderr(mut p)
+        let chunk: [u8] = bytes[offset..bytes.len()]
+        let res: std.Result<i64, i32> = try { .Ok(std.os.Libc.write(p.in_fd, chunk)?) } catch { std.os.Errno { code } => .Err(code) }
+        match res {
+            .Ok(n) => {
+                if n <= 0i64 { return .Err("MCP stdin closed".clone()) }
+                offset += n.to_u64()
+            }
+            .Err(code) => {
+                if code == std.os.EINTR { continue }
+                if code == std.os.EAGAIN { std.time.sleep(std.time.nanos(MCP_POLL_NS)); continue }
+                return .Err("MCP stdin write failed (errno ${code})")
+            }
+        }
+    }
+    .Ok(())
+}
+
+/// Read available stdout bytes into the inbox (bounded); returns false on EOF/error.
+fn proc_pump_stdout(mut p: McpProc, mut budget_left: u64) -> std.Result<bool, str> needs { std.os.Libc } {
+    if p.out_fd < 0i32 { return .Ok(false) }
+    let buf: [u8; 16_384] = [0u8; 16_384]
+    let total = 0u64
+    let rounds = 0u64
+    while rounds < 8u64 && total < MCP_IO_CHUNK {
+        rounds += 1u64
+        let res: std.Result<i64, i32> = try { .Ok(std.os.Libc.read(p.out_fd, mut buf)?) } catch { std.os.Errno { code } => .Err(code) }
+        match res {
+            .Ok(n) => {
+                if n == 0i64 { p.eof = true; return .Ok(false) }
+                if n < 0i64 { continue }
+                let got = n.to_u64()
+                if got > budget_left {
+                    return .Err("MCP response exceeds 8 MiB aggregate budget".clone())
+                }
+                budget_left -= got
+                let part: [u8] = buf[0..got]
+                p.inbox.push_bytes(part)
+                total += got
+                if p.inbox.len() > MCP_MAX_RESPONSE {
+                    return .Err("MCP response exceeds 8 MiB aggregate budget".clone())
+                }
+            }
+            .Err(code) => {
+                if code == std.os.EINTR { continue }
+                if code == std.os.EAGAIN { break }
+                return .Err("MCP stdout read failed (errno ${code})")
+            }
+        }
+    }
+    .Ok(true)
+}
+
+fn proc_take_line(mut p: McpProc) -> std.Result<Option<str>, str> {
+    let end = p.inbox.len()
+    let start = p.in_pos
+    if start >= end {
+        if end > 0u64 { p.inbox.clear() }
+        p.in_pos = 0u64
+        return .Ok(.None)
+    }
+    let nl = std.bytes.find_byte(p.inbox, start, end, 10u8)
+    if nl == end {
+        if end - start > MCP_MAX_RESPONSE { return .Err("MCP response exceeds 8 MiB aggregate budget".clone()) }
+        return .Ok(.None)
+    }
+    if nl - start > MCP_MAX_RESPONSE { return .Err("MCP response exceeds 8 MiB aggregate budget".clone()) }
+    let raw = try { p.inbox.to_str_range(start, nl)? } catch {
+        std.Malformed { .. } => return .Err("MCP line is not valid UTF-8".clone()),
+    }
+    p.in_pos = nl + 1u64
+    if p.in_pos >= p.inbox.len() {
+        p.inbox.clear()
+        p.in_pos = 0u64
+    } else if p.in_pos > 65_536u64 {
+        p.inbox.consume(p.in_pos)
+        p.in_pos = 0u64
+    }
+    if raw.ends_with("\r") {
+        let cut = raw.len() - 1u64
+        return .Ok(.Some(raw[0..cut].clone()))
+    }
+    .Ok(.Some(raw))
+}
+
+fn rpc_result(message: std.json.Value) -> std.Result<std.json.Value, McpErr> {
+    let .Some(pairs) = object_of(message.clone()) else {
+        return .Err(McpErr { text: "MCP server returned an invalid result".clone(), fatal: true })
+    }
+    match get_pair(pairs.clone(), "error") {
+        .Some(ev) => {
+            let .Some(ep) = object_of(ev) else {
+                return .Err(McpErr { text: "MCP server: request failed".clone(), fatal: false })
+            }
+            let msg = match get_pair(ep, "message") {
+                .Some(.Str { value }) => value,
+                _ => "request failed".clone(),
+            }
+            return .Err(McpErr { text: "MCP server: ${msg}", fatal: false })
+        }
+        .None => {}
+    }
+    match get_pair(pairs, "result") {
+        .Some(r) => match r {
+            .Object { .. } => .Ok(r),
+            _ => .Err(McpErr { text: "MCP server returned an invalid result".clone(), fatal: true }),
+        },
+        .None => .Err(McpErr { text: "MCP server returned an invalid result".clone(), fatal: true }),
+    }
+}
+
+fn rpc_id(message: std.json.Value) -> Option<u64> {
+    let .Some(pairs) = object_of(message) else { return .None }
+    match get_pair(pairs, "id") {
+        .Some(.Number { value }) => {
+            let parsed: std.Result<u64, u64> = try { .Ok(std.num.parse_u64(value.text.clone())?) } catch {
+                std.Malformed { .. } => .Err(0u64),
+                std.Overflow { .. } => .Err(0u64),
+            }
+            match parsed { .Ok(n) => .Some(n), .Err(_) => .None }
+        }
+        _ => .None,
+    }
+}
+
+fn has_method(message: std.json.Value) -> bool {
+    let .Some(pairs) = object_of(message) else { return false }
+    match get_pair(pairs, "method") {
+        .Some(.Str { .. }) => true,
+        _ => false,
+    }
+}
+
+fn json_line(value: std.json.Value) -> str {
+    let out = std.json.encode<std.json.Value>(value.clone())
+    out.push("\n")
+    out
+}
+
+fn stdio_request(
+    mut conn: McpConnection,
+    payload: std.json.Value,
+    expected_id: u64,
+    deadline: u64,
+    cancelled: bool,
+) -> std.Result<std.json.Value, McpErr> needs { std.os.Libc, std.sys.Clock } {
+    let line = json_line(payload)
+    match proc_write_bytes(mut conn.proc, std.bytes.of_str(line).view_of(), deadline, cancelled) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(McpErr { text: e, fatal: true }),
+    }
+    let received = 0u64
+    loop {
+        if cancelled { return .Err(McpErr { text: "MCP request cancelled".clone(), fatal: true }) }
+        if std.perf.now_ns() >= deadline { return .Err(McpErr { text: "MCP request timed out".clone(), fatal: true }) }
+        let line_opt = match proc_take_line(mut conn.proc) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(McpErr { text: e, fatal: true }),
+        }
+        if line_opt is .Some(line) {
+            let message = try { std.json.decode<std.json.Value>(line)? } catch {
+                std.json.Bad { .. } => return .Err(McpErr { text: "invalid MCP JSON message".clone(), fatal: true }),
+            }
+            if has_method(message.clone()) {
+                if rpc_id(message.clone()) is .Some(req_id) {
+                    let reply = std.json.object()
+                    reply.push("jsonrpc", std.json.Value.Str { value: "2.0" })
+                    reply.push("id", std.json.Value.Number { value: std.json.Number { text: "${req_id}" } })
+                    let err_obj = std.json.object()
+                    err_obj.push("code", std.json.Value.Number { value: std.json.Number { text: "-32601" } })
+                    err_obj.push("message", std.json.Value.Str { value: "Client method not supported" })
+                    reply.push("error", err_obj.finish())
+                    let reply_line = json_line(reply.finish())
+                    match proc_write_bytes(mut conn.proc, std.bytes.of_str(reply_line).view_of(), deadline, cancelled) {
+                        .Ok(_) => {}
+                        .Err(e) => return .Err(McpErr { text: e, fatal: true }),
+                    }
+                }
+                continue
+            }
+            if rpc_id(message.clone()) is .Some(id) {
+                if id == expected_id {
+                    return match rpc_result(message) {
+                        .Ok(v) => .Ok(v),
+                        .Err(e) => .Err(e),
+                    }
+                }
+            }
+            continue
+        }
+        let old_len = conn.proc.inbox.len()
+        let budget_left = if received >= MCP_MAX_RESPONSE { 0u64 } else { MCP_MAX_RESPONSE - received }
+        let pump = proc_pump_stdout(mut conn.proc, mut budget_left)
+        match pump {
+            .Ok(_) => {}
+            .Err(e) => return .Err(McpErr { text: e, fatal: true }),
+        }
+        let grown = conn.proc.inbox.len() - old_len
+        received += grown
+        if received > MCP_MAX_RESPONSE { return .Err(McpErr { text: "MCP response exceeds 8 MiB aggregate budget".clone(), fatal: true }) }
+        if grown == 0u64 {
+            proc_drain_stderr(mut conn.proc)
+            if conn.proc.eof {
+                if conn.proc.inbox.len() > 0u64 {
+                    return .Err(McpErr { text: "MCP stdout closed mid-line".clone(), fatal: true })
+                }
+                return .Err(McpErr { text: "MCP stdout closed before response".clone(), fatal: true })
+            }
+            std.time.sleep(std.time.nanos(MCP_POLL_NS))
+        }
+    }
+}
+
+fn stdio_notify(mut conn: McpConnection, payload: std.json.Value, deadline: u64, cancelled: bool) -> std.Result<(), McpErr> needs { std.os.Libc, std.sys.Clock } {
+    let line = json_line(payload)
+    match proc_write_bytes(mut conn.proc, std.bytes.of_str(line).view_of(), deadline, cancelled) {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(McpErr { text: e, fatal: true }),
+    }
+}
+
+// ------------------------------------------------------------------ HTTP --
+
+fn str_eq_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let x = a.byte(i)
+        let y = b.byte(i)
+        if x >= 'A' && x <= 'Z' { x += 32u8 }
+        if y >= 'A' && y <= 'Z' { y += 32u8 }
+        if x != y { return false }
+    }
+    true
+}
+
+fn curl_escape(value: str) -> std.Result<str, str> {
+    let out = ""
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b == 10u8 || b == 13u8 || b == 0u8 { return .Err("invalid MCP HTTP configuration".clone()) }
+        if b == '\\' || b == '"' { out.push("\\") }
+        let bytes: [u8; 1] = [b]
+        out.push(std.text.from_utf8_slice(bytes) ?? "")
+    }
+    .Ok(out)
+}
+
+fn client_private_open(path: str, how: std.sys.OpenHow) -> std.Result<std.os.Fd, i32> needs { std.os.Libc } {
+    let bytes = std.bytes.of_str(path)
+    let res: std.Result<std.os.Fd, i32> = try {
+        .Ok(std.os.open_bytes(bytes.view_of(), std.sys.open_flags(how), 0o600u32)?)
+    } catch {
+        std.os.Errno { code } => .Err(code),
+    }
+    res
+}
+
+fn write_temp_conf(text: str) -> std.Result<str, str> needs { std.sys.Fs, std.os.Libc, std.sys.Env } {
+    let tmpdir = std.sys.temp_dir()
+    let tmp = std.path.join(tmpdir, "mlxl3-mcp-${std.perf.now_ns()}.conf")
+    let fd = match client_private_open(tmp.clone(), std.sys.OpenHow.CreateNew) {
+        .Ok(f) => f,
+        .Err(_) => return .Err("cannot create MCP curl config".clone()),
+    }
+    let bytes = std.bytes.of_str(text)
+    let ok = try {
+        std.sys.Fs.write_all(fd, bytes.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if !ok {
+        let _ = try { std.sys.Fs.remove(tmp.clone())? } catch { std.sys.IoError { .. } => () }
+        return .Err("cannot write MCP curl config".clone())
+    }
+    .Ok(tmp)
+}
+
+fn header_set(headers: Vec<(str, str)>, key: str, value: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let replaced = false
+    for i in 0..headers.len() {
+        if headers[i].0 == key {
+            if !replaced { out.push((key.clone(), value.clone())); replaced = true }
+        } else { out.push((headers[i].0.clone(), headers[i].1.clone())) }
+    }
+    if !replaced { out.push((key.clone(), value.clone())) }
+    out
+}
+
+fn parse_http_block(block: str) -> std.Result<(str, bool, Option<str>), str> {
+    let lines = block.split("\n")
+    if lines.len() == 0u64 { return .Err("missing HTTP status".clone()) }
+    let first = lines[0].trim()
+    let sp = std.text.find(first.clone(), " ") catch { NotFound { .. } => std.u64.MAX }
+    let status = if sp == std.u64.MAX { "".clone() } else { first[sp + 1u64..].trim().split(" ")[0].clone() }
+    if status.is_empty() { return .Err("missing HTTP status".clone()) }
+    let sse = false
+    let session: Option<str> = .None
+    for i in 1..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() { continue }
+        let colon = std.text.find(line.clone(), ":") catch { NotFound { .. } => continue }
+        let name = line[0..colon].trim()
+        let value = line[colon + 1u64..line.len()].trim()
+        if str_eq_ci(name.clone(), "mcp-session-id") { session = .Some(value.clone()) }
+        if str_eq_ci(name.clone(), "content-type") {
+            let semi = std.text.find(value.clone(), ";") catch { NotFound { .. } => value.len() }
+            let media = value[0..semi].trim()
+            sse = str_eq_ci(media, "text/event-stream")
+        }
+    }
+    .Ok((status, sse, session))
+}
+
+fn find_crlfcrlf(buf: Vec<u8>, from: u64) -> Option<u64> {
+    let i = from
+    let n = buf.len()
+    while i + 4u64 <= n {
+        if buf[i] == 13u8 && buf[i + 1u64] == 10u8 && buf[i + 2u64] == 13u8 && buf[i + 3u64] == 10u8 {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+fn trim_end_lf(text: str) -> str {
+    let end = text.len()
+    while end > 0u64 && text.byte(end - 1u64) == 10u8 { end -= 1u64 }
+    text[0..end].clone()
+}
+
+fn json_rpc_method(v: std.json.Value) -> str {
+    let .Some(pairs) = object_of(v) else { return "".clone() }
+    match get_pair(pairs, "method") {
+        .Some(.Str { value }) => value,
+        _ => "".clone(),
+    }
+}
+
+fn http_exchange(
+    mut conn: McpConnection,
+    payload: std.json.Value,
+    response_expected: bool,
+    cancelled: bool,
+    deadline: u64,
+) -> std.Result<Option<std.json.Value>, McpErr> needs { std.sys.Fs, std.os.Libc, std.sys.ProcSys, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let timeout = server_timeout_seconds(conn.config.clone())
+    let url = match conn.config.url { .Some(u) => u, .None => return .Err(McpErr { text: "invalid MCP HTTP configuration".clone(), fatal: true }) }
+    let .Ok(esc_url) = curl_escape(url) else { return .Err(McpErr { text: "invalid MCP HTTP configuration".clone(), fatal: true }) }
+    let conf = "url = \"${esc_url}\"\nrequest = \"POST\"\nsilent\nshow-error\nmax-time = \"${timeout}\"\ndata-binary = \"@-\"\n"
+    let headers = conn.config.headers.clone()
+    let headers = header_set(headers, "Content-Type", "application/json")
+    let headers = header_set(headers, "Expect", "")
+    let headers = header_set(headers, "Accept", "application/json, text/event-stream")
+    let headers = header_set(headers, "User-Agent", "MLXL3-Desktop/1.0.0")
+    let headers = header_set(headers, "MCP-Protocol-Version", conn.protocol_version.clone())
+    let headers = if !conn.session_id.is_empty() { header_set(headers, "MCP-Session-Id", conn.session_id.clone()) } else { headers }
+    for i in 0..headers.len() {
+        let .Ok(ek) = curl_escape(headers[i].0.clone()) else { return .Err(McpErr { text: "invalid MCP HTTP configuration".clone(), fatal: true }) }
+        let .Ok(ev) = curl_escape(headers[i].1.clone()) else { return .Err(McpErr { text: "invalid MCP HTTP configuration".clone(), fatal: true }) }
+        conf.push("header = \"${ek}: ${ev}\"\n")
+    }
+    let tmp = match write_temp_conf(conf) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(McpErr { text: e, fatal: true }),
+    }
+    let envp = proc_env_with([])
+    let argv: Vec<str> = ["/usr/bin/curl", "-q", "--proto", "=http,https", "--config", tmp.clone(), "--include", "--no-buffer", "--suppress-connect-headers"]
+    let proc = match proc_spawn("/usr/bin/curl", argv, envp, "") {
+        .Ok(p) => p,
+        .Err(e) => {
+            let _ = try { std.sys.Fs.remove(tmp.clone())? } catch { std.sys.IoError { .. } => () }
+            return .Err(McpErr { text: e, fatal: true })
+        }
+    }
+    defer {
+        proc_close(mut proc)
+        let _ = try { std.sys.Fs.remove(tmp.clone())? } catch { std.sys.IoError { .. } => () }
+    }
+    let body_text = json_line(payload.clone())
+    match proc_write_bytes(mut proc, std.bytes.of_str(body_text).view_of(), deadline, cancelled) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(McpErr { text: e, fatal: true }),
+    }
+    proc_close_in(mut proc)
+    let expected_id = rpc_id(payload.clone())
+    let method = json_rpc_method(payload.clone())
+    let buf: Vec<u8> = []
+    let json_body: Vec<u8> = []
+    let headers_done = false
+    let sse = false
+    let body_pos = 0u64
+    let headers_scan = 0u64
+    let received = 0u64
+    let sse_line: Vec<u8> = []
+    let sse_data = ""
+    loop {
+        if cancelled { return .Err(McpErr { text: "MCP request cancelled".clone(), fatal: true }) }
+        if std.perf.now_ns() >= deadline { return .Err(McpErr { text: "MCP request timed out".clone(), fatal: true }) }
+        if !headers_done {
+            let more_headers = true
+            while more_headers && !headers_done {
+                let found = find_crlfcrlf(buf.clone(), headers_scan)
+                match found {
+                    .Some(end) => {
+                        if end + 4u64 > MCP_MAX_HEADERS { return .Err(McpErr { text: "MCP HTTP headers exceed 64 KiB".clone(), fatal: true }) }
+                        let block_bytes: [u8] = buf.clone().view_of()[headers_scan..end + 4u64]
+                        let block = try { std.text.from_utf8_slice(block_bytes)? } catch {
+                            std.Malformed { .. } => return .Err(McpErr { text: "invalid MCP HTTP headers".clone(), fatal: true }),
+                        }
+                        let parsed = match parse_http_block(block) {
+                            .Ok(p) => p,
+                            .Err(e) => return .Err(McpErr { text: e, fatal: true }),
+                        }
+                        let status = parsed.0
+                        if status == "100" || status == "102" || status == "103" {
+                            headers_scan = end + 4u64
+                            continue
+                        }
+                        if !status.starts_with("2") {
+                            return .Err(McpErr { text: "MCP HTTP request failed (${status})".clone(), fatal: true })
+                        }
+                        if method == "initialize" {
+                            if parsed.2 is .Some(session) {
+                                if session.is_empty() { return .Err(McpErr { text: "invalid MCP session ID".clone(), fatal: true }) }
+                                for j in 0..session.len() {
+                                    let b = session.byte(j)
+                                    if b < 0x21u8 || b > 0x7eu8 { return .Err(McpErr { text: "invalid MCP session ID".clone(), fatal: true }) }
+                                }
+                                conn.session_id = session.clone()
+                            }
+                        }
+                        sse = parsed.1
+                        headers_done = true
+                        body_pos = end + 4u64
+                        more_headers = false
+                        if !response_expected { return .Ok(.None) }
+                    }
+                    .None => {
+                        if buf.len() > MCP_MAX_HEADERS + 4u64 { return .Err(McpErr { text: "MCP HTTP headers exceed 64 KiB".clone(), fatal: true }) }
+                        more_headers = false
+                    }
+                }
+            }
+        }
+        if headers_done && body_pos < buf.len() {
+            if sse {
+                let j = body_pos
+                let n = buf.len()
+                while j < n {
+                    let b = buf[j]
+                    if b != 10u8 {
+                        sse_line.push(b)
+                        if sse_line.len() + sse_data.len() >= MCP_MAX_RESPONSE {
+                            return .Err(McpErr { text: "MCP event exceeds 8 MiB".clone(), fatal: true })
+                        }
+                    } else {
+                        let line_len = sse_line.len()
+                        let line_bytes: [u8] = sse_line.view_of()[0..line_len]
+                        let line_untrimmed = try { std.text.from_utf8_slice(line_bytes)? } catch {
+                            std.Malformed { .. } => return .Err(McpErr { text: "MCP response is not UTF-8".clone(), fatal: true }),
+                        }
+                        let line = if line_untrimmed.ends_with("\r") { line_untrimmed[0..line_untrimmed.len() - 1u64].clone() } else { line_untrimmed }
+                        if line.is_empty() {
+                            if !sse_data.is_empty() {
+                                let raw = trim_end_lf(sse_data.clone())
+                                let message = try { std.json.decode<std.json.Value>(raw)? } catch {
+                                    std.json.Bad { .. } => return .Err(McpErr { text: "invalid MCP SSE JSON".clone(), fatal: true }),
+                                }
+                                if !has_method(message.clone()) {
+                                    if expected_id is .Some(want) && rpc_id(message.clone()) == .Some(want) {
+                                        return match rpc_result(message) {
+                                            .Ok(v) => .Ok(.Some(v)),
+                                            .Err(e) => .Err(e),
+                                        }
+                                    }
+                                }
+                                sse_data = "".clone()
+                            }
+                        } else if line.starts_with("data:") {
+                            let rest = line[5u64..line.len()]
+                            let value = if rest.starts_with(" ") { rest[1u64..rest.len()] } else { rest }
+                            sse_data.push(value.clone())
+                            sse_data.push("\n")
+                        }
+                        sse_line.clear()
+                    }
+                    j += 1u64
+                }
+                body_pos = buf.len()
+            } else {
+                let new_body: [u8] = buf.clone().view_of()[body_pos..buf.len()]
+                json_body.push_bytes(new_body)
+                body_pos = buf.len()
+            }
+        }
+        let chunk: [u8; 16_384] = [0u8; 16_384]
+        let res: std.Result<i64, i32> = try { .Ok(std.os.Libc.read(proc.out_fd, mut chunk)?) } catch { std.os.Errno { code } => .Err(code) }
+        match res {
+            .Ok(n) => {
+                if n == 0i64 {
+                    if !headers_done { return .Err(McpErr { text: "MCP HTTP headers truncated".clone(), fatal: true }) }
+                    let child_ok = proc_http_finish(mut proc, deadline)
+                    if !child_ok { return .Err(McpErr { text: "MCP HTTP transport failed".clone(), fatal: true }) }
+                    if !response_expected { return .Ok(.None) }
+                    if sse { return .Err(McpErr { text: "MCP stream ended without a matching response".clone(), fatal: true }) }
+                    let body_copy = json_body.clone()
+                    let body_bytes: [u8] = body_copy.view_of()
+                    let message = try { std.json.decode_bytes<std.json.Value>(body_bytes)? } catch {
+                        std.json.Bad { .. } => return .Err(McpErr { text: "invalid MCP HTTP JSON".clone(), fatal: true }),
+                    }
+                    if expected_id is .Some(want) && rpc_id(message.clone()) != .Some(want) {
+                        return .Err(McpErr { text: "MCP server returned a mismatched response".clone(), fatal: true })
+                    }
+                    return match rpc_result(message) {
+                        .Ok(v) => .Ok(.Some(v)),
+                        .Err(e) => .Err(e),
+                    }
+                }
+                let got = n.to_u64()
+                received += got
+                if received > MCP_MAX_RESPONSE { return .Err(McpErr { text: "MCP response exceeds 8 MiB aggregate budget".clone(), fatal: true }) }
+                let part: [u8] = chunk[0..got]
+                buf.push_bytes(part)
+                if buf.len() > MCP_MAX_RESPONSE + MCP_MAX_HEADERS { return .Err(McpErr { text: "MCP response exceeds 8 MiB aggregate budget".clone(), fatal: true }) }
+                proc_drain_stderr(mut proc)
+            }
+            .Err(code) => {
+                if code == std.os.EINTR { continue }
+                if code == std.os.EAGAIN {
+                    proc_drain_stderr(mut proc)
+                    std.time.sleep(std.time.nanos(MCP_POLL_NS))
+                } else {
+                    return .Err(McpErr { text: "MCP HTTP transport failed (errno ${code})".clone(), fatal: true })
+                }
+            }
+        }
+    }
+}
+
+fn proc_http_finish(mut proc: McpProc, deadline: u64) -> bool needs { std.os.Libc, std.sys.ProcSys, std.sys.Clock } {
+    if proc.out_fd >= 0i32 { proc_close_fd(proc.out_fd); proc.out_fd = -1i32 }
+    if proc.pid == 0u32 { return true }
+    while std.perf.now_ns() < deadline {
+        match proc_poll_exit(mut proc) {
+            .Some(exit) => {
+                return match exit {
+                    .Code { code } => code == 0u8,
+                    _ => false,
+                }
+            }
+            .None => std.time.sleep(std.time.nanos(MCP_POLL_NS)),
+        }
+    }
+    false
+}
+
+// ------------------------------------------------------------- connection --
+
+fn conn_close(mut conn: McpConnection) needs { std.os.Libc, std.sys.ProcSys, std.sys.Clock } {
+    proc_close(mut conn.proc)
+}
+
+fn conn_request_raw(
+    mut conn: McpConnection,
+    method: str,
+    params: std.json.Value,
+    cancelled: bool,
+    deadline: u64,
+) -> std.Result<std.json.Value, McpErr> needs { std.sys.Fs, std.os.Libc, std.sys.ProcSys, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    if conn.next_id == std.u64.MAX { return .Err(McpErr { text: "MCP request ID exhausted".clone(), fatal: true }) }
+    let id = conn.next_id
+    conn.next_id += 1u64
+    let payload = std.json.object()
+    payload.push("jsonrpc", std.json.Value.Str { value: "2.0" })
+    payload.push("id", std.json.Value.Number { value: std.json.Number { text: "${id}" } })
+    payload.push("method", std.json.Value.Str { value: method.clone() })
+    payload.push("params", params)
+    let request = payload.finish()
+    if conn.kind == 0u8 {
+        return stdio_request(mut conn, request, id, deadline, cancelled)
+    }
+    match http_exchange(mut conn, request, true, cancelled, deadline) {
+        .Ok(.Some(v)) => .Ok(v),
+        .Ok(.None) => .Err(McpErr { text: "MCP server returned no response".clone(), fatal: true }),
+        .Err(e) => .Err(e),
+    }
+}
+
+fn conn_notify(
+    mut conn: McpConnection,
+    method: str,
+    params: std.json.Value,
+    deadline: u64,
+) -> std.Result<(), McpErr> needs { std.sys.Fs, std.os.Libc, std.sys.ProcSys, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let payload = std.json.object()
+    payload.push("jsonrpc", std.json.Value.Str { value: "2.0" })
+    payload.push("method", std.json.Value.Str { value: method.clone() })
+    payload.push("params", params)
+    let message = payload.finish()
+    if conn.kind == 0u8 {
+        return stdio_notify(mut conn, message, deadline, false)
+    }
+    match http_exchange(mut conn, message, false, false, deadline) {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(e),
+    }
+}
+
+fn conn_open(config: McpServerConfig) -> std.Result<McpConnection, str> needs { std.os.Libc, std.sys.ProcSys, std.sys.Process } {
+    let conn = McpConnection {
+        kind: if config.url is .Some(_) { 1u8 } else { 0u8 },
+        config: config.clone(),
+        protocol_version: MCP_PROTOCOL_VERSION.clone(),
+        next_id: 1u64,
+    }
+    if conn.kind == 0u8 {
+        if config.command.is_empty() { return .Err("MCP server requires a command".clone()) }
+        let envp = proc_env_with(config.env.clone())
+        let argv: Vec<str> = [config.command.clone()]
+        for i in 0..config.args.len() { argv.push(config.args[i].clone()) }
+        let proc = match proc_spawn(config.command.clone(), argv, envp, config.cwd.clone()) {
+            .Ok(p) => p,
+            .Err(e) => return .Err(e),
+        }
+        conn.proc = proc
+    }
+    .Ok(conn)
+}
+
+fn connect_initialize(mut conn: McpConnection, total_deadline: u64) -> std.Result<Vec<std.json.Value>, str> needs { std.sys.Fs, std.os.Libc, std.sys.ProcSys, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let timeout = server_timeout_seconds(conn.config.clone())
+    let init_params = std.json.object()
+    init_params.push("protocolVersion", std.json.Value.Str { value: MCP_PROTOCOL_VERSION.clone() })
+    init_params.push("capabilities", std.json.object().finish())
+    let info = std.json.object()
+    info.push("name", std.json.Value.Str { value: "MLXL3 Desktop" })
+    info.push("version", std.json.Value.Str { value: "1.0.0" })
+    init_params.push("clientInfo", info.finish())
+    let deadline = deadline_min(deadline_after(timeout), total_deadline)
+    let initialized = match conn_request_raw(mut conn, "initialize", init_params.finish(), false, deadline) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e.text),
+    }
+    if conn.kind == 1u8 {
+        let proto = let_some_proto(initialized)
+        if proto is .Some(version) { conn.protocol_version = version }
+    }
+    let notify_deadline = deadline_min(deadline_after(timeout), total_deadline)
+    match conn_notify(mut conn, "notifications/initialized", std.json.object().finish(), notify_deadline) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e.text),
+    }
+    let raw_tools: Vec<std.json.Value> = []
+    let tools_bytes = 0u64
+    let cursor = ""
+    let page = 0u64
+    while page < MCP_MAX_PAGES {
+        page += 1u64
+        let params = std.json.object()
+        if !cursor.is_empty() { params.push("cursor", std.json.Value.Str { value: cursor.clone() }) }
+        let req_deadline = deadline_min(deadline_after(timeout), total_deadline)
+        let result = match conn_request_raw(mut conn, "tools/list", params.finish(), false, req_deadline) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e.text),
+        }
+        let encoded = std.json.encode<std.json.Value>(result.clone())
+        tools_bytes += encoded.len()
+        if tools_bytes > MCP_MAX_RESPONSE { return .Err("MCP tool metadata exceeds 8 MiB aggregate budget".clone()) }
+        let .Some(rpairs) = object_of(result) else { return .Err("MCP server returned an invalid tools list".clone()) }
+        let tools_v = match get_pair(rpairs.clone(), "tools") {
+            .Some(t) => t,
+            .None => return .Err("MCP server returned an invalid tools list".clone()),
+        }
+        let .List { items } = tools_v else { return .Err("MCP server returned an invalid tools list".clone()) }
+        for i in 0..items.len() {
+            if items[i] is .Object { .. } { raw_tools.push(items[i].clone()) }
+        }
+        if raw_tools.len() > MCP_MAX_TOOLS { return .Err("MCP tool pagination exceeded its limit".clone()) }
+        let next = match get_pair(rpairs, "nextCursor") {
+            .Some(.Str { value }) => value,
+            _ => "".clone(),
+        }
+        if next.is_empty() { return .Ok(raw_tools) }
+        cursor = next.clone()
+    }
+    .Err("MCP tool pagination exceeded its limit".clone())
+}
+
+fn let_some_proto(result: std.json.Value) -> Option<str> {
+    let .Some(rpairs) = object_of(result) else { return .None }
+    match get_pair(rpairs, "protocolVersion") {
+        .Some(.Str { value }) => .Some(value.clone()),
+        _ => .None,
+    }
+}
+
+pub fn connect_server(config: McpServerConfig, total_deadline: u64) -> std.Result<(McpConnection, Vec<std.json.Value>), str> needs { std.sys.Fs, std.os.Libc, std.sys.ProcSys, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let conn = match conn_open(config) {
+        .Ok(c) => c,
+        .Err(e) => return .Err(e),
+    }
+    match connect_initialize(mut conn, total_deadline) {
+        .Ok(tools) => .Ok((conn, tools)),
+        .Err(e) => {
+            conn_close(mut conn)
+            .Err(e)
+        }
+    }
+}
+
+// --------------------------------------------------------------- manager --
+
+fn tool_copy(t: McpTool) -> McpTool {
+    McpTool {
+        server: t.server.clone(),
+        name: t.name.clone(),
+        public_name: t.public_name.clone(),
+        description: t.description.clone(),
+        schema: t.schema.clone(),
+    }
+}
+
+pub fn clone_tools(tools: Vec<McpTool>) -> Vec<McpTool> {
+    let out: Vec<McpTool> = []
+    for i in 0..tools.len() { out.push(tool_copy(tools[i].clone())) }
+    out
+}
+
+fn sort_errors(pairs: Vec<(str, str)>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = pairs.clone()
+    let n = out.len()
+    let i = 1u64
+    while i < n {
+        let key = out[i].0.clone()
+        let val = out[i].1.clone()
+        let j = i
+        while j > 0u64 && out[j - 1u64].0 > key {
+            out[j] = (out[j - 1u64].0.clone(), out[j - 1u64].1.clone())
+            j -= 1u64
+        }
+        out[j] = (key, val)
+        i += 1u64
+    }
+    out
+}
+
+pub fn errors_value(errors: Vec<(str, str)>) -> std.json.Value {
+    let sorted = sort_errors(errors)
+    let pairs: Vec<(str, std.json.Value)> = []
+    for i in 0..sorted.len() {
+        pairs.push((sorted[i].0.clone(), std.json.Value.Str { value: sorted[i].1.clone() }))
+    }
+    object_value(pairs)
+}
+
+fn sanitize_public(raw: str) -> str {
+    let out: Vec<u8> = []
+    let count = 0u64
+    for c in raw.chars() {
+        if count >= 128u64 { break }
+        let b = if c < 128u32 { c.to_u8() } else { 0u8 }
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9') || b == '.' || b == '-' || b == '_'
+        out.push(if ok { b } else { 95u8 })
+        count += 1u64
+    }
+    std.text.from_utf8(out) ?? ""
+}
+
+pub fn unique_tool_name(server: str, name: str, tools: Vec<McpTool>) -> str {
+    let raw = server.clone()
+    raw.push(".")
+    raw.push(name.clone())
+    let base = sanitize_public(raw)
+    let exists = false
+    for i in 0..tools.len() {
+        if tools[i].public_name == base { exists = true; break }
+    }
+    if !exists { return base }
+    let plen = if base.len() > 124u64 { 124u64 } else { base.len() }
+    let prefix = base[0..plen].clone()
+    let idx = 2u64
+    while idx < 1_000_000u64 {
+        let candidate = "${prefix}_${idx}"
+        let taken = false
+        for i in 0..tools.len() {
+            if tools[i].public_name == candidate { taken = true; break }
+        }
+        if !taken { return candidate }
+        idx += 1u64
+    }
+    base
+}
+
+fn attach_tool(mut m: McpManager, server: str, raw: std.json.Value) {
+    let .Some(rpairs) = object_of(raw) else { return }
+    let name = match get_pair(rpairs.clone(), "name") {
+        .Some(.Str { value }) => value,
+        _ => return,
+    }
+    let public_name = unique_tool_name(server.clone(), name.clone(), m.tools.clone())
+    let description = match get_pair(rpairs.clone(), "description") {
+        .Some(.Str { value }) => "[${server}] ${value}",
+        _ => "Tool ${name} from MCP server ${server}.",
+    }
+    let schema = match get_pair(rpairs, "inputSchema") {
+        .Some(v) => match v {
+            .Object { .. } => v,
+            _ =>  default_schema(),
+        },
+        .None =>  default_schema(),
+    }
+    m.tools.push(McpTool { server: server.clone(), name: name.clone(), public_name: public_name.clone(), description: description.clone(), schema: schema.clone() })
+}
+
+fn manager_attach(
+    mut m: McpManager,
+    server: str,
+    cfg: McpServerConfig,
+    total_deadline: u64,
+) needs { std.sys.Fs, std.os.Libc, std.sys.ProcSys, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    match connect_server(cfg, total_deadline) {
+        .Ok(pair) => {
+            let (conn, raw_tools) = pair
+            m.clients.push((server.clone(), conn))
+            for i in 0..raw_tools.len() { attach_tool(mut m, server.clone(), raw_tools[i].clone()) }
+        }
+        .Err(e) => m.errors.push((server.clone(), e.clone())),
+    }
+}
+
+pub fn manager_close(mut m: McpManager) needs { std.os.Libc, std.sys.ProcSys, std.sys.Clock } {
+    for i in 0..m.clients.len() { conn_close(mut m.clients[i].1) }
+    m.clients.clear()
+    m.configs.clear()
+    m.tools.clear()
+    m.errors.clear()
+    m.enabled = false
+    m.path = "".clone()
+}
+
+fn manager_reset(mut m: McpManager) needs { std.os.Libc, std.sys.ProcSys, std.sys.Clock } {
+    for i in 0..m.clients.len() { conn_close(mut m.clients[i].1) }
+    m.clients.clear()
+    m.configs.clear()
+    m.tools.clear()
+    m.errors.clear()
+}
+
+pub fn manager_set_enabled(
+    mut m: McpManager,
+    path: str,
+    enabled: bool,
+    refresh: bool,
+    total_deadline: u64,
+) needs { std.sys.Fs, std.os.Libc, std.sys.ProcSys, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    if !refresh && m.enabled == enabled && m.path == path { return }
+    manager_reset(mut m)
+    m.enabled = enabled
+    m.path = path.clone()
+    if !enabled { return }
+    let cfgs = match  load_server_configs(path) {
+        .Ok(c) => c,
+        .Err(e) => {
+            m.errors.push(("configuration".clone(), e))
+            return
+        }
+    }
+    m.configs = cfgs.clone()
+    let list = cfgs.clone()
+    for i in 0..list.len() {
+        if list[i].1.enabled {
+            if total_deadline != 0u64 && std.perf.now_ns() >= total_deadline {
+                m.errors.push((list[i].0.clone(), "MCP connection deadline expired".clone()))
+                break
+            }
+            manager_attach(mut m, list[i].0.clone(), list[i].1.clone(), total_deadline)
+        }
+    }
+}
+
+fn remove_client(mut m: McpManager, ix: u64) {
+    try {
+        let _ = m.clients.remove(ix)?
+        ()
+    } catch {
+        std.NotFound { .. } => (),
+    }
+}
+
+pub fn manager_chat_tools(m: McpManager) -> std.json.Value {
+     tool_catalog_json(clone_tools(m.tools.clone()))
+}
+
+pub fn manager_errors_json(m: McpManager) -> std.json.Value {
+    errors_value(m.errors.clone())
+}
+
+pub fn tool_result_of(result: std.json.Value) -> McpToolResult {
+    let .Some(rpairs) = object_of(result.clone()) else {
+        return McpToolResult { text: "MCP server returned an invalid result".clone(), is_error: true }
+    }
+    let parts: Vec<str> = []
+    match get_pair(rpairs.clone(), "structuredContent") {
+        .Some(sc) => parts.push(std.json.encode<std.json.Value>(sc)),
+        .None => {}
+    }
+    match get_pair(rpairs.clone(), "content") {
+        .Some(.List { items }) => {
+            for i in 0..items.len() {
+                let .Some(bp) = object_of(items[i].clone()) else { continue }
+                let kind = match get_pair(bp.clone(), "type") {
+                    .Some(.Str { value }) => value,
+                    _ => continue,
+                }
+                if kind == "text" {
+                    match get_pair(bp, "text") {
+                        .Some(.Str { value }) => parts.push(value),
+                        _ => {}
+                    }
+                } else if kind == "resource_link" {
+                    match get_pair(bp, "uri") {
+                        .Some(.Str { value }) => parts.push("Resource: ${value}"),
+                        _ => {}
+                    }
+                } else if kind == "image" || kind == "audio" {
+                    parts.push("[${kind} content returned by MCP server]")
+                }
+            }
+        }
+        _ => {}
+    }
+    let dedup: Vec<str> = []
+    for i in 0..parts.len() {
+        if dedup.len() == 0u64 || dedup[dedup.len() - 1u64] != parts[i] { dedup.push(parts[i].clone()) }
+    }
+    let text = if dedup.len() == 0u64 { "Tool completed without text output.".clone() } else {
+        let joined = dedup[0].clone()
+        for i in 1..dedup.len() { joined.push("\n"); joined.push(dedup[i].clone()) }
+        joined
+    }
+    let is_error = match get_pair(rpairs, "isError") {
+        .Some(.Bool { value }) => value,
+        _ => false,
+    }
+    McpToolResult { text, is_error }
+}
+
+pub fn manager_call(
+    mut m: McpManager,
+    public_name: str,
+    arguments: std.json.Value,
+    cancelled: bool,
+) -> McpToolResult needs { std.sys.Fs, std.os.Libc, std.sys.ProcSys, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let ti = std.u64.MAX
+    for i in 0..m.tools.len() {
+        if m.tools[i].public_name == public_name { ti = i; break }
+    }
+    if ti == std.u64.MAX {
+        return McpToolResult { text: "Unknown MCP tool: ${public_name}", is_error: true }
+    }
+    let tool = tool_copy(m.tools[ti].clone())
+    if !arguments.is_object() {
+        return McpToolResult { text: "Tool arguments must be an object".clone(), is_error: true }
+    }
+    let ci = std.u64.MAX
+    for i in 0..m.clients.len() {
+        if m.clients[i].0 == tool.server { ci = i; break }
+    }
+    if ci == std.u64.MAX {
+        if cancelled {
+            return McpToolResult { text: "MCP server unavailable: ${tool.server}", is_error: true }
+        }
+        let cfg_i = std.u64.MAX
+        for i in 0..m.configs.len() {
+            if m.configs[i].0 == tool.server { cfg_i = i; break }
+        }
+        if cfg_i == std.u64.MAX {
+            return McpToolResult { text: "MCP server unavailable: ${tool.server}", is_error: true }
+        }
+        let cfg = m.configs[cfg_i].1.clone()
+        match connect_server(cfg, 0u64) {
+            .Ok(pair) => {
+                let (conn, _raw) = pair
+                m.clients.push((tool.server.clone(), conn))
+            }
+            .Err(e) => {
+                return McpToolResult {
+                    text: "MCP server unavailable: ${tool.server} (it could not be restarted: ${e})",
+                    is_error: true,
+                }
+            }
+        }
+    }
+    let ci2 = std.u64.MAX
+    for i in 0..m.clients.len() {
+        if m.clients[i].0 == tool.server { ci2 = i; break }
+    }
+    if ci2 == std.u64.MAX {
+        return McpToolResult { text: "MCP server unavailable: ${tool.server}", is_error: true }
+    }
+    let params = std.json.object()
+    params.push("name", std.json.Value.Str { value: tool.name.clone() })
+    params.push("arguments", arguments)
+    let timeout = server_timeout_seconds(m.clients[ci2].1.config.clone())
+    let deadline = deadline_after(timeout)
+    let res = conn_request_raw(mut m.clients[ci2].1, "tools/call", params.finish(), cancelled, deadline)
+    match res {
+        .Ok(result) => tool_result_of(result),
+        .Err(e) => {
+            if e.fatal {
+                conn_close(mut m.clients[ci2].1)
+                remove_client(mut m, ci2)
+            }
+            McpToolResult { text: e.text, is_error: true }
+        }
+    }
+}
+
+pub fn manager_check_snapshot(path: str, total_deadline: u64) -> McpCheckSnapshot needs { std.sys.Fs, std.os.Libc, std.sys.ProcSys, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let local = McpManager {}
+    manager_set_enabled(mut local, path, true, true, total_deadline)
+    let snap = McpCheckSnapshot {
+        servers: local.clients.len(),
+        tools: clone_tools(local.tools.clone()),
+        errors: local.errors.clone(),
+    }
+    manager_close(mut local)
+    snap
+}
+
+pub fn snapshot_json(snap: McpCheckSnapshot) -> std.json.Value {
+    let o = std.json.object()
+    o.push("servers", std.json.Value.Number { value: std.json.Number { text: "${snap.servers}" } })
+    o.push("tools",  tool_catalog_json(clone_tools(snap.tools.clone())))
+    o.push("errors", errors_value(snap.errors.clone()))
+    o.finish()
+}

@@ -90,6 +90,8 @@ printf 'APPL????' > "$STAGE_APP/Contents/PkgInfo"
 # 2. Same icon and fonts as Trellis, copied/generated from local sources only.
 /usr/bin/install -m 644 "$APP_ICON" "$STAGE_APP/Contents/Resources/AppIcon.png"
 cp -R "$FONT_SRC/." "$STAGE_APP/Contents/Resources/Fonts/"
+"$PYTHON" -B "$HERE/settings_fonts.py" "$RES" "$STAGE_APP/Contents/Resources/Fonts"
+"$PYTHON" -B "$HERE/test_icon_coverage.py" "$STAGE_APP/Contents/Resources/Fonts"
 /usr/bin/install -m 644 "$ROOT/../../blood-exl3/exl3/NOTICE.md" "$STAGE_APP/Contents/Resources/EXL3-NOTICE.md"
 /usr/bin/install -m 644 "$ROOT/../sampling_metal/LICENSE" "$STAGE_APP/Contents/Resources/Sampling-Metal-LICENSE"
 

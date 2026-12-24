@@ -1,0 +1,259 @@
+namespace trellis
+
+// Preserve the model recorded at completion even if the user later changes
+// selection. Never copy a model's absolute path into the usage report.
+fn lab_stamp(mut s: App, now: f64, day: i64) {
+    if !has_task(s) || day <= 0i64 || !now.is_finite() || now <= 0.0 { return }
+    let ti = s.active.to_u64()
+    let n = s.tasks[ti].turns.len()
+    if n == 0u64 || s.tasks[ti].turns[n - 1u64].role != "assistant" { return }
+    let raw = s.tasks[ti].turns[n - 1u64].metrics.clone()
+    let obj = try { std.json.Value.parse(raw)? } catch { std.json.Bad { .. } => return }
+    let .Some(fields) = object_of(obj) else { return }
+    s.now_s = day.to_f64() * 86400.0
+    let name = stg_base_name(s.prefs.model)
+    let at = std.json.Value.Number { value: std.json.Number { text: "${now.to_u64()}" } }
+    let local = std.json.Value.Number { value: std.json.Number { text: "$day" } }
+    let with_time = set_pair(set_pair(fields, "at", at), "localDay", local)
+    // The bridge may report only token latency. Measure the first actual
+    // answer delta separately, including loading and excluding reasoning.
+    if ws_json_f64(obj, "end_to_end_ttft_seconds").is_none() && s.request_started_ns > 0u64 && s.first_text_ns > s.request_started_ns {
+        let sec = (s.first_text_ns - s.request_started_ns).to_f64() / 1_000_000_000.0
+        with_time = set_pair(with_time, "end_to_end_ttft_seconds", std.json.Value.from_f64(sec))
+    }
+    let recorded = if name.is_empty() { with_time } else { set_pair(with_time, "model", wire_str(name)) }
+    s.tasks[ti].turns[n - 1u64].metrics = std.json.encode<std.json.Value>(object_value(recorded))
+}
+
+struct LabDay {
+    day: i64 = 0
+    input: u64 = 0
+    output: u64 = 0
+}
+struct LabModelRow {
+    name: str = ""
+    acc: WsAcc = WsAcc {}
+}
+struct LabReport {
+    days: Vec<LabDay> = []
+    models: Vec<LabModelRow> = []
+    active: u64 = 0
+    dated: u64 = 0
+    first_count: u64 = 0
+    median: f64 = 0.0
+    peak: u64 = 0
+    peak_day: i64 = 0
+}
+
+priv fn lab_number(obj: std.json.Value, key: str) -> Option<f64> {
+    if ws_json_f64(obj, key) is .Some(n) { return .Some(n) }
+    if obj.get_view("stats") is .Some(inner) { return ws_json_f64(inner, key) }
+    .None
+}
+
+priv fn lab_model_name(obj: std.json.Value) -> str {
+    let name = wire_text(obj, "model")
+    if !name.is_empty() { return name }
+    if obj.get_view("stats") is .Some(inner) { return wire_text(inner, "model") }
+    ""
+}
+
+priv fn lab_day_of(obj: std.json.Value) -> i64 {
+    if ws_json_u64(obj, "localDay") is .Some(d) && d > 0u64 && d <= 106751u64 { return d.to_i64() }
+    if obj.get_view("stats") is .Some(inner) && ws_json_u64(inner, "localDay") is .Some(d) && d > 0u64 && d <= 106751u64 { return d.to_i64() }
+    if lab_time_of(obj) is .Some(t) && t > 0.0 { return std.f64.floor(std.f64.min(t, 9223372036.0) / 86400.0).to_i64() }
+    0i64
+}
+
+priv fn lab_period_days(period: str) -> i64 {
+    if period == LAB_PERIOD_TODAY { 1i64 } else if period == LAB_PERIOD_7D { 7i64 } else if period == LAB_PERIOD_30D { 30i64 } else { 90i64 }
+}
+
+fn lab_report(s: App) -> LabReport {
+    let report = LabReport {}
+    let times: Vec<f64> = []
+    let totals: Vec<LabDay> = []
+    let today = std.f64.floor(s.now_s / 86400.0).to_i64()
+    let first = today - lab_period_days(s.lab_period) + 1i64
+    let earliest = today
+    for ix in ws_selected_task_ixs(s) {
+        for t in s.tasks[ix].turns {
+            if !ws_turn_in_period(t, s.lab_period, s.now_s) { continue }
+            let raw = turn_metrics(t)
+            let m = ws_parse_metrics(raw)
+            if !m.valid { continue }
+            let obj = try { std.json.Value.parse(raw)? } catch { std.json.Bad { .. } => continue }
+            let name = lab_model_name(obj)
+            let day = lab_day_of(obj)
+            if day > 0i64 && day <= today {
+                let j = 0u64
+                while j < totals.len() && totals[j].day != day { j += 1u64 }
+                if j == totals.len() { totals.push(LabDay { day }) }
+                totals[j].input += m.prompt_tokens
+                totals[j].output += m.generated_tokens
+                report.dated += 1u64
+                if day < earliest { earliest = day }
+                if lab_number(obj, "end_to_end_ttft_seconds") is .Some(sec) && sec > 0.0 { times.push(sec) }
+            }
+            if name.is_empty() { continue }
+            let label = stg_base_name(name)
+            if label.is_empty() { continue }
+            let i = 0u64
+            while i < report.models.len() && report.models[i].name != label { i += 1u64 }
+            if i == report.models.len() { report.models.push(LabModelRow { name: label }) }
+            ws_acc_add(mut report.models[i].acc, m)
+        }
+    }
+    report.models.sort_by(|a: LabModelRow, b: LabModelRow| -> std.Ordering {
+        let x = a.acc.prompt_tokens + a.acc.generated_tokens
+        let y = b.acc.prompt_tokens + b.acc.generated_tokens
+        if x > y { .Less } else if x < y { .Greater } else { std.text.cmp(a.name, b.name) }
+    })
+    if !totals.is_empty() {
+        if s.lab_period == LAB_PERIOD_ALL && earliest > first { first = earliest }
+        let d = first
+        while d <= today {
+            report.days.push(LabDay { day: d })
+            d += 1i64
+        }
+        report.active = totals.len()
+        for row in totals {
+            if row.day >= first { report.days[(row.day - first).to_u64()] = row.clone() }
+            let tokens = row.input + row.output
+            if tokens > report.peak || (tokens == report.peak && row.day > report.peak_day) {
+                report.peak = tokens
+                report.peak_day = row.day
+            }
+        }
+    }
+    times.sort_by(|a: f64, b: f64| -> std.Ordering { if a < b { .Less } else if a > b { .Greater } else { .Equal } })
+    let n = times.len()
+    report.first_count = n
+    if n > 0u64 { report.median = times[(n - 1u64) / 2u64] * 0.5 + times[n / 2u64] * 0.5 }
+    report
+}
+
+priv fn lab_date(day: i64, fr: bool) -> str {
+    if day <= 0i64 || day > 106751i64 { return "—" }
+    let d = std.time.civil_from_days(day)
+    let names = if fr { ["janv.", "févr.", "mars", "avr.", "mai", "juin", "juil.", "août", "sept.", "oct.", "nov.", "déc."] }
+        else { ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"] }
+    let month = names[d.month.to_u64() - 1u64]
+    if fr { "${d.day.to_u64()} $month ${d.year}" } else { "$month ${d.day.to_u64()}, ${d.year}" }
+}
+
+priv fn lab_output_color(s: App) -> ui.Color {
+    chrome_hex(if s.prefs.dark { 0x9ABCA5u32 } else { 0x426D57u32 })
+}
+
+priv fn lab_figure(mut v: ui.View<Msg>, key: str, title: str, value: str, note: str, color: ui.Color, p: Palette) {
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+        ws_para(mut v, "title", title, 11.5, STG_MEDIUM, p.secondary)
+        ws_para(mut v, "value", value, 15.0, STG_SEMIBOLD, color)
+        ws_para(mut v, "note", note, 11.0, STG_REGULAR, p.secondary)
+    }
+}
+
+priv fn lab_chart(s: App, report: LabReport, usage: WsUsage, mut v: ui.View<Msg>, p: Palette) {
+    let fr = s.prefs.french
+    let days = report.days
+    let color = lab_output_color(s)
+    let compact = s.width - page_width(s) < 730.0
+    let st = ws_card_style(mut v, p, 16.0)
+    let green = v.style(ui.Style { bg: .Some(color), radius: 1.5 })
+    let neutral = v.style(ui.Style { bg: .Some(p.secondary), radius: 1.0 })
+    let peak = 1u64
+    for d in days { if d.input + d.output > peak { peak = d.input + d.output } }
+    v.row("lab-activity", ui.Box { w: .Fill, h: .Hug, gap: 12.0 }) { mut v =>
+        if days.len() > 1u64 {
+            v.col("chart", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: st }) { mut v =>
+                let bars = v.scope_id().child("bars")
+                let hint = if fr { "Pic : ${ws_group(peak, fr)} tokens" } else { "Peak: ${ws_group(peak, fr)} tokens" }
+                for i in 0..days.len() {
+                    if v.hover_within(bars.index(i)) {
+                        hint = "${lab_date(days[i].day, fr)} · ${ws_group(days[i].input, fr)} / ${ws_group(days[i].output, fr)}"
+                    }
+                }
+                v.row("head", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                    if !compact { ws_text(mut v, "title", tr(s, "Activité quotidienne", "Daily activity"), 12.0, STG_MEDIUM, p.ink) }
+                    v.space()
+                    ws_text(mut v, "detail", hint, 11.0, STG_REGULAR, p.secondary)
+                }
+                let gap = if days.len() > 45u64 { 1.0 } else if days.len() > 14u64 { 2.0 } else { 5.0 }
+                v.row("bars", ui.Box { w: .Fill, h: .Fixed(126.0), align: .End, gap }) { mut v =>
+                    for i in 0..days.len() {
+                        let d = days[i]
+                        let unit = 126.0 / peak.to_f32()
+                        v.col_ix(i, ui.Box { w: .Fill, h: .Fill, justify: .End }) { mut v =>
+                            if d.output > 0u64 { v.rect("out", ui.Box { w: .Fill, h: .Fixed(unit * d.output.to_f32()), style: green }) }
+                            if d.input > 0u64 { v.rect("in", ui.Box { w: .Fill, h: .Fixed(unit * d.input.to_f32()), style: neutral }) }
+                        }
+                    }
+                }
+                v.row("dates", ui.Box { w: .Fill, h: .Hug, gap: 5.0, align: .Center }) { mut v =>
+                    ws_text(mut v, "from", lab_date(days[0].day, fr), 11.0, STG_REGULAR, p.secondary)
+                    v.space()
+                    if !compact {
+                        v.rect("input", ui.Box { w: .Fixed(9.0), h: .Fixed(9.0), style: neutral })
+                        ws_text(mut v, "in", tr(s, "Entrée", "Input"), 11.0, STG_REGULAR, p.secondary)
+                        v.rect("output", ui.Box { w: .Fixed(9.0), h: .Fixed(9.0), style: green })
+                        ws_text(mut v, "out", tr(s, "Sortie", "Output"), 11.0, STG_REGULAR, p.secondary)
+                        v.space()
+                    }
+                    ws_text(mut v, "to", lab_date(days[days.len() - 1u64].day, fr), 11.0, STG_REGULAR, p.secondary)
+                }
+            }
+        }
+        let n = report.first_count
+        let duration = if n > 0u64 { "${ws_fmt_trim(report.median * 1000.0, 0u64, fr)} ms" } else { "—".clone() }
+        let note = if n == 0u64 { tr(s, "Délai non mesuré", "Time not measured") } else if fr { "Médiane · $n mesures" } else { "Median · $n measurements" }
+        let mean = ws_fmt_trim(usage.generated_tokens.to_f64() / usage.generations.to_f64(), 1u64, fr)
+        let side: ui.Sizing = if days.len() == 1u64 { .Fill } else { .Fixed(if compact { 168.0 } else { 236.0 }) }
+        v.col("figures", ui.Box { w: side, h: .Hug, gap: 12.0, style: st }) { mut v =>
+            lab_figure(mut v, "avg", tr(s, "Réponse moyenne", "Avg. response"), "$mean tokens", tr(s, "par génération", "per generation"), color, p)
+            lab_figure(mut v, "first", tr(s, "Premier texte", "First text"), duration, note, p.ink, p)
+            lab_figure(mut v, "busy", tr(s, "Jour le plus actif", "Busiest day"), lab_date(report.peak_day, fr), "${ws_group(report.peak, fr)} tokens", p.ink, p)
+        }
+    }
+}
+
+priv fn lab_model_table(s: App, report: LabReport, usage: WsUsage, mut v: ui.View<Msg>, p: Palette) {
+    let fr = s.prefs.french
+    let small = s.width - page_width(s) < 730.0
+    let col: f32 = if small { 74.0 } else { 100.0 }
+    let table = ws_card_list_style(mut v, p)
+    v.col("models", ui.Box { w: .Fill, h: .Hug, gap: 9.0 }) { mut v =>
+        ws_text(mut v, "title", tr(s, "Par modèle", "By model"), 13.0, STG_SEMIBOLD, p.ink)
+        v.col("model-table", ui.Box { w: .Fill, h: .Hug, style: table }) { mut v =>
+            v.row("headers", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(16.0, 10.0), align: .Center, gap: 8.0 }) { mut v =>
+                ws_para(mut v, "model", tr(s, "Modèle", "Model"), 11.5, STG_MEDIUM, p.secondary)
+                ws_head_cell(mut v, "tokens", "Tokens", col, p)
+                ws_head_cell(mut v, "avg", tr(s, "Moy. tok/s", "Avg. tok/s"), col, p)
+                ws_head_cell(mut v, "max", "Max tok/s", col, p)
+            }
+            for i in 0..report.models.len() {
+                let row = report.models[i]
+                let a = ws_usage_from_acc(row.acc, 0u64)
+                let avg = if a.decode_count > 0u64 { ws_fmt_fixed(a.decode_avg, 1u64, fr) } else { "—".clone() }
+                let high = if a.decode_count > 0u64 { ws_fmt_fixed(a.decode_max, 1u64, fr) } else { "—".clone() }
+                let frac = if usage.total_tokens > 0u64 { a.total_tokens.to_f64() / usage.total_tokens.to_f64() } else { 0.0 }
+                let counts = if fr { "${ws_group(a.prompt_tokens, fr)} en entrée · ${ws_group(a.generated_tokens, fr)} en sortie" }
+                    else { "${ws_group(a.prompt_tokens, fr)} input · ${ws_group(a.generated_tokens, fr)} output" }
+                ws_divider(mut v, "line-$i", p)
+                v.col_ix(i, ui.Box { w: .Fill, h: .Hug, gap: 6.0, pad: ui.Insets.xy(16.0, 12.0) }) { mut v =>
+                    v.row("values", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                        ws_para(mut v, "name", row.name, 13.0, STG_MEDIUM, p.ink)
+                        ws_num_cell(mut v, "tokens", ws_group(a.total_tokens, fr), col, STG_SEMIBOLD, p.ink)
+                        ws_num_cell(mut v, "avg", avg, col, STG_REGULAR, p.ink)
+                        ws_num_cell(mut v, "max", high, col, STG_REGULAR, p.ink)
+                    }
+                    v.row("breakdown", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                        ws_para(mut v, "count", "${ws_generations_label(a.generations, fr)} · $counts", 11.5, STG_REGULAR, p.secondary)
+                        ws_text(mut v, "share", ws_fmt_share(frac, fr), 11.5, STG_REGULAR, p.secondary)
+                        ws_task_bar(mut v, "bar", frac, if small { 90.0 } else { 218.0 }, p)
+                    }
+                }
+            }
+        }
+    }
+}

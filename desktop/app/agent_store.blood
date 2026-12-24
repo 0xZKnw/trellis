@@ -1,0 +1,640 @@
+/// Agent Studio core store — checkpoints avant/après, diff unifié et
+/// restauration par tâche (parité Rune 3.0.9, lot L4).
+///
+/// Chaque tâche possède son dépôt de versions sous
+/// `<base>/<task>/vN/files/...` + `<base>/<task>/vN/manifest.json`.
+/// Limites alignées sur `agent_store.rs` : 4 000 fichiers, 64 Mio au total
+/// et 2 Mio par fichier. Les fichiers trop gros / au-delà des quotas ne sont
+/// pas versionnés (`unversioned`) et un avertissement est exposé à l'UI.
+/// Aucune écriture hors du dossier de versions sauf `agent_checkpoint_restore_*`.
+namespace trellis
+
+pub const AGENT_STORE_FORMAT: str = "trellis-agent-store"
+pub const AGENT_STORE_MAX_FILES: u64 = 4000u64
+pub const AGENT_STORE_MAX_BYTES: u64 = 67_108_864u64
+pub const AGENT_STORE_FILE_MAX: u64 = 2_097_152u64
+
+@derive(std.Json)
+pub struct AgentCheckpointInfo {
+    pub id: str = ""
+    pub title: str = ""
+    pub time_ns: u64 = 0u64
+    pub unversioned: u64 = 0u64
+    pub files: u64 = 0u64
+}
+
+@derive(std.Json)
+struct AgentManifestFile {
+    path: str = ""
+    size: u64 = 0u64
+    hash: str = ""
+}
+
+@derive(std.Json)
+struct AgentManifest {
+    format: str = ""
+    version: u64 = 1u64
+    id: str = ""
+    title: str = ""
+    time_ns: u64 = 0u64
+    unversioned: u64 = 0u64
+    files: Vec<AgentManifestFile> = []
+}
+
+struct AgentFileEntry {
+    rel: str,
+    abs: str,
+    size: u64,
+}
+
+struct AgentWalk {
+    skip_prefix: str,
+    files: Vec<AgentFileEntry>,
+    total: u64,
+    unversioned: u64,
+}
+
+priv fn agent_store_parent(path: str) -> str {
+    let at = std.text.rfind(path, "/") ?? std.u64.MAX
+    if at == std.u64.MAX || at == 0u64 { return "" }
+    path[0..at].clone()
+}
+
+/// Dossier de versions dérivé du workspace applicatif (à côté de workspace.json).
+pub fn agent_store_base(store_path: str) -> str {
+    if store_path.is_empty() { return "".clone() }
+    let parent = agent_store_parent(store_path)
+    if parent.is_empty() { return ".trellis-agent-store".clone() }
+    "${parent}/agent-store"
+}
+
+/// Dossier de versions pour une App (vide si `store_path` absent).
+pub fn agent_store_base_for(s: App) -> str {
+    agent_store_base(s.store_path.clone())
+}
+
+priv fn agent_store_safe_id(id: str) -> str {
+    let out = ""
+    let n = if id.len() > 128u64 { 128u64 } else { id.len() }
+    for i in 0..n {
+        let b = id.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.'
+        if ok { out.push_scalar(b.to_u32()) } else { out.push("_") }
+    }
+    if out.is_empty() || out == "." || out == ".." { return "default".clone() }
+    out
+}
+
+pub fn agent_store_task_dir(base: str, task_id: str) -> str {
+    if base.is_empty() { return "".clone() }
+    let end = base.len()
+    let base_clean = if end > 1u64 && base.byte(end - 1u64) == 47u8 { base[0..end - 1u64].clone() } else { base.clone() }
+    "${base_clean}/${agent_store_safe_id(task_id)}"
+}
+
+fn agent_store_version_dir(base: str, task_id: str, id: str) -> str {
+    "${agent_store_task_dir(base, task_id)}/${id}"
+}
+
+fn agent_store_files_dir(base: str, task_id: str, id: str) -> str {
+    "${agent_store_version_dir(base, task_id, id)}/files"
+}
+
+fn agent_store_manifest_path(base: str, task_id: str, id: str) -> str {
+    "${agent_store_version_dir(base, task_id, id)}/manifest.json"
+}
+
+priv fn agent_store_version_no(id: str) -> Option<u64> {
+    if !id.starts_with("v") || id.len() < 2u64 { return .None }
+    let digits = id[1..id.len()].clone()
+    for i in 0..digits.len() {
+        let b = digits.byte(i)
+        if b < '0' || b > '9' { return .None }
+    }
+    let n = try { std.num.parse_u64(digits)? } catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    .Some(n)
+}
+
+pub fn agent_store_valid_rel(rel: str) -> bool {
+    if rel.is_empty() || rel.len() > 4096u64 || rel.byte(0u64) == 47u8 { return false }
+    for i in 0..rel.len() {
+        let b = rel.byte(i)
+        if b < 32u8 || b == 127u8 || b == 92u8 { return false }
+    }
+    let at = 0u64
+    while at < rel.len() {
+        let end = std.text.find_byte_in(rel, at, rel.len(), 47u8)
+        let comp = rel[at..end]
+        if !comp.is_empty() {
+            if comp == ".." || comp.len() > 255u64 { return false }
+        }
+        if end >= rel.len() { break }
+        at = end + 1u64
+    }
+    true
+}
+
+priv fn agent_store_clean_rel(rel: str) -> str {
+    let out = ""
+    let at = 0u64
+    while at < rel.len() {
+        let end = std.text.find_byte_in(rel, at, rel.len(), 47u8)
+        let comp = rel[at..end]
+        if !comp.is_empty() && comp != "." {
+            if !out.is_empty() { out.push("/") }
+            out.push(comp.clone())
+        }
+        if end >= rel.len() { break }
+        at = end + 1u64
+    }
+    out
+}
+
+priv fn agent_store_excluded(name: str) -> bool {
+    let names: Vec<str> = [".git", ".venv", "venv", "node_modules", ".build", "target", "dist", "build", ".DS_Store", ".ssh", ".aws", ".mlxl3-scratch"]
+    for n in names { if name == n { return true } }
+    false
+}
+
+priv fn agent_store_valid_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 255u64 || name.starts_with(".") { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b == 47u8 || b < 32u8 || b == 127u8 { return false }
+    }
+    true
+}
+
+priv fn agent_hex32(hash: [u8; 32]) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    for i in 0..32 {
+        let b = hash[i]
+        let hi = (b >> 4) & 15u8
+        let lo = b & 15u8
+        out.push_scalar(digits.byte(hi.to_u64()).to_u32())
+        out.push_scalar(digits.byte(lo.to_u64()).to_u32())
+    }
+    out
+}
+
+pub fn agent_bytes_hash(bytes: [u8]) -> str {
+    agent_hex32(std.hash.blake3(bytes))
+}
+
+fn agent_text_hash(text: str) -> str {
+    let bytes = std.bytes.of_str(text.clone())
+    agent_hex32(std.hash.blake3(bytes.view_of()))
+}
+
+priv fn agent_store_walk(mut st: AgentWalk, abs: str, rel: str, depth: u64) needs { std.sys.Fs } {
+    if st.files.len() >= AGENT_STORE_MAX_FILES || depth > 32u64 { return }
+    let entries = try { std.sys.Fs.list(abs)? } catch { std.sys.IoError { .. } => return }
+    let names: Vec<str> = []
+    for i in 0..entries.len() {
+        let n = entries[i].name.clone()
+        if agent_store_valid_name(n) && !agent_store_excluded(n) { names.push(n) }
+    }
+    names.sort_by(|a: str, b: str| -> std.Ordering { std.text.cmp(a, b) })
+    for i in 0..names.len() {
+        let name = names[i].clone()
+        let child_abs = "${abs}/${name}"
+        let child_rel = if rel.is_empty() { name.clone() } else { "${rel}/${name}" }
+        if !st.skip_prefix.is_empty() && (child_abs == st.skip_prefix || child_abs.starts_with("${st.skip_prefix}/")) { continue }
+        let info = try { std.sys.Fs.lstat(child_abs.clone())? } catch { std.sys.IoError { .. } => continue }
+        if info.kind is std.sys.FileKind.Dir {
+            agent_store_walk(mut st, child_abs, child_rel, depth + 1u64)
+        } else if info.kind is std.sys.FileKind.File {
+            if st.files.len() >= AGENT_STORE_MAX_FILES || info.len > AGENT_STORE_FILE_MAX || st.total + info.len > AGENT_STORE_MAX_BYTES {
+                st.unversioned += 1u64
+            } else {
+                st.files.push(AgentFileEntry { rel: child_rel, abs: child_abs, size: info.len })
+                st.total += info.len
+            }
+        }
+    }
+}
+
+priv fn agent_clean_root_dir(root: str) -> Option<str> needs { std.sys.Fs } {
+    if root.is_empty() || root.byte(0u64) != 47u8 { return .None }
+    let end = root.len()
+    while end > 1u64 && root.byte(end - 1u64) == 47u8 { end -= 1u64 }
+    let clean = root[0..end].clone()
+    if clean == "/" { return .None }
+    let st = try { std.sys.Fs.lstat(clean.clone())? } catch { std.sys.IoError { .. } => return .None }
+    if !(st.kind is std.sys.FileKind.Dir) { return .None }
+    .Some(clean)
+}
+
+priv fn agent_store_manifest(base: str, task_id: str, id: str) -> Option<AgentManifest> needs { std.sys.Fs } {
+    if !agent_store_valid_rel(id.clone()) { return .None }
+    if agent_store_version_no(id.clone()) is .None { return .None }
+    let path = agent_store_manifest_path(base, task_id, id)
+    let text = try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } => return .None, std.Malformed { .. } => return .None }
+    if text.len() > 8_000_000u64 { return .None }
+    let m = try { std.json.decode<AgentManifest>(text)? } catch { std.json.Bad { .. } => return .None }
+    if m.format != AGENT_STORE_FORMAT || m.version != 1u64 || m.id != id || m.files.len() > AGENT_STORE_MAX_FILES { return .None }
+    .Some(m)
+}
+
+priv fn agent_store_write_manifest(base: str, task_id: str, id: str, manifest: AgentManifest) -> bool needs { std.sys.Fs } {
+    let dir = agent_store_version_dir(base.clone(), task_id.clone(), id.clone())
+    let made = try { std.sys.Fs.make_dir_all(dir)?; true } catch { std.sys.IoError { .. } => false }
+    if !made { return false }
+    let text = std.json.encode<AgentManifest>(manifest)
+    try {
+        std.sys.Fs.write_atomic(agent_store_manifest_path(base, task_id, id), std.bytes.of_str(text).view_of())?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// Crée un checkpoint de l'arborescence `root` pour `task_id`. Copie les
+/// fichiers réguliers ≤ 2 Mio dans la limite 4 000 fichiers / 64 Mio. Renvoie
+/// l'info du checkpoint (id `vN`), ou None si le dossier/la base est invalide.
+pub fn agent_checkpoint(root: str, base: str, task_id: str, title: str) -> Option<AgentCheckpointInfo> needs { std.sys.Fs } {
+    if base.is_empty() || task_id.is_empty() { return .None }
+    let .Some(clean_root) = agent_clean_root_dir(root) else { return .None }
+    let task_dir = agent_store_task_dir(base.clone(), task_id.clone())
+    let made = try { std.sys.Fs.make_dir_all(task_dir.clone())?; true } catch { std.sys.IoError { .. } => false }
+    if !made { return .None }
+    let next = 1u64
+    let entries = try { std.sys.Fs.list(task_dir.clone())? } catch { std.sys.IoError { .. } => return .None }
+    for i in 0..entries.len() {
+        if agent_store_version_no(entries[i].name.clone()) is .Some(n) {
+            if n >= next { next = n + 1u64 }
+        }
+    }
+    let id = "v${next}"
+    let skip = if base == clean_root || base.starts_with("${clean_root}/") { base.clone() } else { "".clone() }
+    let st = AgentWalk { skip_prefix: skip, files: [], total: 0u64, unversioned: 0u64 }
+    agent_store_walk(mut st, clean_root.clone(), "", 0u64)
+    let files_dir = agent_store_files_dir(base.clone(), task_id.clone(), id.clone())
+    let manifest = AgentManifest {
+        format: AGENT_STORE_FORMAT.clone(),
+        version: 1u64,
+        id: id.clone(),
+        title: title.clone(),
+        time_ns: std.perf.now_ns(),
+        unversioned: st.unversioned,
+        files: [],
+    }
+    let total = 0u64
+    for i in 0..st.files.len() {
+        let entry = st.files[i].clone()
+        let data = try { std.sys.Fs.read_regular_bounded_nofollow(entry.abs.clone(), AGENT_STORE_FILE_MAX)? } catch { std.sys.IoError { .. } => continue }
+        if data.len() > AGENT_STORE_FILE_MAX || total + data.len() > AGENT_STORE_MAX_BYTES { manifest.unversioned += 1u64; continue }
+        let dest = "${files_dir}/${entry.rel}"
+        let parent = agent_store_parent(dest.clone())
+        if !parent.is_empty() {
+            let ok = try { std.sys.Fs.make_dir_all(parent.clone())?; true } catch { std.sys.IoError { .. } => false }
+            if !ok { manifest.unversioned += 1u64; continue }
+        }
+        let wrote = try { std.sys.Fs.write_atomic(dest, data.view_of())?; true } catch { std.sys.IoError { .. } => false }
+        if !wrote { manifest.unversioned += 1u64; continue }
+        let hash = agent_hex32(std.hash.blake3(data.view_of()))
+        manifest.files.push(AgentManifestFile { path: entry.rel.clone(), size: data.len(), hash })
+        total += data.len()
+    }
+    if !agent_store_write_manifest(base.clone(), task_id.clone(), id.clone(), manifest.clone()) { return .None }
+    .Some(AgentCheckpointInfo { id, title: manifest.title, time_ns: manifest.time_ns, unversioned: manifest.unversioned, files: manifest.files.len() })
+}
+
+/// Checkpoints d'une tâche, du plus récent au plus ancien.
+pub fn agent_checkpoints(base: str, task_id: str) -> Vec<AgentCheckpointInfo> needs { std.sys.Fs } {
+    let out: Vec<AgentCheckpointInfo> = []
+    if base.is_empty() || task_id.is_empty() { return out }
+    let task_dir = agent_store_task_dir(base.clone(), task_id.clone())
+    let entries = try { std.sys.Fs.list(task_dir)? } catch { std.sys.IoError { .. } => return out }
+    let nums: Vec<u64> = []
+    for i in 0..entries.len() {
+        if agent_store_version_no(entries[i].name.clone()) is .Some(n) { nums.push(n) }
+    }
+    nums.sort_by(|a: u64, b: u64| -> std.Ordering {
+        if a > b { std.Ordering.Less } else if a < b { std.Ordering.Greater } else { std.Ordering.Equal }
+    })
+    for i in 0..nums.len() {
+        let id = "v${nums[i]}"
+        if agent_store_manifest(base.clone(), task_id.clone(), id.clone()) is .Some(m) {
+            out.push(AgentCheckpointInfo { id: m.id.clone(), title: m.title.clone(), time_ns: m.time_ns, unversioned: m.unversioned, files: m.files.len() })
+        }
+    }
+    out
+}
+
+pub fn agent_checkpoint_files(base: str, task_id: str, id: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    if agent_store_manifest(base, task_id, id) is .Some(m) {
+        for i in 0..m.files.len() { out.push(m.files[i].path.clone()) }
+    }
+    out
+}
+
+pub fn agent_checkpoint_read(base: str, task_id: str, id: str, rel: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let .Some(m) = agent_store_manifest(base.clone(), task_id.clone(), id.clone()) else { return .None }
+    let clean = agent_store_clean_rel(rel.clone())
+    if !agent_store_valid_rel(clean.clone()) || clean != rel { return .None }
+    for part in clean.split("/") { if !agent_store_valid_name(part) { return .None } }
+    let .Some(tracked) = agent_manifest_find(m, clean.clone()) else { return .None }
+    let path = "${agent_store_files_dir(base, task_id, id)}/${clean}"
+    let bytes = try { std.sys.Fs.read_regular_bounded_nofollow(path, AGENT_STORE_FILE_MAX)? } catch { std.sys.IoError { .. } => return .None }
+    if bytes.len() != tracked.size || agent_bytes_hash(bytes.view_of()) != tracked.hash { return .None }
+    .Some(bytes.into_vec())
+}
+
+pub fn agent_checkpoint_read_text(base: str, task_id: str, id: str, rel: str) -> Option<str> needs { std.sys.Fs } {
+    let .Some(bytes) = agent_checkpoint_read(base, task_id, id, rel) else { return .None }
+    let text = try { .Some(std.text.from_utf8_slice(bytes.view_of())?) } catch { std.Malformed { .. } => .None }
+    text
+}
+
+// ------------------------------------------------------------------ diff ---
+
+struct AgentDiffOp {
+    kind: i32,
+    text: str,
+    a_no: u64,
+    b_no: u64,
+}
+
+priv fn agent_split_lines(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if text.is_empty() { return out }
+    let pos = 0u64
+    let n = text.len()
+    while pos < n {
+        let nl = std.text.find_byte_in(text, pos, n, 10u8)
+        let line = text[pos..nl].clone()
+        if line.ends_with("
+") { line = line[0..line.len() - 1u64].clone() }
+        out.push(line)
+        if nl >= n { break }
+        pos = nl + 1u64
+    }
+    out
+}
+
+priv fn agent_diff_fallback(a: Vec<str>, b: Vec<str>) -> Vec<AgentDiffOp> {
+    let ops: Vec<AgentDiffOp> = []
+    let na = a.len()
+    let nb = b.len()
+    let prefix = 0u64
+    while prefix < na && prefix < nb && a[prefix] == b[prefix] { prefix += 1u64 }
+    let suffix = 0u64
+    while suffix < na - prefix && suffix < nb - prefix && a[na - 1u64 - suffix] == b[nb - 1u64 - suffix] { suffix += 1u64 }
+    for i in 0..prefix { ops.push(AgentDiffOp { kind: 0, text: a[i].clone(), a_no: i + 1u64, b_no: i + 1u64 }) }
+    for i in prefix..na - suffix { ops.push(AgentDiffOp { kind: -1, text: a[i].clone(), a_no: i + 1u64, b_no: 0u64 }) }
+    for j in prefix..nb - suffix { ops.push(AgentDiffOp { kind: 1, text: b[j].clone(), a_no: 0u64, b_no: j + 1u64 }) }
+    for k in 0..suffix {
+        let ai = na - suffix + k
+        let bi = nb - suffix + k
+        ops.push(AgentDiffOp { kind: 0, text: a[ai].clone(), a_no: ai + 1u64, b_no: bi + 1u64 })
+    }
+    ops
+}
+
+priv fn agent_diff_ops(a: Vec<str>, b: Vec<str>) -> Vec<AgentDiffOp> {
+    let na = a.len()
+    let nb = b.len()
+    if na * nb > 900_000u64 { return agent_diff_fallback(a, b) }
+    let w = nb + 1u64
+    let cells = (na + 1u64) * w
+    let dp: Vec<u32> = Vec.with_capacity(cells)
+    for _ in 0..cells { dp.push(0u32) }
+    let i = na
+    while i > 0u64 {
+        i -= 1u64
+        let j = nb
+        while j > 0u64 {
+            j -= 1u64
+            if a[i] == b[j] {
+                dp[i * w + j] = dp[(i + 1u64) * w + j + 1u64] + 1u32
+            } else {
+                let down = dp[(i + 1u64) * w + j]
+                let right = dp[i * w + j + 1u64]
+                dp[i * w + j] = if down >= right { down } else { right }
+            }
+        }
+    }
+    let ops: Vec<AgentDiffOp> = []
+    let x = 0u64
+    let y = 0u64
+    while x < na && y < nb {
+        if a[x] == b[y] {
+            ops.push(AgentDiffOp { kind: 0, text: a[x].clone(), a_no: x + 1u64, b_no: y + 1u64 })
+            x += 1u64
+            y += 1u64
+        } else if dp[(x + 1u64) * w + y] >= dp[x * w + y + 1u64] {
+            ops.push(AgentDiffOp { kind: -1, text: a[x].clone(), a_no: x + 1u64, b_no: 0u64 })
+            x += 1u64
+        } else {
+            ops.push(AgentDiffOp { kind: 1, text: b[y].clone(), a_no: 0u64, b_no: y + 1u64 })
+            y += 1u64
+        }
+    }
+    while x < na {
+        ops.push(AgentDiffOp { kind: -1, text: a[x].clone(), a_no: x + 1u64, b_no: 0u64 })
+        x += 1u64
+    }
+    while y < nb {
+        ops.push(AgentDiffOp { kind: 1, text: b[y].clone(), a_no: 0u64, b_no: y + 1u64 })
+        y += 1u64
+    }
+    ops
+}
+
+priv fn agent_diff_range_header(ops: Vec<AgentDiffOp>, start: u64, end: u64) -> str {
+    let old_start = 1u64
+    let new_start = 1u64
+    let old_count = 0u64
+    let new_count = 0u64
+    let old_found = false
+    let new_found = false
+    for i in start..end {
+        if ops[i].kind != 1 {
+            if !old_found { old_start = ops[i].a_no; old_found = true }
+            old_count += 1u64
+        }
+        if ops[i].kind != -1 {
+            if !new_found { new_start = ops[i].b_no; new_found = true }
+            new_count += 1u64
+        }
+    }
+    if !old_found {
+        let prev = if start > 0u64 { ops[start - 1u64].a_no } else { 0u64 }
+        old_start = prev + 1u64
+    }
+    if !new_found {
+        let prev = if start > 0u64 { ops[start - 1u64].b_no } else { 0u64 }
+        new_start = prev + 1u64
+    }
+    let oh = if old_count == 1u64 { "${old_start}" } else { "${old_start},${old_count}" }
+    let nh = if new_count == 1u64 { "${new_start}" } else { "${new_start},${new_count}" }
+    "@@ -${oh} +${nh} @@\n"
+}
+
+priv fn agent_unified_lines(a: Vec<str>, b: Vec<str>) -> str {
+    let ops = agent_diff_ops(a, b)
+    let n = ops.len()
+    let changes: Vec<u64> = []
+    for i in 0..n {
+        if ops[i].kind != 0 { changes.push(i) }
+    }
+    let out = ""
+    let ci = 0u64
+    while ci < changes.len() {
+        let first = changes[ci]
+        let start = if first > 3u64 { first - 3u64 } else { 0u64 }
+        let last = first
+        let cj = ci + 1u64
+        while cj < changes.len() {
+            let next = changes[cj]
+            let prev_end = if last + 4u64 < n { last + 4u64 } else { n }
+            let next_start = if next > 3u64 { next - 3u64 } else { 0u64 }
+            if next_start <= prev_end {
+                last = next
+                cj += 1u64
+            } else {
+                break
+            }
+        }
+        let end = if last + 4u64 < n { last + 4u64 } else { n }
+        out.push(agent_diff_range_header(ops.clone(), start, end))
+        for k in start..end {
+            if ops[k].kind == 0 { out.push(" ") }
+            else if ops[k].kind == -1 { out.push("-") }
+            else { out.push("+") }
+            out.push(ops[k].text.clone())
+            out.push("\n")
+        }
+        ci = cj
+    }
+    out
+}
+
+priv fn agent_store_bytes_text(bytes: Vec<u8>) -> Option<str> {
+    let text = try { .Some(std.text.from_utf8_slice(bytes.view_of())?) } catch { std.Malformed { .. } => .None }
+    text
+}
+
+priv fn agent_manifest_find(m: AgentManifest, path: str) -> Option<AgentManifestFile> {
+    for i in 0..m.files.len() {
+        if m.files[i].path == path { return .Some(m.files[i].clone()) }
+    }
+    .None
+}
+
+/// Diff unifié (contexte 3) entre deux checkpoints d'une même tâche.
+pub fn agent_checkpoint_diff(base: str, task_id: str, before: str, after: str) -> str needs { std.sys.Fs } {
+    let out = ""
+    let .Some(mb) = agent_store_manifest(base.clone(), task_id.clone(), before.clone()) else { return out }
+    let .Some(ma) = agent_store_manifest(base.clone(), task_id.clone(), after.clone()) else { return out }
+    let paths: Vec<str> = []
+    for i in 0..mb.files.len() {
+        if !paths.contains(mb.files[i].path.clone()) { paths.push(mb.files[i].path.clone()) }
+    }
+    for i in 0..ma.files.len() {
+        if !paths.contains(ma.files[i].path.clone()) { paths.push(ma.files[i].path.clone()) }
+    }
+    paths.sort_by(|a: str, b: str| -> std.Ordering { std.text.cmp(a, b) })
+    for i in 0..paths.len() {
+        let path = paths[i].clone()
+        let fb = agent_manifest_find(mb.clone(), path.clone())
+        let fa = agent_manifest_find(ma.clone(), path.clone())
+        if fb is .Some(b) && fa is .Some(a) && b.hash == a.hash { continue }
+        let old_bytes = agent_checkpoint_read(base.clone(), task_id.clone(), before.clone(), path.clone()) ?? []
+        let new_bytes = agent_checkpoint_read(base.clone(), task_id.clone(), after.clone(), path.clone()) ?? []
+        let old_text = agent_store_bytes_text(old_bytes)
+        let new_text = agent_store_bytes_text(new_bytes)
+        if old_text is .None && fb.is_some() { out.push("Binary files a/${path} and b/${path} differ\n"); continue }
+        if new_text is .None && fa.is_some() { out.push("Binary files a/${path} and b/${path} differ\n"); continue }
+        if fb is .None { out.push("--- /dev/null\n") } else { out.push("--- a/${path}\n") }
+        if fa is .None { out.push("+++ /dev/null\n") } else { out.push("+++ b/${path}\n") }
+        let a_lines = if old_text is .Some(t) { agent_split_lines(t) } else { [] }
+        let b_lines = if new_text is .Some(t) { agent_split_lines(t) } else { [] }
+        out.push(agent_unified_lines(a_lines, b_lines))
+    }
+    out
+}
+
+// --------------------------------------------------------------- restore ---
+
+priv fn agent_store_resolve_target(root: str, rel: str) -> Option<str> needs { std.sys.Fs } {
+    let .Some(clean_root) = agent_clean_root_dir(root) else { return .None }
+    let clean = agent_store_clean_rel(rel.clone())
+    if clean.is_empty() || !agent_store_valid_rel(clean.clone()) { return .None }
+    let abs = clean_root.clone()
+    let parts: Vec<str> = clean.split("/")
+    for i in 0..parts.len() {
+        abs.push("/")
+        abs.push(parts[i].clone())
+        let info: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(abs.clone())?) } catch {
+            std.sys.IoError { kind, path: _ } if kind == std.sys.IoKind.NotFound => .None,
+            std.sys.IoError { .. } => return .None,
+        }
+        if info is .Some(st) {
+            if st.kind is std.sys.FileKind.Symlink || st.kind is std.sys.FileKind.Other { return .None }
+            if i + 1u64 < parts.len() {
+                if !(st.kind is std.sys.FileKind.Dir) { return .None }
+            } else {
+                if !(st.kind is std.sys.FileKind.File) { return .None }
+            }
+        } else {
+            if i + 1u64 < parts.len() { return .None }
+        }
+    }
+    .Some(abs)
+}
+
+/// Restaure un fichier suivi depuis le checkpoint `id`. Ne touche jamais un
+/// lien symbolique ou une entrée non régulière ; écrit atomiquement.
+pub fn agent_checkpoint_restore_file(root: str, base: str, task_id: str, id: str, rel: str) -> bool needs { std.sys.Fs } {
+    let .Some(bytes) = agent_checkpoint_read(base, task_id, id, rel.clone()) else { return false }
+    let .Some(abs) = agent_store_resolve_target(root, rel) else { return false }
+    if bytes.len() > AGENT_STORE_FILE_MAX { return false }
+    try { std.sys.Fs.write_atomic(abs, bytes.view_of())?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// Restaure tous les fichiers du checkpoint (les fichiers créés après restent
+/// en place). Renvoie (restaurés, échecs).
+pub fn agent_checkpoint_restore_all(root: str, base: str, task_id: str, id: str) -> (u64, u64) needs { std.sys.Fs } {
+    let ok = 0u64
+    let failed = 0u64
+    let files = agent_checkpoint_files(base.clone(), task_id.clone(), id.clone())
+    for i in 0..files.len() {
+        if agent_checkpoint_restore_file(root.clone(), base.clone(), task_id.clone(), id.clone(), files[i].clone()) { ok += 1u64 }
+        else { failed += 1u64 }
+    }
+    (ok, failed)
+}
+
+pub fn agent_unversioned_notice(count: u64, fr: bool) -> str {
+    if fr {
+        "${count} fichier(s) trop volumineux pour l’historique de la tâche (plus de 2 Mio par fichier, ou au-delà de 64 Mio / 4 000 fichiers au total) ne sont pas versionnés. Ils restent dans le dossier, mais ne peuvent être ni comparés, ni restaurés."
+    } else {
+        "${count} file(s) too large for the task history (over 2 MiB each, or past 64 MiB / 4,000 files in total) are not versioned. They stay in the folder, but cannot be compared or restored."
+    }
+}
+
+/// Recharge l'historique de checkpoints de la tâche active dans App.
+pub fn agent_store_refresh(mut s: App) needs { std.sys.Fs } {
+    if !has_task(s) || s.store_path.is_empty() {
+        s.history = []
+        s.history_task = ""
+        s.history_warning = ""
+        return
+    }
+    let base = agent_store_base_for(s)
+    let ix = s.active.to_u64()
+    let task_id = s.tasks[ix].id.clone()
+    let items = agent_checkpoints(base, task_id.clone())
+    s.history = items
+    s.history_task = task_id
+    let warning = ""
+    if s.history.len() > 0u64 && s.history[0].unversioned > 0u64 {
+        warning = agent_unversioned_notice(s.history[0].unversioned, s.prefs.french)
+    }
+    s.history_warning = warning
+}

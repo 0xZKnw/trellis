@@ -1,7 +1,7 @@
 # Trellis Blood for macOS
 
 This port uses Blood 0.0.22, `ui` / `ui.app` and a resident Blood/Metal
-engine. It is developed separately from Trellis Desktop 3.0.8. The local
+engine. It is developed separately from Trellis Desktop 3.0.9. The local
 workspace and the application bundle are independent of the installed app.
 The port is under development. Visual parity, model coverage and inference
 speed have separate validation requirements.
@@ -10,12 +10,18 @@ speed have separate validation requirements.
 
 Keep the sibling libraries listed in [the engine README](../README.md)
 and the original `mix-stq1_0` checkout beside `trellis-blood`. The latter
-supplies the Trellis icon and fonts. From `trellis-blood/desktop`:
+supplies the icon, fonts and navigation glyph definitions. To build with a
+separate Trellis Desktop 3.0.9 source checkout, set `TRELLIS_RESOURCES` to
+its `apps/MLXL3Studio/Resources` directory. Packaging derives the UI fonts
+in the temporary bundle. The font tools are build dependencies only.
+From `trellis-blood/desktop`:
 
 ```sh
 make check
 BLOOD_NO_VERDICT_CACHE=1 make test
-make bundle
+python3 -m venv dist/font-tools
+dist/font-tools/bin/python -m pip install fonttools==4.69.1 skia-pathops==0.9.2
+make bundle PYTHON="$PWD/dist/font-tools/bin/python"
 make audit
 codesign --verify --deep --strict "dist/Trellis Blood.app"
 ```
@@ -42,17 +48,54 @@ identifier `com.0xzknw.trellis-blood` are for local use. The build leaves
   a family at 2,048 tokens: it passes the requested context to the engine,
   reads the negotiated `context_limit` and the model capacity
   `model_context_limit` from `ready`, and falls back to 2,048 tokens only for
-  an older or limited bridge that does not report them. The current Blood
-  decoder and local API still clamp Nano and Qwen4/Cyber-Frost to 2,048 tokens
-  per turn; when a later engine reports a larger capacity, history, long
-  drafts, attachments and tool results follow that negotiated limit. Drafts
+  an older or limited bridge that does not report them. This candidate accepts
+  up to 327,680 requested tokens for Nano and 262,144 for Qwen4/Cyber-Frost.
+  Above 61,440, Qwen loads routed experts on demand for part of its layers.
+  The MoE CLI accepts an optional `--context-length N` to reserve a larger
+  context for the same input. Full-length quality, peak memory and latency
+  still require validation. History,
+  drafts, attachments and tool results follow the negotiated limit. Drafts
   are LFM3-only; Agent runs on every family through its own rendered prompt
   (see Agent below).
   The Models page also accepts an absolute local folder path. Refresh scans
   the model registries and local directories, preserving valid selections.
   Targets and drafts have separate lists. Weights are not included.
-  The bridge starts on demand and uses one JSON
-  line per request or event. The UI rejects an incompatible handshake.
+  With **Load model on startup** enabled, the bridge starts once the window
+  opens. You can also load a model from the library, apply a context limit
+  from the inspector, or send a message to load the selected model. The
+  bridge uses one JSON line per request or event. The UI rejects an
+  incompatible handshake. Idle unloading applies to a ready desktop engine.
+  Generation, tool approval and local server activity suspend the timer.
+  **Memory saving** suppresses Nano prefix reuse on subsequent requests.
+- **Lab** reads reply metrics from tasks in the selected project. New metrics
+  include the local calendar day, model folder name, token counts and, when
+  available, the time from the current request to the first answer delta.
+  A tool follow-up starts a new measurement. Edited questions and regenerated
+  answers create separate branches. Inherited answers keep their metrics for
+  display and are excluded from Lab totals. Older undated metrics appear under
+  **All time**. The conversation footer shows the decode rate for complete
+  measurements. Select it to see timings, memory, speculation and prompt cache
+  counters when reported. Imported JSON in `stats` and native `metrics` are
+  read without changing the saved turn. A one-token reply has no decode rate.
+  The daily chart displays up to 90 days. The screenshot fixtures stay
+  separate from the user's workspace.
+- A branch keeps the selected message prefix and the project folder. It
+  starts with independent tool history and no inherited grants. A shared
+  project folder still reflects its current files. Editing starts before the
+  question and puts it in the composer. To remember a question, enable memories,
+  select the bookmark beside the question, edit the text and confirm.
+- Code blocks show language icons, copy and full-screen controls. Escape
+  returns the keyboard to Blood and exits an enlarged preview. Long fixed-height
+  blocks use a scrolling window of numbered lines. Blocks over 256 KiB or
+  4,096 lines, or over 512 lines with wrapping or tabs, use plain text.
+  The **Preview** tab is opt-in. It accepts HTML
+  up to 2 MiB and Markdown, CSV, TSV or JSON up to 64 KiB. Markdown supports
+  basic headings and list items. Quoted and irregular tables fall back to
+  plain text. The macOS host embeds one non-persistent WebKit view via
+  `preview_mac.m`. An isolated frame permits inline JavaScript and CSS.
+  The content policy blocks remote resources (including CDNs) and forms.
+  Embedded pages have no native message bridge. Code copy uses the parsed
+  source even when the preview is open.
 - Agent is the only conversation mode. It uses a bounded local tool loop when
   a project has been selected, with a family-specific rendered prompt and
   tool-call dialect (LFM3/Qwen4 XML, Nano [TOOL_CALLS]). The rendered prompt is
@@ -62,8 +105,12 @@ identifier `com.0xzknw.trellis-blood` are for local use. The build leaves
   cut. A request that still exceeds the budget after fitting is refused before
   sending with a readable context error. Composer and attachment limits start
   at 64 KiB and grow with the negotiated context up to 1 MiB. The default tools
-  (`read`, `list`, `search`) require approval. With a known project selected,
-  the Agent menu offers **Agent with edits**.
+  (`read`, `list`, `search`) require approval. The Agent menu offers **Agent**
+  and the one-shot **Plan · next message without tools** (stored on that user
+  turn as `Turn.plan`, re-read from Rune `trellisPlan`, kept when editing or
+  retrying, and offering no tools for that turn only; an interrupted Plan can
+  be resumed from the draft). **Allow project edits** lives in the Tools menu
+  as an option, no longer as a conversation mode.
   Preview a proposal to inspect its path and changes. Applying it requires a
   separate confirmation for that request. The agent can create one new file
   or replace one unambiguous text fragment in an existing file. The editor
@@ -71,9 +118,25 @@ identifier `com.0xzknw.trellis-blood` are for local use. The build leaves
   contents and files over 8 KiB. Changing tasks resets the option. Use a
   trusted project: filesystem checks and publication are separate operations.
   The external Pi runtime is not bundled.
+- Settings has seven tabs: General, Appearance, Models & memory,
+  Conversations, Connections, Privacy and Updates. Appearance covers the five
+  styles, system/light/dark theme, neutral/rose/amber/custom accent with a hex
+  field, reading width, text size 12–24 pt, density, font, bubbles and sidebar
+  width. Models & memory adds Battery, Balanced and Performance presets
+  (context 4096/8192/32768 clamped to the model capacity, 1m/5m/15m idle unload
+  and memory saving for Battery), startup model, idle unload and memory saving.
+  General holds language and resume-last-task settings. macOS notification
+  delivery, automatic calibration and the floating palette are unavailable.
+  Connections holds the session Hugging Face token field and MCP preference;
+  Privacy shows local processing and image autosave; Updates chooses the
+  stable/beta channel. Online updates and model downloads are unavailable.
 - Settings → Conversations imports missing tasks from native or Rune v1/v2
-  snapshots. Imported tasks have no filesystem permissions. Export requires
-  a new file and includes conversation text and preferences.
+  snapshots and manages memories (stored atomically in
+  `workspace.json.memories.json`, 64 entries / 4000 characters max). History
+  recovery inspects `workspace.json.backup`, `.initial-v3` and
+  `.before-restore` copies, preserves a damaged current file as `.damaged-*`
+  and restores explicitly. Imported tasks have no filesystem permissions.
+  Export requires a new file and includes conversation text and preferences.
 
 ## Local API
 
@@ -104,9 +167,11 @@ the GPU available:
   --scene estampe --english --reference-size
 ```
 
-Scenes: `estampe`, `estampe-light`, `chat` (legacy fixture name, Agent page), `settings`, `models`, `inspector`,
-`search`, `server`, `projects`, `data`, `activity`, `lab`, `graphite`,
-`minimal`, `aurora`. `--reference-size` uses 980 × 600 points, `--compact`
+Scenes: `estampe`, `estampe-light`, `chat` (legacy fixture name, Agent page), `settings`
+and each settings tab (`settings-general`, `settings-appearance`, `settings-models`,
+`settings-conversations`, `settings-connections`, `settings-privacy`, `settings-updates`),
+`models`, `inspector`, `search`, `server`, `projects`, `data`, `activity`, `lab`,
+`graphite`, `minimal`, `aurora`. `--reference-size` uses 980 × 600 points, `--compact`
 820 × 600 and `--wide` 1440 × 780. `--expanded` opens the sidebar.
 The model name in the visual fixture comes from the original Rune demo;
 the fixture is independent of supported inference architectures.
@@ -136,3 +201,13 @@ model families and the external Pi runtime are outside this build. Headless
 images do not validate native window focus, input methods or pixel parity.
 
 The [engine README](../README.md) includes historical measurements from earlier binaries.
+
+### Images (candidate)
+
+Open **Images** from the More menu or with Command-Shift-G. The app looks
+for local packages in the existing Trellis ImageModels directory. The History
+tab reads PNG records from Generated Images and exports to new PNG files.
+Opening the library does not migrate, delete or rewrite the original files.
+Reference and SVG source checks validate file type and size. Image generation
+and SVG rendering are unavailable. The engine command
+`svg-info MODEL_DIR` checks checkpoint headers without running inference.

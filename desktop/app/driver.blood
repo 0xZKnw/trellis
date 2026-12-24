@@ -5,6 +5,8 @@ namespace trellis
 fn unload(mut s: App, mut t: Transport) needs { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
     transport_close(mut t)
     s.ready = false
+    s.preloading = false
+    s.idle_since = 0u64
     s.context_limit = 0u64
     s.model_context_limit = 0u64
     s.context_used = 0u64
@@ -25,7 +27,8 @@ priv fn plain_request_estimate(s: App) -> u64 {
     if n < 2u64 || s.tasks[t].turns[n - 2u64].role != "user" || s.tasks[t].turns[n - 1u64].role != "assistant" {
         return 0u64
     }
-    let total = if s.prefs.system_prompt.is_empty() { 0u64 } else { context_token_estimate(s.prefs.system_prompt.clone()) + 8u64 }
+    let system = project_system_prompt(s)
+    let total = if system.is_empty() { 0u64 } else { context_token_estimate(system) + 8u64 }
     let count = n - 1u64
     for i in 0..count {
         let role = s.tasks[t].turns[i].role.clone()
@@ -37,10 +40,89 @@ priv fn plain_request_estimate(s: App) -> u64 {
     total + 16u64
 }
 
+priv fn driver_persist_transcript(mut s: App) {
+    if has_task(s) {
+        let t = s.active.to_u64()
+        s.tasks[t].transcript = s.transcript.clone()
+        s.dirty = true
+    }
+}
+
+/// Checkpoint Agent Studio avant/après une opération approuvée. N'échoue
+/// jamais le tour : renvoie false si le magasin n'est pas configuré/valide.
+priv fn driver_checkpoint(mut s: App, title: str) -> bool needs { std.sys.Fs } {
+    if s.store_path.is_empty() || !has_task(s) || s.project.is_empty() { return false }
+    let base = agent_store_base_for(s)
+    let ix = s.active.to_u64()
+    let task_id = s.tasks[ix].id.clone()
+    let root = s.project.clone()
+    let made = agent_checkpoint(root, base, task_id, title)
+    if made is .None { return false }
+    agent_store_refresh(mut s)
+    true
+}
+
+priv fn driver_parse_bash(args: Vec<(str, str)>) -> Option<(str, u64)> {
+    if !agent_args_ok(args.clone(), "command", "timeout", "") { return .None }
+    let .Some(command) = agent_arg(args.clone(), "command") else { return .None }
+    if command.trim().is_empty() { return .None }
+    let timeout_s = AGENT_BASH_TIMEOUT_DEFAULT_S
+    if agent_arg(args.clone(), "timeout") is .Some(raw) {
+        let .Some(v) = agent_parse_count(raw) else { return .None }
+        if v == 0u64 || v > AGENT_BASH_TIMEOUT_MAX_S { return .None }
+        timeout_s = v
+    }
+    .Some((command, timeout_s))
+}
+
+/// Envoie la requête de tour suivante. Applique avant rendu l'élagage 70/45/20
+/// puis, si le prompt dépasse encore 75 % du contexte, la compaction 75/20
+/// (appel de résumé dédié, sans streaming dans le tour). Le prompt normal est
+/// ensuite borné par context_prompt_budget.
 priv fn submit_turn(mut s: App, mut t: Transport) needs { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
     if !s.busy || !s.ready || s.submitted || !s.pending_call.is_empty() { return }
+    // MCP connections are opened only by explicit desktop actions.
+    // L3 — élagage puis compaction avant le rendu (Agent avec projet).
+    if !agent_planning(s) && !s.project.is_empty() && !s.compact_failed && !s.compacting {
+        let ctx = negotiated_context_limit(s)
+        let est0 = agent_prompt_raw_estimate(s, s.transcript.clone())
+        let est = est0
+        if ctx > 0u64 && est * 100u64 > ctx * AGENT_PRUNE_TRIGGER_PERCENT {
+            let pruned = agent_prune_context(s.transcript.clone(), est, ctx)
+            if pruned.freed > 0u64 {
+                s.transcript = pruned.transcript.clone()
+                driver_persist_transcript(mut s)
+                est = agent_prompt_raw_estimate(s, s.transcript.clone())
+                let freed = pruned.freed
+                s.status = tr(s, "Contexte libéré (élagage ${freed} jetons).", "Context freed (pruned ${freed} tokens).")
+            }
+        }
+        if ctx > 0u64 && est * 100u64 > ctx * AGENT_COMPACT_TRIGGER_PERCENT {
+            if agent_compaction_range(s.transcript.clone(), ctx) is .Some(range) {
+                let start = range.0
+                let end = range.1
+                let prefix = agent_transcript_prefix(s.transcript.clone(), end)
+                let summary_prompt = agent_summary_prompt(s, prefix)
+                if context_token_estimate(summary_prompt.clone()) <= context_prompt_budget(s) {
+                    let line = request_line(s, summary_prompt)
+                    if !line.is_empty() && line.len() < 8_000_000u64 && transport_send(mut t, line) {
+                        s.compacting = true
+                        s.compact_start = start
+                        s.compact_end = end
+                        s.compact_summary = ""
+                        s.submitted = true
+                        s.last_event = std.perf.now_ns()
+                        return
+                    }
+                    s.compact_failed = true
+                } else {
+                    s.compact_failed = true
+                }
+            }
+        }
+    }
     let raw = if !s.project.is_empty() {
-        agent_request_prompt(s, s.transcript)
+        agent_request_prompt(s, s.transcript.clone())
     } else { "".clone() }
     let line = request_line(s, raw)
     if line.is_empty() || line.len() >= 8_000_000 {
@@ -70,6 +152,8 @@ priv fn submit_turn(mut s: App, mut t: Transport) needs { std.sys.Host, std.sys.
 fn dispatch_turn(mut s: App, mut t: Transport, retry: bool) needs { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
     if s.serving { server_conflict(mut s); return }
     if !start_turn(mut s, retry) { return }
+    // Le marqueur was_streaming et le transcript de tâche sont persistés
+    // avant tout envoi au moteur (reprise après crash/relance).
     save_store(mut s)
     if s.readonly {
         let why = s.error.clone()
@@ -91,6 +175,13 @@ fn dispatch_turn(mut s: App, mut t: Transport, retry: bool) needs { std.sys.Host
 
 fn stop_turn(mut s: App, mut t: Transport) needs { std.sys.Host } {
     if !s.busy || s.stopping { return }
+    if has_task(s) {
+        let ix = s.active.to_u64()
+        let n = s.tasks[ix].turns.len()
+        if n > 0u64 && s.tasks[ix].turns[n - 1u64].role == "assistant" {
+            s.tasks[ix].turns[n - 1u64].interrupted = true
+        }
+    }
     if !s.submitted {
         finish_turn(mut s, "")
         return
@@ -102,9 +193,10 @@ fn stop_turn(mut s: App, mut t: Transport) needs { std.sys.Host } {
 }
 
 priv fn read_calls_only(body: str) -> bool {
-    let .Some(calls) = agent_parse_answer(body) else { return false }
+    let .Some(calls) = agent_parse_answer(body.clone()) else { return false }
+    if calls.len() == 0u64 { return false }
     for call in calls {
-        if call.name != "read" && call.name != "list" && call.name != "search" { return false }
+        if !agent_tool_is_readonly(call.name) { return false }
     }
     true
 }
@@ -113,21 +205,93 @@ priv fn handle_complete(mut s: App) {
     let ix = s.active.to_u64()
     let n = s.tasks[ix].turns.len()
     let body = s.tasks[ix].turns[n - 1].content.clone()
-    if s.project.is_empty() || !agent_is_call(body) {
+    if s.project.is_empty() || !agent_is_call(body.clone()) {
         finish_turn(mut s, "")
         return
     }
-    if s.tool_round >= 8 || body.len() > AGENT_PROTO_ANSWER_MAX {
-        finish_turn(mut s, tr(s, "Limite d’appels d’outils atteinte.", "Tool call limit reached."))
+    if agent_planning(s) {
+        finish_turn(mut s, tr(s, "Plan : aucun outil n’est exécuté pendant ce tour.", "Plan: no tools run during this turn."))
         return
     }
-    let edit = agent_is_edit(body)
-    if edit && !s.propose_edits {
-        finish_turn(mut s, tr(s, "Modification refusée : l’agent est en lecture seule.", "Edit refused: the agent is read-only."))
+    if body.len() > AGENT_PROTO_ANSWER_MAX {
+        finish_turn(mut s, tr(s, "Réponse d’outil trop longue.", "Tool response too long."))
         return
     }
-    if !edit && !read_calls_only(body) {
-        finish_turn(mut s, tr(s, "Opération non prise en charge. Proposez une modification à la fois.", "Unsupported operation. Propose only one change at a time."))
+    let .Some(calls) = agent_parse_answer(body.clone()) else {
+        finish_turn(mut s, tr(s, "Appel d’outil illisible.", "Unreadable tool call."))
+        return
+    }
+    if !agent_tools_enabled(s) {
+        let rounds = if s.prefs.tool_rounds == 0u64 { 8u64 } else { s.prefs.tool_rounds }
+        if s.repeat_tripped {
+            finish_turn(mut s, tr(s, "Appels identiques répétés : outils coupés, réponse finale attendue.", "Repeated identical calls: tools stopped, final answer expected."))
+        } else {
+            finish_turn(mut s, tr(s, "Limite d’appels d’outils atteinte (${rounds} tours) : réponse finale attendue sans outil.", "Tool call limit reached (${rounds} rounds): final answer expected without tools."))
+        }
+        return
+    }
+    let edit = agent_is_edit(body.clone())
+    if edit {
+        if !s.propose_edits {
+            finish_turn(mut s, tr(s, "Modification refusée : l’agent est en lecture seule.", "Edit refused: the agent is read-only."))
+            return
+        }
+        if !agent_allowed_tool(s, calls[0].name) {
+            finish_turn(mut s, tr(s, "Modification refusée : outil non autorisé pour ce projet.", "Edit refused: tool not allowed for this project."))
+            return
+        }
+        s.pending_call = body
+        s.page = "agent"
+        s.overlay = ""
+        s.inspector = false
+        s.status = tr(s, "Autorisation requise", "Permission required")
+        s.dirty = true
+        return
+    }
+    if calls.len() == 1u64 && calls[0].name == AGENT_TOOL_BASH {
+        if !agent_allowed_tool(s, AGENT_TOOL_BASH.clone()) {
+            finish_turn(mut s, tr(s, "Commande refusée : bash n’est pas autorisé pour cette tâche (allowedTools).", "Command refused: bash is not allowed for this task (allowedTools)."))
+            return
+        }
+        let .Some(parsed) = driver_parse_bash(calls[0].args.clone()) else {
+            finish_turn(mut s, tr(s, "Appel bash invalide (commande ou délai 1 à 30 s).", "Invalid bash call (command or timeout 1 to 30 s)."))
+            return
+        }
+        if !agent_bash_validate_command(s.project.clone(), parsed.0) {
+            finish_turn(mut s, tr(s, "Commande refusée : elle doit rester dans le dossier du projet.", "Command refused: it must stay inside the project folder."))
+            return
+        }
+        s.pending_call = body
+        s.page = "agent"
+        s.overlay = ""
+        s.inspector = false
+        s.status = tr(s, "Autorisation requise (bash)", "Permission required (bash)")
+        s.dirty = true
+        return
+    }
+    let single = agent_single_call(body.clone())
+    if single is .Some(pair) {
+        let call_name = pair.0.clone()
+        if mcp_all_tool_names(s).contains(call_name.clone()) {
+            if !s.prefs.mcp || !mcp_available(s) {
+                finish_turn(mut s, tr(s, "Outils MCP désactivés ou indisponibles pour ce modèle.", "MCP tools are disabled or unavailable for this model."))
+                return
+            }
+            if s.project.is_empty() || !project_allows(s, s.project.clone(), call_name.clone()) {
+                finish_turn(mut s, tr(s, "Outil MCP non autorisé pour ce projet.", "MCP tool is not allowed for this project."))
+                return
+            }
+            s.pending_call = body
+            s.page = "agent"
+            s.overlay = ""
+            s.inspector = false
+            s.status = tr(s, "Autorisation requise", "Permission required")
+            s.dirty = true
+            return
+        }
+    }
+    if !read_calls_only(body.clone()) {
+        finish_turn(mut s, tr(s, "Opération non prise en charge. Proposez une lecture ou une modification à la fois.", "Unsupported operation. Propose a read or one change at a time."))
         return
     }
     // Permission belongs to this exact operation, never to a restored task.
@@ -154,7 +318,7 @@ priv fn approval_valid(s: App) -> bool needs { std.sys.Fs } {
     s.projects.contains(s.project) && resolved == s.project && resolved != "/"
 }
 
-fn approve_call(mut s: App, mut t: Transport) needs { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+priv fn approve_call(mut s: App, mut t: Transport) needs { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
     if !s.busy || s.pending_call.is_empty() { return }
     if !approval_valid(s) {
         finish_turn(mut s, tr(s, "Sélectionnez à nouveau le dossier du projet.", "Select the project folder again."))
@@ -162,22 +326,80 @@ fn approve_call(mut s: App, mut t: Transport) needs { std.sys.Host, std.sys.Proc
     }
     let ix = s.active.to_u64()
     let n = s.tasks[ix].turns.len()
-    let transcript = if agent_is_edit(s.pending_call) {
+    let answer = s.pending_call.clone()
+    let edit = agent_is_edit(answer.clone())
+    let .Some(calls) = agent_parse_answer(answer.clone()) else {
+        finish_turn(mut s, tr(s, "Appel d’outil illisible.", "Unreadable tool call."))
+        return
+    }
+    let bash = calls.len() == 1u64 && calls[0].name == AGENT_TOOL_BASH
+    if !agent_tools_enabled(s) || ((bash || edit) && !agent_allowed_tool(s, calls[0].name.clone())) {
+        finish_turn(mut s, tr(s, "Autorisation révoquée.", "Permission revoked."))
+        return
+    }
+    let transcript = ""
+    if calls.len() == 1u64 && mcp_all_tool_names(s).contains(calls[0].name.clone()) {
+        let result = mcp_execute_call(mut s, answer.clone())
+        transcript = agent_continue_mcp(s.transcript.clone(), answer.clone(), agent_fit_tool_result(result.text.clone(), agent_output_budget(s)))
+    } else if edit {
         let .Some(review) = s.edit_review else { return }
-        if !s.propose_edits || review.answer != s.pending_call || review.root != s.project { return }
-        agent_apply_review(s.transcript, review)
-    } else { agent_continue(s.transcript, s.pending_call, s.project) }
+        if !s.propose_edits || review.answer != answer || review.root != s.project { return }
+        let rel_title = review.rel.clone()
+        let _ = driver_checkpoint(mut s, "Avant modification — ${rel_title}")
+        transcript = agent_apply_review(s.transcript.clone(), review)
+        if transcript.is_empty() {
+            finish_turn(mut s, tr(s, "Appel refusé ou résultat trop long.", "Call rejected or result too long."))
+            return
+        }
+        let _ = driver_checkpoint(mut s, "Après modification — ${rel_title}")
+    } else if bash {
+        let .Some(parsed) = driver_parse_bash(calls[0].args.clone()) else {
+            finish_turn(mut s, tr(s, "Appel bash invalide.", "Invalid bash call."))
+            return
+        }
+        if !agent_bash_validate_command(s.project.clone(), parsed.0) {
+            finish_turn(mut s, tr(s, "Commande refusée : elle doit rester dans le dossier du projet.", "Command refused: it must stay inside the project folder."))
+            return
+        }
+        let _ = driver_checkpoint(mut s, "Avant commande bash")
+        transcript = agent_bash_call(s.transcript.clone(), answer.clone(), s.project.clone(), parsed.1, agent_output_budget(s))
+        let _ = driver_checkpoint(mut s, "Après commande bash")
+        if transcript.is_empty() || transcript.len() > AGENT_PROTO_TRANSCRIPT_MAX {
+            finish_turn(mut s, tr(s, "Commande refusée ou résultat trop long.", "Command rejected or result too long."))
+            return
+        }
+    } else {
+        transcript = agent_continue(s.transcript.clone(), answer.clone(), s.project.clone())
+    }
     if transcript.is_empty() || transcript.len() > AGENT_PROTO_TRANSCRIPT_MAX {
         finish_turn(mut s, tr(s, "Appel refusé ou résultat trop long.", "Call rejected or result too long."))
         return
     }
-    s.transcript = transcript
-    s.tool_round += 1
-    s.tasks[ix].turns[n - 1].reasoning.push("${s.pending_call}\n")
+    let result = agent_transcript_last_tool(transcript.clone())
+    let call_name = calls[0].name.clone()
+    let hash = agent_repeat_hash(call_name, answer.clone(), result.clone(), false)
+    let observed = agent_repeat_observe(s.repeat_hash, s.repeat_count, hash)
+    s.repeat_hash = observed.0
+    s.repeat_count = observed.1
+    if s.repeat_count >= AGENT_REPEAT_LIMIT && !s.repeat_tripped {
+        s.repeat_tripped = true
+        let noted = agent_transcript_append_note(transcript.clone(), agent_repeated_call_note(s.repeat_count))
+        if !noted.is_empty() { transcript = noted }
+    }
+    let rounds = if s.prefs.tool_rounds == 0u64 { 8u64 } else { s.prefs.tool_rounds }
+    if !s.repeat_tripped && s.tool_round + 1u64 >= rounds {
+        let noted = agent_transcript_append_note(transcript.clone(), agent_round_limit_note(rounds))
+        if !noted.is_empty() { transcript = noted }
+    }
+    s.transcript = transcript.clone()
+    s.tool_round += 1u64
+    s.tasks[ix].transcript = transcript
+    s.tasks[ix].turns[n - 1].reasoning.push("${answer}\n")
     s.tasks[ix].turns[n - 1].content = ""
     s.pending_call = ""
     s.edit_review = .None
     s.status = tr(s, "Analyse…", "Analyzing…")
+    s.dirty = true
     next_request(mut s)
     submit_turn(mut s, mut t)
 }
@@ -194,8 +416,25 @@ fn pump_bridge(mut s: App, mut t: Transport) needs { std.sys.Host, std.sys.ProcS
         }
         if action == "stale" { continue }
         s.last_event = std.perf.now_ns()
-        if action == "ready" { submit_turn(mut s, mut t) }
-        if action == "complete" { handle_complete(mut s) }
+        if action == "delta" && s.first_text_ns == 0u64 && !s.compacting && !s.stopping && has_task(s) {
+            let ix = s.active.to_u64()
+            let n = s.tasks[ix].turns.len()
+            if n > 0u64 && !s.tasks[ix].turns[n - 1u64].content.is_empty() { s.first_text_ns = s.last_event }
+        }
+        if action == "ready" {
+            s.preloading = false
+            submit_turn(mut s, mut t)
+            if !agent_planning(s) && s.prefs.mcp && s.mcp_runtime.enabled { mcp_runtime_copy(mut s) }
+        }
+        if action == "complete" {
+            lab_stamp(mut s, std.time.wall_ns().to_f64() / 1_000_000_000.0, image_today_day())
+            handle_complete(mut s)
+        }
+        if action == "compact_complete" {
+            s.submitted = false
+            next_request(mut s)
+            submit_turn(mut s, mut t)
+        }
         if !s.busy || !s.pending_call.is_empty() { break }
     }
     if !t.running || !t.error.is_empty() {

@@ -1,0 +1,586 @@
+/// Model and draft storage inventory (`apps/MLXL3Rune/src/storage.rs`):
+/// paths, folder sizes counted once (hard links and symlinks shared), what a
+/// removal would free, and moving a managed model folder to the Trash. Only
+/// explicit reviewed removals touch files; external folders are never deleted.
+namespace trellis
+
+pub struct StorageItem {
+    pub id: str = ""
+    pub name: str = ""
+    pub path: str = ""
+    /// "managed", "external", "partial" or "cache".
+    pub kind: str = ""
+    /// "model", "draft", "download" or "cache".
+    pub role: str = ""
+    pub allocated: u64 = 0u64
+    pub shared: u64 = 0u64
+    pub reclaimable: u64 = 0u64
+    pub files_removable: bool = false
+    pub complete: bool = false
+}
+
+pub struct StorageScan {
+    pub managed_root: str = ""
+    pub hub_cache: str = ""
+    pub trash_dir: str = ""
+    pub items: Vec<StorageItem> = []
+    pub unregistered: Vec<str> = []
+    pub total: u64 = 0u64
+    pub shared: u64 = 0u64
+}
+
+priv struct StorageFileAcc {
+    pub key: str = ""
+    pub size: u64 = 0u64
+    pub owners: Vec<u64> = []
+    pub nlink: u64 = 0u64
+    pub directs: u64 = 0u64
+}
+
+// ---------------------------------------------------------------------------
+// Paths
+// ---------------------------------------------------------------------------
+
+pub fn storage_expand_home(raw: str, home: str) -> str {
+    if raw == "~" { return home.clone() }
+    if raw.starts_with("~/") {
+        let tail = raw[2..raw.len()].clone()
+        return std.path.join(home.clone(), tail)
+    }
+    raw.clone()
+}
+
+pub fn storage_parent(path: str) -> str {
+    let n = path.len()
+    if n == 0u64 { return "" }
+    let end = n
+    while end > 1u64 && path.byte(end - 1u64) == 47u8 { end -= 1u64 }
+    let i = end
+    while i > 0u64 {
+        if path.byte(i - 1u64) == 47u8 {
+            if i == 1u64 { return "/".clone() }
+            return path[0..i - 1u64].clone()
+        }
+        i -= 1u64
+    }
+    "".clone()
+}
+
+pub fn storage_basename(path: str) -> str {
+    let n = path.len()
+    if n == 0u64 { return "" }
+    let end = n
+    while end > 0u64 && path.byte(end - 1u64) == 47u8 { end -= 1u64 }
+    if end == 0u64 { return "/".clone() }
+    let start = end
+    while start > 0u64 && path.byte(start - 1u64) != 47u8 { start -= 1u64 }
+    path[start..end].clone()
+}
+
+pub fn storage_under(root: str, path: str) -> bool {
+    if root.is_empty() { return false }
+    if root == path { return true }
+    if root == "/" { return path.starts_with("/") }
+    path.starts_with("${root}/")
+}
+
+pub fn storage_default_managed_root(home: str, models_dir_env: str) -> str {
+    if !models_dir_env.is_empty() {
+        return storage_expand_home(models_dir_env, home)
+    }
+    std.path.join(home, "Library/Application Support/io.mlxl3.desktop/Models")
+}
+
+/// Rust `ModelStorageInventory.defaultHubCache`, Hugging Face's own order.
+pub fn storage_default_hub_cache(home: str, hf_hub_cache: str, huggingface_hub_cache: str, hf_home: str, xdg_cache_home: str) -> str {
+    if !hf_hub_cache.is_empty() { return storage_expand_home(hf_hub_cache, home) }
+    if !huggingface_hub_cache.is_empty() { return storage_expand_home(huggingface_hub_cache, home) }
+    if !hf_home.is_empty() { return std.path.join(storage_expand_home(hf_home, home), "hub") }
+    let cache = if !xdg_cache_home.is_empty() { storage_expand_home(xdg_cache_home, home) } else { std.path.join(home, ".cache") }
+    std.path.join(cache, "huggingface/hub")
+}
+
+pub fn storage_default_trash(home: str) -> str {
+    std.path.join(home, ".Trash")
+}
+
+pub fn storage_format_bytes(bytes: u64) -> str {
+    if bytes < 1024u64 { return "${bytes} o" }
+    let units: [str; 4] = ["Kio", "Mio", "Gio", "Tio"]
+    let value = bytes.to_f64()
+    let k = value / 1024.0
+    let scaled = k
+    let unit = 0u64
+    while scaled >= 1024.0 && unit < 3u64 {
+        scaled = scaled / 1024.0
+        unit += 1u64
+    }
+    let tenths = (scaled * 10.0 + 0.5).to_u64()
+    let whole = tenths / 10u64
+    let frac = tenths % 10u64
+    "${whole}.${frac} ${units[unit]}"
+}
+
+// ---------------------------------------------------------------------------
+// Scan
+// ---------------------------------------------------------------------------
+
+priv fn storage_resolve(path: str) -> str needs { std.sys.Fs } {
+    let out = try { std.sys.Fs.resolve(path)? } catch { std.sys.IoError { .. } => path.clone() }
+    out
+}
+
+priv fn storage_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let ok = try {
+        let st = std.sys.Fs.lstat(path)?
+        st.kind == std.sys.FileKind.Dir
+    } catch { std.sys.IoError { .. } => false }
+    ok
+}
+
+priv fn storage_is_file(path: str) -> bool needs { std.sys.Fs } {
+    let ok = try {
+        let st = std.sys.Fs.lstat(path)?
+        st.kind == std.sys.FileKind.File
+    } catch { std.sys.IoError { .. } => false }
+    ok
+}
+
+priv fn storage_is_checkpoint(dir: str) -> bool needs { std.sys.Fs } {
+    if !storage_is_file(std.path.join(dir, "config.json")) { return false }
+    storage_is_file(std.path.join(dir, "quantization_config.json"))
+        || storage_is_file(std.path.join(dir, "model.safetensors.index.json"))
+}
+
+priv fn storage_add_file(mut files: Vec<StorageFileAcc>, owner: u64, key: str, size: u64, nlink: u64, direct: bool) {
+    let idx: Option<u64> = .None
+    for i in 0..files.len() {
+        if files[i].key == key { idx = .Some(i); break }
+    }
+    let .Some(k) = idx else {
+        let acc = StorageFileAcc { key: key.clone(), size, owners: [], nlink, directs: 0u64 }
+        files.push(acc)
+        let n = files.len() - 1u64
+        files[n].owners.push(owner)
+        if direct { files[n].directs += 1u64 } else if nlink < 2u64 { files[n].nlink = 2u64 }
+        return
+    }
+    if !files[k].owners.contains(owner) { files[k].owners.push(owner) }
+    if direct { files[k].directs += 1u64 }
+    if nlink > files[k].nlink { files[k].nlink = nlink }
+    if size > files[k].size { files[k].size = size }
+}
+
+priv fn storage_walk(mut files: Vec<StorageFileAcc>, owner: u64, root: str, mut complete: bool) needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(root)? } catch {
+        std.sys.IoError { .. } => { complete = false; return }
+    }
+    for i in 0..entries.len() {
+        let name = entries[i].name.clone()
+        if name.is_empty() || name == "." || name == ".." { continue }
+        let path = std.path.join(root.clone(), name)
+        let st = try { std.sys.Fs.lstat(path.clone())? } catch {
+            std.sys.IoError { .. } => { complete = false; continue }
+        }
+        if st.kind == std.sys.FileKind.Dir {
+            storage_walk(mut files, owner, path, mut complete)
+        } else if st.kind == std.sys.FileKind.Symlink {
+            let target = storage_resolve(path)
+            let tst = try { std.sys.Fs.lstat(target.clone())? } catch {
+                std.sys.IoError { .. } => { complete = false; continue }
+            }
+            if tst.kind == std.sys.FileKind.File {
+                let key = "${tst.dev}:${tst.inode}"
+                storage_add_file(mut files, owner, key, tst.len, tst.nlink, false)
+            } else if tst.kind == std.sys.FileKind.Dir {
+                // Directory links are never walked or removed.
+                complete = false
+            }
+        } else if st.kind == std.sys.FileKind.File {
+            let key = "${st.dev}:${st.inode}"
+            storage_add_file(mut files, owner, key, st.len, st.nlink, true)
+        }
+    }
+}
+
+/// Inventory of models, drafts, interrupted downloads and shared hub cache
+/// folders. Files are counted per (device, inode) once; bytes also reached by
+/// another scanned folder (hard link, symlink) count as shared and are not
+/// reclaimable.
+pub fn storage_scan(models: Vec<str>, drafts: Vec<str>, pending: Vec<str>, managed_root: str, hub_cache: str) -> StorageScan needs { std.sys.Fs } {
+    let managed = storage_resolve(managed_root.clone())
+    let root_ok = storage_is_dir(managed_root.clone())
+    let hub = storage_resolve(hub_cache.clone())
+    let hub_ok = storage_is_dir(hub_cache.clone())
+    let items: Vec<StorageItem> = []
+
+    for i in 0..models.len() {
+        let p = storage_resolve(models[i].clone())
+        let name = storage_basename(models[i].clone())
+        let is_managed = root_ok && storage_parent(p.clone()) == managed && !name.starts_with(".")
+        items.push(StorageItem {
+            id: "model:${i}:${p}",
+            name,
+            path: p,
+            kind: if is_managed { "managed".clone() } else { "external".clone() },
+            role: "model".clone(),
+            files_removable: is_managed,
+            complete: true,
+        })
+    }
+    for i in 0..drafts.len() {
+        let p = storage_resolve(drafts[i].clone())
+        let name = storage_basename(drafts[i].clone())
+        let is_managed = root_ok && storage_parent(p.clone()) == managed && !name.starts_with(".")
+        items.push(StorageItem {
+            id: "draft:${i}:${p}",
+            name,
+            path: p,
+            kind: if is_managed { "managed".clone() } else { "external".clone() },
+            role: "draft".clone(),
+            files_removable: is_managed,
+            complete: true,
+        })
+    }
+    let downloads = std.path.join(managed.clone(), ".downloads")
+    let downloads_ok = root_ok && storage_is_dir(downloads.clone())
+    for i in 0..pending.len() {
+        let id = pending[i].clone()
+        let ok_id = id.len() > 0u64 && !id.contains("/") && !id.starts_with(".")
+        let stage = std.path.join(downloads.clone(), id.clone())
+        let stage_ok = ok_id && downloads_ok && storage_is_dir(stage.clone())
+        items.push(StorageItem {
+            id: "download:${id}",
+            name: id,
+            path: stage,
+            kind: "partial".clone(),
+            role: "download".clone(),
+            files_removable: stage_ok,
+            complete: stage_ok,
+        })
+    }
+    // Shared hub cache repositories: every models--* folder of the hub cache,
+    // plus any repository referenced by the path of a scanned row.
+    let repos: Vec<str> = []
+    if hub_ok {
+        let hub_entries = try { std.sys.Fs.list(hub.clone())? } catch {
+            std.sys.IoError { .. } => Vec.new<std.sys.DirEntry>()
+        }
+        for i in 0..hub_entries.len() {
+            let comp = hub_entries[i].name.clone()
+            if comp.starts_with("models--") && !repos.contains(comp.clone()) {
+                if storage_is_dir(std.path.join(hub.clone(), comp.clone())) { repos.push(comp) }
+            }
+        }
+    }
+    for i in 0..items.len() {
+        if !hub_ok { break }
+        let prefix = "${hub}/"
+        if items[i].path.starts_with(prefix.clone()) {
+            let rest = items[i].path[prefix.len()..items[i].path.len()].clone()
+            let slash = std.text.find(rest.clone(), "/") ?? rest.len()
+            let comp = rest[0..slash].clone()
+            if comp.starts_with("models--") && !repos.contains(comp.clone()) { repos.push(comp) }
+        }
+    }
+    for i in 0..repos.len() {
+        let repo = repos[i].clone()
+        let root = std.path.join(hub.clone(), repo.clone())
+        if !status_dir_probe(root.clone()) { continue }
+        let label = repo[8..repo.len()].clone()
+        label = std.text.replace(label.clone(), "--", "/")
+        items.push(StorageItem {
+            id: "cache:${repo}",
+            name: label,
+            path: root,
+            kind: "cache".clone(),
+            role: "cache".clone(),
+            files_removable: false,
+            complete: true,
+        })
+    }
+
+    let files: Vec<StorageFileAcc> = []
+    for i in 0..items.len() {
+        let item_path = items[i].path.clone()
+        let stat_ok = try {
+            let st = std.sys.Fs.lstat(item_path.clone())?
+            st.kind == std.sys.FileKind.Dir
+        } catch { std.sys.IoError { .. } => false }
+        if !items[i].complete || !stat_ok {
+            items[i].complete = false
+            items[i].files_removable = false
+            continue
+        }
+        let complete = true
+        storage_walk(mut files, i, item_path, mut complete)
+        items[i].complete = complete
+        if !complete { items[i].files_removable = false }
+    }
+
+    let shared_total = 0u64
+    let total = 0u64
+    for f in 0..files.len() {
+        let size = files[f].size
+        let owners = files[f].owners.clone()
+        let is_shared = owners.len() > 1u64 || files[f].nlink > files[f].directs
+        total += size
+        if is_shared { shared_total += size }
+        for o in 0..owners.len() {
+            let idx = owners[o]
+            if idx >= items.len() { continue }
+            items[idx].allocated += size
+            if is_shared {
+                items[idx].shared += size
+            } else if items[idx].files_removable && items[idx].complete {
+                items[idx].reclaimable += size
+            }
+        }
+    }
+
+    let unregistered: Vec<str> = []
+    if root_ok {
+        let entries = try { std.sys.Fs.list(managed_root.clone())? } catch {
+            std.sys.IoError { .. } => Vec.new<std.sys.DirEntry>()
+        }
+        for i in 0..entries.len() {
+            let name = entries[i].name.clone()
+            if name.is_empty() || name.starts_with(".") { continue }
+            // lstat: a symlink alias is never listed as an unregistered folder.
+            let lk = try { std.sys.Fs.lstat(std.path.join(managed_root.clone(), name.clone()))? } catch {
+                std.sys.IoError { .. } => continue
+            }
+            if lk.kind != std.sys.FileKind.Dir { continue }
+            let p = std.path.join(managed_root.clone(), name)
+            if !storage_is_file(std.path.join(p.clone(), "config.json")) { continue }
+            let rp = storage_resolve(p.clone())
+            let overlaps = false
+            for k in 0..items.len() {
+                if storage_under(rp.clone(), items[k].path.clone()) || storage_under(items[k].path.clone(), rp.clone()) {
+                    overlaps = true
+                    break
+                }
+            }
+            if !overlaps { unregistered.push(p) }
+        }
+        unregistered.sort()
+    }
+    StorageScan {
+        managed_root: managed,
+        hub_cache: hub,
+        trash_dir: "".clone(),
+        items,
+        unregistered,
+        total,
+        shared: shared_total,
+    }
+}
+
+priv fn status_dir_probe(path: str) -> bool needs { std.sys.Fs } {
+    storage_is_dir(path)
+}
+
+// ---------------------------------------------------------------------------
+// Removal: review, Trash and partial discard
+// ---------------------------------------------------------------------------
+
+pub fn storage_find(scan: StorageScan, item_id: str) -> Option<StorageItem> {
+    for i in 0..scan.items.len() {
+        if scan.items[i].id == item_id { return .Some(scan.items[i].clone()) }
+    }
+    .None
+}
+
+/// Revalidates a reviewed row against the fresh scan before any action.
+/// `files = true` requires a complete managed row; `files = false` is the
+/// unregister-only path of a model entry.
+pub fn storage_validate_removal(scan: StorageScan, item_id: str, files: bool) -> Result<StorageItem, str> {
+    let .Some(item) = storage_find(scan, item_id) else {
+        return .Err("Le stockage a changé. Actualisez la liste avant de continuer.".clone())
+    }
+    if !item.complete {
+        return .Err("Le stockage a changé. Actualisez la liste avant de continuer.".clone())
+    }
+    if files {
+        if !item.files_removable {
+            return .Err("Suppression des fichiers refusée : ce dossier n’est pas géré par Blood (retrait du registre seulement).".clone())
+        }
+        return .Ok(item)
+    }
+    if item.role != "model" {
+        return .Err("Seul un modèle enregistré peut être retiré du registre sans ses fichiers.".clone())
+    }
+    .Ok(item)
+}
+
+/// Rust `trash_allowed`: never Trash the home/system folders, a folder holding
+/// another registered model, a git checkout or anything that is not a checkpoint.
+pub fn storage_trash_allowed(source: str, other_paths: Vec<str>, home: str, cwd: str) -> bool needs { std.sys.Fs } {
+    let src = storage_resolve(source.clone())
+    let h = storage_resolve(home.clone())
+    let protected: Vec<str> = [
+        h.clone(),
+        "/".clone(),
+        "/Applications".clone(),
+        "/Users".clone(),
+        storage_resolve(cwd),
+        std.path.join(h.clone(), "Documents"),
+        std.path.join(h.clone(), "Desktop"),
+        std.path.join(h.clone(), "Downloads"),
+        std.path.join(h.clone(), "Library"),
+        std.path.join(h.clone(), "Applications"),
+    ]
+    for i in 0..protected.len() {
+        if protected[i] == src { return false }
+    }
+    if h.starts_with("${src}/") { return false }
+    for i in 0..other_paths.len() {
+        let other = storage_resolve(other_paths[i].clone())
+        if storage_under(src.clone(), other) { return false }
+    }
+    if status_exists(std.path.join(src.clone(), ".git")) { return false }
+    storage_is_checkpoint(src)
+}
+
+priv fn status_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+/// Moves a reviewed folder into `trash_dir` without overwriting an existing
+/// entry (`name`, `name 2`, ...). Returns the Trash path.
+pub fn storage_move_to_trash(source: str, trash_dir: str) -> Result<str, str> needs { std.sys.Fs } {
+    if source.is_empty() || trash_dir.is_empty() {
+        return .Err("Chemin de corbeille ou de dossier manquant.".clone())
+    }
+    if !status_exists(source.clone()) {
+        return .Err("Le dossier à déplacer est introuvable.".clone())
+    }
+    if storage_under(storage_resolve(trash_dir.clone()), storage_resolve(source.clone())) {
+        return .Err("La corbeille ne peut pas se trouver dans le dossier déplacé.".clone())
+    }
+    let staged = try { std.sys.Fs.make_dir_all(trash_dir.clone())?; true } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !staged { return .Err("Impossible de préparer la corbeille.".clone()) }
+    let base = storage_basename(source.clone())
+    let dest = std.path.join(trash_dir.clone(), base.clone())
+    let n = 2u64
+    while status_exists(dest.clone()) && n < 1000u64 {
+        dest = std.path.join(trash_dir.clone(), "${base} ${n}")
+        n += 1u64
+    }
+    if status_exists(dest.clone()) {
+        return .Err("La corbeille contient déjà trop d’éléments nommés ${base}.".clone())
+    }
+    let moved = try { std.sys.Fs.rename(source.clone(), dest.clone())?; true } catch {
+        std.sys.IoError { .. } => false
+    }
+    if moved { .Ok(dest) } else { .Err("Déplacement vers la corbeille impossible (${source}).".clone()) }
+}
+
+/// Discards an interrupted download stage under `<managed>/.downloads/<id>`.
+pub fn storage_discard_partial(path: str, managed_root: str) -> Result<bool, str> needs { std.sys.Fs } {
+    let downloads = std.path.join(storage_resolve(managed_root.clone()), ".downloads")
+    let resolved = storage_resolve(path.clone())
+    if storage_parent(resolved.clone()) != downloads {
+        return .Err("Téléchargement partiel refusé : dossier hors de .downloads.".clone())
+    }
+    let base = storage_basename(resolved.clone())
+    if base.is_empty() || base == "." || base == ".." || base.contains("/") {
+        return .Err("Téléchargement partiel refusé : nom invalide.".clone())
+    }
+    if !storage_is_dir(resolved.clone()) { return .Ok(false) }
+    let ok = try { std.sys.Fs.remove_tree(resolved.clone())?; true } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !ok { return .Err("Suppression du téléchargement partiel impossible.".clone()) }
+    .Ok(true)
+}
+
+// ---------------------------------------------------------------------------
+// App state refresh (called from Models page actions, never from draw)
+// ---------------------------------------------------------------------------
+
+pub fn storage_roots_for_app(s: App) -> (str, str, str) needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let models_env = std.sys.Env.var("MLXL3_MODELS_DIR") ?? ""
+    let hub_env = std.sys.Env.var("HF_HUB_CACHE") ?? ""
+    let hub_env2 = std.sys.Env.var("HUGGINGFACE_HUB_CACHE") ?? ""
+    let hf_home = std.sys.Env.var("HF_HOME") ?? ""
+    let xdg = std.sys.Env.var("XDG_CACHE_HOME") ?? ""
+    let managed = storage_default_managed_root(home.clone(), models_env)
+    let hub = storage_default_hub_cache(home.clone(), hub_env, hub_env2, hf_home, xdg)
+    let trash = storage_default_trash(home)
+    (managed, hub, trash)
+}
+
+pub fn storage_refresh_app(mut s: App) needs { std.sys.Fs, std.sys.Env } {
+    let (managed, hub, trash) = storage_roots_for_app(s)
+    let scan = storage_scan(s.models.clone(), s.drafts.clone(), Vec.new<str>(), managed, hub)
+    s.storage_items = scan.items
+    s.storage_unregistered = scan.unregistered
+    s.storage_total = scan.total
+    s.storage_shared = scan.shared
+    s.storage_managed_root = scan.managed_root
+    s.storage_hub_cache = scan.hub_cache
+    s.storage_trash_dir = trash
+    s.storage_ready = true
+    s.dirty = false
+}
+
+pub fn storage_remove_app(mut s: App, item_id: str) needs { std.sys.Fs, std.sys.Env } {
+    if s.busy || s.serving { return }
+    if !s.storage_ready { storage_refresh_app(mut s) }
+    let home = std.sys.Env.var("HOME") ?? ""
+    let (managed, hub, trash) = storage_roots_for_app(s)
+    let scan = storage_scan(s.models.clone(), s.drafts.clone(), Vec.new<str>(), managed, hub)
+    let item = match storage_validate_removal(scan, item_id.clone(), true) {
+        .Ok(v) => v,
+        .Err(message) => { s.error = message; return }
+    }
+    // Never Trash the selected main or draft model from this action.
+    if item.path == s.prefs.model || item.path == s.prefs.draft_model {
+        s.error = "Retirez d’abord ce modèle de la sélection avant de le placer dans la corbeille.".clone()
+        return
+    }
+    let others: Vec<str> = []
+    for i in 0..s.models.len() { if s.models[i] != item.path { others.push(s.models[i].clone()) } }
+    for i in 0..s.drafts.len() { if s.drafts[i] != item.path { others.push(s.drafts[i].clone()) } }
+    if !storage_trash_allowed(item.path.clone(), others.clone(), home.clone(), "") {
+        s.error = "Dossier protégé : la corbeille refuse la racine, un dossier système, un modèle partagé, un dépôt git ou un dossier sans checkpoint.".clone()
+        return
+    }
+    let trash_dir = if trash.is_empty() { storage_default_trash(home.clone()) } else { trash }
+    match storage_move_to_trash(item.path.clone(), trash_dir) {
+        .Ok(dest) => {
+            // Keep the in-memory model lists aligned with the moved folder.
+            let listed = s.models.contains(item.path.clone())
+            if listed {
+                let i = 0u64
+                while i < s.models.len() {
+                    if s.models[i] == item.path {
+                        let _ = try { s.models.remove(i)? } catch { std.NotFound { .. } => break }
+                        if i < s.model_kinds.len() {
+                            let _ = try { s.model_kinds.remove(i)? } catch { std.NotFound { .. } => "" }
+                        }
+                        continue
+                    }
+                    i += 1u64
+                }
+            }
+            let j = 0u64
+            while j < s.drafts.len() {
+                if s.drafts[j] == item.path {
+                    let _ = try { s.drafts.remove(j)? } catch { std.NotFound { .. } => break }
+                    continue
+                }
+                j += 1u64
+            }
+            s.status = "Dossier placé dans la corbeille : ${dest}".clone()
+            s.error = ""
+            registry_unregister_path(mut s, item.path.clone())
+            storage_refresh_app(mut s)
+        }
+        .Err(message) => { s.error = message }
+    }
+}

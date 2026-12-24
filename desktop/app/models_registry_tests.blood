@@ -1,0 +1,219 @@
+/// CPU tests for the writable models.json registry (Rust `registry.rs` and
+/// `models.rs::folder_model_name` oracles) on fake filesystems and configs.
+namespace trellis
+
+priv const REG_CFG: str = r#"{"model_type":"lfm3","quantization_config":{"quant_method":"exl3","bits":5.0,"codebook":"mcg","head_bits":16}}"#
+
+priv fn reg_make_model(root: str, name: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.path.join(root.clone(), name.clone())
+    std.sys.Fs.make_dir_all(dir.clone())?
+    std.sys.write_text(std.path.join(dir.clone(), "config.json"), REG_CFG.clone())?
+    std.sys.write_text(std.path.join(dir.clone(), "model.safetensors"), "0123456789".clone())?
+}
+
+priv fn registry_scan_entry(scan: RegistryScan, name: str) -> Option<RegistryEntry> {
+    for i in 0..scan.entries.len() {
+        if scan.entries[i].name == name { return .Some(scan.entries[i].clone()) }
+    }
+    .None
+}
+
+test "registry_names_and_identifiers_are_cleaned" {
+    assert registry_valid_name("abc") && registry_valid_name("0x-a.b_c:d/e")
+    assert !registry_valid_name("") && !registry_valid_name(".a") && !registry_valid_name("-a")
+    assert !registry_valid_name("_a") && !registry_valid_name("a b") && !registry_valid_name("é")
+    // Rust models.rs::imported_folders_get_a_clean_name oracle.
+    assert registry_clean_folder_name("/m/Qwen3.6 35B (EXL3) 4bpw") == "Qwen3.6-35B-EXL3-4bpw"
+    assert registry_clean_folder_name("/m/..é model--") == "model"
+    assert registry_clean_folder_name("/m/ééé/") == ""
+    assert registry_clean_folder_name("/m/a_b.c-d") == "a_b.c-d"
+    assert registry_folder_name("/") == "/"
+    assert registry_folder_name("/m/x/") == "x"
+    assert registry_folder_name("") == ""
+    assert registry_import_name("/m/..é model--") == "model"
+    assert registry_import_name("/m/_hidden") == "hidden"
+    assert registry_import_name("/m/ééé/") == ""
+
+    assert registry_sanitize_name("  ..é Model (v2)!! ") == "Model-v2"
+    assert registry_sanitize_name("_x") == "x"
+    assert registry_sanitize_name("ééé") == ""
+    assert registry_sanitize_name("good.name-a_b:c/d") == "good.name-a_b:c/d"
+    assert registry_sanitize_identifier("ab/cd ef..gh", 0u64) == "ab-cd-ef-gh"
+    assert registry_sanitize_identifier("---abc---", 0u64) == "abc"
+    assert registry_sanitize_identifier("a b c d e f", 5u64) == "a-b-c"
+    assert registry_sanitize_identifier("éé", 0u64) == ""
+}
+
+test "registry_v1_roundtrip_lock_and_atomic_preserves_existing" {
+    provide { std.sys.MemFs } {
+        reg_make_model("/models".clone(), "A".clone())?
+        reg_make_model("/models".clone(), "B".clone())?
+        // Existing v1 registry with unknown top-level and entry fields.
+        let existing = "{\"version\":1,\"extra\":\"keep\",\"models\":{\"Legacy\":{\"path\":\"/models/Gone\",\"model_type\":\"lfm3\",\"format\":\"EXL3\",\"size_bytes\":1,\"modules\":0,\"added_at\":\"\",\"custom\":42,\"note\":\"hello\"}}}"
+        std.sys.Fs.make_dir_all("/cfg".clone())?
+        std.sys.write_text("/cfg/models.json".clone(), existing.clone())?
+
+        // Register a new cleaned entry.
+        let .Ok(entry) = registry_register("/cfg/models.json".clone(), "MyModel".clone(), "/models/A".clone(), false, "inst/../ABC".clone(), "/home/u".clone()) else { assert false; return }
+        assert entry.name == "MyModel" && entry.path == "/models/A"
+        assert entry.model_type == "lfm3" && entry.format == "EXL3"
+        let .Some(entry_bits) = entry.bits else { assert false; return }
+        assert entry_bits == 5.0
+        assert entry.modules == 1u64 && entry.size_bytes > 10u64
+        assert entry.installation_id == "inst-ABC"
+        assert try { std.sys.Fs.exists("/cfg/models.lock".clone())? } catch { std.sys.IoError { .. } => false }
+        let saved = std.sys.Fs.read_text("/cfg/models.json".clone())?
+        assert saved.contains("\"extra\":\"keep\"") && saved.contains("\"custom\":42") && saved.contains("\"note\":\"hello\"")
+        assert saved.contains("\"version\":1") && saved.contains("\"MyModel\"") && saved.contains("\"Legacy\"")
+        assert !saved.contains("inst/../ABC")
+
+        // Duplicate name with a different path is refused without force.
+        assert registry_register("/cfg/models.json".clone(), "MyModel".clone(), "/models/B".clone(), false, "".clone(), "/home/u".clone()) is .Err(_)
+        let scan = registry_scan("/cfg/models.json".clone())
+        assert scan.valid && scan.exists && scan.version == 1u64
+        assert scan.entries.len() == 2u64
+        let .Some(my) = registry_scan_entry(scan.clone(), "MyModel".clone()) else { assert false; return }
+        assert my.path == "/models/A"
+        // Force replaces and preserves the entry's unknown fields (Legacy).
+        let .Ok(replaced) = registry_register("/cfg/models.json".clone(), "Legacy".clone(), "/models/A".clone(), true, "".clone(), "/home/u".clone()) else { assert false; return }
+        assert replaced.path == "/models/A" && replaced.installation_id == ""
+        let saved2 = std.sys.Fs.read_text("/cfg/models.json".clone())?
+        assert saved2.contains("\"custom\":42") && saved2.contains("\"note\":\"hello\"") && saved2.contains("\"extra\":\"keep\"")
+        // Same path re-registration without force is accepted (idempotent import).
+        assert registry_register("/cfg/models.json".clone(), "MyModel".clone(), "/models/A".clone(), false, "".clone(), "/home/u".clone()) is .Ok(_)
+
+        // Malformed and future registries are refused and left untouched.
+        std.sys.write_text("/cfg/bad.json".clone(), "not json".clone())?
+        assert registry_register("/cfg/bad.json".clone(), "X".clone(), "/models/A".clone(), true, "".clone(), "/home/u".clone()) is .Err(_)
+        assert std.sys.Fs.read_text("/cfg/bad.json".clone())? == "not json"
+        let bad_scan = registry_scan("/cfg/bad.json".clone())
+        assert !bad_scan.valid && !bad_scan.error.is_empty() && bad_scan.exists
+        std.sys.write_text("/cfg/future.json".clone(), "{\"version\":2,\"models\":{}}".clone())?
+        assert registry_register("/cfg/future.json".clone(), "X".clone(), "/models/A".clone(), true, "".clone(), "/home/u".clone()) is .Err(_)
+        assert std.sys.Fs.read_text("/cfg/future.json".clone())? == "{\"version\":2,\"models\":{}}"
+        let future_scan = registry_scan("/cfg/future.json".clone())
+        assert !future_scan.valid && future_scan.error.contains("Version")
+
+        // Remove only the registration; files stay; wrong expected path refuses.
+        assert registry_remove("/cfg/models.json".clone(), "MyModel".clone(), "/models/B".clone()) is .Err(_)
+        assert registry_remove("/cfg/models.json".clone(), "MyModel".clone(), "/models/A".clone()) is .Ok(_)
+        let after = std.sys.Fs.read_text("/cfg/models.json".clone())?
+        assert !after.contains("\"MyModel\"") && after.contains("\"Legacy\"")
+        assert registry_remove("/cfg/models.json".clone(), "MyModel".clone(), "".clone()) is .Err(_)
+        assert std.sys.Fs.exists("/models/A/model.safetensors".clone())?
+
+        // Missing registry scans cleanly as absent.
+        let absent = registry_scan("/cfg/none.json".clone())
+        assert !absent.exists && absent.valid && absent.entries.len() == 0u64 && absent.error.is_empty()
+        // Entries with invalid keys or relative paths are skipped and reported.
+        std.sys.write_text("/cfg/odd.json".clone(), "{\"version\":1,\"models\":{\"Bad Name!\":{\"path\":\"/models/A\"},\"Rel\":{\"path\":\"models/A\"},\"ok\":{\"path\":\"/models/B\",\"installation_id\":\"a b/c\"}}}".clone())?
+        let odd = registry_scan("/cfg/odd.json".clone())
+        assert odd.valid && odd.entries.len() == 2u64 && odd.skipped.len() == 1u64
+        let .Some(fixed) = registry_scan_entry(odd.clone(), "Bad-Name".clone()) else { assert false; return }
+        assert fixed.path == "/models/A"
+        let .Some(ok_entry) = registry_scan_entry(odd, "ok".clone()) else { assert false; return }
+        assert ok_entry.path == "/models/B" && ok_entry.installation_id == "a-b-c"
+    }
+}
+
+test "registry_import_folder_and_legacy_migration" {
+    provide { std.sys.MemFs } {
+        reg_make_model("/m".clone(), "Qwen3.6 35B (EXL3) 4bpw".clone())?
+        reg_make_model("/m".clone(), "..é model--".clone())?
+        std.sys.Fs.make_dir_all("/m/ééé".clone())?
+        std.sys.write_text("/m/ééé/config.json".clone(), REG_CFG.clone())?
+
+        let .Ok(e1) = registry_import_folder("/cfg/models.json".clone(), "/m/Qwen3.6 35B (EXL3) 4bpw".clone(), false, "/home/u".clone()) else { assert false; return }
+        assert e1.name == "Qwen3.6-35B-EXL3-4bpw"
+        assert registry_import_folder("/cfg/models.json".clone(), "/m/..é model--".clone(), false, "/home/u".clone()) is .Ok(_)
+        assert registry_import_folder("/cfg/models.json".clone(), "/m/ééé".clone(), false, "/home/u".clone()) is .Err(_)
+        assert registry_import_folder("/cfg/models.json".clone(), "/m/missing".clone(), false, "/home/u".clone()) is .Err(_)
+        assert registry_import_folder("/cfg/models.json".clone(), "relative/path".clone(), false, "/home/u".clone()) is .Err(_)
+
+        // Legacy registry (read-only) → active registry: existing folders only,
+        // invalid names sanitized, collisions and already-imported names kept.
+        std.sys.Fs.make_dir_all("/home/u/.config/trellis".clone())?
+        std.sys.Fs.make_dir_all("/home/u/.config/mlxl3".clone())?
+        reg_make_model("/m".clone(), "Other".clone())?
+        std.sys.write_text("/home/u/.config/mlxl3/models.json".clone(), "{\"version\":1,\"models\":{\"Bad-Name\":{\"path\":\"/m/Other\",\"model_type\":\"lfm3\",\"format\":\"EXL3\"}}}".clone())?
+        let legacy = "{\"version\":1,\"models\":{\"Old-A\":{\"path\":\"/m/..é model--\",\"model_type\":\"lfm3\",\"format\":\"EXL3\",\"installation_id\":\"id/1\"},\"Missing-B\":{\"path\":\"/m/none\",\"model_type\":\"lfm3\",\"format\":\"EXL3\"},\"Bad Name!\":{\"path\":\"/m/A\",\"model_type\":\"lfm3\",\"format\":\"EXL3\"},\"Bad-Name\":{\"path\":\"/m/model\",\"model_type\":\"lfm3\",\"format\":\"EXL3\"}}}"
+        std.sys.write_text("/home/u/.config/trellis/models.json".clone(), legacy.clone())?
+        let .Ok(count) = registry_migrate_legacy("/home/u/.config/mlxl3/models.json".clone(), "/home/u/.config/trellis/models.json".clone(), "/home/u".clone()) else { assert false; return }
+        assert count == 1u64
+        let active = std.sys.Fs.read_text("/home/u/.config/mlxl3/models.json".clone())?
+        assert active.contains("\"Old-A\"") && active.contains("\"id-1\"")
+        assert !active.contains("Missing-B")
+        // Existing Bad-Name (other path) was never overwritten.
+        let scan = registry_scan("/home/u/.config/mlxl3/models.json".clone())
+        assert scan.entries.len() == 2u64
+        let .Some(bn) = registry_scan_entry(scan.clone(), "Bad-Name".clone()) else { assert false; return }
+        assert bn.path == "/m/Other"
+        // Legacy file is untouched, and a second migration imports nothing.
+        assert std.sys.Fs.read_text("/home/u/.config/trellis/models.json".clone())? == legacy
+        let .Ok(again) = registry_migrate_legacy("/home/u/.config/mlxl3/models.json".clone(), "/home/u/.config/trellis/models.json".clone(), "/home/u".clone()) else { assert false; return }
+        assert again == 0u64
+        // Missing legacy file is a no-op.
+        let .Ok(none) = registry_migrate_legacy("/home/u/.config/mlxl3/models.json".clone(), "/home/u/.config/absent.json".clone(), "/home/u".clone()) else { assert false; return }
+        assert none == 0u64
+        // Malformed destination is refused, never overwritten.
+        std.sys.write_text("/cfg/corrupt.json".clone(), "{oops".clone())?
+        assert registry_migrate_legacy("/cfg/corrupt.json".clone(), "/home/u/.config/trellis/models.json".clone(), "/home/u".clone()) is .Err(_)
+        assert std.sys.Fs.read_text("/cfg/corrupt.json".clone())? == "{oops"
+    }
+}
+
+test "registry_app_actions_use_env_paths_without_touching_real_home" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("trellis_registry_app")?
+        defer td.close_quiet()
+        let root = std.path.resolve(td.path())?
+        let patch = std.sys.EnvPatch.new().set("HOME", root.clone())?.unset("MLXL3_HOME")
+        provide { std.sys.Env.Overlay(move patch) } {
+            let folder = std.path.join(root.clone(), "Qwen3.6 35B (EXL3)")
+            std.sys.Fs.make_dir_all(folder.clone())?
+            std.sys.write_text(std.path.join(folder.clone(), "config.json"), REG_CFG.clone())?
+            std.sys.write_text(std.path.join(folder.clone(), "model.safetensors"), "weights".clone())?
+            let legacy_dir = std.path.join(root.clone(), ".config/trellis")
+            std.sys.Fs.make_dir_all(legacy_dir.clone())?
+            std.sys.write_text(std.path.join(legacy_dir.clone(), "models.json"), "{\"version\":1,\"models\":{\"Legacy\":{\"path\":\"${folder}\",\"model_type\":\"lfm3\",\"format\":\"EXL3\"}}}".clone())?
+
+            let s = App {}
+            registry_refresh_app(mut s)
+            assert s.registry_path == std.path.join(root.clone(), ".config/mlxl3/models.json")
+            assert s.registry_ready && s.registry_valid && !s.registry_present && s.registry_entries.len() == 0u64 && s.registry_error.is_empty()
+
+            // Register through the Models page action: the folder name is cleaned.
+            s.model_input = folder.clone()
+            registry_register_app(mut s)
+            assert s.error.is_empty() && !s.status.is_empty()
+            assert s.registry_present && s.registry_valid && s.registry_entries.len() == 1u64
+            assert s.registry_entries[0].name == "Qwen3.6-35B-EXL3" && s.registry_entries[0].path == folder
+            assert s.model_input.is_empty()
+            // Relative path refused.
+            s.model_input = "relative/model".clone()
+            registry_register_app(mut s)
+            assert !s.error.is_empty() && s.registry_entries.len() == 1u64
+
+            // Malformed registry is reported, not overwritten by the action.
+            std.sys.write_text(std.path.join(root.clone(), ".config/mlxl3/models.json"), "{bad".clone())?
+            registry_refresh_app(mut s)
+            assert !s.registry_valid && !s.registry_error.is_empty()
+            s.model_input = folder.clone()
+            registry_register_app(mut s)
+            assert !s.error.is_empty()
+            assert std.sys.Fs.read_text(std.path.join(root.clone(), ".config/mlxl3/models.json"))? == "{bad"
+
+            // Reset to a valid absent registry, migrate legacy, then remove.
+            std.sys.Fs.remove(std.path.join(root.clone(), ".config/mlxl3/models.json"))?
+            registry_refresh_app(mut s)
+            registry_migrate_app(mut s)
+            assert s.error.is_empty() && s.registry_entries.len() == 1u64
+            assert s.registry_entries[0].name == "Legacy" && s.registry_entries[0].path == folder
+            // Original legacy registry kept.
+            assert std.sys.Fs.exists(std.path.join(legacy_dir.clone(), "models.json"))?
+            registry_remove_app(mut s, "Legacy".clone())
+            assert s.error.is_empty() && s.registry_entries.len() == 0u64
+            assert std.sys.Fs.exists(std.path.join(folder.clone(), "model.safetensors"))?
+        }
+    }
+}

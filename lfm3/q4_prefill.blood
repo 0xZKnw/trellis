@@ -933,20 +933,135 @@ priv fn q4pf_preflight(m: Q4Model, ids: [u32]) -> u64 fails { metal.Error } {
 /// pos mutation; set TB_QWEN_PF_CHUNK_MAX=64 on a device that must avoid
 /// extended buckets altogether.
 /// Returns logits for the last token when want_logits is true, else empty.
+pub const Q4PF_SUPER_MAX: u64 = 2048u64
+
+/// Layer-major super-chunk prefill for streamed Qwen4 layers (capacity > 61440):
+/// runs all resident layers (0..m.resident) across up to 2048 tokens, then loads
+/// each streamed layer's 205 MB expert slab ONCE via bulk sequential pread and
+/// processes all sub-chunks for that layer before moving on (16x less disk I/O).
+/// Mathematically identical to per-chunk q4pf_chunk.
+priv fn q4pf_superchunk(
+    mut m: Q4Model, pf: Q4Batch, ids: [u32], base_pos: u64, limit: u64, want_logits: bool, last_super: bool,
+) needs { std.os.Libc, metal.MetalSys } fails { metal.Error } {
+    let total = ids.len()
+    let streams_super = m.bank.dev.new_buffer(total * Q4MD_WIDTH * 4u64)?
+    defer streams_super.close()
+
+    // Phase 1: resident layers 0..m.resident across every sub-chunk.
+    let s_off = 0u64
+    while s_off < total {
+        let t = q4_prefill_chunk_len_max(total - s_off, limit)
+        let sub = ids[s_off..s_off + t]
+        let pos_s = base_pos + s_off
+        m.ple.prepare_batch(sub)?
+        let tok_bytes = std.bytes.Bytes.with_capacity(t * 4u64)
+        for i in 0..t { tok_bytes.push_u32_le(sub[i]) }
+        pf.tokens.write(0u64, tok_bytes.view_of())?
+
+        let cb0 = m.bank.queue.new_command_buffer()?
+        defer cb0.close()
+        let enc0 = cb0.compute_encoder()?
+        defer enc0.close()
+        q4pf_layer(m.bank, m.ops, m.mixer, m.grouped, pf, enc0, 0u64, pos_s, t, m.long)?
+        enc0.end()?
+        cb0.commit()?
+        m.ple.forward_batch_prepared(m.bank.queue, pf.streams, t)?
+        cb0.wait()?
+
+        let cb = m.bank.queue.new_command_buffer()?
+        defer cb.close()
+        if m.resident > 1u64 {
+            let enc = cb.compute_encoder()?
+            defer enc.close()
+            for layer in 1..m.resident {
+                q4pf_layer(m.bank, m.ops, m.mixer, m.grouped, pf, enc, layer, pos_s, t, m.long)?
+            }
+            enc.end()?
+        }
+        let blit = cb.blit_encoder()?
+        defer blit.close()
+        blit.copy_buffer(pf.streams, 0u64, streams_super, s_off * Q4MD_WIDTH * 4u64, t * Q4MD_WIDTH * 4u64)?
+        blit.end()?
+        cb.commit()?
+        cb.wait()?
+        s_off += t
+    }
+
+    // Phase 2: streamed layers m.resident..40, one bulk expert load per layer.
+    for layer in m.resident..Q4MD_LAYERS {
+        pool_preload_qwen_into(mut m.bank, m.resident, "$Q4MD_LAYER_ROOT.$layer.mlp.experts", 256u64)?
+        let c_off = 0u64
+        while c_off < total {
+            let t = q4_prefill_chunk_len_max(total - c_off, limit)
+            let pos_s = base_pos + c_off
+            let is_final_logits = want_logits && last_super && layer + 1u64 == Q4MD_LAYERS && c_off + t == total
+
+            let cb_in = m.bank.queue.new_command_buffer()?
+            defer cb_in.close()
+            let bl_in = cb_in.blit_encoder()?
+            defer bl_in.close()
+            bl_in.copy_buffer(streams_super, c_off * Q4MD_WIDTH * 4u64, pf.streams, 0u64, t * Q4MD_WIDTH * 4u64)?
+            bl_in.end()?
+            let enc = cb_in.compute_encoder()?
+            defer enc.close()
+            q4pf_route(m.bank, m.ops, m.mixer, pf, enc, layer, pos_s, t, m.long)?
+            q4pf_experts(m.bank, m.ops, m.grouped, pf, enc, layer, m.resident, t)?
+            if is_final_logits {
+                let root = Q4MD_MIXER_ROOT
+                m.ops.read_batch(enc, pf.streams,
+                    m.bank.get("$root.hc_norm.weight")?,
+                    m.bank.get("$root.input_mix_weight_down.weight")?,
+                    m.bank.get("$root.input_mix_weight_up.weight")?,
+                    pf.gate_attn, pf.gate_mlp, pf.final_y, true, t)?
+                let row = t - 1u64
+                enc.set_pipeline(pf.copy_row_pipe)?
+                enc.set_buffer(0u64, pf.final_y, 0u64)?
+                enc.set_buffer(1u64, pf.final_last, 0u64)?
+                enc.set_u32s(2u64, [row.to_u32()])?
+                enc.dispatch(16u64, 1u64, 1u64, 128u64, 1u64, 1u64)?
+                enc.memory_barrier(.Buffers)?
+                m.bank.project(enc, "lm_head", pf.final_last, m.bank.get("q4.logits")?)?
+            }
+            enc.end()?
+            if layer + 1u64 < Q4MD_LAYERS {
+                let bl_out = cb_in.blit_encoder()?
+                defer bl_out.close()
+                bl_out.copy_buffer(pf.streams, 0u64, streams_super, c_off * Q4MD_WIDTH * 4u64, t * Q4MD_WIDTH * 4u64)?
+                bl_out.end()?
+            }
+            cb_in.commit()?
+            cb_in.wait()?
+            c_off += t
+        }
+    }
+    m.pos = base_pos + total
+}
+
 pub fn Q4Model.prefill(mut m: Q4Model, ids: [u32], want_logits: bool) -> Vec<f32>
     needs { std.os.Libc, metal.MetalSys } fails { metal.Error } {
     let limit = q4pf_preflight(m, ids)?
     let total = ids.len()
     let start_pos = m.pos
     let pf = m.batch
-    let chunk_start = 0u64
-    while chunk_start < total {
-        let t = q4_prefill_chunk_len_max(total - chunk_start, limit)
-        let chunk = ids[chunk_start..chunk_start + t]
-        let base_pos = start_pos + chunk_start
-        let last_chunk = chunk_start + t == total
-        q4pf_chunk(mut m, pf, chunk, base_pos, want_logits, last_chunk)?
-        chunk_start += t
+    if m.resident < Q4MD_LAYERS && total > limit {
+        let s_start = 0u64
+        while s_start < total {
+            let rem = total - s_start
+            let span = if rem > Q4PF_SUPER_MAX { Q4PF_SUPER_MAX } else { rem }
+            let last_super = s_start + span == total
+            q4pf_superchunk(mut m, pf, ids[s_start..s_start + span], start_pos + s_start, limit, want_logits, last_super)?
+            s_start += span
+        }
+    } else {
+        let chunk_start = 0u64
+        while chunk_start < total {
+            let t = q4_prefill_chunk_len_max(total - chunk_start, limit)
+            let chunk = ids[chunk_start..chunk_start + t]
+            let base_pos = start_pos + chunk_start
+            let last_chunk = chunk_start + t == total
+            q4pf_chunk(mut m, pf, chunk, base_pos, want_logits, last_chunk)?
+            chunk_start += t
+        }
     }
     if !want_logits { return [] }
     let out = std.Vec.filled<f32>(Q4MD_VOCAB, 0.0f32)

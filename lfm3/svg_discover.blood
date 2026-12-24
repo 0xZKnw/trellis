@@ -1,0 +1,638 @@
+/// Checkpoint discovery and structural validation for baidu/Unlimited-SVG EXL3 8bpw:
+/// config.json language_config, quantization_config.json, safetensors index mapping, LM and
+/// vision safetensors headers (dtype/shape/offset integrity, exact tensor counts, EXL3 matrix
+/// layout and vision tower tensor patterns), tokenizer/special-token files.
+/// Read-only, bounded reads; no tensor payload is loaded into memory here.
+namespace lfm3
+
+pub struct SvgDiscovery {
+    pub model_dir: str,
+    pub vocab_size: u64,
+    pub hidden_size: u64,
+    pub layers: u64,
+    pub heads: u64,
+    pub head_dim: u64,
+    pub routed_experts: u64,
+    pub top_k: u64,
+    pub n_shared_experts: u64,
+    pub first_k_dense: u64,
+    pub intermediate: u64,
+    pub moe_intermediate: u64,
+    pub max_positions: u64,
+    pub rope_theta: f64,
+    pub rms_eps: f64,
+    pub index_tensors: u64,
+    pub lm_tensors: u64,
+    pub vision_tensors: u64,
+    pub exl3_matrices: u64,
+    pub quant_bits: f64,
+    pub quant_head_bits: u64,
+    pub quant_version: str,
+    pub quant_out_scales: str,
+    pub quant_codebook: str,
+    pub tokenizer_present: bool,
+    pub tokenizer_config_present: bool,
+    pub special_tokens_present: bool,
+}
+
+const SVG_DISCOVERY_MAX_CONFIG: u64 = 1048576u64
+const SVG_DISCOVERY_MAX_QUANT: u64 = 33554432u64
+const SVG_DISCOVERY_MAX_INDEX: u64 = 67108864u64
+const SVG_DISCOVERY_MAX_HEADER: u64 = 67108864u64
+const SVG_DISCOVERY_MAX_SHARD: u64 = 68719476736u64
+
+priv fn svg_discover_read_text(path: str, limit: u64) -> str needs { std.sys.Fs } fails { SvgError } {
+    let bytes = try {
+        std.sys.Fs.read_regular_bounded(path, limit)?
+    } catch {
+        std.sys.IoError { .. } => fail SvgError { message: "cannot read $path" },
+    }
+    try {
+        std.text.from_utf8_slice(bytes.view_of())?
+    } catch {
+        std.Malformed { .. } => fail SvgError { message: "$path is not valid UTF-8" },
+    }
+}
+
+/// Safe relative shard path: no absolute path, no backslash/colon/control, no dot segments.
+pub fn svg_safe_shard_path(path: str) -> bool {
+    let n = path.len()
+    if n == 0u64 {
+        return false
+    }
+    let seg_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= n {
+        let at_end = i == n
+        let b: u8 = if at_end { 47u8 } else { path.byte(i) }
+        if at_end || b == 47u8 {
+            let seg_len = i - seg_start
+            if seg_len == 0u64 {
+                return false
+            }
+            if seg_len == 1u64 && path.byte(seg_start) == 46u8 {
+                return false
+            }
+            if seg_len == 2u64 && path.byte(seg_start) == 46u8 && path.byte(seg_start + 1u64) == 46u8 {
+                return false
+            }
+            seg_start = i + 1u64
+        } else if b == 92u8 || b == 58u8 || b == 0u8 || b < 32u8 || b == 127u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn svg_discover_dims2(dims: [u64], a: u64, b: u64) -> bool {
+    dims.len() == 2u64 && dims[0] == a && dims[1] == b
+}
+
+priv fn svg_discover_dims1(dims: [u64], a: u64) -> bool {
+    dims.len() == 1u64 && dims[0] == a
+}
+
+priv fn svg_discover_dims4(dims: [u64], a: u64, b: u64, c: u64, d: u64) -> bool {
+    dims.len() == 4u64 && dims[0] == a && dims[1] == b && dims[2] == c && dims[3] == d
+}
+
+/// Validate one tensor entry's dtype/shape against the Unlimited-SVG / DeepEncoder layout.
+/// Categories: 0 other, 1 exl3 mcg, 2 trellis, 3 suh, 4 svh, 10 SAM block, 11 CLIP layer.
+priv fn svg_discover_check_tensor(name: str, dtype: str, dims: [u64], cfg: SvgLanguageConfig) -> u64 fails { SvgError } {
+    let h = cfg.hidden_size
+    if name.ends_with(".mcg") {
+        if dtype != "I32" || dims.len() != 0u64 {
+            fail SvgError { message: "$name: EXL3 mcg must be a scalar I32 tensor" }
+        }
+        return 1u64
+    }
+    if name.ends_with(".trellis") {
+        if dtype != "I16" || dims.len() != 3u64 {
+            fail SvgError { message: "$name: EXL3 trellis must be a rank-3 I16 tensor" }
+        }
+        return 2u64
+    }
+    if name.ends_with(".suh") {
+        if dtype != "F16" || dims.len() != 1u64 {
+            fail SvgError { message: "$name: EXL3 suh must be a rank-1 F16 tensor" }
+        }
+        return 3u64
+    }
+    if name.ends_with(".svh") {
+        if dtype != "F16" || dims.len() != 1u64 {
+            fail SvgError { message: "$name: EXL3 svh must be a rank-1 F16 tensor" }
+        }
+        return 4u64
+    }
+    if name == "model.embed_tokens.weight" {
+        if dtype != "BF16" || !svg_discover_dims2(dims, cfg.vocab_size, h) {
+            fail SvgError { message: "$name: expected BF16 [vocab, hidden]" }
+        }
+        return 0u64
+    }
+    if name == "model.norm.weight" {
+        if dtype != "BF16" || !svg_discover_dims1(dims, h) {
+            fail SvgError { message: "$name: expected BF16 [hidden]" }
+        }
+        return 0u64
+    }
+    if name == "lm_head.weight" {
+        if dtype != "F16" || !svg_discover_dims2(dims, cfg.vocab_size, h) {
+            fail SvgError { message: "$name: expected F16 [vocab, hidden]" }
+        }
+        return 0u64
+    }
+    if name.ends_with(".input_layernorm.weight") || name.ends_with(".post_attention_layernorm.weight") {
+        if dtype != "BF16" || !svg_discover_dims1(dims, h) {
+            fail SvgError { message: "$name: expected BF16 [hidden]" }
+        }
+        return 0u64
+    }
+    if name.ends_with(".mlp.gate.weight") {
+        if dtype != "F16" || !svg_discover_dims2(dims, cfg.n_routed_experts, h) {
+            fail SvgError { message: "$name: expected F16 [n_routed_experts, hidden]" }
+        }
+        return 0u64
+    }
+    if name == "model.projector.layers.weight" {
+        if dtype != "BF16" || !svg_discover_dims2(dims, h, 2048u64) {
+            fail SvgError { message: "$name: expected BF16 [hidden, 2048]" }
+        }
+        return 0u64
+    }
+    if name == "model.projector.layers.bias" || name == "model.image_newline" || name == "model.view_seperator" {
+        if dtype != "BF16" || !svg_discover_dims1(dims, h) {
+            fail SvgError { message: "$name: expected BF16 [hidden]" }
+        }
+        return 0u64
+    }
+    if name == "model.sam_model.patch_embed.proj.weight" {
+        if dtype != "BF16" || !svg_discover_dims4(dims, 768u64, 3u64, 16u64, 16u64) {
+            fail SvgError { message: "$name: expected BF16 [768, 3, 16, 16]" }
+        }
+        return 0u64
+    }
+    if name == "model.sam_model.patch_embed.proj.bias" {
+        if dtype != "BF16" || !svg_discover_dims1(dims, 768u64) {
+            fail SvgError { message: "$name: expected BF16 [768]" }
+        }
+        return 0u64
+    }
+    if name == "model.sam_model.pos_embed" {
+        if dtype != "BF16" || !svg_discover_dims4(dims, 1u64, 64u64, 64u64, 768u64) {
+            fail SvgError { message: "$name: expected BF16 [1, 64, 64, 768]" }
+        }
+        return 0u64
+    }
+    if name == "model.sam_model.neck.0.weight" {
+        if dtype != "BF16" || !svg_discover_dims4(dims, 256u64, 768u64, 1u64, 1u64) {
+            fail SvgError { message: "$name: expected BF16 [256, 768, 1, 1]" }
+        }
+        return 0u64
+    }
+    if name == "model.sam_model.neck.1.weight" || name == "model.sam_model.neck.1.bias" || name == "model.sam_model.neck.3.weight" || name == "model.sam_model.neck.3.bias" {
+        if dtype != "BF16" || !svg_discover_dims1(dims, 256u64) {
+            fail SvgError { message: "$name: expected BF16 [256]" }
+        }
+        return 0u64
+    }
+    if name == "model.sam_model.neck.2.weight" {
+        if dtype != "BF16" || !svg_discover_dims4(dims, 256u64, 256u64, 3u64, 3u64) {
+            fail SvgError { message: "$name: expected BF16 [256, 256, 3, 3]" }
+        }
+        return 0u64
+    }
+    if name == "model.sam_model.net_2.weight" {
+        if dtype != "BF16" || !svg_discover_dims4(dims, 512u64, 256u64, 3u64, 3u64) {
+            fail SvgError { message: "$name: expected BF16 [512, 256, 3, 3]" }
+        }
+        return 0u64
+    }
+    if name == "model.sam_model.net_3.weight" {
+        if dtype != "BF16" || !svg_discover_dims4(dims, 1024u64, 512u64, 3u64, 3u64) {
+            fail SvgError { message: "$name: expected BF16 [1024, 512, 3, 3]" }
+        }
+        return 0u64
+    }
+    if name == "model.vision_model.embeddings.class_embedding" {
+        if dtype != "BF16" || !svg_discover_dims1(dims, 1024u64) {
+            fail SvgError { message: "$name: expected BF16 [1024]" }
+        }
+        return 0u64
+    }
+    if name == "model.vision_model.embeddings.position_embedding.weight" {
+        if dtype != "BF16" || !svg_discover_dims2(dims, 257u64, 1024u64) {
+            fail SvgError { message: "$name: expected BF16 [257, 1024]" }
+        }
+        return 0u64
+    }
+    if name == "model.vision_model.embeddings.patch_embedding.weight" {
+        if dtype != "BF16" || !svg_discover_dims4(dims, 1024u64, 3u64, 14u64, 14u64) {
+            fail SvgError { message: "$name: expected BF16 [1024, 3, 14, 14]" }
+        }
+        return 0u64
+    }
+    if name == "model.vision_model.pre_layrnorm.weight" || name == "model.vision_model.pre_layrnorm.bias" {
+        if dtype != "BF16" || !svg_discover_dims1(dims, 1024u64) {
+            fail SvgError { message: "$name: expected BF16 [1024]" }
+        }
+        return 0u64
+    }
+    if name.starts_with("model.sam_model.blocks.") {
+        if dtype != "BF16" {
+            fail SvgError { message: "$name: expected BF16" }
+        }
+        if name.ends_with(".norm1.weight") || name.ends_with(".norm1.bias") || name.ends_with(".norm2.weight") || name.ends_with(".norm2.bias") {
+            if !svg_discover_dims1(dims, 768u64) { fail SvgError { message: "$name: expected [768]" } }
+        } else if name.ends_with(".attn.qkv.weight") {
+            if !svg_discover_dims2(dims, 2304u64, 768u64) { fail SvgError { message: "$name: expected [2304, 768]" } }
+        } else if name.ends_with(".attn.qkv.bias") {
+            if !svg_discover_dims1(dims, 2304u64) { fail SvgError { message: "$name: expected [2304]" } }
+        } else if name.ends_with(".attn.proj.weight") {
+            if !svg_discover_dims2(dims, 768u64, 768u64) { fail SvgError { message: "$name: expected [768, 768]" } }
+        } else if name.ends_with(".attn.proj.bias") {
+            if !svg_discover_dims1(dims, 768u64) { fail SvgError { message: "$name: expected [768]" } }
+        } else if name.ends_with(".mlp.lin1.weight") {
+            if !svg_discover_dims2(dims, 3072u64, 768u64) { fail SvgError { message: "$name: expected [3072, 768]" } }
+        } else if name.ends_with(".mlp.lin1.bias") {
+            if !svg_discover_dims1(dims, 3072u64) { fail SvgError { message: "$name: expected [3072]" } }
+        } else if name.ends_with(".mlp.lin2.weight") {
+            if !svg_discover_dims2(dims, 768u64, 3072u64) { fail SvgError { message: "$name: expected [768, 3072]" } }
+        } else if name.ends_with(".mlp.lin2.bias") {
+            if !svg_discover_dims1(dims, 768u64) { fail SvgError { message: "$name: expected [768]" } }
+        } else if name.ends_with(".attn.rel_pos_h") || name.ends_with(".attn.rel_pos_w") {
+            if dims.len() != 2u64 || (dims[0] != 127u64 && dims[0] != 27u64) || dims[1] != 64u64 {
+                fail SvgError { message: "$name: expected [127 or 27, 64]" }
+            }
+        } else {
+            fail SvgError { message: "unexpected SAM tensor: $name" }
+        }
+        return 10u64
+    }
+    if name.starts_with("model.vision_model.transformer.layers.") {
+        if dtype != "BF16" {
+            fail SvgError { message: "$name: expected BF16" }
+        }
+        if name.ends_with(".layer_norm1.weight") || name.ends_with(".layer_norm1.bias") || name.ends_with(".layer_norm2.weight") || name.ends_with(".layer_norm2.bias") {
+            if !svg_discover_dims1(dims, 1024u64) { fail SvgError { message: "$name: expected [1024]" } }
+        } else if name.ends_with(".self_attn.qkv_proj.weight") {
+            if !svg_discover_dims2(dims, 3072u64, 1024u64) { fail SvgError { message: "$name: expected [3072, 1024]" } }
+        } else if name.ends_with(".self_attn.qkv_proj.bias") {
+            if !svg_discover_dims1(dims, 3072u64) { fail SvgError { message: "$name: expected [3072]" } }
+        } else if name.ends_with(".self_attn.out_proj.weight") {
+            if !svg_discover_dims2(dims, 1024u64, 1024u64) { fail SvgError { message: "$name: expected [1024, 1024]" } }
+        } else if name.ends_with(".self_attn.out_proj.bias") {
+            if !svg_discover_dims1(dims, 1024u64) { fail SvgError { message: "$name: expected [1024]" } }
+        } else if name.ends_with(".mlp.fc1.weight") {
+            if !svg_discover_dims2(dims, 4096u64, 1024u64) { fail SvgError { message: "$name: expected [4096, 1024]" } }
+        } else if name.ends_with(".mlp.fc1.bias") {
+            if !svg_discover_dims1(dims, 4096u64) { fail SvgError { message: "$name: expected [4096]" } }
+        } else if name.ends_with(".mlp.fc2.weight") {
+            if !svg_discover_dims2(dims, 1024u64, 4096u64) { fail SvgError { message: "$name: expected [1024, 4096]" } }
+        } else if name.ends_with(".mlp.fc2.bias") {
+            if !svg_discover_dims1(dims, 1024u64) { fail SvgError { message: "$name: expected [1024]" } }
+        } else {
+            fail SvgError { message: "unexpected CLIP tensor: $name" }
+        }
+        return 11u64
+    }
+    fail SvgError { message: "unexpected tensor in Unlimited-SVG checkpoint: $name" }
+}
+
+/// Discover and validate an installed Unlimited-SVG-EXL3-8bpw checkpoint directory (read-only).
+pub fn svg_discover(model_dir: str) -> SvgDiscovery needs { std.sys.Fs } fails { SvgError } {
+    if model_dir.len() == 0u64 {
+        fail SvgError { message: "MODEL_DIR must not be empty" }
+    }
+    let cfg = svg_language_config_from_text(svg_discover_read_text(std.path.join(model_dir, "config.json"), SVG_DISCOVERY_MAX_CONFIG)?)?
+
+    // ---- quantization_config.json
+    let quant_path = std.path.join(model_dir, "quantization_config.json")
+    let quant_text = svg_discover_read_text(quant_path, SVG_DISCOVERY_MAX_QUANT)?
+    let quant_bytes = std.bytes.of_str(quant_text)
+    let quant_doc = try {
+        std.json.Doc.parse_bytes(quant_bytes.view_of())?
+    } catch {
+        std.json.Bad { .. } => fail SvgError { message: "quantization_config.json is not valid JSON" },
+    }
+    let quant_root = quant_doc.root()
+    if !quant_root.is_object() {
+        fail SvgError { message: "quantization_config.json root must be an object" }
+    }
+    let quant_method = ""
+    let quant_version = ""
+    let quant_out_scales = ""
+    let quant_codebook = ""
+    let quant_bits: f64 = 0.0
+    let quant_head_bits: u64 = 0u64
+    let quant_groups: u64 = 0u64
+    let qfields = quant_root.fields()
+    loop {
+        let qf = qfields.next(quant_root) ?? break
+        if qf.key_eq("quant_method") {
+            quant_method = match qf.value.as_str() { .Some(s) => s, .None => fail SvgError { message: "quant_method must be a string" } }
+        } else if qf.key_eq("version") {
+            quant_version = match qf.value.as_str() { .Some(s) => s, .None => fail SvgError { message: "quantization version must be a string" } }
+        } else if qf.key_eq("bits") {
+            quant_bits = match qf.value.as_f64() { .Some(v) => v, .None => fail SvgError { message: "quantization bits must be a number" } }
+        } else if qf.key_eq("head_bits") {
+            quant_head_bits = match qf.value.as_u64() { .Some(v) => v, .None => fail SvgError { message: "quantization head_bits must be an integer" } }
+        } else if qf.key_eq("out_scales") {
+            quant_out_scales = match qf.value.as_str() { .Some(s) => s, .None => fail SvgError { message: "out_scales must be a string" } }
+        } else if qf.key_eq("codebook") {
+            quant_codebook = match qf.value.as_str() { .Some(s) => s, .None => fail SvgError { message: "codebook must be a string" } }
+        } else if qf.key_eq("tensor_storage") {
+            if !qf.value.is_object() { fail SvgError { message: "tensor_storage must be an object" } }
+            quant_groups = qf.value.len()
+        }
+    }
+    if quant_method != "exl3" || quant_codebook != "mcg" || quant_head_bits != 16u64 || quant_bits <= 0.0 || quant_groups == 0u64 {
+        fail SvgError { message: "unsupported Unlimited-SVG quantization_config (expected EXL3 MCG with head_bits=16)" }
+    }
+
+    // ---- safetensors index: weight_map tensor -> shard
+    let index_path = std.path.join(model_dir, "model.safetensors.index.json")
+    let index_text = svg_discover_read_text(index_path, SVG_DISCOVERY_MAX_INDEX)?
+    let index_bytes = std.bytes.of_str(index_text)
+    let index_doc = try {
+        std.json.Doc.parse_bytes(index_bytes.view_of())?
+    } catch {
+        std.json.Bad { .. } => fail SvgError { message: "safetensors index is not valid JSON" },
+    }
+    let index_root = index_doc.root()
+    let weight_map = match index_root.get("weight_map") {
+        .Some(n) => n,
+        .None => fail SvgError { message: "safetensors index is missing weight_map" },
+    }
+    if !weight_map.is_object() {
+        fail SvgError { message: "safetensors index weight_map must be an object" }
+    }
+    let index_count = weight_map.len()
+    let tensor_shard: std.Map<str, u64> = std.Map.with_capacity<str, u64>(index_count)
+    let shard_names: Vec<str> = []
+    let shard_expected: Vec<u64> = []
+    let wfields = weight_map.fields()
+    loop {
+        let wf = wfields.next(weight_map) ?? break
+        let tensor = wf.key_str()
+        if tensor.len() == 0u64 {
+            fail SvgError { message: "weight_map tensor name must not be empty" }
+        }
+        if tensor_shard.contains_str(tensor) {
+            fail SvgError { message: "duplicate tensor in weight_map: $tensor" }
+        }
+        let shard = match wf.value.as_str() {
+            .Some(s) => s,
+            .None => fail SvgError { message: "weight_map shard names must be strings" },
+        }
+        if !svg_safe_shard_path(shard) {
+            fail SvgError { message: "unsafe shard path in weight_map: $shard" }
+        }
+        let found: Option<u64> = .None
+        for i in 0..shard_names.len() {
+            if shard_names[i] == shard {
+                found = .Some(i)
+                break
+            }
+        }
+        let sid = match found {
+            .Some(i) => i,
+            .None => {
+                let i = shard_names.len()
+                shard_names.push(shard.clone())
+                shard_expected.push(0u64)
+                i
+            },
+        }
+        shard_expected[sid] = shard_expected[sid] + 1u64
+        tensor_shard.insert(tensor, sid)
+    }
+    if index_count == 0u64 {
+        fail SvgError { message: "weight_map is empty" }
+    }
+
+    // ---- Expected exact tensor counts from the language/vision configuration.
+    let n_layers = cfg.num_hidden_layers
+    let n_dense = if cfg.first_k_dense_replace > n_layers { n_layers } else { cfg.first_k_dense_replace }
+    let n_moe = n_layers - n_dense
+    let exl3_matrices = n_layers * 4u64 + n_dense * 3u64 + n_moe * (cfg.n_routed_experts * 3u64 + 3u64)
+    let lm_tensors = 3u64 + 2u64 * n_layers + n_moe + exl3_matrices * 4u64
+    let vision_tensors = 179u64 + 293u64 + 4u64
+    if index_count != lm_tensors + vision_tensors {
+        fail SvgError { message: "index tensor count $index_count does not match expected ${lm_tensors + vision_tensors}" }
+    }
+
+    // ---- Scan every shard header (no payload read): names in index, dtype/shape, offsets.
+    let total_header_tensors = 0u64
+    let header_exl3_mcg = 0u64
+    let header_sam = 0u64
+    let header_clip = 0u64
+    let header_aux = 0u64
+    let header_other = 0u64
+    for sid in 0..shard_names.len() {
+        let shard = shard_names[sid]
+        let path = std.path.join(model_dir, shard)
+        let fd = try {
+            std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlock)?
+        } catch {
+            std.sys.IoError { .. } => fail SvgError { message: "cannot open shard: $path" },
+        }
+        defer std.sys.Fs.close_quiet(move fd)
+        let st = try {
+            std.sys.Fs.stat_fd(fd)?
+        } catch {
+            std.sys.IoError { .. } => fail SvgError { message: "cannot stat shard: $path" },
+        }
+        if st.kind != std.sys.FileKind.File || st.len < 8u64 || st.len > SVG_DISCOVERY_MAX_SHARD {
+            fail SvgError { message: "invalid shard file: $path" }
+        }
+        let prefix = try {
+            std.sys.Fs.read_exact_at(fd, 0u64, 8u64)?
+        } catch {
+            std.sys.IoError { .. } => fail SvgError { message: "cannot read shard header prefix: $path" },
+        }
+        if prefix.len() != 8u64 {
+            fail SvgError { message: "cannot read shard header prefix: $path" }
+        }
+        let header_len = std.bytes.load_u64_le(prefix, 0u64)
+        if header_len == 0u64 || header_len > SVG_DISCOVERY_MAX_HEADER || header_len > st.len - 8u64 {
+            fail SvgError { message: "invalid safetensors header length in $path" }
+        }
+        let data_len = st.len - 8u64 - header_len
+        let header = try {
+            std.sys.Fs.read_exact_at(fd, 8u64, header_len)?
+        } catch {
+            std.sys.IoError { .. } => fail SvgError { message: "cannot read shard header: $path" },
+        }
+        if header.len() != header_len || header[0] != 123u8 {
+            fail SvgError { message: "shard header must start with '{' and fill its declared length: $path" }
+        }
+        let doc = try {
+            std.json.Doc.parse_bytes(header.view_of())?
+        } catch {
+            std.json.Bad { .. } => fail SvgError { message: "shard header is not valid JSON: $path" },
+        }
+        let root = doc.root()
+        if !root.is_object() {
+            fail SvgError { message: "shard header root must be an object: $path" }
+        }
+        let seen: std.Set<str> = std.Set.new<str>()
+        let count: u64 = 0u64
+        let fields = root.fields()
+        loop {
+            let f = fields.next(root) ?? break
+            if f.key_eq("__metadata__") {
+                continue
+            }
+            let name = f.key_str()
+            if name.len() == 0u64 {
+                fail SvgError { message: "empty tensor name in $path" }
+            }
+            let mapped = match tensor_shard.lookup_str(name) {
+                .Some(v) => v,
+                .None => fail SvgError { message: "$path: tensor not listed in index: $name" },
+            }
+            if mapped != sid {
+                fail SvgError { message: "$path: index maps tensor $name to another shard" }
+            }
+            if !seen.insert(name.clone()) {
+                fail SvgError { message: "$path: duplicate tensor in header: $name" }
+            }
+            let node = f.value
+            if !node.is_object() {
+                fail SvgError { message: "$path: tensor entry must be an object: $name" }
+            }
+            let dtype = ""
+            let dims: Vec<u64> = []
+            let begin: u64 = 0u64
+            let end: u64 = 0u64
+            let seen_dtype = false
+            let seen_shape = false
+            let seen_offsets = false
+            let tfields = node.fields()
+            loop {
+                let tf = tfields.next(node) ?? break
+                if tf.key_eq("dtype") {
+                    if seen_dtype { fail SvgError { message: "$path: duplicate dtype for $name" } }
+                    dtype = match tf.value.as_str() { .Some(s) => s, .None => fail SvgError { message: "$path: dtype must be a string for $name" } }
+                    seen_dtype = true
+                } else if tf.key_eq("shape") {
+                    if seen_shape { fail SvgError { message: "$path: duplicate shape for $name" } }
+                    let snode = tf.value
+                    if !snode.is_array() { fail SvgError { message: "$path: shape must be an array for $name" } }
+                    let elems = snode.elems()
+                    loop {
+                        let el = elems.next(snode) ?? break
+                        match el.as_u64() {
+                            .Some(d) => dims.push(d),
+                            .None => fail SvgError { message: "$path: shape dimensions must be integers for $name" },
+                        }
+                    }
+                    seen_shape = true
+                } else if tf.key_eq("data_offsets") {
+                    if seen_offsets { fail SvgError { message: "$path: duplicate data_offsets for $name" } }
+                    let onode = tf.value
+                    if !onode.is_array() || onode.len() != 2u64 { fail SvgError { message: "$path: data_offsets must hold two integers for $name" } }
+                    let ob = match onode.at(0) { .Some(n) => n, .None => fail SvgError { message: "$path: bad data_offsets for $name" } }
+                    let oe = match onode.at(1) { .Some(n) => n, .None => fail SvgError { message: "$path: bad data_offsets for $name" } }
+                    begin = match ob.as_u64() { .Some(v) => v, .None => fail SvgError { message: "$path: bad data_offsets for $name" } }
+                    end = match oe.as_u64() { .Some(v) => v, .None => fail SvgError { message: "$path: bad data_offsets for $name" } }
+                    seen_offsets = true
+                } else {
+                    fail SvgError { message: "$path: unexpected field in tensor entry: $name" }
+                }
+            }
+            if !seen_dtype || !seen_shape || !seen_offsets {
+                fail SvgError { message: "$path: tensor entry missing dtype/shape/data_offsets: $name" }
+            }
+            if begin > end || end > data_len {
+                fail SvgError { message: "$path: data_offsets out of range for $name" }
+            }
+            // Element byte size by dtype; also validates byte extent against shape.
+            let elem_bytes: u64 = if dtype == "F16" || dtype == "BF16" || dtype == "I16" { 2u64 } else if dtype == "I32" || dtype == "F32" { 4u64 } else if dtype == "U8" || dtype == "I8" { 1u64 } else { 0u64 }
+            if elem_bytes == 0u64 {
+                fail SvgError { message: "$path: unsupported dtype $dtype for $name" }
+            }
+            let numel: u64 = 1u64
+            for d in dims { numel = numel * d }
+            if end - begin != numel * elem_bytes {
+                fail SvgError { message: "$path: data_offsets byte length does not match dtype/shape for $name" }
+            }
+            let cat = svg_discover_check_tensor(name, dtype, dims.view_of(), cfg)?
+            if cat == 1u64 { header_exl3_mcg += 1u64 }
+            else if cat == 2u64 || cat == 3u64 || cat == 4u64 { header_aux += 1u64 }
+            else if cat == 10u64 { header_sam += 1u64 }
+            else if cat == 11u64 { header_clip += 1u64 }
+            else { header_other += 1u64 }
+            count += 1u64
+        }
+        if count != shard_expected[sid] {
+            fail SvgError { message: "$path: header holds $count tensors, index expects ${shard_expected[sid]}" }
+        }
+        total_header_tensors += count
+    }
+    if total_header_tensors != index_count {
+        fail SvgError { message: "header tensor sum $total_header_tensors differs from index $index_count" }
+    }
+    if header_exl3_mcg != exl3_matrices {
+        fail SvgError { message: "EXL3 matrix count $header_exl3_mcg differs from expected $exl3_matrices" }
+    }
+    if header_sam != 168u64 || header_clip != 288u64 {
+        fail SvgError { message: "vision tower tensor split mismatch (SAM $header_sam, CLIP $header_clip)" }
+    }
+    if header_aux != 3u64 * header_exl3_mcg || header_sam + header_clip + header_other + header_exl3_mcg + header_aux != lm_tensors + vision_tensors {
+        fail SvgError { message: "tensor category sum mismatch" }
+    }
+
+    // ---- tokenizer files present
+    let tokenizer_present = std.sys.Fs.exists(std.path.join(model_dir, "tokenizer.json")) ?? false
+    let tokenizer_config_present = std.sys.Fs.exists(std.path.join(model_dir, "tokenizer_config.json")) ?? false
+    let special_tokens_present = std.sys.Fs.exists(std.path.join(model_dir, "special_tokens_map.json")) ?? false
+    if !tokenizer_present {
+        fail SvgError { message: "missing tokenizer.json" }
+    }
+
+    SvgDiscovery {
+        model_dir: model_dir.clone(),
+        vocab_size: cfg.vocab_size,
+        hidden_size: cfg.hidden_size,
+        layers: cfg.num_hidden_layers,
+        heads: cfg.num_attention_heads,
+        head_dim: cfg.hidden_size / cfg.num_attention_heads,
+        routed_experts: cfg.n_routed_experts,
+        top_k: cfg.num_experts_per_tok,
+        n_shared_experts: cfg.n_shared_experts,
+        first_k_dense: cfg.first_k_dense_replace,
+        intermediate: cfg.intermediate_size,
+        moe_intermediate: cfg.moe_intermediate_size,
+        max_positions: cfg.max_position_embeddings,
+        rope_theta: cfg.rope_theta,
+        rms_eps: cfg.rms_norm_eps,
+        index_tensors: index_count,
+        lm_tensors,
+        vision_tensors,
+        exl3_matrices,
+        quant_bits,
+        quant_head_bits,
+        quant_version,
+        quant_out_scales,
+        quant_codebook,
+        tokenizer_present,
+        tokenizer_config_present,
+        special_tokens_present,
+    }
+}
+
+/// Human-readable one-block summary for the svg info command.
+pub fn SvgDiscovery.summary(d: SvgDiscovery) -> str {
+    let s = "Unlimited-SVG metadata only (rendering disabled): ${d.model_dir}"
+    s.push("\n  model_type=deepseek_vl_v2 hidden=${d.hidden_size} heads=${d.heads} head_dim=${d.head_dim} layers=${d.layers} vocab=${d.vocab_size}")
+    s.push("\n  dense_width=${d.intermediate} moe_width=${d.moe_intermediate} routed=${d.routed_experts} top_k=${d.top_k} shared=${d.n_shared_experts} first_k_dense=${d.first_k_dense}")
+    s.push("\n  rms_eps=${d.rms_eps} rope_theta=${d.rope_theta} max_positions=${d.max_positions}")
+    s.push("\n  exl3 bits=${d.quant_bits} head_bits=${d.quant_head_bits} version=${d.quant_version} out_scales=${d.quant_out_scales} codebook=${d.quant_codebook}")
+    s.push("\n  tensors index=${d.index_tensors} lm=${d.lm_tensors} vision=${d.vision_tensors} exl3_matrices=${d.exl3_matrices}")
+    s.push("\n  tokenizer=${d.tokenizer_present} tokenizer_config=${d.tokenizer_config_present} special_tokens=${d.special_tokens_present}")
+    s.push("\n  prompt_len=1060 image_rows=1057 bos=0 eos=1 image_token=128815 suffix=[125430,28]")
+    s
+}

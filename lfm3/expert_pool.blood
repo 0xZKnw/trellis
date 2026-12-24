@@ -1,5 +1,5 @@
 /// Per-layer bounded Metal pools. Published slots are immutable until the
-/// previous command has completed. Consecutive layers own disjoint storage.
+/// previous command has completed. Streamed Qwen layers reuse storage only after a wait.
 ///
 /// Expert-pipeline variant:
 /// - LFU/LRU hybrid replacement (frequency first, oldest touch as tie-break),
@@ -1110,4 +1110,55 @@ pub fn pool_project_qwen_records(
     let (rows, cols, suh_off, svh_off, tr_off) = qwen_record_offsets(proj)?
     g.project_records(enc, rows, cols, n, b.get("$key.records")?, QWEN_RECORD_STRIDE,
         suh_off, svh_off, tr_off, b.get("$key.slots")?, ids, x, y, broadcast)?
+}
+
+/// Router order (and duplicates) must be left intact on the GPU. Build a
+/// separate compact list of file reads and a map from expert ID to scratch
+/// slot. Unselected entries are invalidated on every reuse.
+fn qwen_route_slots(data: [u8]) -> (Vec<u64>, Vec<u32>) fails { metal.Error } {
+    if data.len() == 0u64 || data.len() % 4u64 != 0u64 || data.len() > QL_MAX_ROWS * Q4MD_TOP * 4u64 {
+        fail metal.Error { message: "lfm3: invalid Qwen router readback size" }
+    }
+    let map = std.Vec.filled<u32>(QWEN_RECORD_SLOTS, 0xffffffffu32)
+    let unique = Vec.with_capacity<u64>(QWEN_RECORD_SLOTS)
+    for i in 0..(data.len() / 4u64) {
+        let off = i * 4u64
+        let id = read_u32_le(data[off..off + 4u64]).to_u64()
+        if id >= QWEN_RECORD_SLOTS {
+            fail metal.Error { message: "lfm3: Qwen expert id outside 0..255" }
+        }
+        if map[id] == 0xffffffffu32 {
+            map[id] = unique.len().to_u32()
+            unique.push(id)
+        }
+    }
+    (unique, map)
+}
+
+/// Called only after the router and any prior users of the scratch buffer
+/// have retired. Do not publish the new slot map until every read succeeds.
+fn qwen_stage_routes(b: MoeBank, pool: u64, layer: u64, ids: metal.Buffer, rows: u64)
+    needs { metal.MetalSys } fails { metal.Error } {
+    if rows == 0u64 || rows > QL_MAX_ROWS || pool == 0u64 || pool > layer || layer >= Q4MD_LAYERS {
+        fail metal.Error { message: "lfm3: invalid Qwen streaming dimensions" }
+    }
+    let size = rows * Q4MD_TOP * 4u64
+    let raw = std.Vec.filled<u8>(size, 0u8)
+    let dst = raw.slice_mut(0u64, size)
+    ids.read(0u64, mut dst)?
+    let (unique, map) = qwen_route_slots(raw.view_of())?
+    let prefix = "$Q4MD_LAYER_ROOT.$layer.mlp.experts"
+    let records = b.get("pool.$pool.records")?
+    for slot in 0..unique.len() {
+        let id = unique[slot]
+        let (fd, lo) = qwen_validate_expert(b, prefix, id)?
+        let rec = slot * QWEN_RECORD_STRIDE
+        metal.Buffer.read_file_at(records, rec, fd, lo, QWEN_RECORD_STRIDE)?
+        qwen_marker_ok(records, rec + QWEN_OFF_DOWN_MARK, "$prefix.$id.down_proj")?
+        qwen_marker_ok(records, rec + QWEN_OFF_GATE_MARK, "$prefix.$id.gate_proj")?
+        qwen_marker_ok(records, rec + QWEN_OFF_UP_MARK, "$prefix.$id.up_proj")?
+    }
+    let packed = std.bytes.Bytes.with_capacity(QWEN_RECORD_SLOTS * 4u64)
+    for id in 0..QWEN_RECORD_SLOTS { packed.push_u32_le(map[id]) }
+    b.get("pool.$pool.slots")?.write(0u64, packed.view_of())?
 }

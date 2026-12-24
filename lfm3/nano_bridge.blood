@@ -1,14 +1,12 @@
 /// JSONL bridge and shared runtime wrappers for Mistral 5 Nano (NemoChonk)
 /// and Qwen4 35B / Cyber-Frost (qwen4_moe). Both accept the same rendered_prompt
-/// protocol as lfm3/{session,bridge}.blood; their Blood decoders cap the context
-/// at 2048 tokens and the engine runs no agent loop (the desktop renders prompts).
+/// protocol as lfm3/{session,bridge}.blood; the engine runs no agent loop (the desktop renders prompts).
 ///
 /// The concrete NanoModel/NanoText and Q4Model/Q4Text APIs are supplied by the
 /// model backend files. This file only adapts their mutating turn API to the
 /// LFM3 session protocol and keeps the architecture-specific vocabulary/EOS.
 namespace lfm3
 
-priv const NB_MAX_CONTEXT: u64 = 2048u64
 priv const NB_NANO_VOCAB: u64 = 262144u64
 priv const NB_QWEN_VOCAB: u64 = 248320u64
 priv const NB_NANO_EOS: u32 = 2u32
@@ -75,11 +73,11 @@ priv fn nb_load_text(arch: str, dir: str) -> NbText
     NbText.Nano(NanoText.load(dir)?)
 }
 
-fn NbModel.reset(mut m: NbModel) needs { std.sys.Fs, metal.MetalSys } fails { metal.Error } {
+fn NbModel.reset(mut m: NbModel, owner: str) needs { std.sys.Fs, metal.MetalSys } fails { metal.Error } {
     match move m {
         .Nano(a) => {
             let a = move a
-            let _ = try { a.reset()? } catch {
+            let _ = try { a.reset(owner)? } catch {
                 metal.Error { message } => {
                     m = .Nano(a)
                     fail metal.Error { message }
@@ -260,6 +258,29 @@ fn NbModel.prefill_into(mut m: NbModel, ids: [u32], want_logits: bool, mut logit
             }
             m = .Qwen(a)
             out
+        }
+    }
+}
+
+priv fn NbModel.nano_part(mut m: NbModel, ids: [u32], want_logits: bool, mut logits: Vec<f32>, cursor: u64) -> (u64, u32)
+    needs { std.sys.Fs, std.os.Libc, metal.MetalSys } fails { metal.Error } {
+    match move m {
+        .Nano(a) => {
+            let a = move a
+            let part = try {
+                a.prefill_part(ids, want_logits, mut logits, cursor, true)?
+            } catch {
+                metal.Error { message } => {
+                    m = .Nano(a)
+                    fail metal.Error { message }
+                }
+            }
+            m = .Nano(a)
+            part
+        }
+        .Qwen(q) => {
+            m = .Qwen(q)
+            fail metal.Error { message: "lfm3: Nano cursor on Qwen model" }
         }
     }
 }
@@ -881,7 +902,7 @@ priv fn nb_validate_prompt_ids(arch: str, ids: [u32]) fails { CliError } {
     }
 }
 
-priv fn nb_ready_event(name: str, capacity: u64, load_seconds: f64, arch: str) -> std.json.Value {
+priv fn nb_ready_event(name: str, capacity: u64, load_seconds: f64, arch: str, model_limit: u64) -> std.json.Value {
     let o = std.json.object()
     o.push("type", bridge_json_str("ready"))
     o.push("model", bridge_json_str(name))
@@ -893,7 +914,7 @@ priv fn nb_ready_event(name: str, capacity: u64, load_seconds: f64, arch: str) -
     o.push("rendered_prompt_supported", bridge_json_bool(true))
     o.push("dflash_context_limit", std.json.Value.from_u64(0))
     o.push("context_limit", std.json.Value.from_u64(capacity))
-    o.push("model_context_limit", std.json.Value.from_u64(NB_MAX_CONTEXT))
+    o.push("model_context_limit", std.json.Value.from_u64(model_limit))
     o.push("backend", bridge_json_str("metal"))
     o.push("runtime_version", bridge_json_str("lfm3-blood"))
     o.push("version", bridge_json_str(bridge_VERSION))
@@ -914,6 +935,17 @@ priv fn nb_ready_event(name: str, capacity: u64, load_seconds: f64, arch: str) -
     o.finish()
 }
 
+priv fn nb_cache_owner(request: std.json.Value) -> str fails { CliError } {
+    let .Some(flag) = request.get_view("reuse_prompt_cache") else { return "" }
+    let .Some(on) = flag.as_bool() else {
+        fail CliError { message: "reuse_prompt_cache must be a boolean" }
+    }
+    if !on { return "" }
+    let .Some(owner) = bridge_field_str(request, "conversation_id") else { return "" }
+    if owner.len() > 512u64 || owner.trim().is_empty() { return "" }
+    owner
+}
+
 priv fn nano_bridge_generate(
     mut model: NbModel,
     mut text: NbText,
@@ -931,6 +963,7 @@ priv fn nano_bridge_generate(
     if request.get_view("tools") is .Some(tools) && !tools.is_null() && (!tools.is_array() || tools.len() != 0) {
         fail CliError { message: "tool calling is unavailable on this text-only engine" }
     }
+    let owner = if arch == "nemochonk" { nb_cache_owner(request)? } else { "".clone() }
     let stops = turn_stops(request)?
     nb_validate_request(request)?
     let ids = text.prompt(request)?
@@ -965,7 +998,7 @@ priv fn nano_bridge_generate(
     usage.push("context_limit", std.json.Value.from_u64(capacity))
     bridge_send(usage.finish())?
 
-    model.reset()?
+    model.reset(owner)?
     let logits: Vec<f32> = if arch == "nemochonk" {
         Vec.filled<f32>(NB_NANO_VOCAB, 0.0f32)
     } else {
@@ -978,7 +1011,48 @@ priv fn nano_bridge_generate(
         return
     }
     let want_prefill_logits = !budget.done()
-    let prefill_info = model.prefill_into(ids.view_of(), want_prefill_logits, mut logits)?
+    // Keep Nano's conversation cache and snapshot boundaries intact. For
+    // Qwen, drain SIGUSR1 between complete GPU chunks, including during
+    // large prompts. Preflight the entire plan before the first mutation.
+    let chunk_limit = match model {
+        .Qwen(q) => q4pf_preflight(q, ids.view_of())?,
+        .Nano(_) => NANO_PF_MAX_T,
+    }
+    let prefill_info = if ids.len() <= chunk_limit {
+        model.prefill_into(ids.view_of(), want_prefill_logits, mut logits)?
+    } else {
+        let report = if request.get_view("prefill_progress") is .Some(v) { v.as_bool() == .Some(true) } else { false }
+        let start = 0u64
+        let last_report = 0u64
+        let result = loop {
+            if arch == "nemochonk" {
+                let (done, top) = model.nano_part(ids.view_of(), want_prefill_logits, mut logits, start)?
+                if done == ids.len() { break NbLogits.Nano(top) }
+                start = done
+            } else {
+                if ids.len() - start <= chunk_limit {
+                    break model.prefill_into(ids[start..], want_prefill_logits, mut logits)?
+                }
+                let end = start + chunk_limit
+                let _ = model.prefill_into(ids[start..end], false, mut logits)?
+                start = end
+            }
+            if bridge_cancelled(watcher)? {
+                budget.cancel()
+                bridge_send(turn_event("cancelled", rid).finish())?
+                return
+            }
+            if report && (last_report == 0u64 || start - last_report >= 128u64) {
+                let progress = turn_event("generation_status", rid)
+                progress.push("phase", bridge_json_str("prefill"))
+                progress.push("completed", std.json.Value.from_u64(start))
+                progress.push("total", std.json.Value.from_u64(ids.len()))
+                bridge_send(progress.finish())?
+                last_report = start
+            }
+        }
+        move result
+    }
     match move prefill_info {
         .Nano(argmax) => {
             if want_prefill_logits { greedy_hint = .Some(argmax) }
@@ -1049,7 +1123,9 @@ priv fn nano_bridge_generate(
         0.0
     }
     let prefill_ns = if prefill_end > prefill_start { prefill_end - prefill_start } else { 1u64 }
-    let prefill = ids.len().to_f64() * 1_000_000_000.0 / prefill_ns.to_f64()
+    let reused = match model { .Nano(a) => a.reused_tokens, .Qwen(_) => 0u64 }
+    let evaluated = ids.len() - reused
+    let prefill = evaluated.to_f64() * 1_000_000_000.0 / prefill_ns.to_f64()
     let stats = std.json.object()
     let (hits, misses) = match model {
         .Nano(a) => (a.cache.hits, a.cache.misses),
@@ -1058,13 +1134,16 @@ priv fn nano_bridge_generate(
     stats.push("pool_hits_total", std.json.Value.from_u64(hits))
     stats.push("pool_misses_total", std.json.Value.from_u64(misses))
     stats.push("prompt_tokens", std.json.Value.from_u64(ids.len()))
-    stats.push("cached_prompt_tokens", std.json.Value.from_u64(0))
-    stats.push("evaluated_prompt_tokens", std.json.Value.from_u64(ids.len()))
+    stats.push("cached_prompt_tokens", std.json.Value.from_u64(reused))
+    if arch == "nemochonk" { stats.push("nano_reused_tokens", std.json.Value.from_u64(reused)) }
+    stats.push("evaluated_prompt_tokens", std.json.Value.from_u64(evaluated))
     stats.push("generated_tokens", std.json.Value.from_u64(n))
     stats.push("context_used", std.json.Value.from_u64(ids.len() + n))
     stats.push("context_limit", std.json.Value.from_u64(capacity))
     stats.push("ttft_seconds", std.json.Value.from_f64(ttft))
     stats.push("elapsed_seconds", std.json.Value.from_f64(elapsed.to_f64() / 1_000_000_000.0))
+    stats.push("prefill_ns", std.json.Value.from_u64(prefill_end - prefill_start))
+    stats.push("decode_ns", std.json.Value.from_u64(if last > first { last - first } else { 0u64 }))
     stats.push("prefill_tps", std.json.Value.from_f64(prefill))
     stats.push("decode_tps", std.json.Value.from_f64(decode))
     stats.push("dflash_blocks", std.json.Value.from_u64(0))
@@ -1072,6 +1151,7 @@ priv fn nano_bridge_generate(
     stats.push("dflash_accepted", std.json.Value.from_u64(0))
     let complete = turn_event("complete", rid)
     complete.push("stats", stats.finish())
+    if stops.matched() is .Some(seq) { complete.push("stop_sequence", js_text(seq)) }
     complete.push("stop_reason", js_text(if stops.stopped() { "stop" } else { budget.reason() }))
     complete.push("assistant_context", js_text(answer))
     complete.push("cache_context", js_text(answer))
@@ -1080,8 +1160,9 @@ priv fn nano_bridge_generate(
 }
 
 /// Run the JSONL loop for a Nano/Qwen checkpoint. The caller has already sent
-/// loading, resolved dir/name and owns (and closes) watcher. The context is
-/// clamped to this text runtime's 2048-token limit.
+/// loading, resolved dir/name and owns (and closes) watcher. Nano supports DSA up to
+/// 327680 tokens; Qwen4/Cyber use the long path above 2048 and the memory-safe
+/// effective ceiling (262144 default, env TB_QWEN_LONG_CONTEXT optional).
 pub fn nano_run_bridge(
     dir: str,
     name: str,
@@ -1091,7 +1172,11 @@ pub fn nano_run_bridge(
     needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.os.Libc, metal.MetalSys, std.sys.Signals }
     fails { CliError, metal.Error, std.sys.IoError } {
     let arch = nb_require_arch(dir)?
-    let limit = if capacity == 0 || capacity > NB_MAX_CONTEXT { NB_MAX_CONTEXT } else { capacity }
+    let tier_env = std.sys.Env.var("TB_QWEN_LONG_CONTEXT")
+    // Qwen4/Cyber: capacity > 2048 auto long, env optional to cap/disable;
+    // default effective ceiling is 262144 tokens with streamed experts above 61440.
+    let limit = qwen_long_clamp_bridge_capacity(arch, capacity, tier_env)
+    let model_limit = qwen_long_arch_limit(arch, tier_env)
     let load_start = std.perf.now_ns()
     let text = nb_load_text(arch, dir)?
     let dev = metal.Device.system_default()?
@@ -1099,7 +1184,7 @@ pub fn nano_run_bridge(
     let model = nb_load_model(arch, dev, dir, limit)?
     defer model.close()
     let load_seconds = (std.perf.now_ns() - load_start).to_f64() / 1_000_000_000.0
-    bridge_send(nb_ready_event(name, limit, load_seconds, arch))?
+    bridge_send(nb_ready_event(name, limit, load_seconds, arch, model_limit))?
 
     let reader = std.io.StdinLineReader.new(std.io.Options {
         max_line_bytes: bridge_MAX_LINE_BYTES,

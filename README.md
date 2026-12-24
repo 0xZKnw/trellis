@@ -27,9 +27,31 @@ Cyber-Frost 35B, the decoder expects `qwen4_moe`, EXL3 Mul1,
 `tokenizer.json` and the separate `ngram_embedding.safetensors` table.
 Keep the index and all its shards together. The engine validates headers,
 keeps the active expert weights in reusable Metal buffers and reads the
-required n-gram rows on demand. A turn must fit in 2048 tokens including
-the answer. Only text chat is available on these models. Leave
-`TRELLIS_BLOOD_DFLASH2` unset for them.
+required n-gram rows on demand. Leave `TRELLIS_BLOOD_DFLASH2` unset for these
+text-only models.
+
+The bridge reports the effective context in `ready.context_limit`. The prompt
+and answer share this budget. Request a smaller allocation with
+`--context-length N` when memory is limited.
+
+| Model | Maximum requested context | Attention above 2,048 tokens |
+| --- | ---: | --- |
+| Mistral 5 Nano | 327,680 | DSA |
+| Qwen4 and Cyber-Frost | 262,144 | QSA |
+
+These limits describe allocation and admission. Quality, latency and peak
+Metal memory at the maximum lengths remain under evaluation. Above 61,440
+positions, Qwen loads the routed experts for some layers on demand. To cap
+Qwen independently, set `TB_QWEN_LONG_CONTEXT` to 0, 1, 2, 3 or 4 for
+2,048, 8,192, 32,768, 131,072 or 262,144 tokens respectively.
+
+Set `prefill_progress: true` in a bridge request to receive generation status
+events. To reuse a Nano prompt prefix across turns, pass a stable nonempty
+`conversation_id` and `reuse_prompt_cache: true`. Omit these fields for
+independent requests. Use SIGUSR1 to cancel the active request.
+
+`lfm3_blood svg-info MODEL_DIR` inspects Unlimited-SVG checkpoint metadata.
+SVG rendering is unavailable.
 
 ```sh
 python3 tools/build_lfm3.py --output ./lfm3_blood

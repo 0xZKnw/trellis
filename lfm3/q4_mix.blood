@@ -54,6 +54,8 @@ const Q4M_QSA_OUT: u64 = 4096u64
 const Q4M_CACHE_ROW_BYTES: u64 = 512u64 * 4u64
 const Q4M_GDN_BATCH_MAX: u64 = 128u64
 const Q4M_QSA_BATCH_MAX: u64 = 128u64
+const Q4M_LONG_CACHE_ROW_BYTES: u64 = 512u64 * 2u64
+const Q4M_LONG_BLOCK_BYTES: u64 = 128u64 * 2u64
 
 const Q4M_MSL: str = """
 #include <metal_stdlib>
@@ -774,6 +776,609 @@ kernel void q4m_attn_attention_batch(
 }
 """
 
+const Q4M_LONG_MSL: str = """
+#include <metal_stdlib>
+using namespace metal;
+
+constant float Q4L_ROPE_FREQ[32] = {
+    1.0f, 0.604296386f, 0.365174115f, 0.220673412f, 0.133352146f, 0.0805842206f, 0.0486967526f, 0.0294272713f,
+    0.0177827943f, 0.0107460786f, 0.00649381615f, 0.0039241896f, 0.00237137382f, 0.00143301254f, 0.000865964335f, 0.000523299095f,
+    0.000316227757f, 0.0001910953f, 0.0001154782f, 6.97830619e-05f, 4.21696495e-05f, 2.54829683e-05f, 1.5399266e-05f, 9.3057206e-06f,
+    5.62341347e-06f, 3.39820826e-06f, 2.05352512e-06f, 1.24093776e-06f, 7.49894184e-07f, 4.5315835e-07f, 2.73841977e-07f, 1.65481708e-07f,
+};
+
+inline float q4l_bf16(ushort bits) {
+    return as_type<float>(uint(bits) << 16);
+}
+
+inline float q4l_sigmoid(float x) {
+    return 1.0f / (1.0f + precise::exp(-x));
+}
+
+constant uint Q4L_MAX_ATTEND = 2051u;
+
+// Indexer prepare: grid (5, rows) of 32 threads. g=0..3 normalizes and
+// rotates the four index query heads (zero-centered RMSNorm with
+// indexer.q_layernorm, 64-dim partial RoPE at pos = base + t, theta 1e7);
+// g=4 copies the raw index key row to raw[t, 128] for block pooling.
+kernel void q4m_long_index_prepare(
+    device const float* idx [[buffer(0)]],
+    device const ushort* qlay [[buffer(1)]],
+    device float* iq [[buffer(2)]],
+    device float* raw [[buffer(3)]],
+    constant uint* p [[buffer(4)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    uint g = group.x;
+    uint t = group.y;
+    uint base = p[0];
+    uint rows = p[1];
+    if (t >= rows) return;
+    uint off = lane * 4u;
+    if (g >= 4u) {
+        const device float4* sp = reinterpret_cast<const device float4*>(
+            idx + ulong(t) * 640ul + 512ul + off);
+        device float4* dp = reinterpret_cast<device float4*>(
+            raw + ulong(t) * 128ul + off);
+        *dp = *sp;
+        return;
+    }
+    uint pos = base + t;
+    const device float4* xp = reinterpret_cast<const device float4*>(
+        idx + ulong(t) * 640ul + ulong(g) * 128ul + off);
+    const float4 xv = *xp;
+    float x0 = xv.x, x1 = xv.y, x2 = xv.z, x3 = xv.w;
+    float ss = x0 * x0 + x1 * x1 + x2 * x2 + x3 * x3;
+    float inv = precise::rsqrt(simd_sum(ss) * (1.0f / 128.0f) + 1.0e-6f);
+    const device ushort4* gp = reinterpret_cast<const device ushort4*>(qlay + off);
+    const ushort4 gv = *gp;
+    threadgroup float normed[128];
+    normed[off] = x0 * inv * (1.0f + q4l_bf16(gv.x));
+    normed[off + 1u] = x1 * inv * (1.0f + q4l_bf16(gv.y));
+    normed[off + 2u] = x2 * inv * (1.0f + q4l_bf16(gv.z));
+    normed[off + 3u] = x3 * inv * (1.0f + q4l_bf16(gv.w));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    device float* dst = iq + ulong(t) * 512ul + ulong(g) * 128ul;
+    if (lane < 32u) {
+        float angle = float(pos) * Q4L_ROPE_FREQ[lane];
+        float cs = precise::cos(angle);
+        float sn = precise::sin(angle);
+        float a = normed[lane];
+        float b = normed[lane + 32u];
+        dst[lane] = a * cs - b * sn;
+        dst[lane + 32u] = b * cs + a * sn;
+    }
+    for (uint d = 64u + lane; d < 128u; d += 32u) {
+        dst[d] = normed[d];
+    }
+}
+
+// Indexer block pooling: grid (new_blocks) of 32 threads. Block B = first + j
+// averages the raw index keys of its four tokens (old itail slots for tokens
+// before base, raw[] rows for tokens at/after base), applies zero-centered
+// RMSNorm with indexer.k_layernorm and 64-dim RoPE at position 4*B.
+kernel void q4m_long_index_blocks(
+    device const float* raw [[buffer(0)]],
+    device const ushort* klay [[buffer(1)]],
+    device const float* itail [[buffer(2)]],
+    device half* blocks [[buffer(3)]],
+    constant uint* p [[buffer(4)]],
+    uint j [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    uint base = p[0];
+    uint first = p[3];
+    uint nb = p[4];
+    if (j >= nb) return;
+    uint B = first + j;
+    uint off = lane * 4u;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    for (uint s = 0u; s < 4u; ++s) {
+        uint q = B * 4u + s;
+        const device float* src;
+        if (q < base) {
+            src = itail + ulong(q % 4u) * 128ul + off;
+        } else {
+            src = raw + ulong(q - base) * 128ul + off;
+        }
+        const float4 sv = *reinterpret_cast<const device float4*>(src);
+        a0 += sv.x;
+        a1 += sv.y;
+        a2 += sv.z;
+        a3 += sv.w;
+    }
+    float m0 = a0 * 0.25f, m1 = a1 * 0.25f, m2 = a2 * 0.25f, m3 = a3 * 0.25f;
+    float ss = m0 * m0 + m1 * m1 + m2 * m2 + m3 * m3;
+    float inv = precise::rsqrt(simd_sum(ss) * (1.0f / 128.0f) + 1.0e-6f);
+    const ushort4 gv = *reinterpret_cast<const device ushort4*>(klay + off);
+    threadgroup float normed[128];
+    normed[off] = m0 * inv * (1.0f + q4l_bf16(gv.x));
+    normed[off + 1u] = m1 * inv * (1.0f + q4l_bf16(gv.y));
+    normed[off + 2u] = m2 * inv * (1.0f + q4l_bf16(gv.z));
+    normed[off + 3u] = m3 * inv * (1.0f + q4l_bf16(gv.w));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    device half* dst = blocks + ulong(B) * 128ul;
+    if (lane < 32u) {
+        float angle = float(B * 4u) * Q4L_ROPE_FREQ[lane];
+        float cs = precise::cos(angle);
+        float sn = precise::sin(angle);
+        float a = normed[lane];
+        float b = normed[lane + 32u];
+        dst[lane] = half(a * cs - b * sn);
+        dst[lane + 32u] = half(b * cs + a * sn);
+    }
+    for (uint d = 64u + lane; d < 128u; d += 32u) {
+        dst[d] = half(normed[d]);
+    }
+}
+
+// Indexer raw tail update: grid (new_tail) of 32 threads. Slot k receives the
+// raw index key row (rows - new_tail + k); global position slot is k because
+// (pending + rows) % 4 == new_tail.
+kernel void q4m_long_index_tail(
+    device const float* raw [[buffer(0)]],
+    device float* itail [[buffer(1)]],
+    constant uint* p [[buffer(2)]],
+    uint k [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    uint rows = p[0];
+    uint nt = p[1];
+    if (k >= nt) return;
+    uint row = rows - nt + k;
+    uint off = lane * 4u;
+    const float4 sv = *reinterpret_cast<const device float4*>(
+        raw + ulong(row) * 128ul + off);
+    *reinterpret_cast<device float4*>(itail + ulong(k) * 128ul + off) = sv;
+}
+
+// Reduced block scores: grid (rows, min(blocks_total, 4096)) of 32 threads.
+// reduced[r, b] = sum_h max(dot(iq[r,h], block[b]), 0) / sqrt(128), or -INF
+// when b >= visible = (pos + 1) / 4. p = [base_pos, rows, blocks_total, tiles].
+kernel void q4m_long_index_scores(
+    device const float* iq [[buffer(0)]],
+    device const half* blocks [[buffer(1)]],
+    device float* reduced [[buffer(2)]],
+    constant uint* p [[buffer(3)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    uint row = group.x;
+    uint rows = p[1];
+    if (row >= rows) return;
+    uint base = p[0];
+    uint blocks_total = p[2];
+    uint tiles = p[3];
+    uint visible = (base + row + 1u) / 4u;
+    uint off = lane * 4u;
+    for (uint b = group.y; b < blocks_total; b += tiles) {
+        if (b >= visible) {
+            if (lane == 0u) reduced[ulong(row) * ulong(blocks_total) + b] = -INFINITY;
+            continue;
+        }
+        const half4 bvh = *reinterpret_cast<const device half4*>(
+            blocks + ulong(b) * 128ul + off);
+        const float4 bv = float4(bvh);
+        float score = 0.0f;
+        for (uint h = 0u; h < 4u; ++h) {
+            const float4 qv = *reinterpret_cast<const device float4*>(
+                iq + ulong(row) * 512ul + ulong(h) * 128ul + off);
+            float dot = qv.x * bv.x + qv.y * bv.y + qv.z * bv.z + qv.w * bv.w;
+            score += max(simd_sum(dot), 0.0f);
+        }
+        if (lane == 0u) {
+            reduced[ulong(row) * ulong(blocks_total) + b] = score * 0.08838834764831844f;
+        }
+    }
+}
+
+// Top-512 block selection and attended-position list for one row, one
+// 256-thread threadgroup per row. p = [base_pos, blocks_total].
+// Dense row (visible <= 512): positions 0..pos.
+// Sparse row: radix-select the 512th largest sortable score key, emit blocks
+// with key > T ascending then key == T ascending (tie quota 512 - G), each as
+// four positions, then the partial block positions [4*visible, pos].
+kernel void q4m_long_select(
+    device const float* reduced [[buffer(0)]],
+    device uint* sel_pos [[buffer(1)]],
+    device uint* sel_len [[buffer(2)]],
+    constant uint* p [[buffer(3)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    uint pos = p[0] + row;
+    uint blocks_total = p[1];
+    uint visible = (pos + 1u) / 4u;
+    uint partial = (pos + 1u) % 4u;
+    device uint* out = sel_pos + ulong(row) * Q4L_MAX_ATTEND;
+    if (visible <= 512u) {
+        for (uint i = tid; i <= pos; i += 256u) out[i] = i;
+        if (tid == 0u) sel_len[row] = pos + 1u;
+        return;
+    }
+    const device float* scores = reduced + ulong(row) * ulong(blocks_total);
+    threadgroup uint warp_counts[8];
+    threadgroup uint sh_prefix;
+    threadgroup uint sh_kth;
+    threadgroup uint sh_mask;
+    threadgroup uint sh_dec;
+    threadgroup uint sh_cnt;
+    threadgroup uint gt[256];
+    threadgroup uint eq[256];
+    threadgroup uint gt_pref[256];
+    threadgroup uint eq_pref[256];
+    threadgroup uint total_gt = 0u;
+    threadgroup uint tie_quota = 0u;
+    if (tid == 0u) {
+        sh_prefix = 0u;
+        sh_kth = 512u;
+        sh_mask = 0u;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int bit = 31; bit >= 0; --bit) {
+        uint bitu = uint(bit);
+        uint local = 0u;
+        for (uint b = tid; b < visible; b += 256u) {
+            uint key = as_type<uint>(scores[b]) | 0x80000000u;
+            if ((key & sh_mask) == sh_prefix && ((key >> bitu) & 1u) != 0u) local += 1u;
+        }
+        uint wsum = simd_sum(local);
+        if (lane == 0u) warp_counts[tid >> 5u] = wsum;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+            uint total = 0u;
+            for (uint w = 0u; w < 8u; ++w) total += warp_counts[w];
+            sh_cnt = total;
+            sh_dec = (total >= sh_kth) ? 1u : 0u;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+            if (sh_dec != 0u) sh_prefix |= (1u << bitu);
+            else sh_kth -= sh_cnt;
+            sh_mask |= (1u << bitu);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    uint T = sh_prefix;
+    uint lo = (tid * visible) / 256u;
+    uint hi = ((tid + 1u) * visible) / 256u;
+    uint lgt = 0u;
+    uint leq = 0u;
+    for (uint b = lo; b < hi; ++b) {
+        uint key = as_type<uint>(scores[b]) | 0x80000000u;
+        if (key > T) lgt += 1u;
+        else if (key == T) leq += 1u;
+    }
+    gt[tid] = lgt;
+    eq[tid] = leq;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        uint g = 0u;
+        uint e = 0u;
+        for (uint i = 0u; i < 256u; ++i) {
+            gt_pref[i] = g;
+            eq_pref[i] = e;
+            g += gt[i];
+            e += eq[i];
+        }
+        total_gt = g;
+        tie_quota = (512u > g) ? (512u - g) : 0u;
+        if (g + e < 512u) tie_quota = 0u;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint gp = gt_pref[tid];
+    uint ep = total_gt + eq_pref[tid];
+    uint before = eq_pref[tid];
+    uint my_eq = 0u;
+    if (before < tie_quota) {
+        my_eq = eq[tid];
+        if (before + my_eq > tie_quota) my_eq = tie_quota - before;
+    }
+    uint eq_used = 0u;
+    for (uint b = lo; b < hi; ++b) {
+        uint key = as_type<uint>(scores[b]) | 0x80000000u;
+        uint slot = 0u;
+        bool take = false;
+        if (key > T) {
+            slot = gp;
+            gp += 1u;
+            take = true;
+        } else if (key == T && eq_used < my_eq) {
+            slot = ep;
+            ep += 1u;
+            eq_used += 1u;
+            take = true;
+        }
+        if (take) {
+            ulong o = ulong(slot) * 4ul;
+            out[o] = b * 4u;
+            out[o + 1ul] = b * 4u + 1u;
+            out[o + 2ul] = b * 4u + 2u;
+            out[o + 3ul] = b * 4u + 3u;
+        }
+    }
+    if (tid == 0u) {
+        uint first = 4u * visible;
+        for (uint k = 0u; k < partial; ++k) out[2048u + k] = first + k;
+        sel_len[row] = 2048u + partial;
+    }
+}
+
+// Long QSA F16 cache preparation (single token): same arithmetic/order as
+// q4m_attn_prepare (zero-centered RMSNorm + partial RoPE into qprep FP32),
+// but kcache/vcache are F16 rows [2, capacity, 256] exactly like Rust.
+// Grid 20 groups x 32 threads. p = [pos, capacity].
+kernel void q4m_long_attn_prepare(
+    device const float* q [[buffer(0)]],
+    device const float* k [[buffer(1)]],
+    device const float* v [[buffer(2)]],
+    device const ushort* qn [[buffer(3)]],
+    device const ushort* kn [[buffer(4)]],
+    device float* qprep [[buffer(5)]],
+    device half* kcache [[buffer(6)]],
+    device half* vcache [[buffer(7)]],
+    constant uint* p [[buffer(8)]],
+    uint group [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float normed[256];
+    uint pos = p[0];
+    uint capacity = p[1];
+    if (group >= 18u) {
+        uint h = group - 18u;
+        device const float* raw = v + h * 256u;
+        device half* dst = vcache + (ulong(h) * capacity + pos) * 256u;
+        for (uint j = 0u; j < 8u; ++j) {
+            uint d = lane * 8u + j;
+            dst[d] = half(raw[d]);
+        }
+        return;
+    }
+    bool is_q = group < 16u;
+    uint h = is_q ? group : group - 16u;
+    device const float* raw = is_q ? (q + h * 512u) : (k + h * 256u);
+    device const ushort* gain_w = is_q ? qn : kn;
+    float x[8];
+    float ss = 0.0f;
+    for (uint j = 0u; j < 8u; ++j) {
+        uint d = lane * 8u + j;
+        x[j] = raw[d];
+        ss += x[j] * x[j];
+    }
+    float inv = metal::precise::rsqrt(simd_sum(ss) * (1.0f / 256.0f) + 1.0e-6f);
+    for (uint j = 0u; j < 8u; ++j) {
+        uint d = lane * 8u + j;
+        normed[d] = x[j] * inv * (1.0f + q4l_bf16(gain_w[d]));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    device float* qdst = qprep + h * 256u;
+    device half* kdst = kcache + (ulong(h) * capacity + pos) * 256u;
+    if (lane < 32u) {
+        float angle = float(pos) * Q4L_ROPE_FREQ[lane];
+        float cs = precise::cos(angle);
+        float sn = precise::sin(angle);
+        float a = normed[lane];
+        float b = normed[lane + 32u];
+        float r0 = a * cs - b * sn;
+        float r1 = b * cs + a * sn;
+        if (is_q) {
+            qdst[lane] = r0;
+            qdst[lane + 32u] = r1;
+        } else {
+            kdst[lane] = half(r0);
+            kdst[lane + 32u] = half(r1);
+        }
+    }
+    for (uint slot = lane; slot < 192u; slot += 32u) {
+        uint d = 64u + slot;
+        if (is_q) {
+            qdst[d] = normed[d];
+        } else {
+            kdst[d] = half(normed[d]);
+        }
+    }
+}
+
+// Long QSA F16 cache batched preparation: same vectorized arithmetic/order as
+// q4m_attn_prepare_batch, storing kcache/vcache as F16 rows. Grid (20, T)
+// groups of 32 threads. p = [base_pos, capacity].
+kernel void q4m_long_attn_prepare_batch(
+    device const float* q [[buffer(0)]],
+    device const float* k [[buffer(1)]],
+    device const float* v [[buffer(2)]],
+    device const ushort* qn [[buffer(3)]],
+    device const ushort* kn [[buffer(4)]],
+    device float* qprep [[buffer(5)]],
+    device half* kcache [[buffer(6)]],
+    device half* vcache [[buffer(7)]],
+    constant uint* p [[buffer(8)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float normed[64];
+    uint g = group.x;
+    uint t = group.y;
+    uint pos = p[0] + t;
+    uint capacity = p[1];
+    if (g >= 18u) {
+        uint h = g - 18u;
+        ulong soff = ulong(t) * 512ul + ulong(h) * 256ul + ulong(lane) * 8ul;
+        ulong doff = (ulong(h) * ulong(capacity) + ulong(pos)) * 256ul + ulong(lane) * 8ul;
+        const device float4* rp = reinterpret_cast<const device float4*>(v + soff);
+        device half4* dp = reinterpret_cast<device half4*>(vcache + doff);
+        const float4 v0 = rp[0];
+        const float4 v1 = rp[1];
+        dp[0] = half4(v0);
+        dp[1] = half4(v1);
+        return;
+    }
+    bool is_q = g < 16u;
+    uint h = is_q ? g : g - 16u;
+    device const float* raw = is_q ? (q + ulong(t) * 8192ul + ulong(h) * 512ul)
+                                   : (k + ulong(t) * 512ul + ulong(h) * 256ul);
+    device const ushort* gain_w = is_q ? qn : kn;
+    ulong roff = ulong(lane) * 8ul;
+    const float4 r0 = *reinterpret_cast<const device float4*>(raw + roff);
+    const float4 r1 = *reinterpret_cast<const device float4*>(raw + roff + 4ul);
+    float x[8];
+    x[0] = r0.x;
+    x[1] = r0.y;
+    x[2] = r0.z;
+    x[3] = r0.w;
+    x[4] = r1.x;
+    x[5] = r1.y;
+    x[6] = r1.z;
+    x[7] = r1.w;
+    float ss = 0.0f;
+    for (uint j = 0u; j < 8u; ++j) ss += x[j] * x[j];
+    float inv = metal::precise::rsqrt(simd_sum(ss) * (1.0f / 256.0f) + 1.0e-6f);
+    const ushort4 g0 = *reinterpret_cast<const device ushort4*>(gain_w + roff);
+    const ushort4 g1 = *reinterpret_cast<const device ushort4*>(gain_w + roff + 4ul);
+    float ns[8];
+    ns[0] = x[0] * inv * (1.0f + q4l_bf16(g0.x));
+    ns[1] = x[1] * inv * (1.0f + q4l_bf16(g0.y));
+    ns[2] = x[2] * inv * (1.0f + q4l_bf16(g0.z));
+    ns[3] = x[3] * inv * (1.0f + q4l_bf16(g0.w));
+    ns[4] = x[4] * inv * (1.0f + q4l_bf16(g1.x));
+    ns[5] = x[5] * inv * (1.0f + q4l_bf16(g1.y));
+    ns[6] = x[6] * inv * (1.0f + q4l_bf16(g1.z));
+    ns[7] = x[7] * inv * (1.0f + q4l_bf16(g1.w));
+    device float* qdst = qprep + ulong(t) * 4096ul + ulong(h) * 256ul;
+    device half* kdst = kcache + (ulong(h) * ulong(capacity) + ulong(pos)) * 256ul;
+    if (lane < 8u) {
+        for (uint j = 0u; j < 8u; ++j) normed[lane * 8u + j] = ns[j];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane >= 8u) {
+        if (is_q) {
+            device float4* dp = reinterpret_cast<device float4*>(qdst + roff);
+            dp[0] = float4(ns[0], ns[1], ns[2], ns[3]);
+            dp[1] = float4(ns[4], ns[5], ns[6], ns[7]);
+        } else {
+            device half4* dp = reinterpret_cast<device half4*>(kdst + roff);
+            dp[0] = half4(float4(ns[0], ns[1], ns[2], ns[3]));
+            dp[1] = half4(float4(ns[4], ns[5], ns[6], ns[7]));
+        }
+    }
+    float angle = float(pos) * Q4L_ROPE_FREQ[lane];
+    float cs = precise::cos(angle);
+    float sn = precise::sin(angle);
+    float a = normed[lane];
+    float b = normed[lane + 32u];
+    float r0v = a * cs - b * sn;
+    float r1v = b * cs + a * sn;
+    if (is_q) {
+        qdst[lane] = r0v;
+        qdst[lane + 32u] = r1v;
+    } else {
+        kdst[lane] = half(r0v);
+        kdst[lane + 32u] = half(r1v);
+    }
+}
+
+// Sparse/gathered QSA attention: grid (16 heads, rows) of 1024 threads.
+// Identical online softmax and combine order to q4m_attn_attention_batch,
+// reading key/value positions from sel_pos[row, 0..sel_len[row]). p=[capacity].
+kernel void q4m_long_attn_sparse(
+    device const float* q [[buffer(0)]],
+    device const float* qprep [[buffer(1)]],
+    device const half* kcache [[buffer(2)]],
+    device const half* vcache [[buffer(3)]],
+    device const uint* sel_pos [[buffer(4)]],
+    device const uint* sel_len [[buffer(5)]],
+    device float* y [[buffer(6)]],
+    constant uint* p [[buffer(7)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint stripe [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float outputs[2][1024];
+    threadgroup float maxima[32];
+    threadgroup float sums[32];
+    uint head = group.x;
+    uint row = group.y;
+    uint capacity = p[0];
+    uint count = sel_len[row];
+    const device uint* positions = sel_pos + ulong(row) * Q4L_MAX_ATTEND;
+    uint kv = head >> 3u;
+    ulong kvbase = ulong(kv) * ulong(capacity) * 256ul + ulong(lane) * 8ul;
+    const device float* qp = qprep + ulong(row) * 4096ul + ulong(head) * 256ul;
+    const device float4* qp4 = reinterpret_cast<const device float4*>(qp + ulong(lane) * 8ul);
+    const float4 qr0 = qp4[0];
+    const float4 qr1 = qp4[1];
+    float qv[8];
+    float ov[8];
+    qv[0] = qr0.x * 0.0625f;
+    qv[1] = qr0.y * 0.0625f;
+    qv[2] = qr0.z * 0.0625f;
+    qv[3] = qr0.w * 0.0625f;
+    qv[4] = qr1.x * 0.0625f;
+    qv[5] = qr1.y * 0.0625f;
+    qv[6] = qr1.z * 0.0625f;
+    qv[7] = qr1.w * 0.0625f;
+    for (uint j = 0u; j < 8u; ++j) ov[j] = 0.0f;
+    float top = -3.402823466e+38f;
+    float sum = 0.0f;
+    for (uint t = stripe; t < count; t += 32u) {
+        uint pos = positions[t];
+        ulong base = kvbase + ulong(pos) * 256ul;
+        const device half4* kp4 = reinterpret_cast<const device half4*>(kcache + base);
+        const float4 kr0 = float4(kp4[0]);
+        const float4 kr1 = float4(kp4[1]);
+        float ks[8];
+        ks[0] = kr0.x;
+        ks[1] = kr0.y;
+        ks[2] = kr0.z;
+        ks[3] = kr0.w;
+        ks[4] = kr1.x;
+        ks[5] = kr1.y;
+        ks[6] = kr1.z;
+        ks[7] = kr1.w;
+        float score = 0.0f;
+        for (uint j = 0u; j < 8u; ++j) {
+            score += qv[j] * ks[j];
+        }
+        score = simd_sum(score);
+        float next = max(top, score);
+        float factor = precise::exp(top - next);
+        float weight = precise::exp(score - next);
+        top = next;
+        sum = sum * factor + weight;
+        const device half4* vp4 = reinterpret_cast<const device half4*>(vcache + base);
+        const float4 vr0 = float4(vp4[0]);
+        const float4 vr1 = float4(vp4[1]);
+        float vs[8];
+        vs[0] = vr0.x;
+        vs[1] = vr0.y;
+        vs[2] = vr0.z;
+        vs[3] = vr0.w;
+        vs[4] = vr1.x;
+        vs[5] = vr1.y;
+        vs[6] = vr1.z;
+        vs[7] = vr1.w;
+        for (uint j = 0u; j < 8u; ++j) {
+            ov[j] = ov[j] * factor + weight * vs[j];
+        }
+    }
+    if (lane == 0u) {
+        maxima[stripe] = top;
+        sums[stripe] = sum;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float m = maxima[lane];
+    float peak = simd_max(m);
+    float factor = precise::exp(m - peak);
+    float denom = simd_sum(sums[lane] * factor);
+    for (uint j = 0u; j < 8u; ++j) {
+        const uint buf = j & 1u;
+        outputs[buf][lane * 32u + stripe] = ov[j];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        ov[j] = simd_sum(outputs[buf][stripe * 32u + lane] * factor) / denom;
+    }
+    if (lane == 0u) {
+        for (uint j = 0u; j < 8u; ++j) {
+            uint d = stripe * 8u + j;
+            float gate = q[ulong(row) * 8192ul + ulong(head) * 512ul + 256ul + d];
+            y[ulong(row) * 4096ul + ulong(head) * 256ul + d] = ov[j] * q4l_sigmoid(gate);
+        }
+    }
+}
+"""
+
 /// Compiled Q4Mix pipelines and per-call FP32 scratch buffers.
 pub struct Q4Mix {
     gdn_prepare_pipe: metal.Pipeline,
@@ -794,6 +1399,15 @@ pub struct Q4Mix {
     gdn_gates_batch: metal.Buffer,
     gdn_out_batch: metal.Buffer,
     attn_q_batch: metal.Buffer,
+    long_ready: bool,
+    index_prepare_pipe: Option<metal.Pipeline>,
+    index_blocks_pipe: Option<metal.Pipeline>,
+    index_tail_pipe: Option<metal.Pipeline>,
+    index_scores_pipe: Option<metal.Pipeline>,
+    index_select_pipe: Option<metal.Pipeline>,
+    attn_sparse_pipe: Option<metal.Pipeline>,
+    long_prepare_pipe: Option<metal.Pipeline>,
+    long_prepare_batch_pipe: Option<metal.Pipeline>,
 }
 
 priv fn q4m_pipeline(dev: metal.Device, lib: metal.Library, name: str, threads: u64)
@@ -872,12 +1486,29 @@ pub fn Q4Mix.new(dev: metal.Device) -> Q4Mix needs { metal.MetalSys } fails { me
         gdn_gates_batch,
         gdn_out_batch,
         attn_q_batch,
+        long_ready: false,
+        index_prepare_pipe: .None,
+        index_blocks_pipe: .None,
+        index_tail_pipe: .None,
+        index_scores_pipe: .None,
+        index_select_pipe: .None,
+        attn_sparse_pipe: .None,
+        long_prepare_pipe: .None,
+        long_prepare_batch_pipe: .None,
     }
 }
 
 /// Release every compiled pipeline and scratch buffer. Close only after queued
 /// work using them has completed.
 pub fn Q4Mix.close(move o: Q4Mix) needs { metal.MetalSys } {
+    match move o.long_prepare_batch_pipe { .Some(p) => p.close(), .None => {} }
+    match move o.long_prepare_pipe { .Some(p) => p.close(), .None => {} }
+    match move o.attn_sparse_pipe { .Some(p) => p.close(), .None => {} }
+    match move o.index_select_pipe { .Some(p) => p.close(), .None => {} }
+    match move o.index_scores_pipe { .Some(p) => p.close(), .None => {} }
+    match move o.index_tail_pipe { .Some(p) => p.close(), .None => {} }
+    match move o.index_blocks_pipe { .Some(p) => p.close(), .None => {} }
+    match move o.index_prepare_pipe { .Some(p) => p.close(), .None => {} }
     o.attn_q_batch.close()
     o.gdn_out_batch.close()
     o.gdn_gates_batch.close()
@@ -1173,6 +1804,302 @@ pub fn Q4Mix.attn_batch(
     enc.dispatch(16u64, batch, 1u64, 1024u64, 1u64, 1u64)?
     enc.memory_barrier(.Buffers)?
 }
+
+
+/// Enable the long-context QSA indexer / F16-cache sparse-attention
+/// pipelines on this Q4Mix. Only called by Q4Model.load when capacity > 2048
+/// (automatic; env only reduces/disables), so the <=2048 compile/load path is
+/// byte-for-byte unchanged.
+pub fn Q4Mix.enable_long(mut o: Q4Mix, dev: metal.Device) -> () needs { metal.MetalSys } fails { metal.Error } {
+    if o.long_ready { return }
+    let opts = metal.CompileOptions.new()
+    defer opts.close()
+    opts.set_fast_math(false)
+    let lib = dev.new_library_with_options(Q4M_LONG_MSL, opts)?
+    defer lib.close()
+    o.index_prepare_pipe = .Some(q4m_pipeline(dev, lib, "q4m_long_index_prepare", 32)?)
+    o.index_blocks_pipe = .Some(q4m_pipeline(dev, lib, "q4m_long_index_blocks", 32)?)
+    o.index_tail_pipe = .Some(q4m_pipeline(dev, lib, "q4m_long_index_tail", 32)?)
+    o.index_scores_pipe = .Some(q4m_pipeline(dev, lib, "q4m_long_index_scores", 32)?)
+    o.index_select_pipe = .Some(q4m_pipeline(dev, lib, "q4m_long_select", 256)?)
+    o.attn_sparse_pipe = .Some(q4m_pipeline(dev, lib, "q4m_long_attn_sparse", 1024)?)
+    o.long_prepare_pipe = .Some(q4m_pipeline(dev, lib, "q4m_long_attn_prepare", 32)?)
+    o.long_prepare_batch_pipe = .Some(q4m_pipeline(dev, lib, "q4m_long_attn_prepare_batch", 32)?)
+    o.long_ready = true
+}
+
+priv fn q4m_long_pipe(o: Q4Mix, which: u64) -> metal.Pipeline fails { metal.Error } {
+    if !o.long_ready {
+        fail metal.Error { message: "lfm3: q4_mix long-context kernels are not enabled" }
+    }
+    if which == 0u64 { return match o.index_prepare_pipe { .Some(p) => p, .None => fail metal.Error { message: "lfm3: missing long prepare pipe" } } }
+    if which == 1u64 { return match o.index_blocks_pipe { .Some(p) => p, .None => fail metal.Error { message: "lfm3: missing long blocks pipe" } } }
+    if which == 2u64 { return match o.index_tail_pipe { .Some(p) => p, .None => fail metal.Error { message: "lfm3: missing long tail pipe" } } }
+    if which == 3u64 { return match o.index_scores_pipe { .Some(p) => p, .None => fail metal.Error { message: "lfm3: missing long scores pipe" } } }
+    if which == 4u64 { return match o.index_select_pipe { .Some(p) => p, .None => fail metal.Error { message: "lfm3: missing long select pipe" } } }
+    if which == 5u64 { return match o.attn_sparse_pipe { .Some(p) => p, .None => fail metal.Error { message: "lfm3: missing long sparse attention pipe" } } }
+    if which == 6u64 { return match o.long_prepare_pipe { .Some(p) => p, .None => fail metal.Error { message: "lfm3: missing long prepare pipe" } } }
+    match o.long_prepare_batch_pipe { .Some(p) => p, .None => fail metal.Error { message: "lfm3: missing long prepare_batch pipe" } }
+}
+
+priv fn q4m_long_dims(kcache: metal.Buffer, vcache: metal.Buffer) -> u64 needs { metal.MetalSys } fails { metal.Error } {
+    let kbytes = kcache.length()
+    let vbytes = vcache.length()
+    if kbytes == 0u64 || kbytes != vbytes || kbytes % Q4M_LONG_CACHE_ROW_BYTES != 0u64 {
+        fail metal.Error { message: "lfm3: q4_mix long F16 caches need equal nonzero capacities" }
+    }
+    let capacity = kbytes / Q4M_LONG_CACHE_ROW_BYTES
+    if capacity > 4294967295u64 {
+        fail metal.Error { message: "lfm3: q4_mix long cache capacity too large" }
+    }
+    capacity
+}
+
+priv fn q4m_long_need_common(
+    o: Q4Mix, ql: QwenLong, q: metal.Buffer, k: metal.Buffer, v: metal.Buffer,
+    qn: metal.Buffer, kn: metal.Buffer, idx: metal.Buffer, qlay: metal.Buffer,
+    klay: metal.Buffer, blocks: metal.Buffer, itail: metal.Buffer, y: metal.Buffer,
+    rows: u64, capacity: u64,
+) needs { metal.MetalSys } fails { metal.Error } {
+    q4m_need(q, rows * Q4M_QSA_Q * 4u64, "long attn q")?
+    q4m_need(k, rows * Q4M_QSA_KV * 4u64, "long attn k")?
+    q4m_need(v, rows * Q4M_QSA_KV * 4u64, "long attn v")?
+    q4m_need(qn, Q4M_QSA_HEAD_DIM * 2u64, "long attn qn")?
+    q4m_need(kn, Q4M_QSA_HEAD_DIM * 2u64, "long attn kn")?
+    q4m_need(idx, rows * QL_INDEX_Q * 4u64, "long attn idx")?
+    q4m_need(qlay, QL_INDEX_DIM * 2u64, "long attn qlay")?
+    q4m_need(klay, QL_INDEX_DIM * 2u64, "long attn klay")?
+    q4m_need(blocks, qwen_long_blocks_bytes(capacity), "long attn blocks")?
+    q4m_need(itail, QL_TAIL_BYTES, "long attn itail")?
+    q4m_need(y, rows * Q4M_QSA_OUT * 4u64, "long attn y")?
+    if ql.capacity < capacity || ql.blocks_alloc < qwen_long_blocks_alloc(capacity) {
+        fail metal.Error { message: "lfm3: q4_mix long scratch capacity too small" }
+    }
+}
+
+// Long QSA single-token step (position pos, capacity > 2048 path). Always
+// maintains the indexer blocks/tail from position 0; end <= 2051 uses the
+// existing dense attention kernel over count = end, end >= 2052 runs block
+// scores + top-512 selection + gathered sparse attention.
+pub fn Q4Mix.attn_long(
+    o: Q4Mix, enc: metal.Encoder,
+    q: metal.Buffer, k: metal.Buffer, v: metal.Buffer,
+    qn: metal.Buffer, kn: metal.Buffer,
+    idx: metal.Buffer, qlay: metal.Buffer, klay: metal.Buffer,
+    kcache: metal.Buffer, vcache: metal.Buffer,
+    blocks: metal.Buffer, itail: metal.Buffer,
+    ql: QwenLong, y: metal.Buffer, pos: u64,
+) needs { metal.MetalSys } fails { metal.Error } {
+    let capacity = q4m_long_dims(kcache, vcache)?
+    if pos >= capacity {
+        fail metal.Error { message: "lfm3: q4_mix long attn cache capacity too small for position" }
+    }
+    q4m_long_need_common(o, ql, q, k, v, qn, kn, idx, qlay, klay, blocks, itail, y, 1u64, capacity)?
+    q4m_need(kcache, capacity * Q4M_LONG_CACHE_ROW_BYTES, "long attn kcache")?
+    q4m_need(vcache, capacity * Q4M_LONG_CACHE_ROW_BYTES, "long attn vcache")?
+    let pos32 = pos.to_u32()
+    let cap32 = capacity.to_u32()
+    let prep: [u32; 2] = [pos32, cap32]
+
+    let prepare_pipe = q4m_long_pipe(o, 6u64)?
+    enc.set_pipeline(prepare_pipe)?
+    enc.set_buffer(0, q, 0)?
+    enc.set_buffer(1, k, 0)?
+    enc.set_buffer(2, v, 0)?
+    enc.set_buffer(3, qn, 0)?
+    enc.set_buffer(4, kn, 0)?
+    enc.set_buffer(5, o.attn_q, 0)?
+    enc.set_buffer(6, kcache, 0)?
+    enc.set_buffer(7, vcache, 0)?
+    enc.set_u32s(8u64, prep)?
+    enc.dispatch(20u64, 1u64, 1u64, 32u64, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+
+    let idx_prep: [u32; 2] = [pos32, 1u32]
+    enc.set_pipeline(q4m_long_pipe(o, 0u64)?)?
+    enc.set_buffer(0, idx, 0)?
+    enc.set_buffer(1, qlay, 0)?
+    enc.set_buffer(2, ql.iq, 0)?
+    enc.set_buffer(3, ql.raw, 0)?
+    enc.set_u32s(4u64, idx_prep)?
+    enc.dispatch(5u64, 1u64, 1u64, 32u64, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+
+    let pending = qwen_long_pending(pos)
+    let new_blocks = qwen_long_new_blocks(pos, 1u64)
+    let new_tail = qwen_long_new_tail(pos, 1u64)
+    let first_block = qwen_long_first_block(pos)
+    if new_blocks > 0u64 {
+        let bp: [u32; 5] = [pos32, 1u32, pending.to_u32(), first_block.to_u32(), new_blocks.to_u32()]
+        enc.set_pipeline(q4m_long_pipe(o, 1u64)?)?
+        enc.set_buffer(0, ql.raw, 0)?
+        enc.set_buffer(1, klay, 0)?
+        enc.set_buffer(2, itail, 0)?
+        enc.set_buffer(3, blocks, 0)?
+        enc.set_u32s(4u64, bp)?
+        enc.dispatch(new_blocks, 1u64, 1u64, 32u64, 1u64, 1u64)?
+        enc.memory_barrier(.Buffers)?
+    }
+    if new_tail > 0u64 {
+        let tp: [u32; 2] = [1u32, new_tail.to_u32()]
+        enc.set_pipeline(q4m_long_pipe(o, 2u64)?)?
+        enc.set_buffer(0, ql.raw, 0)?
+        enc.set_buffer(1, itail, 0)?
+        enc.set_u32s(2u64, tp)?
+        enc.dispatch(new_tail, 1u64, 1u64, 32u64, 1u64, 1u64)?
+        enc.memory_barrier(.Buffers)?
+    }
+
+    let blocks_total = qwen_long_blocks_total(pos, 1u64)
+    if blocks_total > QL_INDEX_BLOCKS {
+        let tiles = if blocks_total < 4096u64 { blocks_total } else { 4096u64 }
+        let sp: [u32; 4] = [pos32, 1u32, blocks_total.to_u32(), tiles.to_u32()]
+        enc.set_pipeline(q4m_long_pipe(o, 3u64)?)?
+        enc.set_buffer(0, ql.iq, 0)?
+        enc.set_buffer(1, blocks, 0)?
+        enc.set_buffer(2, ql.scores, 0)?
+        enc.set_u32s(3u64, sp)?
+        enc.dispatch(1u64, tiles, 1u64, 32u64, 1u64, 1u64)?
+        enc.memory_barrier(.Buffers)?
+    }
+    // F16 caches cannot be read by the legacy FP32 dense pipeline, so the long
+    // path always builds sel_pos (dense rows get 0..pos, sparse rows top-512
+    // blocks + partial tail) and runs the gathered attention kernel.
+    let selp: [u32; 2] = [pos32, blocks_total.to_u32()]
+    enc.set_pipeline(q4m_long_pipe(o, 4u64)?)?
+    enc.set_buffer(0, ql.scores, 0)?
+    enc.set_buffer(1, ql.sel_pos, 0)?
+    enc.set_buffer(2, ql.sel_len, 0)?
+    enc.set_u32s(3u64, selp)?
+    enc.dispatch(1u64, 1u64, 1u64, 256u64, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+
+    let ap: [u32; 1] = [cap32]
+    enc.set_pipeline(q4m_long_pipe(o, 5u64)?)?
+    enc.set_buffer(0, q, 0)?
+    enc.set_buffer(1, o.attn_q, 0)?
+    enc.set_buffer(2, kcache, 0)?
+    enc.set_buffer(3, vcache, 0)?
+    enc.set_buffer(4, ql.sel_pos, 0)?
+    enc.set_buffer(5, ql.sel_len, 0)?
+    enc.set_buffer(6, y, 0)?
+    enc.set_u32s(7u64, ap)?
+    enc.dispatch(16u64, 1u64, 1u64, 1024u64, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+}
+
+// Long QSA batched prefill (1..=128 rows at base_pos). Always updates the
+// indexer blocks/tail; chunk end <= 2051 keeps the existing dense batched
+// attention kernel, end >= 2052 runs per-row selection (dense rows get 0..p,
+// sparse rows top-512 + partial) and gathered sparse attention.
+pub fn Q4Mix.attn_batch_long(
+    o: Q4Mix, enc: metal.Encoder,
+    q: metal.Buffer, k: metal.Buffer, v: metal.Buffer,
+    qn: metal.Buffer, kn: metal.Buffer,
+    idx: metal.Buffer, qlay: metal.Buffer, klay: metal.Buffer,
+    kcache: metal.Buffer, vcache: metal.Buffer,
+    blocks: metal.Buffer, itail: metal.Buffer,
+    ql: QwenLong, y: metal.Buffer, base_pos: u64, batch: u64,
+) needs { metal.MetalSys } fails { metal.Error } {
+    if batch < 1u64 || batch > QL_MAX_ROWS {
+        fail metal.Error { message: "lfm3: q4_mix long attn_batch batch must be in 1..=128" }
+    }
+    let capacity = q4m_long_dims(kcache, vcache)?
+    if base_pos > capacity || batch > capacity - base_pos {
+        fail metal.Error { message: "lfm3: q4_mix long attn_batch positions exceed cache capacity" }
+    }
+    q4m_long_need_common(o, ql, q, k, v, qn, kn, idx, qlay, klay, blocks, itail, y, batch, capacity)?
+    q4m_need(kcache, capacity * Q4M_LONG_CACHE_ROW_BYTES, "long attn_batch kcache")?
+    q4m_need(vcache, capacity * Q4M_LONG_CACHE_ROW_BYTES, "long attn_batch vcache")?
+    let base32 = base_pos.to_u32()
+    let cap32 = capacity.to_u32()
+    let prep: [u32; 2] = [base32, cap32]
+
+    let prepare_pipe = q4m_long_pipe(o, 7u64)?
+    enc.set_pipeline(prepare_pipe)?
+    enc.set_buffer(0, q, 0)?
+    enc.set_buffer(1, k, 0)?
+    enc.set_buffer(2, v, 0)?
+    enc.set_buffer(3, qn, 0)?
+    enc.set_buffer(4, kn, 0)?
+    enc.set_buffer(5, o.attn_q_batch, 0)?
+    enc.set_buffer(6, kcache, 0)?
+    enc.set_buffer(7, vcache, 0)?
+    enc.set_u32s(8u64, prep)?
+    enc.dispatch(20u64, batch, 1u64, 32u64, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+
+    let idx_prep: [u32; 2] = [base32, batch.to_u32()]
+    enc.set_pipeline(q4m_long_pipe(o, 0u64)?)?
+    enc.set_buffer(0, idx, 0)?
+    enc.set_buffer(1, qlay, 0)?
+    enc.set_buffer(2, ql.iq, 0)?
+    enc.set_buffer(3, ql.raw, 0)?
+    enc.set_u32s(4u64, idx_prep)?
+    enc.dispatch(5u64, batch, 1u64, 32u64, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+
+    let pending = qwen_long_pending(base_pos)
+    let new_blocks = qwen_long_new_blocks(base_pos, batch)
+    let new_tail = qwen_long_new_tail(base_pos, batch)
+    let first_block = qwen_long_first_block(base_pos)
+    if new_blocks > 0u64 {
+        let bp: [u32; 5] = [base32, batch.to_u32(), pending.to_u32(), first_block.to_u32(), new_blocks.to_u32()]
+        enc.set_pipeline(q4m_long_pipe(o, 1u64)?)?
+        enc.set_buffer(0, ql.raw, 0)?
+        enc.set_buffer(1, klay, 0)?
+        enc.set_buffer(2, itail, 0)?
+        enc.set_buffer(3, blocks, 0)?
+        enc.set_u32s(4u64, bp)?
+        enc.dispatch(new_blocks, 1u64, 1u64, 32u64, 1u64, 1u64)?
+        enc.memory_barrier(.Buffers)?
+    }
+    if new_tail > 0u64 {
+        let tp: [u32; 2] = [batch.to_u32(), new_tail.to_u32()]
+        enc.set_pipeline(q4m_long_pipe(o, 2u64)?)?
+        enc.set_buffer(0, ql.raw, 0)?
+        enc.set_buffer(1, itail, 0)?
+        enc.set_u32s(2u64, tp)?
+        enc.dispatch(new_tail, 1u64, 1u64, 32u64, 1u64, 1u64)?
+        enc.memory_barrier(.Buffers)?
+    }
+
+    let blocks_total = qwen_long_blocks_total(base_pos, batch)
+    if blocks_total > QL_INDEX_BLOCKS {
+        let tiles = if blocks_total < 4096u64 { blocks_total } else { 4096u64 }
+        let sp: [u32; 4] = [base32, batch.to_u32(), blocks_total.to_u32(), tiles.to_u32()]
+        enc.set_pipeline(q4m_long_pipe(o, 3u64)?)?
+        enc.set_buffer(0, ql.iq, 0)?
+        enc.set_buffer(1, blocks, 0)?
+        enc.set_buffer(2, ql.scores, 0)?
+        enc.set_u32s(3u64, sp)?
+        enc.dispatch(batch, tiles, 1u64, 32u64, 1u64, 1u64)?
+        enc.memory_barrier(.Buffers)?
+    }
+    // Same F16 gathered path for dense and sparse rows (see attn_long).
+    let selp: [u32; 2] = [base32, blocks_total.to_u32()]
+    enc.set_pipeline(q4m_long_pipe(o, 4u64)?)?
+    enc.set_buffer(0, ql.scores, 0)?
+    enc.set_buffer(1, ql.sel_pos, 0)?
+    enc.set_buffer(2, ql.sel_len, 0)?
+    enc.set_u32s(3u64, selp)?
+    enc.dispatch(batch, 1u64, 1u64, 256u64, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+
+    let ap: [u32; 1] = [cap32]
+    enc.set_pipeline(q4m_long_pipe(o, 5u64)?)?
+    enc.set_buffer(0, q, 0)?
+    enc.set_buffer(1, o.attn_q_batch, 0)?
+    enc.set_buffer(2, kcache, 0)?
+    enc.set_buffer(3, vcache, 0)?
+    enc.set_buffer(4, ql.sel_pos, 0)?
+    enc.set_buffer(5, ql.sel_len, 0)?
+    enc.set_buffer(6, y, 0)?
+    enc.set_u32s(7u64, ap)?
+    enc.dispatch(16u64, batch, 1u64, 1024u64, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+}
+
 
 test "q4_mix batch geometry: 128-token scratch and MSL batch kernels" {
     assert Q4M_GDN_BATCH_MAX == 128u64

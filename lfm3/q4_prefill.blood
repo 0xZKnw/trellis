@@ -672,9 +672,35 @@ priv fn q4pf_project(
     fail metal.Error { message: "lfm3: Q4 prefill projection rate2 $rate not compiled for batch $batch" }
 }
 
+priv fn q4pf_project_indexer(
+    b: MoeBank, pf: Q4Batch, enc: metal.Encoder, key: str,
+    x: metal.Buffer, y: metal.Buffer, batch: u64, proj: MoeProjectionBatch,
+) needs { metal.MetalSys } fails { metal.Error } {
+    let m = b.weights.matrix(key)?
+    if batch == 0u64 || batch > Q4PF_MAX_T {
+        fail metal.Error { message: "lfm3: Q4 prefill indexer projection batch $batch must be in 1..=128" }
+    }
+    // Indexer index_qk_proj is EXL3 Mul1 rate2 12 (K=6); the Qwen K=5-only
+    // MPP/SIMT prefill subset does not compile rate2 12, so long prefill uses
+    // the full SIMT MoeProjectionBatch instance carried by QwenLong.
+    proj.project_batch(enc, m,
+        b.get("$key.trellis")?, b.get("$key.suh")?, b.get("$key.svh")?,
+        x, y, pf.tmp_in, pf.tmp_out, batch)?
+}
+
 priv fn q4pf_layer(
     b: MoeBank, o: Q4Ops, mixer: Q4Mix, g: Grouped, pf: Q4Batch,
     enc: metal.Encoder, layer: u64, base_pos: u64, t: u64,
+    long: Option<QwenLong>,
+) needs { metal.MetalSys } fails { metal.Error } {
+    q4pf_route(b, o, mixer, pf, enc, layer, base_pos, t, long)?
+    q4pf_experts(b, o, g, pf, enc, layer, layer, t)?
+}
+
+priv fn q4pf_route(
+    b: MoeBank, o: Q4Ops, mixer: Q4Mix, pf: Q4Batch,
+    enc: metal.Encoder, layer: u64, base_pos: u64, t: u64,
+    long: Option<QwenLong>,
 ) needs { metal.MetalSys } fails { metal.Error } {
     let p = "model.language_model.layers.$layer"
     if layer == 0u64 {
@@ -704,10 +730,23 @@ priv fn q4pf_layer(
         q4pf_project(b, pf, enc, "$a.q_proj", pf.mixed_attn, pf.q, t)?
         q4pf_project(b, pf, enc, "$a.k_proj", pf.mixed_attn, pf.k, t)?
         q4pf_project(b, pf, enc, "$a.v_proj", pf.mixed_attn, pf.v, t)?
-        mixer.attn_batch(enc, pf.q, pf.k, pf.v,
-            b.get("$a.q_norm.weight")?, b.get("$a.k_norm.weight")?,
-            b.get("q4.l$layer.kcache")?, b.get("q4.l$layer.vcache")?,
-            pf.mix_y, base_pos, t)?
+        match long {
+            .Some(ql) => {
+                q4pf_project_indexer(b, pf, enc, "$a.indexer.index_qk_proj", pf.mixed_attn, ql.idx, t, ql.index_proj)?
+                mixer.attn_batch_long(enc, pf.q, pf.k, pf.v,
+                    b.get("$a.q_norm.weight")?, b.get("$a.k_norm.weight")?,
+                    ql.idx, b.get("$a.indexer.q_layernorm.weight")?, b.get("$a.indexer.k_layernorm.weight")?,
+                    b.get("q4.l$layer.kcache")?, b.get("q4.l$layer.vcache")?,
+                    b.get("q4.l$layer.blocks")?, b.get("q4.l$layer.itail")?,
+                    ql, pf.mix_y, base_pos, t)?
+            }
+            .None => {
+                mixer.attn_batch(enc, pf.q, pf.k, pf.v,
+                    b.get("$a.q_norm.weight")?, b.get("$a.k_norm.weight")?,
+                    b.get("q4.l$layer.kcache")?, b.get("q4.l$layer.vcache")?,
+                    pf.mix_y, base_pos, t)?
+            }
+        }
         q4pf_project(b, pf, enc, "$a.o_proj", pf.mix_y, pf.branch, t)?
     }
     o.read_batch_write(enc, pf.streams, pf.gate_attn, pf.branch,
@@ -721,9 +760,16 @@ priv fn q4pf_layer(
         b.get("$f.shared_expert_gate.weight")?, pf.scores, pf.shared_gate, t)?
     o.route_batch(enc, pf.scores, pf.ids, pf.weights, t)?
 
+}
+
+priv fn q4pf_experts(
+    b: MoeBank, o: Q4Ops, g: Grouped, pf: Q4Batch, enc: metal.Encoder,
+    layer: u64, pool: u64, t: u64,
+) needs { metal.MetalSys } fails { metal.Error } {
+    let f = "model.language_model.layers.$layer.mlp"
     let pairs = t * Q4MD_TOP
-    let records = b.get("pool.$layer.records")?
-    let slot_map = b.get("pool.$layer.slots")?
+    let records = b.get("pool.$pool.records")?
+    let slot_map = b.get("pool.$pool.slots")?
     g.prepare_records_batch_lists(enc, pairs, pf.ids)?
     let use_gmpp = match pf.grouped_mpp {
         .Some(_) => true,
@@ -788,19 +834,42 @@ priv fn q4pf_chunk(
     defer cb0.close()
     let enc0 = cb0.compute_encoder()?
     defer enc0.close()
-    q4pf_layer(m.bank, m.ops, m.mixer, m.grouped, pf, enc0, 0u64, base_pos, t)?
+    q4pf_layer(m.bank, m.ops, m.mixer, m.grouped, pf, enc0, 0u64, base_pos, t, m.long)?
     enc0.end()?
     cb0.commit()?
     m.ple.forward_batch_prepared(m.bank.queue, pf.streams, t)?
     cb0.wait()?
 
+    let first = 1u64
+    for layer in m.resident..Q4MD_LAYERS {
+        let part = m.bank.queue.new_command_buffer()?
+        defer part.close()
+        let route = part.compute_encoder()?
+        defer route.close()
+        if layer == m.resident {
+            for i in 1..m.resident {
+                q4pf_layer(m.bank, m.ops, m.mixer, m.grouped, pf, route, i, base_pos, t, m.long)?
+            }
+        } else {
+            q4pf_experts(m.bank, m.ops, m.grouped, pf, route, layer - 1u64, m.resident, t)?
+        }
+        q4pf_route(m.bank, m.ops, m.mixer, pf, route, layer, base_pos, t, m.long)?
+        route.end()?
+        part.commit()?
+        part.wait()?
+        qwen_stage_routes(m.bank, m.resident, layer, pf.ids, t)?
+        first = layer + 1u64
+    }
     let cb = m.bank.queue.new_command_buffer()?
     defer cb.close()
     let enc = cb.compute_encoder()?
     defer enc.close()
-    let layer = 1u64
+    if first == Q4MD_LAYERS {
+        q4pf_experts(m.bank, m.ops, m.grouped, pf, enc, Q4MD_LAYERS - 1u64, m.resident, t)?
+    }
+    let layer = first
     while layer < Q4MD_LAYERS {
-        q4pf_layer(m.bank, m.ops, m.mixer, m.grouped, pf, enc, layer, base_pos, t)?
+        q4pf_layer(m.bank, m.ops, m.mixer, m.grouped, pf, enc, layer, base_pos, t, m.long)?
         layer += 1u64
     }
     if want_logits && last_chunk {
@@ -825,17 +894,7 @@ priv fn q4pf_chunk(
     m.pos = base_pos + t
 }
 
-/// Prefill prompt ids (1.. capacity) in chunks of up to 128 tokens (or the
-/// configured TB_QWEN_PF_CHUNK_MAX threshold), updating all caches/positions
-/// identically to per-token step calls. A 69-token prompt is one 69-token
-/// chunk under the default limit (routed to the m72 MPP bucket on M5, or to
-/// the SIMT K=5 fallback on non-M5 / when extended pipelines failed). Every
-/// chunk is preflighted against the projection routing before any cache/PLE/
-/// pos mutation; set TB_QWEN_PF_CHUNK_MAX=64 on a device that must avoid
-/// extended buckets altogether.
-/// Returns logits for the last token when want_logits is true, else empty.
-pub fn Q4Model.prefill(mut m: Q4Model, ids: [u32], want_logits: bool) -> Vec<f32>
-    needs { std.os.Libc, metal.MetalSys } fails { metal.Error } {
+priv fn q4pf_preflight(m: Q4Model, ids: [u32]) -> u64 fails { metal.Error } {
     let total = ids.len()
     if total == 0u64 { fail metal.Error { message: "lfm3: Q4 prefill needs at least one token" } }
     if !q4_prefill_capacity_ok(m.pos, m.capacity, total) {
@@ -847,7 +906,6 @@ pub fn Q4Model.prefill(mut m: Q4Model, ids: [u32], want_logits: bool) -> Vec<f32
             fail metal.Error { message: "lfm3: Q4 token outside vocabulary" }
         }
     }
-    let start_pos = m.pos
     let pf = m.batch
     let limit = Q4Batch.chunk_max_limit(pf)
     let rate = Q4MD_RATE2
@@ -863,6 +921,24 @@ pub fn Q4Model.prefill(mut m: Q4Model, ids: [u32], want_logits: bool) -> Vec<f32
         }
         check_start += cht
     }
+    limit
+}
+
+/// Prefill prompt ids (1.. capacity) in chunks of up to 128 tokens (or the
+/// configured TB_QWEN_PF_CHUNK_MAX threshold), updating all caches/positions
+/// identically to per-token step calls. A 69-token prompt is one 69-token
+/// chunk under the default limit (routed to the m72 MPP bucket on M5, or to
+/// the SIMT K=5 fallback on non-M5 / when extended pipelines failed). Every
+/// chunk is preflighted against the projection routing before any cache/PLE/
+/// pos mutation; set TB_QWEN_PF_CHUNK_MAX=64 on a device that must avoid
+/// extended buckets altogether.
+/// Returns logits for the last token when want_logits is true, else empty.
+pub fn Q4Model.prefill(mut m: Q4Model, ids: [u32], want_logits: bool) -> Vec<f32>
+    needs { std.os.Libc, metal.MetalSys } fails { metal.Error } {
+    let limit = q4pf_preflight(m, ids)?
+    let total = ids.len()
+    let start_pos = m.pos
+    let pf = m.batch
     let chunk_start = 0u64
     while chunk_start < total {
         let t = q4_prefill_chunk_len_max(total - chunk_start, limit)

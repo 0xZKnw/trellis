@@ -1,0 +1,655 @@
+/// CPU-only tests for the Qwen4/Cyber-Frost long-context overlay (no Metal
+/// device, no GPU). Covers Rust-derived constants, automatic long activation,
+/// env tier override/clamp 262144, F16 cache/block byte geometry, 12 GiB
+/// memory-safe budget, chunk/block/tail plans, golden top-512 selection
+/// vectors from oracle_qsa.py, and static wiring of the long path.
+namespace lfm3
+
+pub const QLT_MAX_ATTEND: u64 = 2051u64
+
+/// Host mirror of the MSL q4m_long_select kernel (radix threshold + tie
+/// ordering): returns the attended position list for a sparse row.
+priv fn qlt_select_sparse(scores: [f32], visible: u64, pos: u64) -> Vec<u32> {
+    let mask = 0u32
+    let prefix = 0u32
+    let kth = 512u64
+    for step in 0..32u64 {
+        let bitu = (31u64 - step).to_u32()
+        let count = 0u64
+        for b in 0..visible {
+            let key = std.f32.to_bits(scores[b]) | 0x80000000u32
+            if (key & mask) == prefix && ((key >> bitu) & 1u32) != 0u32 {
+                count += 1u64
+            }
+        }
+        if count >= kth {
+            prefix = prefix | (1u32 << bitu)
+        } else {
+            kth = kth - count
+        }
+        mask = mask | (1u32 << bitu)
+    }
+    let threshold = prefix
+    let greater = 0u64
+    for b in 0..visible {
+        let key = std.f32.to_bits(scores[b]) | 0x80000000u32
+        if key > threshold { greater += 1u64 }
+    }
+    let tie_need = 512u64 - greater
+    let out = Vec.with_capacity<u32>(QLT_MAX_ATTEND)
+    for b in 0..visible {
+        let key = std.f32.to_bits(scores[b]) | 0x80000000u32
+        if key > threshold {
+            let base = (b * 4u64).to_u32()
+            out.push(base)
+            out.push(base + 1u32)
+            out.push(base + 2u32)
+            out.push(base + 3u32)
+        }
+    }
+    let ties = 0u64
+    for b in 0..visible {
+        if ties >= tie_need { break }
+        let key = std.f32.to_bits(scores[b]) | 0x80000000u32
+        if key == threshold {
+            let base = (b * 4u64).to_u32()
+            out.push(base)
+            out.push(base + 1u32)
+            out.push(base + 2u32)
+            out.push(base + 3u32)
+            ties += 1u64
+        }
+    }
+    let partial = (pos + 1u64) % 4u64
+    let first = 4u64 * visible
+    for k in 0..partial {
+        out.push((first + k).to_u32())
+    }
+    out
+}
+
+priv fn qlt_checksum(pos: [u32]) -> u32 {
+    let sum = 0u64
+    for i in 0..pos.len() {
+        sum = (sum + (i + 1u64) * pos[i].to_u64()) & 0xffffffffu64
+    }
+    sum.to_u32()
+}
+
+priv fn qlt_xor(pos: [u32]) -> u32 {
+    let x = 0u64
+    for i in 0..pos.len() {
+        let m = (pos[i].to_u64() * 2654435761u64) & 0xffffffffu64
+        x = (x ^ m) & 0xffffffffu64
+    }
+    x.to_u32()
+}
+
+priv fn qlt_scores(seed: u64, n: u64) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(n)
+    for b in 0..n {
+        let v = ((b * 37u64 + seed) % 1009u64).to_f32()
+        out.push(v)
+    }
+    out
+}
+
+priv fn qlt_contains(haystack: str, needle: str) -> bool {
+    try {
+        let _ = std.text.find(haystack, needle)?
+        true
+    } catch {
+        std.NotFound { .. } => false,
+    }
+}
+
+priv fn qlt_source(path: str) -> str needs { std.sys.Fs } fails { metal.Error } {
+    let bytes = try {
+        std.sys.Fs.read_regular_bounded(path, 4u64 * 1024u64 * 1024u64)?
+    } catch {
+        std.sys.IoError { .. } => fail metal.Error { message: "qlt audit: cannot read $path" },
+    }
+    try {
+        std.text.from_utf8_slice(bytes.view_of())?
+    } catch {
+        std.Malformed { .. } => fail metal.Error { message: "qlt audit: $path is not UTF-8" },
+    }
+}
+
+test "qwen-long: Rust reference constants, 1M config clamp and automatic tiers" {
+    assert QL_RUST_MAX_CONTEXT == 262144u64
+    assert QL_CONFIG_MAX_POSITIONS == 1048576u64
+    assert QL_LEGACY_CONTEXT == 2048u64
+    assert QL_INDEX_BUDGET == 2048u64
+    assert QL_INDEX_RATIO == 4u64
+    assert QL_INDEX_BLOCKS == 512u64
+    assert QL_INDEX_BLOCKS == QL_INDEX_BUDGET / QL_INDEX_RATIO
+    assert QL_INDEX_HEADS == 4u64
+    assert QL_INDEX_DIM == 128u64
+    assert QL_INDEX_Q == 640u64
+    assert QL_MAX_ATTEND == QL_INDEX_BLOCKS * QL_INDEX_RATIO + 3u64
+    assert QL_MAX_ATTEND == 2051u64
+    assert QL_DENSE_LAST_POS == 2050u64
+    assert QL_SPARSE_FIRST_END == 2052u64
+    assert QL_MAX_ROWS == 128u64
+    // Installed config max_position_embeddings 1048576 clamps to 262144.
+    assert qwen_long_config_limit_value(1048576i64) == 262144u64
+    assert qwen_long_config_limit_value(262144i64) == 262144u64
+    assert qwen_long_config_limit_value(8192i64) == 8192u64
+    assert qwen_long_config_limit_value(0i64) == 0u64
+    assert qwen_long_config_limit_value(-5i64) == 0u64
+    // Automatic long path: absent/invalid env = tier 4 (262144 API ceiling),
+    // "0" disables long (2048), "1".."4" cap the tier.
+    assert qwen_long_tier_parse(.None) == 4u64
+    assert qwen_long_tier_parse(.Some("")) == 4u64
+    assert qwen_long_tier_parse(.Some("x")) == 4u64
+    assert qwen_long_tier_parse(.Some("5")) == 4u64
+    assert qwen_long_tier_parse(.Some("0")) == 0u64
+    assert qwen_long_tier_parse(.Some("1")) == 1u64
+    assert qwen_long_tier_parse(.Some(" 4 ")) == 4u64
+    assert qwen_long_hard_limit(.None) == 262144u64
+    assert qwen_long_hard_limit(.Some("0")) == 2048u64
+    assert qwen_long_hard_limit(.Some("1")) == 8192u64
+    assert qwen_long_hard_limit(.Some("2")) == 32768u64
+    assert qwen_long_hard_limit(.Some("3")) == 131072u64
+    assert qwen_long_hard_limit(.Some("4")) == 262144u64
+    assert qwen_long_hard_limit(.Some("9")) == 262144u64
+    // Effective ceiling is min(tier, 262144 memory-safe).
+    assert QL_SAFE_MAX_CONTEXT == 262144u64
+    assert qwen_long_safe_limit(262144u64) == 262144u64
+    assert qwen_long_safe_limit(8192u64) == 8192u64
+    assert qwen_long_safe_limit(2048u64) == 2048u64
+    assert qwen_long_effective_limit(.None) == 262144u64
+    assert qwen_long_effective_limit(.Some("0")) == 2048u64
+    assert qwen_long_effective_limit(.Some("1")) == 8192u64
+    assert qwen_long_effective_limit(.Some("2")) == 32768u64
+    assert qwen_long_effective_limit(.Some("3")) == 131072u64
+    assert qwen_long_effective_limit(.Some("4")) == 262144u64
+    assert qwen_long_effective_limit(.Some("bogus")) == 262144u64
+    assert qwen_long_arch_hard_limit("qwen4_moe", .None) == 262144u64
+    assert qwen_long_arch_hard_limit("nemochonk", .Some("4")) == 327680u64
+    assert qwen_long_arch_limit("qwen4_moe", .None) == 262144u64
+    assert qwen_long_arch_limit("qwen4_moe", .Some("1")) == 8192u64
+    assert qwen_long_arch_limit("qwen4_moe", .Some("0")) == 2048u64
+    assert qwen_long_arch_limit("nemochonk", .Some("4")) == 327680u64
+    // Bridge default (capacity 0) reaches the safe ceiling, not 2048.
+    assert qwen_long_clamp_bridge_capacity("qwen4_moe", 0u64, .None) == 262144u64
+    assert qwen_long_clamp_bridge_capacity("qwen4_moe", 262144u64, .None) == 262144u64
+    assert qwen_long_clamp_bridge_capacity("qwen4_moe", 4096u64, .None) == 4096u64
+    assert qwen_long_clamp_bridge_capacity("qwen4_moe", 2048u64, .None) == 2048u64
+    assert qwen_long_clamp_bridge_capacity("qwen4_moe", 2049u64, .None) == 2049u64
+    assert qwen_long_clamp_bridge_capacity("qwen4_moe", 131072u64, .Some("1")) == 8192u64
+    assert qwen_long_clamp_bridge_capacity("qwen4_moe", 8192u64, .Some("1")) == 8192u64
+    assert qwen_long_clamp_bridge_capacity("qwen4_moe", 8192u64, .Some("0")) == 2048u64
+    assert qwen_long_clamp_bridge_capacity("nemochonk", 32768u64, .Some("4")) == 32768u64
+    assert qwen_long_clamp_bridge_capacity("nemochonk", 0u64, .Some("4")) == 327680u64
+}
+
+test "qwen-long: capacity gates and exact F16 tier byte geometry" {
+    assert !qwen_long_is_extended(1u64)
+    assert !qwen_long_is_extended(2048u64)
+    assert qwen_long_is_extended(2049u64)
+    assert qwen_long_capacity_ok(2048u64, 2048u64, 262144u64)
+    assert !qwen_long_capacity_ok(2049u64, 2048u64, 262144u64)
+    assert qwen_long_capacity_ok(8192u64, 8192u64, 262144u64)
+    assert !qwen_long_capacity_ok(8193u64, 8192u64, 262144u64)
+    assert qwen_long_capacity_ok(61440u64, 61440u64, 262144u64)
+    assert !qwen_long_capacity_ok(61441u64, 61440u64, 262144u64)
+    assert !qwen_long_capacity_ok(262145u64, 262144u64, 1048576u64)
+    assert qwen_long_capacity_ok(4096u64, 8192u64, 4096u64)
+    assert !qwen_long_capacity_ok(4097u64, 8192u64, 4096u64)
+    // F16 kcache/vcache = capacity * 1024 B; F16 blocks = (cap/4+1)*256 B.
+    assert QL_CACHE_ELEM_BYTES == 2u64
+    assert QL_BLOCK_ELEM_BYTES == 2u64
+    assert QL_TAIL_BYTES == 2048u64
+    // Tier 1 (8192): kv 8,388,608; blocks 2049*256=524,544; 10 layers
+    // 2*(16,777,216) + 5,245,440 + 20,480 = 173,038,080 B.
+    assert qwen_long_kv_bytes(8192u64) == 8388608u64
+    assert qwen_long_blocks_alloc(8192u64) == 2049u64
+    assert qwen_long_max_blocks(8192u64) == 2048u64
+    assert qwen_long_blocks_bytes(8192u64) == 524544u64
+    assert qwen_long_qsa_layers_bytes(8192u64) == 173038080u64
+    assert qwen_long_scores_bytes(8192u64, 128u64) == 1049088u64
+    assert qwen_long_scratch_bytes(8192u64, 128u64) == 2755072u64
+    // Tier 2 (32768): kv 33,554,432; blocks 8193*256=2,097,408; 10 layers
+    // 692,083,200 B.
+    assert qwen_long_kv_bytes(32768u64) == 33554432u64
+    assert qwen_long_blocks_bytes(32768u64) == 2097408u64
+    assert qwen_long_qsa_layers_bytes(32768u64) == 692083200u64
+    assert qwen_long_scratch_bytes(32768u64, 128u64) == 5900800u64
+    // Tier 3 (131072): kv 134,217,728; blocks 8,388,864; 10 layers
+    // 2,768,263,680 B.
+    assert qwen_long_kv_bytes(131072u64) == 134217728u64
+    assert qwen_long_qsa_layers_bytes(131072u64) == 2768263680u64
+    assert qwen_long_scratch_bytes(131072u64, 128u64) == 18483712u64
+    // Tier 4 (262144 = Rust MAX_CONTEXT): kv 268,435,456; blocks 16,777,472;
+    // 10 layers 5,536,504,320 B (5.156 GiB), half of the old FP32 10.0 GiB KV.
+    assert qwen_long_kv_bytes(262144u64) == 268435456u64
+    assert qwen_long_blocks_alloc(262144u64) == 65537u64
+    assert qwen_long_blocks_bytes(262144u64) == 16777472u64
+    assert qwen_long_qsa_layers_bytes(262144u64) == 5536504320u64
+    assert qwen_long_scores_bytes(262144u64, 128u64) == 33554944u64
+    assert qwen_long_scratch_bytes(262144u64, 128u64) == 35260928u64
+    assert 10u64 * 2u64 * qwen_long_kv_bytes(262144u64) == 5368709120u64
+    assert qwen_long_idx_bytes(128u64) == 327680u64
+    assert qwen_long_iq_bytes(128u64) == 262144u64
+    assert qwen_long_raw_bytes(128u64) == 65536u64
+    assert qwen_long_sel_pos_bytes(128u64) == 1050112u64
+    assert qwen_long_sel_len_bytes(128u64) == 512u64
+    // Safe ceiling 61440: kv 62,914,560; blocks 15,361*256=3,932,416; 10
+    // layers 1,297,635,840 B; scratch 9,570,816 B.
+    assert qwen_long_kv_bytes(61440u64) == 62914560u64
+    assert qwen_long_blocks_bytes(61440u64) == 3932416u64
+    assert qwen_long_qsa_layers_bytes(61440u64) == 1297635840u64
+    assert qwen_long_scratch_bytes(61440u64, 128u64) == 9570816u64
+}
+
+test "qwen-long: QSA row geometry boundaries around 2048..2056 and max context" {
+    let table: [[u64; 6]; 21] = [
+        [0u64, 0u64, 1u64, 1u64, 1u64, 0u64],
+        [1u64, 0u64, 2u64, 1u64, 2u64, 0u64],
+        [2u64, 0u64, 3u64, 1u64, 3u64, 0u64],
+        [3u64, 1u64, 0u64, 1u64, 4u64, 0u64],
+        [4u64, 1u64, 1u64, 1u64, 5u64, 0u64],
+        [2047u64, 512u64, 0u64, 1u64, 2048u64, 0u64],
+        [2048u64, 512u64, 1u64, 1u64, 2049u64, 0u64],
+        [2049u64, 512u64, 2u64, 1u64, 2050u64, 0u64],
+        [2050u64, 512u64, 3u64, 1u64, 2051u64, 0u64],
+        [2051u64, 513u64, 0u64, 0u64, 2048u64, 512u64],
+        [2052u64, 513u64, 1u64, 0u64, 2049u64, 512u64],
+        [2053u64, 513u64, 2u64, 0u64, 2050u64, 512u64],
+        [2054u64, 513u64, 3u64, 0u64, 2051u64, 512u64],
+        [2055u64, 514u64, 0u64, 0u64, 2048u64, 512u64],
+        [2056u64, 514u64, 1u64, 0u64, 2049u64, 512u64],
+        [8191u64, 2048u64, 0u64, 0u64, 2048u64, 512u64],
+        [8192u64, 2048u64, 1u64, 0u64, 2049u64, 512u64],
+        [32767u64, 8192u64, 0u64, 0u64, 2048u64, 512u64],
+        [131071u64, 32768u64, 0u64, 0u64, 2048u64, 512u64],
+        [131072u64, 32768u64, 1u64, 0u64, 2049u64, 512u64],
+        [262143u64, 65536u64, 0u64, 0u64, 2048u64, 512u64],
+    ]
+    for row in table {
+        let pos = row[0]
+        assert qwen_long_visible(pos) == row[1]
+        assert qwen_long_partial(pos) == row[2]
+        assert qwen_long_row_dense(pos) == (row[3] == 1u64)
+        assert qwen_long_row_attend_count(pos) == row[4]
+        assert qwen_long_row_top_blocks(pos) == row[5]
+        assert qwen_long_row_attend_count(pos) <= QL_MAX_ATTEND
+        assert qwen_long_row_attend_count(pos) <= pos + 1u64
+        if !qwen_long_row_dense(pos) {
+            assert qwen_long_row_partial_first(pos) == 4u64 * row[1]
+            assert qwen_long_row_attend_count(pos) == 2048u64 + row[2]
+        }
+    }
+    for pos in 0..2200u64 {
+        assert qwen_long_row_dense(pos) == (pos <= 2050u64)
+        let count = qwen_long_row_attend_count(pos)
+        assert count >= 1u64 && count <= QL_MAX_ATTEND
+        if pos <= 2050u64 { assert count == pos + 1u64 }
+        if pos >= 2051u64 { assert count == 2048u64 + ((pos + 1u64) % 4u64) }
+    }
+}
+
+test "qwen-long: chunk kernel threshold and block/tail plans across chunkings" {
+    let cases: [[u64; 8]; 16] = [
+        [0u64, 128u64, 128u64, 32u64, 0u64, 32u64, 0u64, 0u64],
+        [1920u64, 128u64, 2048u64, 512u64, 0u64, 32u64, 0u64, 480u64],
+        [1923u64, 128u64, 2051u64, 512u64, 0u64, 32u64, 3u64, 480u64],
+        [1924u64, 128u64, 2052u64, 513u64, 1u64, 32u64, 0u64, 481u64],
+        [1925u64, 127u64, 2052u64, 513u64, 1u64, 32u64, 0u64, 481u64],
+        [1925u64, 128u64, 2053u64, 513u64, 1u64, 32u64, 1u64, 481u64],
+        [2047u64, 4u64, 2051u64, 512u64, 0u64, 1u64, 3u64, 511u64],
+        [2047u64, 5u64, 2052u64, 513u64, 1u64, 2u64, 0u64, 511u64],
+        [2044u64, 8u64, 2052u64, 513u64, 1u64, 2u64, 0u64, 511u64],
+        [2048u64, 4u64, 2052u64, 513u64, 1u64, 1u64, 0u64, 512u64],
+        [2048u64, 3u64, 2051u64, 512u64, 0u64, 0u64, 3u64, 512u64],
+        [2049u64, 2u64, 2051u64, 512u64, 0u64, 0u64, 3u64, 512u64],
+        [2049u64, 3u64, 2052u64, 513u64, 1u64, 1u64, 0u64, 512u64],
+        [2051u64, 1u64, 2052u64, 513u64, 1u64, 1u64, 0u64, 512u64],
+        [2051u64, 2u64, 2053u64, 513u64, 1u64, 1u64, 1u64, 512u64],
+        [61312u64, 128u64, 61440u64, 15360u64, 1u64, 32u64, 0u64, 15328u64],
+    ]
+    for c in cases {
+        let start = c[0]
+        let rows = c[1]
+        let end = c[2]
+        assert end == start + rows
+        assert qwen_long_blocks_total(start, rows) == c[3]
+        assert qwen_long_chunk_sparse(start, rows) == (c[4] == 1u64)
+        assert qwen_long_chunk_sparse(start, rows) == (c[3] > 512u64)
+        assert qwen_long_new_blocks(start, rows) == c[5]
+        assert qwen_long_new_tail(start, rows) == c[6]
+        assert qwen_long_first_block(start) == c[7]
+        assert qwen_long_pending(start) + rows == c[5] * 4u64 + c[6]
+    }
+    let limits: [u64; 7] = [1u64, 2u64, 3u64, 7u64, 64u64, 127u64, 128u64]
+    for limit in limits {
+        let pos = 0u64
+        let blocks = 0u64
+        let tail = 0u64
+        while pos < 4200u64 {
+            let rows = if 4200u64 - pos < limit { 4200u64 - pos } else { limit }
+            let pending = qwen_long_pending(pos)
+            assert pending == tail
+            assert qwen_long_first_block(pos) * 4u64 + pending == pos
+            let nb = qwen_long_new_blocks(pos, rows)
+            let nt = qwen_long_new_tail(pos, rows)
+            let first = qwen_long_first_block(pos)
+            assert first == blocks
+            blocks += nb
+            assert blocks == (pos + rows) / 4u64
+            tail = nt
+            assert tail == (pos + rows) % 4u64
+            pos += rows
+        }
+        assert blocks == 4200u64 / 4u64
+        assert tail == 0u64
+    }
+}
+
+test "qwen-long: golden top-512 sparse selection matches the MSL kernel order" {
+    let s1 = qlt_scores(7u64, 513u64)
+    let p1 = qlt_select_sparse(s1.view_of(), 513u64, 2051u64)
+    assert p1.len() == 2048u64
+    assert qlt_checksum(p1.view_of()) == 2864978032u32
+    assert qlt_xor(p1.view_of()) == 3184828416u32
+    assert p1[0] == 0u32 && p1[1] == 1u32 && p1[2] == 2u32 && p1[3] == 3u32
+    assert p1[28] == 4u32 * 7u32 && p1[2044] == 4u32 * 109u32 && p1[2047] == 4u32 * 109u32 + 3u32
+    let p2 = qlt_select_sparse(s1.view_of(), 513u64, 2052u64)
+    assert p2.len() == 2049u64
+    assert qlt_checksum(p2.view_of()) == 2869182580u32
+    assert qlt_xor(p2.view_of()) == 2306854596u32
+    assert p2[0] == 0u32 && p2[2044] == 4u32 * 109u32 && p2[2048] == 2052u32
+    let s3 = qlt_scores(7u64, 514u64)
+    let p3 = qlt_select_sparse(s3.view_of(), 514u64, 2055u64)
+    assert p3.len() == 2048u64
+    assert qlt_checksum(p3.view_of()) == 2877857168u32
+    assert qlt_xor(p3.view_of()) == 2765422400u32
+    assert p3[0] == 0u32 && p3[28] == 4u32 * 7u32 && p3[2044] == 4u32 * 409u32
+    let s4 = qlt_scores(11u64, 550u64)
+    let p4 = qlt_select_sparse(s4.view_of(), 550u64, 2200u64)
+    assert p4.len() == 2049u64
+    assert qlt_checksum(p4.view_of()) == 3080856968u32
+    assert qlt_xor(p4.view_of()) == 1408136472u32
+    assert p4[0] == 8u32 && p4[28] == 4u32 * 9u32 && p4[2044] == 4u32 * 247u32 && p4[2048] == 2200u32
+    let s5 = qlt_scores(13u64, 625u64)
+    let p5 = qlt_select_sparse(s5.view_of(), 625u64, 2500u64)
+    assert p5.len() == 2049u64
+    assert qlt_checksum(p5.view_of()) == 3517349924u32
+    assert qlt_xor(p5.view_of()) == 2774471748u32
+    assert p5[0] == 20u32 && p5[28] == 4u32 * 12u32 && p5[2044] == 4u32 * 250u32 && p5[2048] == 2500u32
+    let all: [Vec<u32>; 5] = [p1, p2, p3, p4, p5]
+    let visibles: [u64; 5] = [513u64, 513u64, 514u64, 550u64, 625u64]
+    let poss: [u64; 5] = [2051u64, 2052u64, 2055u64, 2200u64, 2500u64]
+    for ci in 0..5u64 {
+        let p = all[ci]
+        let vis = visibles[ci]
+        let pos = poss[ci]
+        let partial = (pos + 1u64) % 4u64
+        let nblocks = 512u64
+        assert p.len() == nblocks * 4u64 + partial
+        let seen = Vec.filled<bool>(vis, false)
+        for bi in 0..nblocks {
+            let b = p[bi * 4u64].to_u64() / 4u64
+            assert b < vis
+            assert p[bi * 4u64] == (b * 4u64).to_u32()
+            assert p[bi * 4u64 + 1u64] == (b * 4u64 + 1u64).to_u32()
+            assert p[bi * 4u64 + 2u64] == (b * 4u64 + 2u64).to_u32()
+            assert p[bi * 4u64 + 3u64] == (b * 4u64 + 3u64).to_u32()
+            assert !seen[b]
+            seen[b] = true
+        }
+        for k in 0..partial {
+            assert p[nblocks * 4u64 + k] == (4u64 * vis + k).to_u32()
+        }
+        let scores = qlt_scores(if ci == 3u64 { 11u64 } else if ci == 4u64 { 13u64 } else { 7u64 }, vis)
+        for b in 0..vis {
+            if seen[b] {
+                for u in 0..vis {
+                    if !seen[u] {
+                        assert scores[b] >= scores[u]
+                    }
+                }
+            }
+        }
+    }
+    let zeros = Vec.filled<f32>(600u64, 0.0f32)
+    let pz = qlt_select_sparse(zeros.view_of(), 550u64, 2200u64)
+    assert pz.len() == 2049u64
+    for bi in 0..512u64 {
+        assert pz[bi * 4u64] == (bi * 4u64).to_u32()
+    }
+    assert pz[2048] == 2200u32
+}
+
+test "qwen-long: MSL text carries faithful F16 caches and untouched legacy kernels" {
+    assert Q4M_LONG_MSL.contains("kernel void q4m_long_index_prepare(")
+    assert Q4M_LONG_MSL.contains("kernel void q4m_long_index_blocks(")
+    assert Q4M_LONG_MSL.contains("kernel void q4m_long_index_tail(")
+    assert Q4M_LONG_MSL.contains("kernel void q4m_long_index_scores(")
+    assert Q4M_LONG_MSL.contains("kernel void q4m_long_select(")
+    assert Q4M_LONG_MSL.contains("kernel void q4m_long_attn_prepare(")
+    assert Q4M_LONG_MSL.contains("kernel void q4m_long_attn_prepare_batch(")
+    assert Q4M_LONG_MSL.contains("kernel void q4m_long_attn_sparse(")
+    // F16 kcache/vcache/blocks like Rust [2,T,256] and [T/4,128].
+    assert Q4M_LONG_MSL.contains("device half* blocks [[buffer(3)]]")
+    assert Q4M_LONG_MSL.contains("device const half* blocks [[buffer(1)]]")
+    assert Q4M_LONG_MSL.contains("device half* kcache [[buffer(6)]]")
+    assert Q4M_LONG_MSL.contains("device half* vcache [[buffer(7)]]")
+    assert Q4M_LONG_MSL.contains("device const half* kcache [[buffer(2)]]")
+    assert Q4M_LONG_MSL.contains("device const half* vcache [[buffer(3)]]")
+    assert Q4M_LONG_MSL.contains("dst[d] = half(normed[d]);")
+    assert Q4M_LONG_MSL.contains("const half4 bvh = *reinterpret_cast<const device half4*>(")
+    assert Q4M_LONG_MSL.contains("dp[0] = half4(v0);")
+    assert Q4M_LONG_MSL.contains("const float4 kr0 = float4(kp4[0]);")
+    assert Q4M_LONG_MSL.contains("const float4 vr0 = float4(vp4[0]);")
+    // Selection/mask constants unchanged.
+    assert Q4M_LONG_MSL.contains("constant uint Q4L_MAX_ATTEND = 2051u;")
+    assert Q4M_LONG_MSL.contains("if (visible <= 512u)")
+    assert Q4M_LONG_MSL.contains("sh_kth = 512u;")
+    assert Q4M_LONG_MSL.contains("0.08838834764831844f")
+    assert Q4M_LONG_MSL.contains("-INFINITY")
+    assert Q4M_LONG_MSL.contains("as_type<uint>(scores[b]) | 0x80000000u")
+    assert Q4M_LONG_MSL.contains("out[2048u + k] = first + k;")
+    assert Q4M_LONG_MSL.contains("sel_len[row] = 2048u + partial;")
+    assert Q4M_LONG_MSL.contains("sel_len[row] = pos + 1u;")
+    assert Q4M_LONG_MSL.contains("uint pos = positions[t];")
+    assert Q4M_LONG_MSL.contains("max(simd_sum(dot), 0.0f)")
+    // Legacy MSL remains FP32 and contains no long kernel.
+    assert Q4M_MSL.contains("kernel void q4m_attn_attention(")
+    assert Q4M_MSL.contains("kernel void q4m_attn_attention_batch(")
+    assert Q4M_MSL.contains("device const float* kcache [[buffer(2)]]")
+    assert Q4M_MSL.contains("device float* kcache [[buffer(6)]]")
+    assert !Q4M_MSL.contains("q4m_long_")
+    assert Q4M_LONG_MSL.contains("device half")
+    assert Q4M_CONTEXT_MAX == 2048u64
+    assert Q4MD_MAX_CAPACITY == 2048u64
+}
+
+test "qwen-long: static wiring auto-enables long above 2048 and keeps legacy path" {
+    provide { std.sys.Host } {
+        let qm = qlt_source("lfm3/q4_model.blood")?
+        assert qlt_contains(qm, "let long_mode = qwen_long_is_extended(capacity)")
+        assert qlt_contains(qm, "let hard_limit = qwen_long_effective_limit_env()")
+        assert qlt_contains(qm, "qwen_long_config_limit(dir)?")
+        assert qlt_contains(qm, "if long_mode {\n        mixer.enable_long(dev)?\n    }")
+        assert qlt_contains(qm, "qwen_long_kv_bytes(capacity)")
+        assert qlt_contains(qm, "qwen_long_blocks_bytes(capacity)")
+        assert qlt_contains(qm, "b.dev.new_buffer(QL_TAIL_BYTES)?")
+        assert qlt_contains(qm, "Q4MD_INDEX_RATE2: u64 = 12")
+        assert qlt_contains(qm, "$$a.indexer.index_qk_proj")
+        assert qlt_contains(qm, "mixer.attn_long(")
+        assert qlt_contains(qm, ".None => {\n                mixer.attn(")
+        assert qlt_contains(qm, "long: long_scratch")
+        assert qlt_contains(qm, "if m.long is .None {")
+        assert qlt_contains(qm, "let batch = Q4Batch.new_qwen(dev)?")
+        assert qlt_contains(qm, "batch.set_chunk_max(q4_prefill_chunk_limit_parse(std.sys.Env.var(\"TB_QWEN_PF_CHUNK_MAX\")))")
+        // Legacy dense path still bounded at 2048 in q4_mix.
+        let qx = qlt_source("lfm3/q4_mix.blood")?
+        assert qlt_contains(qx, "Q4M_CONTEXT_MAX: u64 = 2048u64")
+        assert qlt_contains(qx, "Q4M_LONG_CACHE_ROW_BYTES: u64 = 512u64 * 2u64")
+        assert qlt_contains(qx, "Q4M_LONG_BLOCK_BYTES: u64 = 128u64 * 2u64")
+        assert qlt_contains(qx, "fail metal.Error { message: \"lfm3: q4_mix attn position must be in 0..2047\" }")
+        assert qlt_contains(qx, "fail metal.Error { message: \"lfm3: q4_mix attn_batch positions must stay in 0..2047\" }")
+        assert qlt_contains(qx, "enc.set_pipeline(o.attn_prepare_pipe)?")
+        assert qlt_contains(qx, "pub fn Q4Mix.enable_long(")
+        assert qlt_contains(qx, "pub fn Q4Mix.attn_long(")
+        assert qlt_contains(qx, "pub fn Q4Mix.attn_batch_long(")
+        assert qlt_contains(qx, "let prepare_pipe = q4m_long_pipe(o, 6u64)?")
+        assert qlt_contains(qx, "let prepare_pipe = q4m_long_pipe(o, 7u64)?")
+        assert qlt_contains(qx, "q4m_need(kcache, capacity * Q4M_LONG_CACHE_ROW_BYTES, \"long attn kcache\")?")
+        assert qlt_contains(qx, "long_prepare_pipe: .None")
+        assert qlt_contains(qx, "q4m_long_attn_prepare_batch")
+        let qp = qlt_source("lfm3/q4_prefill.blood")?
+        assert qlt_contains(qp, "mixer.attn_batch_long(")
+        assert qlt_contains(qp, "q4pf_project_indexer(b, pf, enc, \"$$a.indexer.index_qk_proj\", pf.mixed_attn, ql.idx, t, ql.index_proj)?")
+        assert qlt_contains(qp, "m.ple.prepare_batch(ids)?")
+        assert qlt_contains(qp, "m.pos = base_pos + t")
+        let ql = qlt_source("lfm3/qwen_long.blood")?
+        assert qlt_contains(ql, "pub const QL_RUST_MAX_CONTEXT: u64 = 262144u64")
+        assert qlt_contains(ql, "pub const QL_INDEX_BLOCKS: u64 = 512u64")
+        assert qlt_contains(ql, "pub const QL_MAX_ATTEND: u64 = 2051u64")
+        assert qlt_contains(ql, "pub const QL_SAFE_MAX_CONTEXT: u64 = QL_RUST_MAX_CONTEXT")
+        assert qlt_contains(ql, "pub const QL_MEMORY_BUDGET_BYTES: u64 = 12288u64 * 1024u64 * 1024u64")
+        let nb = qlt_source("lfm3/nano_bridge.blood")?
+        assert qlt_contains(nb, "let limit = qwen_long_clamp_bridge_capacity(arch, capacity, tier_env)")
+        assert qlt_contains(nb, "let model_limit = qwen_long_arch_limit(arch, tier_env)")
+        assert !qlt_contains(nb, "let model_limit = if arch == \"qwen4_moe\"")
+        let nc = qlt_source("lfm3/nano_cli.blood")?
+        assert qlt_contains(nc, "qwen_long_arch_limit(arch, std.sys.Env.var(\"TB_QWEN_LONG_CONTEXT\"))")
+        assert qlt_contains(nc, "--generate must be at most $$max_ctx")
+    }
+}
+
+test "qwen-long: 12 GiB memory-safe budget and F16 savings arithmetic" {
+    assert QL_MEMORY_BUDGET_BYTES == 12884901888u64
+    assert QL_SAFE_RESERVE_BYTES == 134217728u64
+    assert QL_SAFE_MAX_CONTEXT == 262144u64
+    // Resident accounting: dense 3,059,682,540 + indexer 9,889,320 + records
+    // 8,210,472,960 + maps 40,992 + fixed non-QSA buffers 112,337,544.
+    assert QL_DENSE_WEIGHTS_BYTES == 3059682540u64
+    assert QL_INDEXER_WEIGHTS_BYTES == 9889320u64
+    assert QL_EXPERT_RECORDS_BYTES == 8210472960u64
+    assert QL_SLOT_MAPS_BYTES == 40992u64
+    assert QL_FIXED_BUFFERS_NO_QSA_BYTES == 112337544u64
+    assert qwen_long_resident_bytes() == 11392423356u64
+    // 61440 commits 12,699,630,012 B = 12,111.3 MiB, leaving 176.7 MiB under
+    // 12,288 MiB (48.7 MiB beyond the 128 MiB reserve).
+    assert qwen_long_committed_bytes(61440u64) == 12699630012u64
+    assert qwen_long_budget_ok(61440u64)
+    assert qwen_long_committed_bytes(61440u64) + QL_SAFE_RESERVE_BYTES <= QL_MEMORY_BUDGET_BYTES
+    // Raw arithmetic max with reserve is 63842; 65536 fits the hard budget
+    // (margin 93.7 MiB) but breaches the 128 MiB reserve, so it is not safe.
+    assert qwen_long_committed_bytes(63842u64) + QL_SAFE_RESERVE_BYTES <= QL_MEMORY_BUDGET_BYTES
+    assert qwen_long_committed_bytes(63843u64) + QL_SAFE_RESERVE_BYTES > QL_MEMORY_BUDGET_BYTES
+    assert qwen_long_committed_bytes(65536u64) == 12786661820u64
+    assert qwen_long_committed_bytes(65536u64) <= QL_MEMORY_BUDGET_BYTES
+    assert !qwen_long_budget_ok(65536u64)
+    // 131072 and 262144 cannot fit with resident weights: 262144 commits
+    // 16,964,188,604 B (~15.8 GiB), 4.08 GB over the 12 GiB budget.
+    assert qwen_long_committed_bytes(131072u64) > QL_MEMORY_BUDGET_BYTES
+    assert qwen_long_committed_bytes(262144u64) == 16964188604u64
+    assert qwen_long_committed_bytes(262144u64) > QL_MEMORY_BUDGET_BYTES
+    assert !qwen_long_budget_ok(262144u64)
+    assert qwen_long_committed_bytes(262144u64) - QL_MEMORY_BUDGET_BYTES == 4079286716u64
+    // F16 halves KV and blocks vs the old FP32 long caches.
+    assert 10u64 * 2u64 * qwen_long_kv_bytes(8192u64) == 167772160u64
+    assert qwen_long_committed_bytes(2049u64) > qwen_long_committed_bytes(2048u64)
+    // Monotonic capacity cost across the accepted range.
+    assert qwen_long_committed_bytes(61440u64) > qwen_long_committed_bytes(32768u64)
+    assert qwen_long_committed_bytes(32768u64) > qwen_long_committed_bytes(8192u64)
+    assert qwen_long_committed_bytes(8192u64) > qwen_long_committed_bytes(2049u64)
+}
+
+test "qwen-long: long path selection works for dense rows inside F16 chunks" {
+    // q4m_long_select dense branch is used for every long row; verify the
+    // position list contract mirrors qwen_long_row_attend_count for p<=2050.
+    for pos in 0..2051u64 {
+        let n = qwen_long_row_attend_count(pos)
+        assert n == pos + 1u64
+        assert qwen_long_row_dense(pos)
+    }
+    // Dense rows have zero top blocks; sparse rows always select 512.
+    assert qwen_long_row_top_blocks(2050u64) == 0u64
+    assert qwen_long_row_top_blocks(2051u64) == 512u64
+    assert qwen_long_row_attend_count(2050u64) == 2051u64
+    assert qwen_long_row_attend_count(2051u64) == 2048u64
+    assert qwen_long_row_attend_count(2052u64) == 2049u64
+    assert qwen_long_row_attend_count(2053u64) == 2050u64
+    assert qwen_long_row_attend_count(2054u64) == 2051u64
+    // Safe cap geometry near 61440: last chunk stays inside capacity.
+    assert qwen_long_blocks_total(61312u64, 128u64) == 15360u64
+    assert qwen_long_new_blocks(61312u64, 128u64) == 32u64
+    assert qwen_long_new_tail(61312u64, 128u64) == 0u64
+    assert qwen_long_blocks_alloc(61440u64) == 15361u64
+    assert qwen_long_row_attend_count(61439u64) == 2048u64
+}
+
+test "qwen-long: F16 row/block strides match Rust and env reduces only" {
+    // Rust keys/values F16 [1,2,T,256]: per layer kcache bytes = T*2*256*2,
+    // per-token row 512 halfs = 1024 B; blocks F16 [T/4,128] = 256 B/block.
+    assert Q4M_LONG_CACHE_ROW_BYTES == 1024u64
+    assert Q4M_LONG_BLOCK_BYTES == 256u64
+    for cap in [2049u64, 4096u64, 8192u64, 32768u64, 61440u64] {
+        assert qwen_long_kv_bytes(cap) == cap * 1024u64
+        assert qwen_long_kv_bytes(cap) == cap * 2u64 * 256u64 * 2u64
+        assert qwen_long_blocks_bytes(cap) == (cap / 4u64 + 1u64) * 256u64
+        assert qwen_long_qsa_layers_bytes(cap) == 10u64 * (2u64 * qwen_long_kv_bytes(cap) + qwen_long_blocks_bytes(cap) + 2048u64)
+    }
+    // Legacy FP32 QSA row is 2048 B (Q4M_CACHE_ROW_BYTES), F16 long row is
+    // half that; <=2048 capacity never enters the long path.
+    assert Q4M_CACHE_ROW_BYTES == 2048u64
+    assert Q4M_CACHE_ROW_BYTES == 2u64 * Q4M_LONG_CACHE_ROW_BYTES
+    assert !qwen_long_is_extended(2048u64)
+    assert qwen_long_is_extended(2049u64)
+    // Env is optional: absent/invalid = automatic 262144 effective ceiling,
+    // "0" = legacy 2048, 1/2 reduce to 8192/32768, 3/4 select 131072/262144.
+    let raws: [Option<str>; 7] = [.None, .Some("0"), .Some("1"), .Some("2"), .Some("3"), .Some("4"), .Some("oops")]
+    let limits: [u64; 7] = [262144u64, 2048u64, 8192u64, 32768u64, 131072u64, 262144u64, 262144u64]
+    for i in 0..7u64 {
+        assert qwen_long_arch_limit("qwen4_moe", raws[i]) == limits[i]
+        assert qwen_long_clamp_bridge_capacity("qwen4_moe", 0u64, raws[i]) == limits[i]
+        assert qwen_long_clamp_bridge_capacity("qwen4_moe", 262144u64, raws[i]) == limits[i]
+    }
+}
+
+test "Qwen streaming: every accepted long capacity fits the planned buffer budget" {
+    assert QWEN_RECORD_SLOTS * QWEN_RECORD_STRIDE * Q4MD_LAYERS == QL_EXPERT_RECORDS_BYTES
+    assert qwen_resident_layers(61440u64) == 40u64
+    assert qwen_resident_layers(61441u64) == 35u64
+    assert qwen_resident_layers(131072u64) == 28u64
+    assert qwen_resident_layers(262144u64) == 15u64
+    assert qwen_planned_bytes(262144u64) == 12037904828u64
+    assert !qwen_plan_ok(0u64)
+    assert !qwen_plan_ok(262145u64)
+    let previous = 40u64
+    for capacity in 2049u64..=262144u64 {
+        let n = qwen_resident_layers(capacity)
+        assert n > 0u64 && n <= previous
+        assert qwen_plan_ok(capacity)
+        previous = n
+    }
+}
+
+test "Qwen streaming: duplicate routes, full batch, invalid ids and fresh slot map" {
+    let buf = std.bytes.Bytes.with_capacity(4096u64)
+    for i in 0..1024u64 { buf.push_u32_le((255u64 - i % 256u64).to_u32()) }
+    let (all_ids, slots) = qwen_route_slots(buf.view_of())?
+    assert all_ids.len() == 256u64 && slots.len() == 256u64
+    for i in 0..256u64 { assert all_ids[slots[i].to_u64()] == i }
+    let (two, fresh) = qwen_route_slots([7u8,0,0,0, 0,0,0,0, 7,0,0,0])?
+    assert two.len() == 2u64 && fresh[7] == 0u32 && fresh[0] == 1u32 && fresh[1] == 0xffffffffu32
+    let invalid = try { let _ = qwen_route_slots([0u8,1,0,0])?; false } catch { metal.Error { .. } => true }
+    let short = try { let _ = qwen_route_slots([0u8,1,0])?; false } catch { metal.Error { .. } => true }
+    assert invalid && short
+}
+
+test "MoE CLI: explicit context fits prompt, generation and negotiated tier" {
+    assert nb_cli_capacity(128u64, .None, 262144u64)? == 128u64
+    assert nb_cli_capacity(128u64, .Some(262144u64), 262144u64)? == 262144u64
+    for n in [0u64, 127u64, 8193u64] {
+        let rejected = try { let _ = nb_cli_capacity(128u64, .Some(n), 8192u64)?; false } catch { CliError { .. } => true }
+        assert rejected
+    }
+}

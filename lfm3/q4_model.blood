@@ -7,21 +7,18 @@
 /// because ple_layer_ids = [2] is one-based in the checkpoint. The 256 routed
 /// experts (top-8, intermediate 512, Mul1 rate2 4) and the per-layer shared
 /// expert (rate2 10) are projected through MoeBank expert slots; all other
-/// EXL3 projections are resident. Context is limited to 2048 tokens so QSA
-/// stays on its dense path and the sparse indexer is never used.
+/// EXL3 projections are resident. Requested capacity <= 2048 keeps the exact
+/// legacy FP32 dense QSA path (no indexer weights/kernels); capacity > 2048
+/// automatically enables the long QSA path with F16 KV/blocks (Rust-faithful)
+/// and the indexer, capped at the 12 GiB memory-safe effective limit.
 ///
 /// Everything here follows native/src/qwen4_moe.rs:
 ///   Layer::mix / Layer::forward (layer order), Hc::read|write,
 ///   Qwen4Moe::logits (hyper_connection_mixer readout then lm_head),
 ///   Moe::forward (softmax top-k normalized, shared gate sigmoid).
 ///
-/// One step runs per layer: encoder A (embed on layer 0, HC read, mixer,
-/// HC write, MLP HC read, router + shared gate) -> commit/wait -> CPU reads
-/// route ids -> bank.fetch experts into slots -> encoder B (8 routed experts,
-/// shared expert, accumulate, MLP HC write) -> commit/wait. Because every
-/// submission drains before the next, expert slots are never overwritten while
-/// the GPU still reads them. A final commit performs the mixer readout and
-/// the lm_head projection when logits are requested.
+/// The resident prefix keeps router IDs on the GPU. Each streamed layer
+/// reads back only the router IDs, after all users of the shared pool retire.
 namespace lfm3
 
 const Q4MD_LAYERS: u64 = 40
@@ -46,6 +43,9 @@ const Q4MD_QSA_Q: u64 = 8192
 const Q4MD_QSA_KV: u64 = 512
 const Q4MD_QSA_OUT: u64 = 4096
 const Q4MD_CACHE_ROW_ELEMS: u64 = 512
+const Q4MD_INDEX_Q: u64 = 640
+const Q4MD_INDEX_DIM: u64 = 128
+const Q4MD_INDEX_RATE2: u64 = 12
 const Q4MD_LAYER_ROOT: str = "model.language_model.layers"
 const Q4MD_MIXER_ROOT: str = "model.language_model.hyper_connection_mixer"
 
@@ -59,9 +59,11 @@ pub struct Q4Model {
     ple: Q4Ple,
     grouped: Grouped,
     cache: ExpertPool,
+    resident: u64,
     capacity: u64,
     pos: u64,
     batch: Q4Batch,
+    long: Option<QwenLong>,
 }
 
 priv fn q4md_layer_prefix(layer: u64) -> str {
@@ -111,6 +113,34 @@ priv fn q4md_load_qsa(mut b: MoeBank, p: str, layer: u64, capacity: u64) needs {
     b.alloc("q4.l$layer.vcache", cache_bytes)?
 }
 
+priv fn q4md_load_qsa_long(mut b: MoeBank, p: str, layer: u64, capacity: u64) needs { std.sys.Fs, metal.MetalSys } fails { metal.Error } {
+    let a = "$p.self_attn"
+    // Same resident weights as q4md_load_qsa, plus the QSA indexer:
+    // installed checkpoints store index_qk_proj as EXL3 Mul1 rate2 12
+    // ([2048, 640], trellis [128, 40, 96]) with BF16 zero-centered norms.
+    b.linear("$a.q_proj", Q4MD_HIDDEN, Q4MD_QSA_Q, Q4MD_RATE2)?
+    b.linear("$a.k_proj", Q4MD_HIDDEN, Q4MD_QSA_KV, Q4MD_RATE2)?
+    b.linear("$a.v_proj", Q4MD_HIDDEN, Q4MD_QSA_KV, Q4MD_RATE2)?
+    b.linear("$a.o_proj", Q4MD_QSA_OUT, Q4MD_HIDDEN, Q4MD_RATE2)?
+    b.tensor("$a.q_norm.weight", "BF16", [256])?
+    b.tensor("$a.k_norm.weight", "BF16", [256])?
+    b.linear("$a.indexer.index_qk_proj", Q4MD_HIDDEN, Q4MD_INDEX_Q, Q4MD_INDEX_RATE2)?
+    b.tensor("$a.indexer.q_layernorm.weight", "BF16", [Q4MD_INDEX_DIM])?
+    b.tensor("$a.indexer.k_layernorm.weight", "BF16", [Q4MD_INDEX_DIM])?
+    // F16 kcache/vcache [2, capacity, 256] and F16 blocks [capacity/4+1, 128]
+    // faithful to Rust. They are written before read (no initial zeroing
+    // needed); raw device buffers avoid host-side zero copies.
+    let cache_bytes = qwen_long_kv_bytes(capacity)
+    let kbuf = b.dev.new_buffer(cache_bytes)?
+    b.store("q4.l$layer.kcache", move kbuf)?
+    let vbuf = b.dev.new_buffer(cache_bytes)?
+    b.store("q4.l$layer.vcache", move vbuf)?
+    let blocks_buf = b.dev.new_buffer(qwen_long_blocks_bytes(capacity))?
+    b.store("q4.l$layer.blocks", move blocks_buf)?
+    let itail_buf = b.dev.new_buffer(QL_TAIL_BYTES)?
+    b.store("q4.l$layer.itail", move itail_buf)?
+}
+
 priv fn q4md_load_mlp(mut b: MoeBank, p: str) needs { std.sys.Fs, metal.MetalSys } fails { metal.Error } {
     let f = "$p.mlp"
     b.tensor("$f.gate.weight", "F16", [Q4MD_EXPERTS, Q4MD_HIDDEN])?
@@ -148,8 +178,9 @@ priv fn q4md_alloc_activations(mut b: MoeBank) needs { metal.MetalSys } fails { 
 }
 
 /// Open the checkpoint directory through MoeBank, load every resident weight,
-/// reserve the 24 routed-expert slots and allocate activations and caches.
-/// Capacity must be in 1..=2048 (dense QSA limit).
+/// reserve the routed-expert pools and allocate activations and caches.
+/// Capacity 1..=2048 is the legacy dense path; >2048 auto-selects the long
+/// path capped by the memory-safe effective limit (262144 by default).
 ///
 /// load-opt (Option A) + mpp-m128: Qwen4/Cyber only construct the pipeline
 /// variants they use. Q4Batch.new_qwen compiles the Qwen K=5-only Mul1Mpp set
@@ -180,13 +211,32 @@ priv fn q4md_alloc_activations(mut b: MoeBank) needs { metal.MetalSys } fails { 
 /// before touching state.
 pub fn Q4Model.load(dev: metal.Device, dir: str, capacity: u64) -> Q4Model
     needs { std.sys.Fs, std.sys.Env, std.os.Libc, metal.MetalSys } fails { metal.Error } {
-    if capacity == 0u64 || capacity > Q4MD_MAX_CAPACITY {
-        fail metal.Error { message: "lfm3: Q4 capacity must be in 1..=2048" }
+    let long_mode = qwen_long_is_extended(capacity)
+    // Long path is automatic above 2048; TB_QWEN_LONG_CONTEXT only reduces
+    // the tier or disables it with 0. The effective ceiling includes the
+    // 12 GiB buffer plan (see qwen_long.blood).
+    let hard_limit = qwen_long_effective_limit_env()
+    if capacity == 0u64 || capacity > hard_limit {
+        fail metal.Error { message: "lfm3: Q4 capacity must be in 1..=$hard_limit (auto long above 2048; TB_QWEN_LONG_CONTEXT=0 disables, 1..4 caps; max 262144)" }
     }
+    if long_mode {
+        let config_limit = qwen_long_config_limit(dir)?
+        if !qwen_long_capacity_ok(capacity, hard_limit, config_limit) {
+            let msg = "lfm3: Q4 capacity $capacity exceeds Qwen checkpoint/Rust context limit $config_limit"
+            fail metal.Error { message: msg }
+        }
+    }
+    if long_mode && !qwen_plan_ok(capacity) {
+        fail metal.Error { message: "lfm3: Qwen expert plan exceeds buffer budget" }
+    }
+    let resident = qwen_resident_layers(capacity)
     let ops = Q4Ops.new(dev)?
     errdefer ops.close()
     let mixer = Q4Mix.new(dev)?
     errdefer mixer.close()
+    if long_mode {
+        mixer.enable_long(dev)?
+    }
     let cache = ExpertPool.new(256)
     let batch = Q4Batch.new_qwen(dev)?
     errdefer batch.close()
@@ -208,17 +258,27 @@ pub fn Q4Model.load(dev: metal.Device, dir: str, capacity: u64) -> Q4Model
         if q4md_gdn_layer(layer) {
             q4md_load_gdn(mut b, p, layer)?
         } else {
-            q4md_load_qsa(mut b, p, layer, capacity)?
+            if long_mode {
+                q4md_load_qsa_long(mut b, p, layer, capacity)?
+            } else {
+                q4md_load_qsa(mut b, p, layer, capacity)?
+            }
         }
         q4md_load_mlp(mut b, p)?
     }
-    for layer in 0..Q4MD_LAYERS {
+    for layer in 0..resident {
         pool_layer(mut b, layer, cache.capacity, false)?
         pool_preload_qwen(mut b, layer, "$Q4MD_LAYER_ROOT.$layer.mlp.experts", cache.capacity)?
     }
+    if resident < Q4MD_LAYERS { pool_layer(mut b, resident, cache.capacity, false)? }
     b.alloc("pool.ids", 32)?
     q4md_alloc_activations(mut b)?
-    let model = Q4Model { bank: b, ops, mixer, ple, grouped, cache, capacity, pos: 0, batch }
+    let long_scratch: Option<QwenLong> = if long_mode {
+        .Some(QwenLong.new(dev, capacity)?)
+    } else {
+        .None
+    }
+    let model = Q4Model { bank: b, ops, mixer, ple, grouped, cache, resident, capacity, pos: 0, batch, long: long_scratch }
     let warm_level = q4pf_warmup_level(std.sys.Env.var("TB_QWEN_LOAD_WARMUP"))
     if warm_level > 0u64 {
         let _ = try {
@@ -248,6 +308,10 @@ pub fn Q4Model.load(dev: metal.Device, dir: str, capacity: u64) -> Q4Model
 /// Release every buffer and compiled pipeline. Close only after all queued
 /// work has completed.
 pub fn Q4Model.close(move m: Q4Model) needs { std.sys.Fs, metal.MetalSys } {
+    match move m.long {
+        .Some(ql) => ql.close(),
+        .None => {}
+    }
     m.batch.close()
     m.grouped.close()
     m.ple.close()
@@ -263,8 +327,14 @@ pub fn Q4Model.reset(mut m: Q4Model) needs { std.sys.Fs, metal.MetalSys } fails 
             m.bank.zero("q4.l$layer.history")?
             m.bank.zero("q4.l$layer.state")?
         } else {
-            m.bank.zero("q4.l$layer.kcache")?
-            m.bank.zero("q4.l$layer.vcache")?
+            // Legacy path keeps the exact zeroing. Long mode skips the
+            // O(capacity) QSA cache zero: every touched F16 row/block/tail
+            // slot is written before it is read (sequential positions restart
+            // at 0), so multi-turn bridge reset/refill stays cheap.
+            if m.long is .None {
+                m.bank.zero("q4.l$layer.kcache")?
+                m.bank.zero("q4.l$layer.vcache")?
+            }
         }
     }
     m.ple.reset()?
@@ -311,6 +381,7 @@ priv fn q4md_encode_block(
     layer: u64,
     token: u32,
     pos: u64,
+    long: Option<QwenLong>,
 ) needs { metal.MetalSys } fails { metal.Error } {
     let p = q4md_layer_prefix(layer)
     let streams = b.get("q4.streams")?
@@ -350,7 +421,15 @@ priv fn q4md_encode_block(
         b.project(enc, "$a.q_proj", mixed, q)?
         b.project(enc, "$a.k_proj", mixed, k)?
         b.project(enc, "$a.v_proj", mixed, v)?
-        mixer.attn(enc, q, k, v, b.get("$a.q_norm.weight")?, b.get("$a.k_norm.weight")?, b.get("q4.l$layer.kcache")?, b.get("q4.l$layer.vcache")?, mix_y, pos)?
+        match long {
+            .Some(ql) => {
+                b.project(enc, "$a.indexer.index_qk_proj", mixed, ql.idx)?
+                mixer.attn_long(enc, q, k, v, b.get("$a.q_norm.weight")?, b.get("$a.k_norm.weight")?, ql.idx, b.get("$a.indexer.q_layernorm.weight")?, b.get("$a.indexer.k_layernorm.weight")?, b.get("q4.l$layer.kcache")?, b.get("q4.l$layer.vcache")?, b.get("q4.l$layer.blocks")?, b.get("q4.l$layer.itail")?, ql, mix_y, pos)?
+            }
+            .None => {
+                mixer.attn(enc, q, k, v, b.get("$a.q_norm.weight")?, b.get("$a.k_norm.weight")?, b.get("q4.l$layer.kcache")?, b.get("q4.l$layer.vcache")?, mix_y, pos)?
+            }
+        }
         b.project(enc, "$a.o_proj", mix_y, branch)?
     }
     o.write(enc, streams, gate_attn, branch)?
@@ -381,7 +460,7 @@ pub fn Q4Model.step(mut m: Q4Model, token: u32, want_logits: bool) -> Vec<f32> n
     // for it, which also retires this encoder before layers 1..39.
     let cb0 = m.bank.queue.new_command_buffer()?
     let enc0 = cb0.compute_encoder()?
-    q4md_encode_block(mut m.bank, m.ops, m.mixer, enc0, 0u64, token, m.pos)?
+    q4md_encode_block(mut m.bank, m.ops, m.mixer, enc0, 0u64, token, m.pos, m.long)?
     q4md_moe_experts(mut m.bank, m.grouped, 0u64, m.ops, enc0, q4md_layer_prefix(0u64))?
     m.ops.write(enc0, streams, gate_mlp, m.bank.get("q4.total")?)?
     enc0.end()?
@@ -392,14 +471,41 @@ pub fn Q4Model.step(mut m: Q4Model, token: u32, want_logits: bool) -> Vec<f32> n
     cb0.wait()?
     cb0.close()
 
-    // Layers 1..39, all routed experts, MLP writes and (optionally) the final
-    // readout + lm_head in one encoder: router ids never leave the GPU.
+    // Each boundary retires all consumers of the shared pool before its
+    // next refill. Encode the previous experts and next router together.
+    let first = 1u64
+    for layer in m.resident..Q4MD_LAYERS {
+        let part = m.bank.queue.new_command_buffer()?
+        defer part.close()
+        let route = part.compute_encoder()?
+        defer route.close()
+        if layer == m.resident {
+            for i in 1..m.resident {
+                q4md_encode_block(mut m.bank, m.ops, m.mixer, route, i, token, m.pos, m.long)?
+                q4md_moe_experts(mut m.bank, m.grouped, i, m.ops, route, q4md_layer_prefix(i))?
+                m.ops.write(route, streams, gate_mlp, m.bank.get("q4.total")?)?
+            }
+        } else {
+            q4md_moe_experts(mut m.bank, m.grouped, m.resident, m.ops, route, q4md_layer_prefix(layer - 1u64))?
+            m.ops.write(route, streams, gate_mlp, m.bank.get("q4.total")?)?
+        }
+        q4md_encode_block(mut m.bank, m.ops, m.mixer, route, layer, token, m.pos, m.long)?
+        route.end()?
+        part.commit()?
+        part.wait()?
+        qwen_stage_routes(m.bank, m.resident, layer, m.bank.get("q4.ids")?, 1u64)?
+        first = layer + 1u64
+    }
     let cb = m.bank.queue.new_command_buffer()?
     defer cb.close()
     let enc = cb.compute_encoder()?
     defer enc.close()
-    for layer in 1..Q4MD_LAYERS {
-        q4md_encode_block(mut m.bank, m.ops, m.mixer, enc, layer, token, m.pos)?
+    if first == Q4MD_LAYERS {
+        q4md_moe_experts(mut m.bank, m.grouped, m.resident, m.ops, enc, q4md_layer_prefix(Q4MD_LAYERS - 1u64))?
+        m.ops.write(enc, streams, gate_mlp, m.bank.get("q4.total")?)?
+    }
+    for layer in first..Q4MD_LAYERS {
+        q4md_encode_block(mut m.bank, m.ops, m.mixer, enc, layer, token, m.pos, m.long)?
         q4md_moe_experts(mut m.bank, m.grouped, layer, m.ops, enc, q4md_layer_prefix(layer))?
         m.ops.write(enc, streams, gate_mlp, m.bank.get("q4.total")?)?
     }

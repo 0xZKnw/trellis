@@ -1,19 +1,18 @@
 /// Command-line runner for the Mistral 5 Nano and Qwen4 35B/Cyber-Frost
 /// backends. The command shape and output match lfm3/main.blood, with the
-/// architecture's vocabulary/EOS and a 2048-token context ceiling.
+/// architecture's vocabulary/EOS. Nano uses DSA beyond 2048 tokens; Qwen4/
+/// Cyber-Frost run the long path above 2048 up to the memory-safe effective
+/// limit (262144 default, TB_QWEN_LONG_CONTEXT optional).
 namespace lfm3
 
 priv fn nb_usage() -> str {
-    "usage: lfm3_blood MODEL_DIR (--prompt TEXT | --raw TEXT | --tokens ID,ID,...) [--generate N] [--logits PATH] [--timings] [--prefill]"
+    "usage: lfm3_blood MODEL_DIR (--prompt TEXT | --raw TEXT | --tokens ID,ID,...) [--generate N] [--context-length N] [--logits PATH] [--timings] [--prefill]"
 }
 
 priv fn nb_parse_count(text: str, flag: str) -> u64 fails { CliError } {
     let value = try { std.num.parse_u64(text)? } catch {
         std.Malformed { .. } => fail CliError { message: "$flag expects a non-negative integer: $text" },
         std.Overflow { .. } => fail CliError { message: "$flag value is out of range: $text" },
-    }
-    if value > NB_MAX_CONTEXT {
-        fail CliError { message: "$flag must be at most $NB_MAX_CONTEXT" }
     }
     value
 }
@@ -44,16 +43,17 @@ priv fn nb_parse_tokens(arch: str, text: str) -> Vec<u32> fails { CliError } {
     ids
 }
 
-priv fn nb_validate_prompt(arch: str, ids: [u32], generate: u64) fails { CliError } {
+priv fn nb_validate_prompt(arch: str, ids: [u32], generate: u64) needs { std.sys.Env } fails { CliError } {
+    let max_ctx = qwen_long_arch_limit(arch, std.sys.Env.var("TB_QWEN_LONG_CONTEXT"))
     let n = ids.len()
     if n == 0 {
         fail CliError { message: "input encodes to zero tokens" }
     }
-    if n > NB_MAX_CONTEXT {
-        fail CliError { message: "prompt has $n tokens, exceeding maximum context $NB_MAX_CONTEXT" }
+    if n > max_ctx {
+        fail CliError { message: "prompt has $n tokens, exceeding maximum context $max_ctx" }
     }
-    if generate > NB_MAX_CONTEXT - n {
-        fail CliError { message: "prompt length $n + --generate $generate exceeds maximum context $NB_MAX_CONTEXT" }
+    if generate > max_ctx - n {
+        fail CliError { message: "prompt length $n + --generate $generate exceeds maximum context $max_ctx" }
     }
     let vocab = nb_vocab(arch)
     for token in ids {
@@ -71,6 +71,16 @@ priv fn nb_text_request(text: str) -> std.json.Value {
     req.finish()
 }
 
+/// An explicit capacity lets diagnostics compare buffer plans on identical
+/// token IDs. Never silently shorten the requested prompt or generation.
+fn nb_cli_capacity(required: u64, requested: Option<u64>, limit: u64) -> u64 fails { CliError } {
+    let n = requested ?? required
+    if n < required || n == 0u64 || n > limit {
+        fail CliError { message: "--context-length must be in $required..=$limit for this request" }
+    }
+    n
+}
+
 pub fn nano_cli(args: [str]) -> u8
     needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.os.Libc, metal.MetalSys }
     fails { CliError, metal.Error, sampling.Error, std.sys.IoError } {
@@ -85,6 +95,7 @@ pub fn nano_cli(args: [str]) -> u8
     let logits_path: Option<str> = .None
     let timings = false
     let prefill_mode = false
+    let requested: Option<u64> = .None
     let i: u64 = 1
     while i < args.len() {
         let arg = args[i]
@@ -103,6 +114,12 @@ pub fn nano_cli(args: [str]) -> u8
                 CLI_MODE_TOKENS
             }
             input_text = args[i + 1].clone()
+            i += 2
+        } else if arg == "--context-length" {
+            if i + 1 >= args.len() || requested is .Some(_) {
+                fail CliError { message: "--context-length requires a single value" }
+            }
+            requested = .Some(nb_parse_count(args[i + 1], arg)?)
             i += 2
         } else if arg == "--generate" {
             if i + 1 >= args.len() {
@@ -146,6 +163,10 @@ pub fn nano_cli(args: [str]) -> u8
     }
 
     let arch = nb_require_arch(dir)?
+    let max_ctx = qwen_long_arch_limit(arch, std.sys.Env.var("TB_QWEN_LONG_CONTEXT"))
+    if generate > max_ctx {
+        fail CliError { message: "--generate must be at most $max_ctx" }
+    }
 
     let tokenize_ns: u64 = 0
     let load_ns: u64 = 0
@@ -174,10 +195,10 @@ pub fn nano_cli(args: [str]) -> u8
     }
     nb_validate_prompt(arch, prompt_ids.view_of(), generate)?
 
+    let capacity = nb_cli_capacity(prompt_ids.len() + generate, requested, max_ctx)?
     let load_start = if timings { std.perf.now_ns() } else { 0 }
     let dev = metal.Device.system_default()?
     defer dev.close()
-    let capacity = prompt_ids.len() + generate
     let model = nb_load_model(arch, dev, dir, capacity)?
     defer model.close()
     if timings {
@@ -188,7 +209,7 @@ pub fn nano_cli(args: [str]) -> u8
     let logits: Vec<f32> = []
     let want_logits = logits_path is .Some(_) || generate > 0u64
     let prefill_start = if timings { std.perf.now_ns() } else { 0 }
-    model.reset()?
+    model.reset("")?
     if prefill_mode {
         if want_logits {
             logits = model.prefill(prompt_ids.view_of(), true)?

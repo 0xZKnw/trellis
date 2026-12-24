@@ -1,0 +1,269 @@
+namespace trellis
+
+priv fn compare_sample() -> App {
+    let s = App {
+        page: "lab"
+        lab_tab: LAB_TAB_COMPARE
+        draft: "Agent draft"
+        models: ["/models/Alpha", "/models/Beta"]
+        model_kinds: [MODEL_FAMILY_LFM3.clone(), MODEL_FAMILY_QWEN4.clone()]
+    }
+    compare_prepare(mut s)
+    let _ = compare_apply_set(mut s, "compare_prompt", "Bonjour !")
+    let _ = compare_apply_set(mut s, "compare_budget", "5")
+    s
+}
+
+test "Lab comparison requires two different known local models and a valid budget" {
+    let s = compare_sample()
+    assert compare_can_start(s)
+    s.serving = true
+    assert !compare_can_start(s)
+    s.serving = false
+    s.busy = true
+    assert !compare_can_start(s)
+    s.busy = false
+    s.compare.left = "/models/Beta"
+    assert !compare_can_start(s)
+    s.compare.left = "/unlisted/Alpha"
+    assert !compare_can_start(s)
+    s.compare.left = "Alpha"
+    s.models.push("/other/Alpha")
+    s.model_kinds.push(MODEL_FAMILY_NANO.clone())
+    assert !compare_can_start(s)
+    s.compare.left = "/other/Alpha"
+    assert compare_can_start(s)
+    for value in ["", "4097", "-2", "0", "junk"] {
+        assert compare_apply_set(mut s, "compare_budget", value)
+        assert !compare_can_start(s)
+    }
+    assert compare_apply_set(mut s, "compare_budget", "-1")
+    assert compare_can_start(s)
+    s.readonly = true
+    assert !compare_can_start(s)
+}
+
+test "Lab comparison rejects stale deltas, incorrect runtimes and mismatched completions" {
+    let s = compare_sample()
+    assert compare_start(mut s)
+    s.compare.rid = "A"
+    assert comparison_event(mut s.compare, r#"{"type":"ready","bridge_protocol":1,"backend":"metal","metal_enabled":true,"mlx_enabled":true,"dflash_active":false,"context_limit":8192}"#, 1u64) == "invalid"
+    assert comparison_event(mut s.compare, r#"{"type":"ready","bridge_protocol":1,"backend":"metal","metal_enabled":true,"mlx_enabled":false,"dflash_active":false,"context_limit":12}"#, 2u64) == "send"
+    assert comparison_event(mut s.compare, r#"{"type":"delta","phase":"answer","request_id":"B","text":"old"}"#, 3u64) == "stale"
+    assert s.compare.runs[0].answer.is_empty()
+    assert comparison_event(mut s.compare, r#"{"type":"delta","phase":"answer","request_id":"A","text":"oui"}"#, 4u64) == "delta"
+    assert comparison_event(mut s.compare, r#"{"type":"complete","request_id":"A","assistant_context":"non","stats":{"prompt_tokens":10,"generated_tokens":2},"stop_reason":"length"}"#, 5u64) == "invalid"
+    assert comparison_event(mut s.compare, r#"{"type":"complete","request_id":"A","assistant_context":"oui","stats":{"prompt_tokens":11,"generated_tokens":2},"stop_reason":"length"}"#, 5u64) == "invalid"
+    assert comparison_event(mut s.compare, r#"{"type":"complete","request_id":"A","assistant_context":"oui","stats":{"prompt_tokens":10,"generated_tokens":2},"stop_reason":"length"}"#, 6u64) == "complete"
+    assert s.compare.runs[0].stop_reason == "context_full"
+    assert compare_complete_run(mut s.compare, 0u64)
+    assert !compare_can_vote(s.compare)
+    compare_cancel(mut s.compare)
+    assert !s.compare.running && s.compare.runs[1].phase == "cancelled"
+    assert !compare_prefer(mut s.compare, 0u64)
+}
+
+// CPU-only protocol peer for isolated process, stream and cancellation tests.
+priv const COMPARE_PEER: str = r#"#!/usr/bin/env python3
+import json, os, sys
+def emit(**obj):
+    print(json.dumps(obj), flush=True)
+assert len(sys.argv) == 5 and sys.argv[1] == "bridge"
+assert "--dflash2" not in sys.argv and "TRELLIS_BLOOD_DFLASH2" not in os.environ
+model = os.path.basename(sys.argv[2])
+emit(type="loading")
+emit(type="ready", backend="metal", bridge_protocol=1, metal_enabled=True,
+     mlx_enabled=False, dflash_active=False, context_limit=8192, runtime_version="test")
+line = sys.stdin.readline()
+if not line:
+    sys.exit(0)
+q = json.loads(line)
+assert q["messages"] == [{"role":"user","content":"Bonjour !"}]
+assert q["temperature"] == 0 and not q["reuse_prompt_cache"] and not q["dflash2"]
+assert q["max_tokens"] == 5 and "tools" not in q and "conversation_id" not in q
+rid = q["request_id"]
+if model == "Broken":
+    emit(type="error", request_id=rid, message="test load error")
+else:
+    emit(type="generation_status", request_id=rid)
+    for part in ["Hi ", model]:
+        emit(type="delta", request_id=rid, phase="answer", text=part)
+    emit(type="complete", request_id=rid, assistant_context="Hi "+model,
+         stats=dict(prompt_tokens=15,generated_tokens=3,decode_tps=5.5),stop_reason="stop")
+"#
+
+priv fn compare_wait(mut s: App, mut t: Transport) needs { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+    let start = std.perf.now_ns()
+    while s.compare.running && std.perf.now_ns() - start < 15_000_000_000u64 {
+        comparison_pump(mut s, mut t)
+        if s.compare.running { std.sys.Clock.sleep(std.time.Duration { ns: 2_000_000i64 }) }
+    }
+}
+
+test "Lab comparison runs two independent processes, recovers after failure and stops both sides" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("trellis_comparison")?
+        defer td.close_quiet()
+        let s = compare_sample()
+        s.engine_path = std.path.join(td.path(), "comparison peer.py")
+        std.sys.write_text(s.engine_path, COMPARE_PEER)?
+        let fd = std.sys.Fs.open(s.engine_path, std.sys.OpenHow.Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.set_file_mode(fd, 0o755u32)?
+        let t = Transport {}
+        defer transport_close(mut t)
+        comparison_begin(mut s, mut t)
+        assert t.running && s.compare.running
+        compare_wait(mut s, mut t)
+        assert !t.running && !s.compare.running && !s.ready
+        assert s.compare.runs[0].answer == "Hi Alpha"
+        assert s.compare.runs[1].answer == "Hi Beta"
+        assert compare_prefer(mut s.compare, 1u64) && s.compare.preference == 1i64
+        assert compare_card(s.compare, "", "") is .Some(card) && card.entries.len() == 2u64
+        s.models[0] = "/models/Broken"
+        s.compare.left = "Broken"
+        comparison_begin(mut s, mut t)
+        compare_wait(mut s, mut t)
+        assert s.compare.runs[0].phase == "failed"
+        assert s.compare.runs[1].answer == "Hi Beta" && !compare_can_vote(s.compare)
+        comparison_begin(mut s, mut t)
+        comparison_abort(mut s, mut t)
+        assert !t.running && t.pid == 0u32 && !s.compare.running && s.compare.cancelled
+        assert s.compare.runs[0].phase == "cancelled" && s.compare.runs[1].phase == "cancelled"
+        assert s.tasks.is_empty() && s.draft == "Agent draft"
+    }
+}
+
+test "Lab comparison preserves literal tags and collapses only a mirrored LFM3 answer" {
+    assert comparison_visible("Paris</think>Paris", true) == "Paris"
+    assert comparison_visible("Paris</think>Paris", false) == "Paris</think>Paris"
+    assert comparison_visible("Use </think> to close", true) == "Use </think> to close"
+    assert comparison_visible("A</think>B</think>B", true) == "A</think>B</think>B"
+    assert comparison_visible("Paris", true) == "Paris"
+}
+
+priv fn draw_comparison_test(rec: TestRec, mut v: ui.View<Msg>) {
+    product_draw_lab_compare(rec.app, mut v, palette(rec.app))
+}
+
+test "Lab comparison scene emits start, cancel and vote commands" {
+    let rec = TestRec { app: compare_sample() }
+    let w = ui.Scene.open<Msg>(19755u64, 800.0, 960.0)
+    defer w.close()
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let lab = ui.key("lab-compare")
+    let setup = lab.child("compare-setup")
+    let _ = w.step_with(rec, mut sh, ui.OutlineText {}, draw_comparison_test)
+    click_id(mut w, mut rec, setup.child("budget-row").child("compare-start"), draw_comparison_test, test_on)
+    assert rec.sets.len() == 1 && rec.sets[0].0 == "compare_start"
+    assert compare_start(mut rec.app)
+    w.invalidate()
+    let _ = w.step_with(rec, mut sh, ui.OutlineText {}, draw_comparison_test)
+    click_id(mut w, mut rec, setup.child("compare-cancel"), draw_comparison_test, test_on)
+    assert rec.sets.len() == 2 && rec.sets[1].0 == "compare_cancel"
+    for i in 0..2u64 {
+        assert compare_append_delta(mut rec.app.compare, i, "Paris")
+        assert compare_complete_run(mut rec.app.compare, i)
+    }
+    w.invalidate()
+    let _ = w.step_with(rec, mut sh, ui.OutlineText {}, draw_comparison_test)
+    click_id(mut w, mut rec, lab.child("compare-runs").child("compare-run-1").child("compare-prefer-1"), draw_comparison_test, test_on)
+    assert rec.sets.len() == 3 && rec.sets[2].0 == "compare_prefer_1"
+}
+
+test "Lab comparison protects Agent state and returns to Agent on navigation" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        let s = compare_sample()
+        let t = Transport {}
+        let cmds = ui.Cmds.new<Msg>()
+        s.submitted = true
+        assert !compare_can_start(s)
+        s.submitted = false
+        s.pending_call = "approval"
+        assert !compare_can_start(s)
+        s.pending_call = ""
+        s.calib_running = true
+        assert !compare_can_start(s)
+        s.calib_running = false
+        s.tasks.push(Task { id: "agent", title: "Kept", turns: [Turn { role: "user", content: "Question" }] })
+        s.active = 0i64
+        s.prefs.model = "/models/Alpha"
+        assert compare_start(mut s)
+        update(mut s, mut t, .Set { key: "compare_prompt", value: "ignored" }, mut cmds)
+        update(mut s, mut t, .Set { key: "compare_budget", value: "2048" }, mut cmds)
+        assert s.compare.prompt == "Bonjour !" && s.compare.budget == 5i64
+        update(mut s, mut t, .Open { page: "agent" }, mut cmds)
+        assert s.page == "agent" && s.compare.cancelled && !s.compare.running
+        assert s.active == 0i64 && s.draft == "Agent draft"
+        assert s.tasks[0].turns.len() == 1u64 && s.tasks[0].turns[0].content == "Question"
+        assert s.prefs.model == "/models/Alpha"
+        update(mut s, mut t, .Open { page: "compare" }, mut cmds)
+        update(mut s, mut t, .Set { key: "compare_reset", value: "" }, mut cmds)
+        assert s.compare.runs.is_empty() && s.compare.prompt == "Bonjour !"
+        assert s.page == "lab" && s.lab_tab == LAB_TAB_COMPARE
+        assert compare_start(mut s)
+        update(mut s, mut t, .Set { key: "lab_tab", value: "usage" }, mut cmds)
+        assert !s.compare.running && s.compare.cancelled && s.lab_tab == "usage"
+    }
+}
+
+test "Lab comparison selectors use installed paths and refresh removed models" {
+    let s = compare_sample()
+    s.models.push("/other/Alpha")
+    s.model_kinds.push(MODEL_FAMILY_MUSE.clone())
+    compare_prepare(mut s)
+    assert compare_apply_set(mut s, "compare_picker", "compare_left")
+    assert s.compare.picker == "compare_left"
+    assert compare_apply_set(mut s, "compare_left", "/other/Alpha")
+    assert s.compare.picker.is_empty() && compare_can_start(s)
+    assert compare_apply_set(mut s, "compare_picker", "compare_budget")
+    assert compare_apply_set(mut s, "compare_budget", "512")
+    assert s.compare.picker.is_empty() && s.compare.budget == 512i64
+    s.models[2] = "/replaced"
+    compare_prepare(mut s)
+    assert comparison_path(s, s.compare.left) == "/models/Alpha"
+    assert comparison_path(s, s.compare.right) == "/models/Beta"
+}
+
+test "Lab comparison compact workspace routes both pickers, escape and model library" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        let s = compare_sample()
+        s.width = 820.0
+        s.height = 910.0
+        s.models.push("/models/Gamma")
+        s.model_kinds.push(MODEL_FAMILY_MUSE.clone())
+        let w = ui.Scene.open<Msg>(19756u64, 588.0, s.height)
+        defer w.close()
+        w.prefer(.Instant)
+        let root = wst_lab(s).child("lab-compare")
+        let setup = root.child("compare-setup")
+        let _ = wst_frame(s, mut w)
+        assert w.rect_of(root.child("compare-card")) is .None
+        click_id(mut w, mut s, setup.child("models").child("compare_right"), draw_workspace, interaction_on)
+        let _ = wst_frame(s, mut w)
+        assert s.compare.picker == "compare_right"
+        click_id(mut w, mut s, setup.child("options").child("model-2"), draw_workspace, interaction_on)
+        let _ = wst_frame(s, mut w)
+        assert s.compare.right == "/models/Gamma" && s.compare.picker.is_empty()
+        click_id(mut w, mut s, setup.child("budget-row").child("limit"), draw_workspace, interaction_on)
+        let _ = wst_frame(s, mut w)
+        assert s.compare.picker == "compare_budget"
+        click_id(mut w, mut s, setup.child("limits").child("limit-512"), draw_workspace, interaction_on)
+        let _ = wst_frame(s, mut w)
+        assert s.compare.budget == 512i64 && s.compare.picker.is_empty()
+        click_id(mut w, mut s, setup.child("models").child("compare_left"), draw_workspace, interaction_on)
+        assert s.compare.picker == "compare_left"
+        let t = Transport {}
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut s, mut t, .Escape, mut cmds)
+        assert s.compare.picker.is_empty() && s.page == "lab"
+        s.models.clear()
+        s.model_kinds.clear()
+        compare_prepare(mut s)
+        w.invalidate()
+        let _ = wst_frame(s, mut w)
+        click_id(mut w, mut s, setup.child("compare-empty").child("open-models"), draw_workspace, interaction_on)
+        assert s.page == "models"
+    }
+}

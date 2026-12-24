@@ -83,6 +83,21 @@ identifier `com.0xzknw.trellis-blood` are for local use. The build leaves
   read without changing the saved turn. A one-token reply has no decode rate.
   The daily chart displays up to 90 days. The screenshot fixtures stay
   separate from the user's workspace.
+- **Lab → Compare** sends a shared text prompt to two different installed
+  models, one at a time. Pick an output limit (128–4,096 tokens) or use
+  the remaining context. Each model gets a fresh Metal process and a greedy
+  request without task history, tools, draft decoding or prompt reuse.
+  Starting a comparison unloads the idle Agent model. Stop or leave the page
+  to cancel; the Agent draft, model selection and conversation stay intact.
+  A completed run contributes measurements even if the other model fails.
+  Time to first text starts at request submission and excludes model loading.
+  The local vote requires two nonempty completed answers and resets on a new
+  comparison. Comparing reasoning targets on one model is unavailable.
+  The optional live test requires `TB_COMPARE_ENGINE`, `TB_COMPARE_A` and
+  `TB_COMPARE_B` (absolute executable and two local model paths). Run
+  `blood test app --release -k "Native comparison integration real Metal"`
+  under the shared GPU lock. It checks a short Paris answer and cancellation
+  during generation; different checkpoints can give different answers.
 - A branch keeps the selected message prefix and the project folder. It
   starts with independent tool history and no inherited grants. A shared
   project folder still reflects its current files. Editing starts before the

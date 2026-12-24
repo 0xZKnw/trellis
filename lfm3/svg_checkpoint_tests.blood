@@ -1,0 +1,99 @@
+namespace lfm3
+
+test "svg vision BF16 little endian rejects truncation and nonfinite weights" {
+    let x = svg_unpack_bf16([128, 63, 0, 192, 1, 0, 0, 128])?
+    assert x.len() == 4 && x[0] == 1.0f32 && x[1] == -2.0f32
+    assert x[2].to_bits() == 65536u32 && x[3].to_bits() == 0x80000000u32
+    let odd = try { let _ = svg_unpack_bf16([1])?; false } catch { metal.Error { .. } => true }
+    assert odd
+    for low in [128u8, 193u8] {
+        let bad = try { let _ = svg_unpack_bf16([low, 127])?; false } catch { metal.Error { .. } => true }
+        assert bad
+    }
+}
+
+test "svg vision kernel reorder keeps outputs separate" {
+    let w: [f32; 16] = [1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32, 7.0f32, 8.0f32, 9.0f32, 10.0f32, 11.0f32, 12.0f32, 13.0f32, 14.0f32, 15.0f32, 16.0f32]
+    let want: [f32; 16] = [1.0f32, 5.0f32, 2.0f32, 6.0f32, 3.0f32, 7.0f32, 4.0f32, 8.0f32, 9.0f32, 13.0f32, 10.0f32, 14.0f32, 11.0f32, 15.0f32, 12.0f32, 16.0f32]
+    let out = svg_ohwi(w, 2, 2, 2)
+    for i in 0..want.len() { assert out[i] == want[i] }
+}
+
+test "svg vision join strips CLS and interleaves CLIP then SAM per patch" {
+    let sam: [f32; 4] = [3.0f32, 4.0f32, 7.0f32, 8.0f32]
+    let clip: [f32; 6] = [99.0f32, 98.0f32, 1.0f32, 2.0f32, 5.0f32, 6.0f32]
+    let x = svg_join_features(sam, clip, 2)?
+    assert x.len() == 8
+    for i in 0..8u64 { assert x[i] == (i + 1).to_f32() }
+    for c in [0u64, 1u64, 3u64, 4u64] {
+        let rejected = try { let _ = svg_join_features(sam, clip, c)?; false } catch { metal.Error { .. } => true }
+        assert rejected
+    }
+}
+
+priv fn svg_check_finite(x: [f32]) -> bool {
+    for v in x {
+        if (v.to_bits() & 0x7f800000u32) == 0x7f800000u32 { return false }
+    }
+    true
+}
+
+/// Independent NumPy reference, using the original 8 bpw vision weights.
+/// Check both scale and ordering across the full output of each probe.
+priv fn svg_check_signature(x: [f32], rms: f64, moment: f64) -> bool {
+    if x.len() == 0 || !svg_check_finite(x) { return false }
+    let sq = 0.0f64
+    let dot = 0.0f64
+    for i in 0..x.len() {
+        let v = x[i].to_f64()
+        sq += v * v
+        dot += v * (((131 * i + 17) % 251).to_f64() - 125.0f64)
+    }
+    let scale = (sq / x.len().to_f64()).sqrt() - rms
+    let order = dot / x.len().to_f64() - moment
+    scale > -0.00001f64 && scale < 0.00001f64 && order > -0.00002f64 && order < 0.00002f64
+}
+
+test "svg checkpoint first SAM window and independent reduced CLIP trace" {
+    provide { std.sys.Host, std.os.Libc } {
+        let .Some(dir) = std.sys.Env.var("TB_SVG_CHECKPOINT") else { return }
+        let s = NanoShards.open(dir)?
+        defer s.close()
+        let invalid = try { let _ = s.svg_weight("model.image_newline", [1024])?; false } catch { metal.Error { .. } => true }
+        assert invalid
+        // The two local blocks before the first global block do not require
+        // any neighboring windows. Keep the absolute positions of window 0.
+        let rgb = Vec.with_capacity<u8>(224 * 224 * 3)
+        for i in 0..(224u64 * 224 * 3) { rgb.push(((i * 37 + i / 53) % 256).to_u8()) }
+        let pixel = svg_normalize_rgb_bf16(rgb.view_of())
+        let x = s.svg_patches(pixel.view_of(), SVG_SAM_WINDOW)?
+        assert x.len() == 196 * 768 && svg_check_signature(x.view_of(), 0.712886873, 0.042039380)
+        for i in 0..SVG_SAM_LAYERS {
+            let b = s.svg_sam_block(i)?
+            if i < 2 {
+                x = b.forward(x.view_of(), SVG_SAM_WINDOW)
+                if i == 0 { assert svg_check_signature(x.view_of(), 0.895094722, 0.005340715) }
+                if i == 1 { assert svg_check_signature(x.view_of(), 0.695417080, -0.024424603) }
+            }
+            if i % 3 == 2 {
+                assert b.window == 0 && b.rh_t.len() == SVG_GRID * 64 * SVG_GRID
+                if i == 2 { assert svg_check_signature(b.rh_t.view_of(), 0.050703160, -0.000014371) }
+            } else { assert b.window == SVG_SAM_WINDOW }
+        }
+        // Separate fixture, not the output of the full 128x128 SAM tower.
+        let neck_input = Vec.with_capacity<f32>(8 * 8 * 768)
+        for i in 0..(8u64 * 8 * 768) { neck_input.push(((i * 47 + i / 13) % 257).to_f32() / 128.0f32 - 1.0f32) }
+        let sam = s.svg_neck(neck_input.view_of(), 8)?
+        assert sam.len() == 4 * SVG_CLIP_WIDTH && svg_check_signature(sam.view_of(), 0.166079967, -0.009955188)
+        let clip = s.svg_clip_input(sam.view_of(), 2)?
+        assert clip.len() == 5 * SVG_CLIP_WIDTH && svg_check_signature(clip.view_of(), 0.331421020, 0.300381411)
+        for i in 0..SVG_CLIP_LAYERS {
+            let layer = s.svg_clip_layer(i)?
+            clip = layer.forward(clip.view_of(), 5)
+            assert svg_check_finite(clip.view_of())
+        }
+        assert svg_check_signature(clip.view_of(), 0.271128326, 0.099923331)
+        let features = s.svg_features(sam.view_of(), clip.view_of(), 2)?
+        assert features.len() == 7 * 1280 && svg_check_signature(features.view_of(), 0.130932701, 0.110689819)
+    }
+}

@@ -67,6 +67,14 @@ independent requests. Use SIGUSR1 to cancel the active request.
 `lfm3_blood svg-info MODEL_DIR` inspects Unlimited-SVG checkpoint metadata.
 SVG rendering is unavailable.
 
+For a CPU reference check with the original Unlimited-SVG EXL3 8 bpw
+weights, set `TB_SVG_CHECKPOINT` to the checkpoint directory when running
+`python3 tools/build_lfm3.py --test`. The test reads all 12 SAM blocks and
+executes the first two on a single 14×14 patch window. A separate 8×8
+fixture exercises the SAM neck, all 24 CLIP layers on five positions, and
+the projector. The tests compare numerical summaries with independent
+NumPy references. Neither probe produces an SVG.
+
 ```sh
 python3 tools/build_lfm3.py --output ./lfm3_blood
 ./lfm3_blood "$MODEL_DIR" --prompt "Quelle est la capitale de la France ?" --generate 32

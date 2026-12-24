@@ -147,6 +147,13 @@ priv fn call_api(
     let tx = std.bytes.Bytes.new()
     let action = dispatch_handler(mut api, conn, req, rx.view_of(), date, true, mut tx)
     let raw_response = std.bytes.Bytes.to_str(tx)?
+    if raw_response == HTTP_PREFIX {
+        api.pump()
+        let frames = api.take_frames()
+        assert frames.len() == 1u64 && frames[0].close_after && frames[0].conn_id == conn
+        raw_response.push(frames[0].bytes)
+        return CallResult { raw: raw_response, action: .Respond }
+    }
     CallResult { raw: raw_response, action }
 }
 
@@ -309,18 +316,18 @@ test "non-streaming chat preserves the length finish reason" {
 test "non-streaming validation failures return OpenAI errors without touching the engine" {
     let cfg = Config {}
     let cases: Vec<str> = []
-    cases.push(r#"{"model":"local/other","messages":[{"role":"user","content":"hi"}]}"#)
+    cases.push(r#"{"model":17,"messages":[{"role":"user","content":"hi"}]}"#)
     cases.push(r#"{"model":"local/trellis","messages":[{"role":"user","content":"hi"}],"n":2}"#)
     cases.push(r#"{"model":"local/trellis","messages":[{"role":"user","content":"hi"}],"frequency_penalty":0.5}"#)
-    cases.push(r#"{"model":"local/trellis","messages":[{"role":"user","content":"hi"}],"seed":-1}"#)
+    cases.push(r#"{"model":"local/trellis","messages":[{"role":"user","content":"hi"}],"seed":1.5}"#)
     cases.push(r#"{"model":"local/trellis","messages":[{"role":"developer","content":"x"},{"role":"user","content":"hi"}]}"#)
     cases.push(r#"{"model":"local/trellis","messages":[{"role":"user","content":"hi"},{"role":"system","content":"x"},{"role":"user","content":"hi"}]}"#)
     cases.push(r#"{"model":"local/trellis","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"x"}]}"#)
     cases.push(r#"{"model":"local/trellis","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f"}}]}"#)
     cases.push("not json")
-    let expected_status: [u64; 9] = [404u64, 400u64, 400u64, 400u64, 400u64, 400u64, 400u64, 400u64, 400u64]
+    let expected_status: [u64; 9] = [400u64, 400u64, 400u64, 400u64, 400u64, 400u64, 400u64, 400u64, 400u64]
     let expected_code: [str; 9] = [
-        "model_not_found", "invalid_value", "invalid_value", "invalid_value", "invalid_value",
+        "invalid_type", "invalid_value", "invalid_value", "invalid_type", "invalid_value",
         "invalid_value", "invalid_value", "unsupported_feature", "invalid_json",
     ]
     let expected_param: [str; 9] = ["model", "n", "frequency_penalty", "seed", "messages[0].role", "messages[1].role", "messages", "tools", ""]
@@ -423,7 +430,7 @@ test "one in-flight turn returns 429, client disconnect drains the bridge, then 
     let lines: Vec<str> = []
     lines.push(delta_line("trellis-1", "one"))
     lines.push(complete_line("trellis-1", 3u64, 1u64, "stop", "one"))
-    let api = new_api(move lines, Config {})
+    let api = new_api(move lines, Config { queue_depth: 0u64 })
     let conn = conn_one()
     let req_body = r#"{"model":"local/trellis","messages":[{"role":"user","content":"hi"}],"stream":true}"#
     let res = post_chat(mut api, req_body)?
@@ -668,6 +675,114 @@ test "Messages: separate a matched Unicode stop sequence from a natural end" {
     }
 }
 
+priv fn pending_chat(mut api: Api<MockEngine>, slot: u32, stream: bool) -> str fails { std.Malformed } {
+    let conn = http.ConnId { slot, gen: 1u32 }
+    let body = if stream { r#"{"model":"chat","messages":[{"role":"user","content":"Hi"}],"stream":true}"# }
+        else { r#"{"messages":[{"role":"user","content":"Hi"}]}"# }
+    let rx = std.bytes.of_str(request_text("POST", "/v1/chat/completions", .Some("Bearer test-token"), body))
+    let scan = 0u64
+    let req = match http.next_request_with_limits(rx.view_of(), mut scan, http.ConnLimits { max_body: 1_048_576u64 }) {
+        http.Parsed.Whole { req } => req,
+        _ => fail std.Malformed { at: 0 },
+    }
+    let tx = std.bytes.Bytes.new()
+    let _ = dispatch_handler(mut api, conn, req, rx.view_of(), b"Date: Thu, 01 Jan 1970 00:00:00 GMT\r\n", true, mut tx)
+    std.bytes.Bytes.to_str(tx)?
+}
+
+test "FIFO: long JSON leaves the server responsive, queues SSE and refuses overflow" {
+    let api = new_api([], Config { queue_depth: 2u64 })
+    let head = pending_chat(mut api, 1u32, false)?
+    assert head == HTTP_PREFIX && api.active()
+    assert pending_chat(mut api, 2u32, true)? == HTTP_PREFIX
+    assert pending_chat(mut api, 3u32, false)? == HTTP_PREFIX
+    assert status_of(pending_chat(mut api, 4u32, false)?) == 429u64
+    let health = call_api(mut api, "GET", "/health", .Some("Bearer test-token"), "", http.ConnId { slot: 5u32, gen: 1u32 })?
+    assert status_of(health.raw) == 200u64 && health.raw.contains("\"busy\":true")
+    assert api.engine.sent.len() == 1u64
+    for i in 1..4u64 {
+        let rid = "trellis-$i"
+        api.engine.lines.push(delta_line(rid, "ok"))
+        api.engine.lines.push(complete_line(rid, 2u64, 1u64, "stop", "ok"))
+        api.pump()
+        let frames = api.take_frames()
+        assert api.engine.sent.len() == i && !frames.is_empty()
+        for f in frames { assert f.conn_id.slot.to_u64() == i }
+        let response = head.clone()
+        response.push(frames[0].bytes)
+        assert status_of(response) == 200u64
+        if i == 2u64 {
+            assert response.contains("Content-Type: text/event-stream")
+            assert frames[frames.len() - 1u64].bytes == llm_api.done_sse()
+        } else {
+            assert frames.len() == 1u64 && frames[0].close_after
+            let doc = json_body(response)?
+            assert text_field(doc, "model") == TEST_MODEL && completion_text(doc) == "ok"
+        }
+    }
+    assert !api.active()
+}
+
+test "FIFO: only a live active connection may cancel the child" {
+    let api = new_api([], Config {})
+    let _ = pending_chat(mut api, 1u32, false)?
+    let _ = pending_chat(mut api, 2u32, true)?
+    let _ = pending_chat(mut api, 3u32, false)?
+    api.on_stream_close(http.ConnId { slot: 2u32, gen: 1u32 }, .PeerClosed)
+    api.on_stream_close(http.ConnId { slot: 1u32, gen: 0u32 }, .PeerClosed)
+    assert !api.take_cancel()
+    api.on_stream_close(conn_one(), .PeerClosed)
+    assert api.take_cancel() && !api.take_cancel()
+    api.engine.lines.push(r#"{"type":"cancelled","request_id":"trellis-1"}"#)
+    api.pump()
+    assert api.active() && api.take_frames().is_empty()
+    api.engine.lines.push(error_line("trellis-3", "no context"))
+    api.pump()
+    let frames = api.take_frames()
+    assert frames.len() == 1u64 && frames[0].conn_id.slot == 3u32 && frames[0].bytes.starts_with("502 ")
+    assert !api.active() && api.engine.sent.len() == 2u64 && !api.take_cancel()
+}
+
+test "FIFO: expiry and fatal engine errors release waiting clients without dispatch" {
+    for expire in [true, false] {
+        let api = new_api([], Config { queue_timeout_ms: if expire { 0u64 } else { 10000u64 } })
+        let _ = pending_chat(mut api, 1u32, false)?
+        let _ = pending_chat(mut api, 2u32, true)?
+        if !expire { api.engine.ending = 1u8 }
+        api.pump()
+        let first = api.take_frames()
+        assert first.len() == 1u64 && first[0].close_after
+        if expire {
+            assert first[0].conn_id.slot == 2u32 && first[0].bytes.starts_with("429 ")
+            assert api.active() && !api.take_cancel()
+        } else {
+            assert first[0].conn_id.slot == 1u32 && first[0].bytes.starts_with("502 ")
+            api.pump()
+            let next = api.take_frames()
+            assert next.len() == 1u64 && next[0].bytes.starts_with("503 ") && !api.active()
+        }
+        assert api.engine.sent.len() == 1u64
+    }
+}
+
+test "Single model: alias, absent model, n_predict, greedy defaults and signed seeds" {
+    for body in [
+        r#"{"model":null,"messages":[{"role":"user","content":"Hi"}],"n_predict":7000,"seed":-9223372036854775808}"#,
+        r#"{"model":"alias","messages":[{"role":"user","content":"Hi"}],"max_tokens":-1,"seed":-1}"#,
+        r#"{"messages":[{"role":"user","content":"Hi"}]}"#,
+    ] {
+        let api = new_api([complete_line("trellis-1", 2u64, 1u64, "stop", "")], Config {})
+        let res = post_chat(mut api, body)?
+        assert status_of(res.raw) == 200u64
+        assert text_field(json_body(res.raw)?, "model") == TEST_MODEL
+        let sent = std.json.decode_value_bytes(std.bytes.of_str(api.engine.sent[0]), 32)?
+        assert u64_field(sent, "max_tokens") == (if body.contains("n_predict") { 7000u64 } else { 327680u64 })
+        assert sent.get_view("temperature") is .Some(t) && t.as_f64() == .Some(0.0)
+        if body.contains("n_predict") { assert u64_field(sent, "seed") == 9223372036854775808u64 }
+        else if body.contains("alias") { assert u64_field(sent, "seed") == 18446744073709551615u64 }
+    }
+}
+
 test "API: reject repeated credentials and origins before dispatch, including mixed case" {
     let api = new_api([], Config {})
     let body = r#"{"model":"local/trellis","messages":[{"role":"user","content":"Hi"}],"max_tokens":3}"#
@@ -695,4 +810,15 @@ test "API: accept one valid header per credential type and ignore header text in
     let res = call_api(mut api, "GET", "/v1/models", .Some(fields), "\r\nAuthorization: Bearer other\r\n", conn_one())?
     assert status_of(res.raw) == 200u64
     assert res.raw.contains("Access-Control-Allow-Origin: http://localhost:9000")
+}
+
+test "Single message larger than 64 KiB survives transport intact" {
+    let payload = ""
+    for i in 0..6600u64 { payload.push("0123456789") }
+    let body = "{\"messages\":[{\"role\":\"user\",\"content\":\""
+    body.push(payload)
+    body.push("\"}],\"max_tokens\":1}")
+    let api = new_api([complete_line("trellis-1", 23000u64, 1u64, "stop", "")], Config {})
+    let res = post_chat(mut api, body)?
+    assert status_of(res.raw) == 200u64 && api.engine.sent[0].contains(payload)
 }

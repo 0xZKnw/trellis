@@ -9,12 +9,102 @@ pub struct StreamFrame {
     pub close_after: bool
 }
 
+/// One validated generation. Never retain the incoming HTTP buffer, credentials
+/// or borrowed headers. The reactor reuses slots, so always compare generations.
+struct Waiting {
+    conn: http.ConnId
+    request_id: str
+    completion_id: str
+    wire: WireFormat
+    stream: bool
+    include_usage: bool
+    line: str
+    expires_ms: u64
+    date: Vec<u8>
+    cors: str
+}
+
+// Blood 0.0.22 enters live mode with default 200 SSE headers for an empty tx.
+// Send only the common HTTP version prefix now. The status, headers and body
+// stay undecided until admission (streams) or completion (one JSON response).
+const HTTP_PREFIX: str = "HTTP/1.1 "
+
+priv fn Api.rest<E: Engine + ?Discard>(mut a: Api<E>, id: http.ConnId, tx: std.bytes.Bytes, close: bool) {
+    let buf = try { std.bytes.Bytes.to_str(tx)? } catch { std.Malformed { .. } => "" }
+    let bytes = if buf.starts_with(HTTP_PREFIX) { buf[HTTP_PREFIX.len()..].clone() }
+        else { "500 Internal Server Error\r\nConnection: close\r\nContent-Length: 0\r\n\r\n" }
+    a.frames.push(StreamFrame { conn_id: id, bytes, close_after: close })
+}
+
+priv fn Api.finish_json<E: Engine + ?Discard>(mut a: Api<E>, status: u16, body: str) {
+    if !a.conn_alive { return }
+    let tx = std.bytes.Bytes.new()
+    send_body_with_status(mut tx, status, body, a.active_date.view_of(), true, a.active_cors.clone(), false)
+    a.rest(a.conn_id, tx, true)
+}
+
+priv fn Api.refuse<E: Engine + ?Discard>(mut a: Api<E>, wait: Waiting, err: llm_api.Error) {
+    let tx = std.bytes.Bytes.new()
+    send_error(mut tx, wait.wire, err, wait.date.view_of(), true, wait.cors.clone(), false)
+    a.rest(wait.conn, tx, true)
+}
+
+priv fn Api.drop_client<E: Engine + ?Discard>(mut a: Api<E>, id: http.ConnId) {
+    for i in 0..a.waiting.len() {
+        if a.waiting[i].conn == id {
+            let _ = a.waiting.remove(i) ?? return
+            return
+        }
+    }
+    if a.has_inflight && a.conn_alive && a.conn_id == id {
+        a.conn_alive = false
+        a.cancel_requested = true
+    }
+    let i = a.frames.len()
+    while i > 0u64 {
+        i -= 1u64
+        if a.frames[i].conn_id == id { let _ = a.frames.remove(i) ?? return }
+    }
+}
+
+/// A client waiting on a different connection must not inherit another
+/// request's CORS header. All admission decisions use the FIFO's head.
+priv fn Api.admit<E: Engine + ?Discard>(mut a: Api<E>) {
+    while !a.waiting.is_empty() {
+        let late = perf_ms() >= a.waiting[0].expires_ms
+        if !late && !a.engine_failed && (a.has_inflight || a.cancel_requested) { return }
+        let wait = a.waiting.remove(0u64) ?? return
+        if a.engine_failed {
+            a.refuse(wait, engine_unavailable_error())
+        } else if late {
+            a.refuse(wait, busy_error())
+        } else {
+            a.started_ns = std.perf.now_ns()
+            if !a.engine.submit(wait.line) {
+                a.engine_failed = true
+                a.refuse(wait, engine_error("could not write the request to the local engine"))
+                continue
+            }
+            if wait.stream {
+                let tx = std.bytes.Bytes.new()
+                begin_stream_headers(mut tx, wait.wire, wait.date.view_of(), wait.cors.clone())
+                a.rest(wait.conn, tx, false)
+            }
+            a.setup_turn(move wait)
+        }
+    }
+}
+
 /// HTTP-facing handler state. One engine turn can be in flight at a time because
 /// the lfm3_blood bridge processes requests sequentially.
 pub struct Api<E: Engine> {
     pub engine: E
     priv token: str
     priv model_id: str
+    priv waiting: Vec<Waiting>
+    priv active_date: Vec<u8>
+    priv active_cors: str
+    priv origin_ms: u64
     priv created: u64
     priv cfg: Config
     priv seq: u64
@@ -33,13 +123,17 @@ pub struct Api<E: Engine> {
     priv cors_header: str
 }
 
-/// Construct a handler around an already-ready engine. created is a fixed Unix
-/// timestamp the server stamps on its model and completion objects.
+/// Model creation uses server start time. Completion timestamps advance
+/// with the same monotonic clock that controls turn admission.
 pub fn Api.new<E: Engine + ?Discard>(move engine: E, token: str, model_id: str, created: u64, cfg: Config) -> Api<E> {
     Api {
         engine,
         token: token.clone(),
         model_id: model_id.clone(),
+        waiting: Vec.new<Waiting>(),
+        active_date: Vec.new<u8>(),
+        active_cors: "",
+        origin_ms: perf_ms(),
         created,
         cfg,
         seq: 0u64,
@@ -61,7 +155,7 @@ pub fn Api.new<E: Engine + ?Discard>(move engine: E, token: str, model_id: str, 
 
 /// Whether the handler still needs pump turns (an active stream or a drained orphan).
 pub fn Api.active<E: Engine + ?Discard>(a: Api<E>) -> bool {
-    a.has_inflight
+    a.has_inflight || !a.waiting.is_empty()
 }
 
 /// Move out frames produced since the previous call.
@@ -81,22 +175,12 @@ pub fn Api.take_cancel<E: Engine + ?Discard>(mut a: Api<E>) -> bool {
 /// The SSE push failed (overflow/stale/closed): stop writing frames for this
 /// connection but keep draining the bridge until the current turn completes.
 pub fn Api.stream_broken<E: Engine + ?Discard>(mut a: Api<E>, id: http.ConnId) {
-    if a.streaming && a.conn_id == id {
-        a.streaming = false
-        a.conn_alive = false
-        a.cancel_requested = true
-        a.frames.clear()
-    }
+    a.drop_client(id)
 }
 
 /// Client disconnected: detach output, ask main to send SIGUSR1, drain safely.
 priv fn Api.stream_closed<E: Engine + ?Discard>(mut a: Api<E>, id: http.ConnId) {
-    if a.streaming && a.conn_id == id {
-        a.streaming = false
-        a.conn_alive = false
-        a.cancel_requested = true
-        a.frames.clear()
-    }
+    a.drop_client(id)
 }
 
 priv fn event_deadline(now: u64, turn_end: u64, idle: u64) -> u64 {
@@ -140,7 +224,7 @@ priv fn header_value(rx: [u8], head: http.RequestHead, name: str) -> Option<str>
     let value = try {
         http.text(rx, off, end)?
     } catch {
-        std.Malformed { .. } => return Option.None,
+        std.Malformed { .. } => return Option.Some(""),
     }
     Option.Some(value)
 }
@@ -224,12 +308,18 @@ priv fn Api.push_frame<E: Engine + ?Discard>(mut a: Api<E>, move bytes: str, clo
 }
 
 priv fn Api.clear_inflight<E: Engine + ?Discard>(mut a: Api<E>) {
+    a.cancel_requested = false
     a.has_inflight = false
     a.streaming = false
     a.conn_alive = false
 }
 
 priv fn Api.finish_with_error_tail<E: Engine + ?Discard>(mut a: Api<E>, error: llm_api.Error) {
+    if !a.streaming {
+        a.finish_json(error.status, flavor_body(a.wire, error))
+        a.clear_inflight()
+        return
+    }
     let tail = if a.wire is WireFormat.OpenAi {
         sse_error_tail(error)
     } else {
@@ -240,7 +330,10 @@ priv fn Api.finish_with_error_tail<E: Engine + ?Discard>(mut a: Api<E>, error: l
 }
 
 priv fn Api.finish_complete_stream<E: Engine + ?Discard>(mut a: Api<E>) {
-    if a.streaming && a.conn_alive {
+    if !a.streaming && a.conn_alive {
+        let body = completion_body(a.wire, Turn.completion(a.turn), a.turn.stop_sequence.clone(), a.turn.times, std.perf.now_ns() - a.started_ns)
+        a.finish_json(200u16, body)
+    } else if a.streaming && a.conn_alive {
         let finish = llm_api.FinishReason.Stop
         let chosen = a.turn.finish_reason ?? finish
         if a.wire is WireFormat.OpenAi {
@@ -336,10 +429,11 @@ priv fn Api.handle_event_line<E: Engine + ?Discard>(mut a: Api<E>, line: str) {
 
 /// Advance the active streaming (or orphaned) turn by at most 64 bridge events.
 pub fn Api.pump<E: Engine + ?Discard>(mut a: Api<E>) {
+    a.admit()
     if !a.has_inflight { return }
     let now = perf_ms()
     if a.deadline_ms > 0u64 && now >= a.deadline_ms {
-        if a.streaming && a.conn_alive {
+        if a.conn_alive {
             a.fail_timeout()
         } else {
             a.engine_failed = true
@@ -366,7 +460,7 @@ pub fn Api.pump<E: Engine + ?Discard>(mut a: Api<E>) {
         }
     }
     if a.has_inflight && a.deadline_ms > 0u64 && perf_ms() >= a.deadline_ms {
-        if a.streaming && a.conn_alive {
+        if a.conn_alive {
             a.fail_timeout()
         } else {
             a.engine_failed = true
@@ -375,84 +469,23 @@ pub fn Api.pump<E: Engine + ?Discard>(mut a: Api<E>) {
     }
 }
 
-/// Read the synchronous non-streaming turn to completion.
-priv fn Api.collect_turn<E: Engine + ?Discard>(
-    mut a: Api<E>,
-    request_id: str,
-    completion_id: str,
-    include_usage: bool,
-) -> Result<(llm_api.Completion, Option<str>, EvalTimes), llm_api.Error> {
-    let turn = Turn.new(request_id.clone(), completion_id.clone(), a.model_id.clone(), a.created, include_usage)
-    let began = perf_ms()
-    let limit = std.u64.saturating_add(began, a.cfg.turn_timeout_ms)
-    loop {
-        let now = perf_ms()
-        let until = event_deadline(now, limit, a.cfg.event_timeout_ms)
-        let remaining = if now >= until { 0u64 } else { until - now }
-        if remaining == 0u64 {
-            a.engine_failed = true
-            return Result.Err(engine_timeout_error())
-        }
-        match a.engine.next_event(remaining) {
-            EnginePoll.Timeout => {
-                a.engine_failed = true
-                return Result.Err(engine_timeout_error())
-            },
-            EnginePoll.Eof => {
-                a.engine_failed = true
-                return Result.Err(engine_error("the local engine exited before the turn completed"))
-            },
-            EnginePoll.Failed => {
-                a.engine_failed = true
-                return Result.Err(engine_error("the local engine pipe failed before the turn completed"))
-            },
-            EnginePoll.Event { line } => {
-                let event = try {
-                    parse_event(line)?
-                } catch {
-                    ProtocolError { message } => {
-                        a.engine_failed = true
-                        return Result.Err(protocol_error(message))
-                    },
-                }
-                match Turn.apply(mut turn, event) {
-                    TurnStep.Continue { text: _ } => {}
-                    TurnStep.Complete => {
-                        let stop_sequence = turn.stop_sequence.clone()
-                        return Result.Ok((Turn.completion(turn), stop_sequence, turn.times))
-                    },
-                    TurnStep.EngineError { error } => return Result.Err(error),
-                    TurnStep.ProtocolError { error } => {
-                        a.engine_failed = true
-                        return Result.Err(error)
-                    },
-                }
-            },
-        }
-    }
-}
-
-priv fn Api.setup_stream<E: Engine + ?Discard>(
-    mut a: Api<E>,
-    conn: http.ConnId,
-    request_id: str,
-    completion_id: str,
-    include_usage: bool,
-    wire: WireFormat,
-) {
-    a.has_inflight = true
+priv fn Api.setup_turn<E: Engine + ?Discard>(mut a: Api<E>, move wait: Waiting) {
+    let Waiting { conn, request_id, completion_id, wire, stream, include_usage, date, cors, .. } = move wait
     let start = perf_ms()
+    let created = a.created + (start - a.origin_ms) / 1000u64
+    a.has_inflight = true
     a.turn_end_ms = std.u64.saturating_add(start, a.cfg.turn_timeout_ms)
     a.deadline_ms = event_deadline(start, a.turn_end_ms, a.cfg.event_timeout_ms)
-    a.turn = Turn.new(request_id.clone(), completion_id.clone(), a.model_id.clone(), a.created, include_usage)
-    a.streaming = true
+    a.turn = Turn.new(request_id, completion_id.clone(), a.model_id.clone(), created, include_usage)
+    a.streaming = stream
     a.conn_alive = true
     a.conn_id = conn
     a.wire = wire
-    a.frames = Vec.new<StreamFrame>()
-    let first = stream_start(wire, completion_id, a.created, a.model_id.clone())
-    if first.len() > 0u64 {
-        a.push_frame(move first, false)
+    a.active_date = move date
+    a.active_cors = move cors
+    if stream {
+        let first = stream_start(wire, completion_id, created, a.model_id.clone())
+        if first.len() > 0u64 { a.push_frame(move first, false) }
     }
 }
 
@@ -492,7 +525,7 @@ priv fn Api.handle_chat<E: Engine + ?Discard>(
     mut tx: std.bytes.Bytes,
     wire: WireFormat,
 ) -> http.StreamAction {
-    if a.has_inflight {
+    if a.active() && a.waiting.len() >= a.cfg.queue_depth {
         let err = busy_error()
         send_error(mut tx, wire, err, date, close, a.cors_header.clone(), false)
         return http.StreamAction.Respond
@@ -552,7 +585,7 @@ priv fn Api.handle_chat<E: Engine + ?Discard>(
     }
     let parsed = if wire is WireFormat.OpenAi {
         try {
-            llm_api.parse_request_with_limits(body, limits)?
+            llm_api.parse_for_model(body, limits, .Some(a.model_id.clone()))?
         } catch {
             err => {
                 send_error(mut tx, wire, err, date, close, a.cors_header.clone(), false)
@@ -561,7 +594,7 @@ priv fn Api.handle_chat<E: Engine + ?Discard>(
         }
     } else {
         try {
-            llm_api.parse_request_text_with_limits(chat_body, limits)?
+            llm_api.parse_for_model(std.bytes.of_str(chat_body), limits, .Some(a.model_id.clone()))?
         } catch {
             err => {
                 send_error(mut tx, wire, err, date, close, a.cors_header.clone(), false)
@@ -585,38 +618,38 @@ priv fn Api.handle_chat<E: Engine + ?Discard>(
         send_error(mut tx, wire, err, date, close, a.cors_header.clone(), false)
         return http.StreamAction.Respond
     }
-    a.started_ns = std.perf.now_ns()
-    if !a.engine.submit(line) {
-        a.engine_failed = true
-        let err = engine_error("could not write the request to the local engine")
-        send_error(mut tx, wire, err, date, close, a.cors_header.clone(), false)
-        return http.StreamAction.Respond
+    let wait = Waiting {
+        conn: id, request_id, completion_id, wire, stream: parsed.stream, include_usage: parsed.include_usage,
+        line, expires_ms: std.u64.saturating_add(perf_ms(), a.cfg.queue_timeout_ms),
+        date: std.slice.to_vec(date), cors: a.cors_header.clone(),
     }
-    if !parsed.stream {
-        match a.collect_turn(request_id, completion_id, parsed.include_usage) {
-            Result.Ok(pair) => {
-                let (completion, stop_sequence, times) = pair
-                let reply = completion_body(wire, completion, stop_sequence, times, std.perf.now_ns() - a.started_ns)
-                send_body_with_status(mut tx, 200u16, reply, date, close, a.cors_header.clone(), false)
-            },
-            Result.Err(err) => send_error(mut tx, wire, err, date, close, a.cors_header.clone(), false),
+    if a.active() {
+        a.waiting.push(move wait)
+        tx.push_str(HTTP_PREFIX)
+    } else {
+        a.started_ns = std.perf.now_ns()
+        if !a.engine.submit(wait.line) {
+            a.engine_failed = true
+            let err = engine_error("could not write the request to the local engine")
+            send_error(mut tx, wire, err, date, close, a.cors_header.clone(), false)
+            return http.StreamAction.Respond
         }
-        return http.StreamAction.Respond
+        if parsed.stream { begin_stream_headers(mut tx, wire, date, a.cors_header.clone()) }
+        else { tx.push_str(HTTP_PREFIX) }
+        a.setup_turn(move wait)
     }
-    a.setup_stream(id, request_id, completion_id, parsed.include_usage, wire)
-    begin_stream_headers(mut tx, wire, date, a.cors_header.clone())
     http.StreamAction.StartSse {
         config: http.SseConfig {
-            max_queue_bytes: a.cfg.stream_queue_bytes,
-            heartbeat_ms: a.cfg.stream_heartbeat_ms,
-            write_timeout_ms: 0u64,
+            max_queue_bytes: if parsed.stream { a.cfg.stream_queue_bytes } else { MAX_BRIDGE_LINE_BYTES + 65536u64 },
+            heartbeat_ms: 0u64,
+            write_timeout_ms: 10_000u64,
         },
     }
 }
 
 priv fn health_body<E: Engine + ?Discard>(a: Api<E>, path: str) -> (u16, str) {
     let healthy = !a.engine_failed
-    let busy = a.has_inflight
+    let busy = a.active()
     let ready = healthy && !busy
     let status = if path == "/health" || ready { 200u16 } else { 503u16 }
     let out = "{\"status\":\""
@@ -625,6 +658,8 @@ priv fn health_body<E: Engine + ?Discard>(a: Api<E>, path: str) -> (u16, str) {
     if ready { out.push("true") } else { out.push("false") }
     out.push(",\"busy\":")
     if busy { out.push("true") } else { out.push("false") }
+    out.push(",\"waiting\":")
+    std.text.push_u64(mut out, a.waiting.len())
     out.push(",\"bridge_healthy\":")
     if healthy { out.push("true") } else { out.push("false") }
     out.push("}")
@@ -736,7 +771,7 @@ impl<E: Engine + ?Discard> http.StreamHandler for Api<E> {
         }
         if method == http.Method.Get {
             if path == "/v1/capabilities" {
-                let reply = capabilities_body(h.model_id.clone(), h.engine.ready_info())
+                let reply = capabilities_body(h.model_id.clone(), h.engine.ready_info(), h.cfg.queue_depth)
                 send_body_with_status(mut tx, 200u16, reply, date, close, cors.clone(), false)
                 return http.StreamAction.Respond
             }
@@ -770,7 +805,7 @@ impl<E: Engine + ?Discard> http.StreamHandler for Api<E> {
                 return http.StreamAction.Respond
             }
             if path == "/api/ps" {
-                let reply = list_body(h.model_id.clone(), true, h.has_inflight)
+                let reply = list_body(h.model_id.clone(), true, true)
                 send_body_with_status(mut tx, 200u16, reply, date, close, cors.clone(), false)
                 return http.StreamAction.Respond
             }

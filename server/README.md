@@ -47,7 +47,7 @@ export TRELLIS_BLOOD_SERVER_TOKEN="$(openssl rand -hex 32)"
 
 - `--engine` : exécutable du moteur (obligatoire).
 - `--model` : répertoire du modèle (obligatoire). Son nom de base est l'identifiant
-  exposé par `/v1/models` ; la requête doit utiliser exactement cet identifiant.
+  exposé par `/v1/models` et renvoyé même si le client utilise un alias.
 - `--port` : port de boucle locale, `1..=65535`, défaut `8787`.
 - `--context-length` : `0..=327680`, défaut `2048` ; transmis à
   `ENGINE bridge MODEL --context-length N`.
@@ -125,19 +125,21 @@ curl -sN http://127.0.0.1:8787/v1/chat/completions \
 | --- | --- |
 | Corps de requête | 16 777 216 octets (inclus) ; ligne moteur limitée à 8 000 000 octets |
 | Messages | 128 |
-| Octets par message aplati | 65 536 |
-| `max_tokens` par défaut | 512 |
-| `max_tokens` / `max_completion_tokens` maximal | 4096 |
+| Octets par message aplati | 8 000 000, puis contrôle de la ligne entière |
+| `max_tokens` par défaut | Contexte restant, dans la limite de 327 680 |
+| `max_tokens` / `max_completion_tokens` maximal | 327 680, borné ensuite au contexte restant par le moteur |
 | Séquences `stop` | 16 (limite `llm_api`), 256 octets chacune |
-| Tours simultanés | 1 (le bridge est séquentiel) ; autre tour : `429 server_busy` |
+| Tours simultanés | 1 tour actif, 16 en attente (ordre d’arrivée, 600 s max), puis `429 server_busy` |
 | Délai d’un tour | 1 800 s ; 300 s entre deux événements du moteur |
 | File SSE par client | 262 144 octets |
 
 Le parseur `llm_api` applique aussi ses contrôles stricts (JSON, clés inconnues
 ou dupliquées, types, profondeur, `n`, etc.). Le serveur ajoute les contraintes
-du bridge : `n=1`, `frequency_penalty=0`, `seed >= 0`, rôle `developer` refusé,
-`system` uniquement en premier, dernier message `user` obligatoire, modèle
-exact. Un corps trop grand donne `413 request_too_large`.
+du bridge : `n=1`, `frequency_penalty=0`, rôle `developer` refusé,
+`system` uniquement en premier, dernier message `user` obligatoire. Les alias du client sont admis ; la réponse nomme toujours le modèle chargé.
+Température par défaut : 0. `n_predict` est un alias de `max_tokens`, `-1`
+sélectionne le contexte restant. Les valeurs négatives de `seed` conservent
+leurs 64 bits. Un corps trop grand donne `413 request_too_large`.
 
 ## Protocole bridge réel
 
@@ -182,8 +184,9 @@ dérive de protocole, `request_id` inattendu ou événement inconnu donne
 
 ## Limites connues
 
-- En cas de déconnexion pendant un flux, le serveur demande l’annulation par
-  `SIGUSR1` et vide les événements restants du bridge.
+- En cas de déconnexion pendant un tour (JSON, SSE ou NDJSON), le serveur
+  demande l’annulation par `SIGUSR1` et vide les événements restants du bridge.
+  Une déconnexion dans la file retire uniquement la requête concernée.
 - Après timeout, EOF ou erreur de protocole, le moteur est marqué indisponible
   (`503 engine_unavailable`) et le serveur doit être redémarré. Le processus
   enfant n'est récolté qu'à l'arrêt du serveur.
@@ -191,6 +194,10 @@ dérive de protocole, `request_id` inattendu ou événement inconnu donne
   (pas de thread par connexion ; le tube n'est pas enregistré dans le reactor).
 - Pas de TLS, pas d'accès réseau externe, pas d'outils, pas d'images, pas de
   mode raisonnement, pas de `n > 1`, pas de `frequency_penalty` non nul.
-- Un seul tour à la fois. Un flux actif provoque `429` pour les requêtes de génération concurrentes. Une réponse JSON sans flux bloque la boucle HTTP jusqu’à sa fin.
+- La boucle HTTP reste disponible pendant les calculs. `/health` indique
+  `busy` et `waiting`. Les réponses générées ferment la connexion après
+  écriture. Pour différer le statut HTTP avec le reactor Blood 0.0.22, le
+  serveur envoie le préfixe `HTTP/1.1 ` avant la fin d’un tour JSON ou
+  l’admission d’un flux en attente.
 - La suite Blood teste les échanges HTTP en mémoire. Les essais sur socket
   avec les clients officiels se font séparément, sur un moteur local.

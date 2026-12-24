@@ -77,8 +77,9 @@ Elle ne contient jamais le jeton ni la configuration. Le listener est créé par
 
 Les requêtes de génération et de consultation exigent `Authorization: Bearer <clé>`
 ou `x-api-key: <clé>`. Si les deux figurent dans la requête, les deux doivent
-être valides. Une clé invalide donne `401`. Le précontrôle CORS autorise les
-origines locales uniquement.
+être valides. Une clé invalide ou un champ d’authentification répété donne
+`401`. Le serveur refuse aussi les en-têtes `Origin` répétés ou non locaux
+(`403`), y compris lors du précontrôle CORS.
 
 ```sh
 curl -s http://127.0.0.1:8787/v1/models \

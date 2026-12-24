@@ -980,7 +980,7 @@ priv fn nb_validate_prompt_ids(arch: str, ids: [u32]) fails { CliError } {
     }
 }
 
-priv fn nb_ready_event(name: str, capacity: u64, load_seconds: f64, arch: str, model_limit: u64) -> std.json.Value {
+priv fn nb_ready_event(name: str, capacity: u64, load_seconds: f64, arch: str, model_limit: u64, mtp_active: bool, mtp_compact: bool) -> std.json.Value {
     let o = std.json.object()
     o.push("type", bridge_json_str("ready"))
     o.push("model", bridge_json_str(name))
@@ -989,6 +989,9 @@ priv fn nb_ready_event(name: str, capacity: u64, load_seconds: f64, arch: str, m
     o.push("dflash_active", bridge_json_bool(false))
     o.push("dflash2_supported", bridge_json_bool(false))
     o.push("dflash_sampling_supported", bridge_json_bool(false))
+    o.push("mtp_supported", bridge_json_bool(arch == "qwen4_moe"))
+    o.push("mtp_active", bridge_json_bool(mtp_active))
+    o.push("mtp_compact_head", bridge_json_bool(mtp_compact))
     o.push("rendered_prompt_supported", bridge_json_bool(true))
     o.push("dflash_context_limit", std.json.Value.from_u64(0))
     o.push("lfm3_fixed_width", std.json.Value.from_u64(0))
@@ -1025,14 +1028,93 @@ priv fn nb_cache_owner(request: std.json.Value) -> str fails { CliError } {
     owner
 }
 
+priv fn nb_load_q4_mtp(mut model: NbModel, dev: metal.Device, dir: str, limit: u64) -> Option<Q4Mtp>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, metal.MetalSys } {
+    match move model {
+        .Qwen(q) => {
+            let opt = Q4Mtp.try_load(dev, dir, mut q.bank, limit, q.long is .Some(_))
+            model = .Qwen(q)
+            opt
+        }
+        other => {
+            model = other
+            .None
+        }
+    }
+}
+
+priv fn nb_mtp_close(move opt: Option<Q4Mtp>) needs { metal.MetalSys } {
+    match move opt {
+        .Some(mt) => mt.close(),
+        .None => {}
+    }
+}
+
+priv fn nb_mtp_reset_turn(mut opt: Option<Q4Mtp>) {
+    match move opt {
+        .Some(mt) => { mt.reset(); mt.reset_stats(); opt = .Some(mt) },
+        .None => { opt = .None },
+    }
+}
+
+priv fn nb_mtp_capture(mut opt: Option<Q4Mtp>, model: NbModel, chunk: [u32], start_pos: u64)
+    needs { metal.MetalSys } fails { metal.Error } {
+    match move opt {
+        .Some(mt) => {
+            match model {
+                .Qwen(q) => {
+                    let _ = try { mt.capture_prefill_hidden(q, chunk, start_pos, chunk.len())? } catch {
+                        metal.Error { message } => { opt = .Some(mt); fail metal.Error { message } },
+                    }
+                }
+                _ => {}
+            }
+            opt = .Some(mt)
+        }
+        .None => { opt = .None },
+    }
+}
+
+priv fn nb_mtp_cycle(mut opt: Option<Q4Mtp>, mut model: NbModel, anchor: u32, max_emit: u64) -> Vec<u32>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, metal.MetalSys } fails { metal.Error } {
+    match move opt {
+        .Some(mt) => {
+            match move model {
+                .Qwen(q) => {
+                    let out = try { mt.cycle(mut q, anchor, max_emit)? } catch {
+                        metal.Error { message } => {
+                            model = .Qwen(q)
+                            opt = .Some(mt)
+                            fail metal.Error { message }
+                        },
+                    }
+                    model = .Qwen(q)
+                    opt = .Some(mt)
+                    out
+                }
+                other => {
+                    model = other
+                    opt = .Some(mt)
+                    fail metal.Error { message: "lfm3: MTP requires Qwen4 model" }
+                }
+            }
+        }
+        .None => {
+            opt = .None
+            fail metal.Error { message: "lfm3: MTP not loaded" }
+        }
+    }
+}
+
 priv fn nano_bridge_generate(
     mut model: NbModel,
+    mut q4_mtp: Option<Q4Mtp>,
     mut text: NbText,
     arch: str,
     request: std.json.Value,
     capacity: u64,
     watcher: std.sys.SignalWatcher,
-) needs { std.sys.Stdio, metal.MetalSys, std.sys.Signals, std.sys.Fs, std.os.Libc }
+) needs { std.sys.Stdio, std.sys.Env, metal.MetalSys, std.sys.Signals, std.sys.Fs, std.os.Libc }
     fails { CliError, metal.Error, sampling.Error, std.sys.IoError } {
     let begin = std.perf.now_ns()
     let rid = req_string(request, "request_id")?
@@ -1078,6 +1160,8 @@ priv fn nano_bridge_generate(
     bridge_send(usage.finish())?
 
     model.reset(owner)?
+    nb_mtp_reset_turn(mut q4_mtp)
+    let use_mtp = arch == "qwen4_moe" && mode == .Greedy && settings.frequency == 0.0f32 && (q4_mtp is .Some(_))
     let compact_muse = arch == "muse_glimmer" && mode != .Logits
     if compact_muse { model.muse_output(mode) }
     let logits: Vec<f32> = if arch == "nemochonk" {
@@ -1101,7 +1185,9 @@ priv fn nano_bridge_generate(
         .Nano(_) => NANO_PF_MAX_T,
     }
     let prefill_info = if ids.len() <= chunk_limit {
-        model.prefill_into(ids.view_of(), want_prefill_logits, mut logits)?
+        let info = model.prefill_into(ids.view_of(), want_prefill_logits, mut logits)?
+        if use_mtp { nb_mtp_capture(mut q4_mtp, model, ids.view_of(), 0u64)? }
+        move info
     } else {
         let report = if request.get_view("prefill_progress") is .Some(v) { v.as_bool() == .Some(true) } else { false }
         let start = 0u64
@@ -1113,10 +1199,13 @@ priv fn nano_bridge_generate(
                 start = done
             } else {
                 if ids.len() - start <= chunk_limit {
-                    break model.prefill_into(ids[start..], want_prefill_logits, mut logits)?
+                    let info = model.prefill_into(ids[start..], want_prefill_logits, mut logits)?
+                    if use_mtp { nb_mtp_capture(mut q4_mtp, model, ids[start..], start)? }
+                    break info
                 }
                 let end = start + chunk_limit
                 let _ = model.prefill_into(ids[start..end], false, mut logits)?
+                if use_mtp { nb_mtp_capture(mut q4_mtp, model, ids[start..end], start)? }
                 start = end
             }
             if bridge_cancelled(watcher)? {
@@ -1153,13 +1242,19 @@ priv fn nano_bridge_generate(
     let first = prefill_end
     let last = prefill_end
     let emitted = Vec.new<u32>()
+    let pending_mtp = Vec.new<u32>()
+    let pending_idx = 0u64
     while !budget.done() {
         if bridge_cancelled(watcher)? {
             budget.cancel()
             bridge_send(turn_event("cancelled", rid).finish())?
             return
         }
-        let id = if compact_muse { model.muse_sample(settings.sampling_options, mut rng)? }
+        let id = if pending_idx < pending_mtp.len() {
+            let tok = pending_mtp[pending_idx]
+            pending_idx += 1u64
+            tok
+        } else if compact_muse { model.muse_sample(settings.sampling_options, mut rng)? }
             else { nb_choose_token(mut logits, settings, mode, history.view_of(), mut rng, greedy_hint)? }
         emitted.push(id)
         last = std.perf.now_ns()
@@ -1186,15 +1281,23 @@ priv fn nano_bridge_generate(
         if !more || stops.stopped() {
             break
         }
-        let step_info = model.step_into(id, true, mut logits)?
-        match move step_info {
-            .Nano(argmax) => { greedy_hint = .Some(argmax) }
-            .Qwen(v) => {
-                logits = v
-                greedy_hint = .None
+        if use_mtp {
+            if pending_idx >= pending_mtp.len() {
+                let rem_budget = settings.limit - budget.count()
+                pending_mtp = nb_mtp_cycle(mut q4_mtp, mut model, id, rem_budget)?
+                pending_idx = 0u64
             }
+        } else {
+            let step_info = model.step_into(id, true, mut logits)?
+            match move step_info {
+                .Nano(argmax) => { greedy_hint = .Some(argmax) }
+                .Qwen(v) => {
+                    logits = v
+                    greedy_hint = .None
+                }
+            }
+            if !compact_muse { nb_require_logits_checked(arch, logits.view_of())? }
         }
-        if !compact_muse { nb_require_logits_checked(arch, logits.view_of())? }
     }
     send_delta(rid, stops.feed(""), mut answer)?
     send_delta(rid, stops.finish(), mut answer)?
@@ -1232,9 +1335,18 @@ priv fn nano_bridge_generate(
     stats.push("decode_ns", std.json.Value.from_u64(if last > first { last - first } else { 0u64 }))
     stats.push("prefill_tps", std.json.Value.from_f64(prefill))
     stats.push("decode_tps", std.json.Value.from_f64(decode))
+    let (mtp_b, mtp_p, mtp_a) = match q4_mtp {
+        .Some(mt) => mt.stats(),
+        .None => (0u64, 0u64, 0u64),
+    }
     stats.push("dflash_blocks", std.json.Value.from_u64(0))
     stats.push("dflash_proposed", std.json.Value.from_u64(0))
     stats.push("dflash_accepted", std.json.Value.from_u64(0))
+    stats.push("mtp_blocks", std.json.Value.from_u64(mtp_b))
+    stats.push("mtp_proposed", std.json.Value.from_u64(mtp_p))
+    stats.push("mtp_accepted", std.json.Value.from_u64(mtp_a))
+    stats.push("mtp_proposed_tokens", std.json.Value.from_u64(mtp_p))
+    stats.push("mtp_accepted_tokens", std.json.Value.from_u64(mtp_a))
     let complete = turn_event("complete", rid)
     complete.push("stats", stats.finish())
     complete.push("token_hash", js_text(bridge_token_hash(emitted.view_of())))
@@ -1270,8 +1382,19 @@ pub fn nano_run_bridge(
     defer dev.close()
     let model = nb_load_model(arch, dev, dir, limit)?
     defer model.close()
+    let q4_mtp: Option<Q4Mtp> = if arch == "qwen4_moe" {
+        nb_load_q4_mtp(mut model, dev, dir, limit)
+    } else {
+        .None
+    }
+    defer nb_mtp_close(move q4_mtp)
+    let mtp_active = q4_mtp is .Some(_)
+    let mtp_compact = match q4_mtp {
+        .Some(mt) => mt.compact_active(),
+        .None => false,
+    }
     let load_seconds = (std.perf.now_ns() - load_start).to_f64() / 1_000_000_000.0
-    bridge_send(nb_ready_event(name, limit, load_seconds, arch, model_limit))?
+    bridge_send(nb_ready_event(name, limit, load_seconds, arch, model_limit, mtp_active, mtp_compact))?
 
     let reader = std.io.StdinLineReader.new(std.io.Options {
         max_line_bytes: bridge_MAX_LINE_BYTES,
@@ -1310,7 +1433,7 @@ pub fn nano_run_bridge(
                     let _ = bridge_cancelled(watcher)?
                     let request_id = bridge_field_str(request, "request_id")
                     let failure: Option<str> = try {
-                        let _ = nano_bridge_generate(mut model, mut text, arch, request, limit, watcher)?
+                        let _ = nano_bridge_generate(mut model, mut q4_mtp, mut text, arch, request, limit, watcher)?
                         Option<str>.None
                     } catch {
                         CliError { message } => .Some(message),

@@ -81,6 +81,14 @@ Rust (9.4 s vs 5.0 s on the 115-token RGBA probe and 9.5 s vs 7.5 s on the
 256×256 square probe, with `enc=5.09 s / pre=0.86 s / dec=2.84 s`). Set
 `TB_SVG_PROFILE=1` to print per-stage encoder timings on stderr.
 
+Qwen4-35B and Cyber-Frost-35B checkpoints carrying `mtp.*` also support
+opt-in native MTP speculative decoding in `lfm3_blood bridge` with
+`TB_QWEN4_MTP=1` (optional `TB_QWEN4_MTP_DEPTH=1..3`, `TB_QWEN4_MTP_COMPACT=0`,
+`TB_QWEN4_MTP_PROF=1`). Matching affine Q4 shortlist heads in
+`~/Library/Application Support/io.mlxl3.desktop/Drafts/qwen4-mtp-q4-v1/` are
+auto-selected via cosine check against `lm_head` (falling back to the full
+`lm_head` when absent).
+
 For a CPU reference check with the original Unlimited-SVG EXL3 8 bpw
 weights, set `TB_SVG_CHECKPOINT` to the checkpoint directory when running
 `python3 tools/build_lfm3.py --test`. The test reads all 12 SAM blocks and

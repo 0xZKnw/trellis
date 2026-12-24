@@ -757,11 +757,129 @@ priv fn pool_load_nano_batch_wave(
     true
 }
 
+priv fn pool_subspan_ok(a_shard: u64, a_off: u64, a_len: u64, b_shard: u64, b_off: u64, b_len: u64) -> bool {
+    if a_shard != b_shard { return false }
+    (a_off <= b_off && a_off + a_len == b_off) || (b_off <= a_off && b_off + b_len == a_off)
+}
+
+/// Multi-threaded batch loader for dtype-grouped Nano shards (e.g. WynnD QAD),
+/// where each expert's 8 tensors form three contiguous sub-spans in one shard:
+/// [w1.mul1, w2.mul1] (8 B), [w1.suh, w1.svh, w2.suh, w2.svh] (19,456 B) and
+/// [w1.trellis, w2.trellis] (1,572,864 B). Validates all Mul1 markers first
+/// before writing any payload byte, then loads up to 32 experts (64 groups)
+/// per parallel `preload_experts` call.
+priv fn pool_load_nano_3span_batch(
+    mut b: MoeBank,
+    key: str,
+    prefix: str,
+    ids: [u32],
+    slots: [u64],
+    n: u64,
+    threads: u32,
+) -> bool needs { std.sys.Fs, std.os.Libc, metal.MetalSys } fails { metal.Error } {
+    if n == 0u64 { return true }
+    if n > POOL_NANO_PRELOAD_MAX_GROUPS { return false }
+    if ids.len() < n || slots.len() < n { return false }
+    let t1 = b.get("$key.w1.trellis")?
+    let h1 = b.get("$key.w1.suh")?
+    let v1 = b.get("$key.w1.svh")?
+    let t2 = b.get("$key.w2.trellis")?
+    let h2 = b.get("$key.w2.suh")?
+    let v2 = b.get("$key.w2.svh")?
+
+    let m_counts = Vec.with_capacity<u32>(n)
+    let m_offs = Vec.with_capacity<u64>(n * 2u64)
+    let m_lens = Vec.with_capacity<u64>(n * 2u64)
+    let m_dsts = Vec.with_capacity<metal.Buffer>(n * 2u64)
+    let m_doffs = Vec.with_capacity<u64>(n * 2u64)
+    let m_marks = Vec.with_capacity<u8>(n * 2u64)
+
+    let all_w1 = Vec.with_capacity<[NanoTensorLoc; 4]>(n)
+    let all_w2 = Vec.with_capacity<[NanoTensorLoc; 4]>(n)
+    let shard0 = 0u64
+    for k in 0..n {
+        let id = ids[k]
+        let name = "$prefix.$id"
+        let w1 = pool_locate4(b, "$name.w1", 768, 4096)?
+        let w2 = pool_locate4(b, "$name.w2", 4096, 768)?
+        if k == 0u64 { shard0 = w1[0].shard }
+        let sh_ok = w1[0].shard == shard0 && w1[1].shard == shard0 && w1[2].shard == shard0 && w1[3].shard == shard0
+            && w2[0].shard == shard0 && w2[1].shard == shard0 && w2[2].shard == shard0 && w2[3].shard == shard0
+        if !sh_ok { return false }
+        if !pool_subspan_ok(w1[0].shard, w1[0].file_off, w1[0].byte_len, w2[0].shard, w2[0].file_off, w2[0].byte_len) { return false }
+        if !pool_subspan_ok(w1[1].shard, w1[1].file_off, w1[1].byte_len, w2[1].shard, w2[1].file_off, w2[1].byte_len) { return false }
+        let s_min = std.num.min<u64>(std.num.min<u64>(w1[2].file_off, w1[3].file_off), std.num.min<u64>(w2[2].file_off, w2[3].file_off))
+        let s_max = std.num.max<u64>(std.num.max<u64>(w1[2].file_off + w1[2].byte_len, w1[3].file_off + w1[3].byte_len),
+                                     std.num.max<u64>(w2[2].file_off + w2[2].byte_len, w2[3].file_off + w2[3].byte_len))
+        let s_sum = w1[2].byte_len + w1[3].byte_len + w2[2].byte_len + w2[3].byte_len
+        if s_max < s_min || s_max - s_min != s_sum { return false }
+
+        m_counts.push(2u32)
+        m_offs.push(w1[0].file_off)
+        m_offs.push(w2[0].file_off)
+        m_lens.push(w1[0].byte_len)
+        m_lens.push(w2[0].byte_len)
+        m_dsts.push(t1.clone())
+        m_dsts.push(t2.clone())
+        m_doffs.push(0u64)
+        m_doffs.push(0u64)
+        m_marks.push(1u8)
+        m_marks.push(1u8)
+        all_w1.push(w1)
+        all_w2.push(w2)
+    }
+
+    let fd_raw = b.shards.shard_fd(shard0)?
+    let m_threads: u32 = if n <= 4u64 { 1u32 } else { 2u32 }
+    metal.Buffer.preload_experts(
+        fd_raw, m_counts.view_of(), m_offs.view_of(), m_lens.view_of(),
+        m_dsts.view_of(), m_doffs.view_of(), m_marks.view_of(), m_threads,
+    )?
+
+    // Phase 2: load suh/svh + trellis groups in parallel (max 32 experts = 64 groups/call).
+    let start = 0u64
+    while start < n {
+        let sub = if n - start < 32u64 { n - start } else { 32u64 }
+        let counts = Vec.with_capacity<u32>(sub * 2u64)
+        let offs = Vec.with_capacity<u64>(sub * 6u64)
+        let lens = Vec.with_capacity<u64>(sub * 6u64)
+        let dsts = Vec.with_capacity<metal.Buffer>(sub * 6u64)
+        let doffs = Vec.with_capacity<u64>(sub * 6u64)
+        let marks = Vec.with_capacity<u8>(sub * 6u64)
+        for j in 0..sub {
+            let k = start + j
+            let w1 = all_w1[k]
+            let w2 = all_w2[k]
+            let s = slots[k]
+            // Group 0: 4 scale tensors (w1.suh, w1.svh, w2.suh, w2.svh)
+            counts.push(4u32)
+            offs.push(w1[2].file_off); offs.push(w1[3].file_off); offs.push(w2[2].file_off); offs.push(w2[3].file_off)
+            lens.push(w1[2].byte_len); lens.push(w1[3].byte_len); lens.push(w2[2].byte_len); lens.push(w2[3].byte_len)
+            dsts.push(h1.clone()); dsts.push(v1.clone()); dsts.push(h2.clone()); dsts.push(v2.clone())
+            doffs.push(s * 1536u64); doffs.push(s * 8192u64); doffs.push(s * 8192u64); doffs.push(s * 1536u64)
+            marks.push(0u8); marks.push(0u8); marks.push(0u8); marks.push(0u8)
+            // Group 1: 2 trellis tensors (w1.trellis, w2.trellis)
+            counts.push(2u32)
+            offs.push(w1[1].file_off); offs.push(w2[1].file_off)
+            lens.push(w1[1].byte_len); lens.push(w2[1].byte_len)
+            dsts.push(t1.clone()); dsts.push(t2.clone())
+            doffs.push(s * 786432u64); doffs.push(s * 786432u64)
+            marks.push(0u8); marks.push(0u8)
+        }
+        metal.Buffer.preload_experts(
+            fd_raw, counts.view_of(), offs.view_of(), lens.view_of(),
+            dsts.view_of(), doffs.view_of(), marks.view_of(), threads,
+        )?
+        start += sub
+    }
+    true
+}
+
 /// Load up to 160 missed experts of one prefill wave. Splits the miss list
 /// into runs of at most POOL_NANO_PRELOAD_MAX_GROUPS (64) experts that share
 /// the contiguous single-shard template, so both C helpers stay inside their
 /// 1..64 group limit. Runs that cannot use a batch helper fall back to the
-/// per-expert copy path. Slot contents are written only for the given misses.
+/// 3-span batch loader (WynnD QAD dtype-grouped shards) then per-expert copy.
 priv fn pool_load_nano_wave(
     mut c: ExpertPool,
     mut b: MoeBank,
@@ -788,6 +906,12 @@ priv fn pool_load_nano_wave(
                 if c.nano_shard[layer * 512u64 + idk.to_u64()] != shard0 { break }
                 end += 1u64
             }
+        } else {
+            while end < misses && end - done < POOL_NANO_PRELOAD_MAX_GROUPS {
+                let idk = miss_ids[end]
+                if pool_nano_meta(mut c, b, layer, idk)? { break }
+                end += 1u64
+            }
         }
         let chunk = end - done
         let ids = miss_ids[done..done + chunk]
@@ -803,7 +927,12 @@ priv fn pool_load_nano_wave(
         } else {
             false
         }
-        if !loaded && !generic {
+        let grouped3 = if !loaded && !generic {
+            pool_load_nano_3span_batch(mut b, key, prefix, ids, slots, chunk, threads)?
+        } else {
+            false
+        }
+        if !loaded && !generic && !grouped3 {
             for m in 0..chunk {
                 let slot = slots[m]
                 let id = ids[m]
@@ -1002,6 +1131,10 @@ fn ExpertPool.select(mut c: ExpertPool, mut b: MoeBank, layer: u64, prefix: str,
         }
         if !loaded && misses > 0u64 {
             loaded = pool_load_nano_batch(mut b, key, prefix, miss_ids, miss_slots, misses)?
+        }
+        if !loaded && misses > 0u64 {
+            let threads: u32 = if misses <= 1u64 { 1u32 } else if misses <= 3u64 { 2u32 } else { 4u32 }
+            loaded = pool_load_nano_3span_batch(mut b, key, prefix, miss_ids[0..misses], miss_slots[0..misses], misses, threads)?
         }
         if !loaded {
             for m in 0..misses {

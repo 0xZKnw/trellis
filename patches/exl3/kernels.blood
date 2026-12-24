@@ -1,0 +1,900 @@
+namespace exl3
+
+// ExLlamaV3 serialized format and procedural codebooks (see NOTICE.md).
+const EXL3_MSL: str = """
+#include <metal_stdlib>
+using namespace metal;
+struct Shape { uint rows, cols, rate2, book; };
+struct ScaleShape { uint width, total; };
+struct HadShape { uint n, tg; };
+struct QmmShape { uint rows, cols, rate2, book, batch; };
+struct ProjectShape { uint width, blocks, batch; };
+
+// Adjacent symbols occupy rate2 bits together, even for fractional rates.
+// One writer per little-endian uint. The earliest stream bit is bit 31.
+kernel void pack_tiles(device const ushort* symbols [[buffer(0)]],
+                       device uint* packed [[buffer(1)]], constant Shape& m [[buffer(2)]],
+                       uint word [[thread_position_in_grid]]) {
+    uint rate = m.rate2;
+    if (word >= (m.rows * m.cols / 64) * rate) return;
+    uint pair = (word * 32ul) / rate;
+    uint skip = (word * 32ul) % rate;
+    uint odd = (rate + 1) / 2;
+    uint bits = 0;
+    for (uint left = 32; left != 0; ++pair) {
+        uint v = (uint(symbols[2 * pair]) << odd) |
+                 (uint(symbols[2 * pair + 1]) & ((1u << odd) - 1));
+        uint n = min(left, rate - skip);
+        bits = (bits << n) | ((v >> (rate - skip - n)) & ((1u << n) - 1));
+        left -= n;
+        skip = 0;
+    }
+    packed[word] = bits;
+}
+
+// Low 32 bits of the stream ending at 'end' (exclusive). Never read
+// the previous tile, even for the first symbol of a new tile.
+inline uint window(device const uint* tile, uint rate, uint end) {
+    uint i = (end - 1) >> 5;
+    uint prev = i == 0 ? 4 * rate - 1 : i - 1;
+    return uint(((ulong(tile[prev]) << 32) | tile[i]) >> ((0u - end) & 31));
+}
+
+inline half lookup(ushort s, uint book) {
+    if (book == 2) {
+        uint v = uint(s) * 0x83dcd12du;
+        uint sums = (v & 0x00ff00ffu) + ((v >> 8) & 0x00ff00ffu);
+        half h = half(1024 + (sums & 65535) + (sums >> 16));
+        return fma(h, as_type<half>(ushort(0x1eee)), as_type<half>(ushort(0xc931)));
+    }
+    uint v = book == 0 ? uint(s) * 89226354u + 64248484u : uint(s) * 0xcbac1fedu;
+    half2 pair = as_type<half2>((v & 0x8fff8fffu) ^ 0x3b603b60u);
+    return pair.x + pair.y;
+}
+
+kernel void decode_tiles(device const uint* packed [[buffer(0)]],
+                         device ushort* states [[buffer(1)]], device half* values [[buffer(2)]],
+                         constant Shape& m [[buffer(3)]], uint i [[thread_position_in_grid]]) {
+    uint end = (((i & 255) + 1) * m.rate2) / 2;
+    ushort s = ushort(window(packed + (i / 256) * (4 * m.rate2), m.rate2, end));
+    states[i] = s;
+    values[i] = lookup(s, m.book);
+}
+
+// Four consecutive states span <=32 bits through K=5. For larger rates
+// split at the second symbol. All shifts here are strictly below 32.
+inline float4 weights(device const uint* tile, uint end, uint rate, uint book) {
+    uint lo = window(tile, rate, end);
+    uint hi = rate <= 10 ? lo >> rate : window(tile, rate, end - rate);
+    uint odd = (rate + 1) / 2;
+    return float4(lookup(ushort(hi >> odd), book), lookup(ushort(hi), book),
+                  lookup(ushort(lo >> odd), book), lookup(ushort(lo), book));
+}
+
+// MCG codebook for the specialized K=4/5/6/7 paths. Exact same half
+// arithmetic as lookup(..., 1), with no runtime codebook branch.
+inline half mcg_lookup(ushort s) {
+    uint v = uint(s) * 0xcbac1fedu;
+    half2 pair = as_type<half2>((v & 0x8fff8fffu) ^ 0x3b603b60u);
+    return pair.x + pair.y;
+}
+
+struct State8 {
+    ushort4 a;
+    ushort4 b;
+};
+
+// Eight consecutive 16-bit states for K bits per symbol. The 8 symbols and
+// their preceding 16-K history bits occupy 16+7K bits (44/51/58 for K=4/5/6),
+// so two shifted input words hold all of them without 64-bit arithmetic.
+// Every slice offset below is a compile-time constant for its K.
+inline State8 decode_k4(uint lo, uint hi) {
+    State8 st;
+    st.a = ushort4(ushort(lo >> 16), ushort(lo >> 12), ushort(lo >> 8), ushort(lo >> 4));
+    st.b = ushort4(ushort(lo), ushort((lo << 4) | (hi >> 28)),
+                   ushort((lo << 8) | (hi >> 24)), ushort((lo << 12) | (hi >> 20)));
+    return st;
+}
+
+inline State8 decode_k5(uint lo, uint hi) {
+    State8 st;
+    st.a = ushort4(ushort(lo >> 16), ushort(lo >> 11), ushort(lo >> 6), ushort(lo >> 1));
+    st.b = ushort4(ushort((lo << 4) | (hi >> 28)), ushort((lo << 9) | (hi >> 23)),
+                   ushort((lo << 14) | (hi >> 18)), ushort(hi >> 13));
+    return st;
+}
+
+inline State8 decode_k6(uint lo, uint hi) {
+    State8 st;
+    st.a = ushort4(ushort(lo >> 16), ushort(lo >> 10), ushort(lo >> 4),
+                   ushort((lo << 2) | (hi >> 30)));
+    st.b = ushort4(ushort((lo << 8) | (hi >> 24)), ushort((lo << 14) | (hi >> 18)),
+                   ushort(hi >> 12), ushort(hi >> 6));
+    return st;
+}
+
+// K=7 spans 65 bits (16 + 7*7): the final state reaches one bit below
+// the 64-bit window assembled from p0..p2.
+inline State8 decode_k7(uint lo, uint hi, uint extra) {
+    State8 st;
+    st.a = ushort4(ushort(lo >> 16), ushort(lo >> 9), ushort(lo >> 2),
+                   ushort((hi >> 27) | (lo << 5)));
+    st.b = ushort4(ushort((hi >> 20) | (lo << 12)), ushort(hi >> 13),
+                   ushort(hi >> 6), ushort(((hi & 0x7fff) << 1) | extra));
+    return st;
+}
+
+// K=8 spans 16 + 7*8 = 72 bits: the final state takes eight bits from the
+// third shifted word. Three words still suffice at the fixed 24-bit offset.
+inline State8 decode_k8(uint lo, uint hi, uint extra) {
+    State8 st;
+    st.a = ushort4(ushort(lo >> 16), ushort(lo >> 8), ushort(lo),
+                   ushort((lo << 8) | (hi >> 24)));
+    st.b = ushort4(ushort(hi >> 16), ushort(hi >> 8), ushort(hi),
+                   ushort((hi << 8) | (extra & 0xffu)));
+    return st;
+}
+
+// One SIMD group accumulates columns c and c+8. Each lane consumes eight
+// adjacent states and reuses the same four input elements for both columns.
+// For packed integer K=4/5/6/7/8 MCG, the eight states are extracted from one
+// contiguous 2..3 uint window per lane and tile instead of two circular
+// window() calls; all other shapes keep the generic path unchanged.
+struct FastWindow {
+    uint offset, i0, i1, i2;
+    bool third;
+};
+
+template<uint K>
+inline FastWindow fast_window(uint c, uint r) {
+    const uint tile_words = 8 * K;
+    uint base = 32 * c + 8 * r;
+    uint start = (base + 1) * K + (base == 0 ? tile_words * 32 : 0) - 16;
+    FastWindow fw;
+    fw.offset = ((8 * r + 1) * K - 16) & 31;
+    fw.i0 = start >> 5;
+    fw.i1 = fw.i0 + 1;
+    if (fw.i1 == tile_words) fw.i1 = 0;
+    fw.i2 = fw.i1 + 1;
+    if (fw.i2 == tile_words) fw.i2 = 0;
+    fw.third = K != 4 && fw.offset + 16 + 7 * K > 64;
+    return fw;
+}
+
+template<uint K>
+inline State8 decode_state(uint lo, uint hi, uint extra) {
+    if (K == 4) return decode_k4(lo, hi);
+    if (K == 5) return decode_k5(lo, hi);
+    if (K == 6) return decode_k6(lo, hi);
+    if (K == 8) return decode_k8(lo, hi, extra);
+    return decode_k7(lo, hi, extra);
+}
+
+struct W8 {
+    float4 lo;
+    float4 hi;
+};
+
+inline W8 mcg_weights(State8 st) {
+    W8 out;
+    out.lo = float4(mcg_lookup(st.a.x), mcg_lookup(st.a.y),
+                    mcg_lookup(st.a.z), mcg_lookup(st.a.w));
+    out.hi = float4(mcg_lookup(st.b.x), mcg_lookup(st.b.y),
+                    mcg_lookup(st.b.z), mcg_lookup(st.b.w));
+    return out;
+}
+
+template<uint K>
+inline W8 fast_weights(device const uint* w, FastWindow fw) {
+    uint p0 = w[fw.i0];
+    uint p1 = w[fw.i1];
+    uint p2 = fw.third ? w[fw.i2] : 0u;
+    uint offset = fw.offset;
+    uint lo = (p0 << offset) | (p1 >> (32 - offset));
+    uint hi = (p1 << offset) | (p2 >> (32 - offset));
+    uint extra = 0u;
+    if (K == 7) extra = (p2 >> (31 - offset)) & 1u;
+    else if (K == 8) extra = p2;
+    return mcg_weights(decode_state<K>(lo, hi, extra));
+}
+
+kernel void qmv(device const uint* packed [[buffer(0)]], device const half2* x [[buffer(1)]],
+                device half* y [[buffer(2)]], constant Shape& m [[buffer(3)]],
+                uint group [[threadgroup_position_in_grid]],
+                uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    uint pair = group * 4 + simd;
+    uint c = pair & 7;
+    uint r = lane & 3;
+    uint rate2 = m.rate2;
+    uint end = ((c * 4 + r) * 4 + 2) * rate2;
+    uint tile_words = 4 * rate2;
+    float2 acc = 0;
+    for (uint t = lane / 4; t < m.rows / 16; t += 8) {
+        uint tile = t * (m.cols / 16) + pair / 8;
+        device const uint* w = packed + tile * tile_words;
+        float4 a = float4(half4(x[t * 8 + r], x[t * 8 + r + 4]));
+        acc.x += dot(a, weights(w, end, rate2, m.book));
+        acc.y += dot(a, weights(w, end + 2 * rate2, rate2, m.book));
+    }
+    acc = simd_sum(acc);
+    if (lane == 0) {
+        uint j = (pair / 8) * 16 + c;
+        y[j] = half(acc.x);
+        y[j + 8] = half(acc.y);
+    }
+}
+
+template<uint K>
+inline void qmv_coal16_fast(device const uint* packed, device const half2* x,
+                            constant Shape& m, uint col_tile,
+                            uint simd, uint lane, threadgroup float* partials,
+                            device half* y) {
+    uint r = lane & 3;
+    uint c = lane >> 2;
+    uint t0 = simd;
+    FastWindow fw = fast_window<K>(c, r);
+    uint col_tiles = m.cols / 16;
+    uint rows16 = m.rows / 16;
+    uint t = t0;
+    device const uint* w = packed + (t * col_tiles + col_tile) * (8 * K);
+    device const half2* xp = x + t * 8 + r;
+    uint stride = 64 * K * col_tiles;
+    float2 acc = 0;
+    for (; t < rows16; t += 8, w += stride, xp += 64) {
+        float4 a = float4(half4(xp[0], xp[4]));
+        W8 ww = fast_weights<K>(w, fw);
+        acc.x += dot(a, ww.lo);
+        acc.y += dot(a, ww.hi);
+    }
+    uint l_old = 4 * t0 + r;
+    partials[c * 32 + l_old] = acc.x;
+    partials[(c + 8) * 32 + l_old] = acc.y;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint slot = simd * 2;
+    for (uint u = 0; u < 2; ++u) {
+        uint s = slot + u;
+        float total = simd_sum(partials[s * 32 + lane]);
+        if (lane == 0) {
+            uint local_c = s & 7;
+            uint col = col_tile * 16 + local_c + (s >= 8 ? 8 : 0);
+            y[col] = half(total);
+        }
+    }
+}
+
+kernel void qmv_coal16(device const uint* packed [[buffer(0)]], device const half2* x [[buffer(1)]],
+                       device half* y [[buffer(2)]], constant Shape& m [[buffer(3)]],
+                       uint group [[threadgroup_position_in_grid]],
+                       uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float partials[512];
+    uint col_tile = group;
+    uint rate2 = m.rate2;
+    if (m.book == 1 && rate2 == 8) {
+        qmv_coal16_fast<4>(packed, x, m, col_tile, simd, lane, partials, y);
+    } else if (m.book == 1 && rate2 == 10) {
+        qmv_coal16_fast<5>(packed, x, m, col_tile, simd, lane, partials, y);
+    } else if (m.book == 1 && rate2 == 12) {
+        qmv_coal16_fast<6>(packed, x, m, col_tile, simd, lane, partials, y);
+    } else if (m.book == 1 && rate2 == 16) {
+        qmv_coal16_fast<8>(packed, x, m, col_tile, simd, lane, partials, y);
+    } else {
+        qmv_coal16_fast<7>(packed, x, m, col_tile, simd, lane, partials, y);
+    }
+}
+
+// In-place per-column scaling of a row-major [vectors, width] half buffer.
+kernel void scale_columns(device half* data [[buffer(0)]],
+                          device const float* scales [[buffer(1)]],
+                          constant ScaleShape& m [[buffer(2)]],
+                          uint gid [[thread_position_in_grid]]) {
+    if (gid >= m.total) return;
+    uint col = gid % m.width;
+    data[gid] = half(float(data[gid]) * scales[col]);
+}
+
+// In-place normalized Walsh-Hadamard transform (Sylvester order) on each
+// contiguous row of n half elements. One threadgroup per row.
+kernel void hadamard_rows(device half* data [[buffer(0)]],
+                          constant HadShape& m [[buffer(1)]],
+                          threadgroup float* sh [[threadgroup(0)]],
+                          uint row [[threadgroup_position_in_grid]],
+                          uint tid [[thread_index_in_threadgroup]]) {
+    uint n = m.n;
+    uint tg = m.tg;
+    device half* x = data + row * n;
+    for (uint i = tid; i < n; i += tg) sh[i] = float(x[i]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint len = 1; len < n; len <<= 1) {
+        for (uint k = tid; k < (n >> 1); k += tg) {
+            uint block = k / len;
+            uint offset = k - block * len;
+            uint i = block * (len << 1) + offset;
+            float a = sh[i];
+            float b = sh[i + len];
+            sh[i] = a + b;
+            sh[i + len] = a - b;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    float norm = 1.0f / sqrt(float(n));
+    for (uint i = tid; i < n; i += tg) x[i] = half(sh[i] * norm);
+}
+
+// Batched y[b] = x[b] W for row-major batches, decoding packed weights on the
+// fly. Reuse each decoded weight across rows, preserving the dot product
+// and reduction order of qmv. Smaller tiles limit register use for short batches.
+template<uint P, uint rows_per_group, uint K, bool all_rows>
+inline void qmm_fast(device const uint* packed, device const half2* x,
+                     device half* y, constant QmmShape& m,
+                     uint pair_base, uint r, uint lane, uint b0) {
+    FastWindow fw[P];
+    uint c[P];
+    #pragma unroll
+    for (uint p = 0; p < P; ++p) {
+        uint pair = pair_base + p;
+        c[p] = pair & 7;
+        fw[p] = fast_window<K>(c[p], r);
+    }
+    uint row_pairs = m.rows / 2;
+    uint col_tiles = m.cols / 16;
+    uint rows16 = m.rows / 16;
+    uint col_tile = pair_base / 8;
+    uint t = lane / 4;
+    device const uint* w = packed + (t * col_tiles + col_tile) * (8 * K);
+    device const half2* xp = x + b0 * row_pairs + t * 8 + r;
+    uint stride = 64 * K * col_tiles;
+    float2 acc[P][rows_per_group] = {};
+    for (; t < rows16; t += 8, w += stride, xp += 64) {
+        W8 ww[P];
+        #pragma unroll
+        for (uint p = 0; p < P; ++p) {
+            ww[p] = fast_weights<K>(w, fw[p]);
+        }
+        #pragma unroll
+        for (uint b = 0; b < rows_per_group; ++b) {
+            if (all_rows || b0 + b < m.batch) {
+                device const half2* xb = xp + b * row_pairs;
+                float4 a = float4(half4(xb[0], xb[4]));
+                #pragma unroll
+                for (uint p = 0; p < P; ++p) {
+                    acc[p][b].x += dot(a, ww[p].lo);
+                    acc[p][b].y += dot(a, ww[p].hi);
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (uint p = 0; p < P; ++p) {
+        uint j = col_tile * 16 + c[p];
+        #pragma unroll
+        for (uint b = 0; b < rows_per_group; ++b) {
+            if (all_rows || b0 + b < m.batch) {
+                float2 total = simd_sum(acc[p][b]);
+                if (lane == 0) {
+                    uint base = (b0 + b) * m.cols + j;
+                    y[base] = half(total.x);
+                    y[base + 8] = half(total.y);
+                }
+            }
+        }
+    }
+}
+
+template<uint P, uint rows_per_group>
+inline void qmm_rows(device const uint* packed, device const half2* x,
+                     device half* y, constant QmmShape& m,
+                     uint gid, uint simd, uint lane) {
+    uint cgroups = m.cols / (8 * P);
+    uint bgroup = gid / cgroups;
+    uint cgroup = gid - bgroup * cgroups;
+    uint pair_base = (cgroup * 4 + simd) * P;
+    uint r = lane & 3;
+    uint b0 = bgroup * rows_per_group;
+    uint rate2 = m.rate2;
+    if (m.book == 1 && rate2 == 8) {
+        if (b0 + rows_per_group <= m.batch)
+            qmm_fast<P, rows_per_group, 4, true>(packed, x, y, m, pair_base, r, lane, b0);
+        else
+            qmm_fast<P, rows_per_group, 4, false>(packed, x, y, m, pair_base, r, lane, b0);
+    } else if (m.book == 1 && rate2 == 10) {
+        if (b0 + rows_per_group <= m.batch)
+            qmm_fast<P, rows_per_group, 5, true>(packed, x, y, m, pair_base, r, lane, b0);
+        else
+            qmm_fast<P, rows_per_group, 5, false>(packed, x, y, m, pair_base, r, lane, b0);
+    } else if (m.book == 1 && rate2 == 12) {
+        if (b0 + rows_per_group <= m.batch)
+            qmm_fast<P, rows_per_group, 6, true>(packed, x, y, m, pair_base, r, lane, b0);
+        else
+            qmm_fast<P, rows_per_group, 6, false>(packed, x, y, m, pair_base, r, lane, b0);
+    } else if (m.book == 1 && rate2 == 14) {
+        if (b0 + rows_per_group <= m.batch)
+            qmm_fast<P, rows_per_group, 7, true>(packed, x, y, m, pair_base, r, lane, b0);
+        else
+            qmm_fast<P, rows_per_group, 7, false>(packed, x, y, m, pair_base, r, lane, b0);
+    } else if (m.book == 1 && rate2 == 16) {
+        if (b0 + rows_per_group <= m.batch)
+            qmm_fast<P, rows_per_group, 8, true>(packed, x, y, m, pair_base, r, lane, b0);
+        else
+            qmm_fast<P, rows_per_group, 8, false>(packed, x, y, m, pair_base, r, lane, b0);
+    } else {
+        uint pair = pair_base;
+        uint c = pair & 7;
+        uint end = ((c * 4 + r) * 4 + 2) * rate2;
+        uint row_pairs = m.rows / 2;
+        float2 acc[rows_per_group] = {};
+        for (uint t = lane / 4; t < m.rows / 16; t += 8) {
+            uint tile = t * (m.cols / 16) + pair / 8;
+            device const uint* w = packed + tile * (4 * rate2);
+            float4 w0 = weights(w, end, rate2, m.book);
+            float4 w1 = weights(w, end + 2 * rate2, rate2, m.book);
+            uint idx = t * 8 + r;
+            #pragma unroll
+            for (uint b = 0; b < rows_per_group; ++b) {
+                if (b0 + b < m.batch) {
+                    uint ix = (b0 + b) * row_pairs + idx;
+                    float4 a = float4(half4(x[ix], x[ix + 4]));
+                    acc[b].x += dot(a, w0);
+                    acc[b].y += dot(a, w1);
+                }
+            }
+        }
+        uint j = (pair / 8) * 16 + c;
+        #pragma unroll
+        for (uint b = 0; b < rows_per_group; ++b) {
+            if (b0 + b < m.batch) {
+                float2 total = simd_sum(acc[b]);
+                if (lane == 0) {
+                    uint base = (b0 + b) * m.cols + j;
+                    y[base] = half(total.x);
+                    y[base + 8] = half(total.y);
+                }
+            }
+        }
+    }
+}
+
+kernel void qmm4(device const uint* packed [[buffer(0)]], device const half2* x [[buffer(1)]],
+                 device half* y [[buffer(2)]], constant QmmShape& m [[buffer(3)]],
+                 uint gid [[threadgroup_position_in_grid]],
+                 uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    qmm_rows<1, 4>(packed, x, y, m, gid, simd, lane);
+}
+
+kernel void qmm8(device const uint* packed [[buffer(0)]], device const half2* x [[buffer(1)]],
+                 device half* y [[buffer(2)]], constant QmmShape& m [[buffer(3)]],
+                 uint gid [[threadgroup_position_in_grid]],
+                 uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    qmm_rows<1, 8>(packed, x, y, m, gid, simd, lane);
+}
+
+kernel void qmm(device const uint* packed [[buffer(0)]], device const half2* x [[buffer(1)]],
+                 device half* y [[buffer(2)]], constant QmmShape& m [[buffer(3)]],
+                 uint gid [[threadgroup_position_in_grid]],
+                 uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    qmm_rows<1, 16>(packed, x, y, m, gid, simd, lane);
+}
+
+kernel void qmm4p2(device const uint* packed [[buffer(0)]], device const half2* x [[buffer(1)]],
+                 device half* y [[buffer(2)]], constant QmmShape& m [[buffer(3)]],
+                 uint gid [[threadgroup_position_in_grid]],
+                 uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    qmm_rows<2, 4>(packed, x, y, m, gid, simd, lane);
+}
+
+// Coalesced batched QMM: one 256-thread group covers all 16 output columns of
+// a tile for R batch rows. Each warp owns one row-tile residue class; lanes
+// cover the full 16x16 tile so packed words are read contiguously. Partial
+// sums are then reduced in the prior lane order and simd_sum tree for
+// bitwise parity.
+template<uint R, uint K, bool all_rows>
+inline void qmm_coal_fast(device const uint* packed, device const half2* x,
+                          device half* y, constant QmmShape& m,
+                          uint col_tile, uint b0, uint simd, uint lane,
+                          threadgroup float* shared) {
+    uint r = lane & 3;
+    uint c = lane >> 2;
+    uint t0 = simd;
+    FastWindow fw = fast_window<K>(c, r);
+    uint col_tiles = m.cols / 16;
+    uint rows16 = m.rows / 16;
+    uint row_pairs = m.rows / 2;
+    device const uint* w = packed + (t0 * col_tiles + col_tile) * (8 * K);
+    device const half2* xp = x + b0 * row_pairs + t0 * 8 + r;
+    uint stride = 64 * K * col_tiles;
+    float2 acc[R] = {};
+    for (uint t = t0; t < rows16; t += 8, w += stride, xp += 64) {
+        W8 ww = fast_weights<K>(w, fw);
+        #pragma unroll
+        for (uint b = 0; b < R; ++b) {
+            if (all_rows || b0 + b < m.batch) {
+                device const half2* xb = xp + b * row_pairs;
+                float4 a = float4(half4(xb[0], xb[4]));
+                acc[b].x += dot(a, ww.lo);
+                acc[b].y += dot(a, ww.hi);
+            }
+        }
+    }
+    uint l_old = 4 * t0 + r;
+    #pragma unroll
+    for (uint b = 0; b < R; ++b) {
+        if (all_rows || b0 + b < m.batch) {
+            shared[((c) * R + b) * 32 + l_old] = acc[b].x;
+            shared[((c + 8) * R + b) * 32 + l_old] = acc[b].y;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    #pragma unroll
+    for (uint b = 0; b < R; ++b) {
+        if (all_rows || b0 + b < m.batch) {
+            float total0 = simd_sum(shared[((simd) * R + b) * 32 + lane]);
+            float total1 = simd_sum(shared[((simd + 8) * R + b) * 32 + lane]);
+            if (lane == 0) {
+                uint base = (b0 + b) * m.cols + col_tile * 16 + simd;
+                y[base] = half(total0);
+                y[base + 8] = half(total1);
+            }
+        }
+    }
+}
+
+template<uint R>
+inline void qmm_coal_rows(device const uint* packed, device const half2* x,
+                          device half* y, constant QmmShape& m,
+                          uint gid, uint simd, uint lane, threadgroup float* shared) {
+    uint cgroups = m.cols / 16;
+    uint bgroup = gid / cgroups;
+    uint col_tile = gid - bgroup * cgroups;
+    uint b0 = bgroup * R;
+    uint rate2 = m.rate2;
+    if (m.book == 1 && rate2 == 8) {
+        if (b0 + R <= m.batch)
+            qmm_coal_fast<R, 4, true>(packed, x, y, m, col_tile, b0, simd, lane, shared);
+        else
+            qmm_coal_fast<R, 4, false>(packed, x, y, m, col_tile, b0, simd, lane, shared);
+    } else if (m.book == 1 && rate2 == 10) {
+        if (b0 + R <= m.batch)
+            qmm_coal_fast<R, 5, true>(packed, x, y, m, col_tile, b0, simd, lane, shared);
+        else
+            qmm_coal_fast<R, 5, false>(packed, x, y, m, col_tile, b0, simd, lane, shared);
+    } else if (m.book == 1 && rate2 == 12) {
+        if (b0 + R <= m.batch)
+            qmm_coal_fast<R, 6, true>(packed, x, y, m, col_tile, b0, simd, lane, shared);
+        else
+            qmm_coal_fast<R, 6, false>(packed, x, y, m, col_tile, b0, simd, lane, shared);
+    } else if (m.book == 1 && rate2 == 14) {
+        if (b0 + R <= m.batch)
+            qmm_coal_fast<R, 7, true>(packed, x, y, m, col_tile, b0, simd, lane, shared);
+        else
+            qmm_coal_fast<R, 7, false>(packed, x, y, m, col_tile, b0, simd, lane, shared);
+    } else if (m.book == 1 && rate2 == 16) {
+        if (b0 + R <= m.batch)
+            qmm_coal_fast<R, 8, true>(packed, x, y, m, col_tile, b0, simd, lane, shared);
+        else
+            qmm_coal_fast<R, 8, false>(packed, x, y, m, col_tile, b0, simd, lane, shared);
+    }
+}
+
+kernel void qmm4c(device const uint* packed [[buffer(0)]], device const half2* x [[buffer(1)]],
+                  device half* y [[buffer(2)]], constant QmmShape& m [[buffer(3)]],
+                  uint gid [[threadgroup_position_in_grid]],
+                  uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float shared[512 * 4];
+    qmm_coal_rows<4>(packed, x, y, m, gid, simd, lane, shared);
+}
+
+kernel void qmm8c(device const uint* packed [[buffer(0)]], device const half2* x [[buffer(1)]],
+                  device half* y [[buffer(2)]], constant QmmShape& m [[buffer(3)]],
+                  uint gid [[threadgroup_position_in_grid]],
+                  uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float shared[512 * 8];
+    qmm_coal_rows<8>(packed, x, y, m, gid, simd, lane, shared);
+}
+
+kernel void qmm16c(device const uint* packed [[buffer(0)]], device const half2* x [[buffer(1)]],
+                   device half* y [[buffer(2)]], constant QmmShape& m [[buffer(3)]],
+                   uint gid [[threadgroup_position_in_grid]],
+                   uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float shared[512 * 16];
+    qmm_coal_rows<16>(packed, x, y, m, gid, simd, lane, shared);
+}
+
+// One block of 128: low four butterfly stages, F16 boundary, high three
+// stages, then the caller applies the F16 output boundary and normalization.
+inline void fwht128_rounded(threadgroup float* work, uint tid) {
+    for (uint stride = 1u; stride <= 64u; stride <<= 1) {
+        if (tid < 64u) {
+            uint block = tid / stride;
+            uint offset = tid - block * stride;
+            uint i = (block << 1) * stride + offset;
+            float a = work[i];
+            float b = work[i + stride];
+            work[i] = a + b;
+            work[i + stride] = a - b;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (stride == 8u) {
+            work[tid] = float(half(work[tid]));
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+}
+
+// Trellis input prologue: FP32 -> FP16, multiply raw F16 suh in FP16, then
+// block-128 Hadamard with FP32 butterflies, F16 boundaries and 1/sqrt(128).
+kernel void project_in(device const float* x [[buffer(0)]],
+                       device const half* suh [[buffer(1)]],
+                       device half* tmp [[buffer(2)]],
+                       uint tid [[thread_index_in_threadgroup]],
+                       uint block [[threadgroup_position_in_grid]]) {
+    threadgroup float work[128];
+    uint col = block * 128u + tid;
+    half scaled = half(x[col]) * suh[col];
+    work[tid] = float(scaled);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    fwht128_rounded(work, tid);
+    half rounded = half(work[tid]);
+    tmp[col] = half(float(rounded) * 0.08838834764831845f);
+}
+
+// Trellis output epilogue: block-128 Hadamard on the FP16 QMV result,
+// normalization, FP16 svh product, then widen the rounded product to FP32.
+kernel void project_out(device const half* tmp [[buffer(0)]],
+                        device const half* svh [[buffer(1)]],
+                        device float* y [[buffer(2)]],
+                        uint tid [[thread_index_in_threadgroup]],
+                        uint block [[threadgroup_position_in_grid]]) {
+    threadgroup float work[128];
+    uint col = block * 128u + tid;
+    work[tid] = float(tmp[col]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    fwht128_rounded(work, tid);
+    half rounded = half(work[tid]);
+    half rotated = half(float(rounded) * 0.08838834764831845f);
+    half scaled = rotated * svh[col];
+    y[col] = float(scaled);
+}
+
+// Warp-level block-128 FWHT matching fwht128_rounded bit for bit.  Lane l
+// owns indices l, l+32, l+64 and l+96 so each global load/store is a coalesced
+// 32-lane transaction.  Strides 1,2,4,8,16 exchange with simd_shuffle_xor
+// (lane masks 1,2,4,8,16); strides 32 and 64 stay in registers; the FP16
+// boundary after stride 8 is applied to all four elements.
+inline float4 fwht128_warp(float4 v, uint lane) {
+    // stride 1: lane bit 0
+    {
+        float px = simd_shuffle_xor(v.x, ushort(1));
+        float py = simd_shuffle_xor(v.y, ushort(1));
+        float pz = simd_shuffle_xor(v.z, ushort(1));
+        float pw = simd_shuffle_xor(v.w, ushort(1));
+        if ((lane & 1u) == 0u) {
+            v.x = v.x + px; v.y = v.y + py; v.z = v.z + pz; v.w = v.w + pw;
+        } else {
+            v.x = px - v.x; v.y = py - v.y; v.z = pz - v.z; v.w = pw - v.w;
+        }
+    }
+    // stride 2: lane bit 1
+    {
+        float px = simd_shuffle_xor(v.x, ushort(2));
+        float py = simd_shuffle_xor(v.y, ushort(2));
+        float pz = simd_shuffle_xor(v.z, ushort(2));
+        float pw = simd_shuffle_xor(v.w, ushort(2));
+        if ((lane & 2u) == 0u) {
+            v.x = v.x + px; v.y = v.y + py; v.z = v.z + pz; v.w = v.w + pw;
+        } else {
+            v.x = px - v.x; v.y = py - v.y; v.z = pz - v.z; v.w = pw - v.w;
+        }
+    }
+    // stride 4: lane bit 2
+    {
+        float px = simd_shuffle_xor(v.x, ushort(4));
+        float py = simd_shuffle_xor(v.y, ushort(4));
+        float pz = simd_shuffle_xor(v.z, ushort(4));
+        float pw = simd_shuffle_xor(v.w, ushort(4));
+        if ((lane & 4u) == 0u) {
+            v.x = v.x + px; v.y = v.y + py; v.z = v.z + pz; v.w = v.w + pw;
+        } else {
+            v.x = px - v.x; v.y = py - v.y; v.z = pz - v.z; v.w = pw - v.w;
+        }
+    }
+    // stride 8: lane bit 3
+    {
+        float px = simd_shuffle_xor(v.x, ushort(8));
+        float py = simd_shuffle_xor(v.y, ushort(8));
+        float pz = simd_shuffle_xor(v.z, ushort(8));
+        float pw = simd_shuffle_xor(v.w, ushort(8));
+        if ((lane & 8u) == 0u) {
+            v.x = v.x + px; v.y = v.y + py; v.z = v.z + pz; v.w = v.w + pw;
+        } else {
+            v.x = px - v.x; v.y = py - v.y; v.z = pz - v.z; v.w = pw - v.w;
+        }
+    }
+    // FP16 boundary after the radix-16 part.
+    v.x = float(half(v.x));
+    v.y = float(half(v.y));
+    v.z = float(half(v.z));
+    v.w = float(half(v.w));
+    // stride 16: lane bit 4
+    {
+        float px = simd_shuffle_xor(v.x, ushort(16));
+        float py = simd_shuffle_xor(v.y, ushort(16));
+        float pz = simd_shuffle_xor(v.z, ushort(16));
+        float pw = simd_shuffle_xor(v.w, ushort(16));
+        if ((lane & 16u) == 0u) {
+            v.x = v.x + px; v.y = v.y + py; v.z = v.z + pz; v.w = v.w + pw;
+        } else {
+            v.x = px - v.x; v.y = py - v.y; v.z = pz - v.z; v.w = pw - v.w;
+        }
+    }
+    // stride 32: register pair (components 0/1 and 2/3)
+    {
+        float a = v.x, b = v.y;
+        v.x = a + b;
+        v.y = a - b;
+        a = v.z; b = v.w;
+        v.z = a + b;
+        v.w = a - b;
+    }
+    // stride 64: register pair (components 0/2 and 1/3)
+    {
+        float a = v.x, b = v.z;
+        v.x = a + b;
+        v.z = a - b;
+        a = v.y; b = v.w;
+        v.y = a + b;
+        v.w = a - b;
+    }
+    return v;
+}
+
+// Batched variants of the block-128 input/output projections. One SIMD group
+// processes one 128-element block; a 128-thread threadgroup handles four
+// blocks (warp = tid/32) with no threadgroup memory or barriers. Each row and
+// block uses the exact arithmetic of project_in/project_out, so batched output
+// is bitwise identical to separate single-row projections.
+kernel void project_in_batch(device const float* x [[buffer(0)]],
+                             device const half* suh [[buffer(1)]],
+                             device half* tmp [[buffer(2)]],
+                             constant ProjectShape& m [[buffer(3)]],
+                             uint tid [[thread_index_in_threadgroup]],
+                             uint gid [[threadgroup_position_in_grid]]) {
+    uint lane = tid & 31u;
+    uint warp = tid >> 5;
+    uint block_id = gid * 4u + warp;
+    uint total = m.batch * m.blocks;
+    if (block_id >= total) return;
+    uint row = block_id / m.blocks;
+    uint block = block_id - row * m.blocks;
+    uint local = block * 128u + lane;
+    uint col = row * m.width + local;
+    float4 v;
+    v.x = float(half(x[col]) * suh[local]);
+    v.y = float(half(x[col + 32u]) * suh[local + 32u]);
+    v.z = float(half(x[col + 64u]) * suh[local + 64u]);
+    v.w = float(half(x[col + 96u]) * suh[local + 96u]);
+    v = fwht128_warp(v, lane);
+    tmp[col] = half(float(half(v.x)) * 0.08838834764831845f);
+    tmp[col + 32u] = half(float(half(v.y)) * 0.08838834764831845f);
+    tmp[col + 64u] = half(float(half(v.z)) * 0.08838834764831845f);
+    tmp[col + 96u] = half(float(half(v.w)) * 0.08838834764831845f);
+}
+
+kernel void project_out_batch(device const half* tmp [[buffer(0)]],
+                              device const half* svh [[buffer(1)]],
+                              device float* y [[buffer(2)]],
+                              constant ProjectShape& m [[buffer(3)]],
+                              uint tid [[thread_index_in_threadgroup]],
+                              uint gid [[threadgroup_position_in_grid]]) {
+    uint lane = tid & 31u;
+    uint warp = tid >> 5;
+    uint block_id = gid * 4u + warp;
+    uint total = m.batch * m.blocks;
+    if (block_id >= total) return;
+    uint row = block_id / m.blocks;
+    uint block = block_id - row * m.blocks;
+    uint local = block * 128u + lane;
+    uint col = row * m.width + local;
+    float4 v;
+    v.x = float(tmp[col]);
+    v.y = float(tmp[col + 32u]);
+    v.z = float(tmp[col + 64u]);
+    v.w = float(tmp[col + 96u]);
+    v = fwht128_warp(v, lane);
+    half r0 = half(v.x);
+    half r1 = half(v.y);
+    half r2 = half(v.z);
+    half r3 = half(v.w);
+    y[col] = float(half(float(r0) * 0.08838834764831845f) * svh[local]);
+    y[col + 32u] = float(half(float(r1) * 0.08838834764831845f) * svh[local + 32u]);
+    y[col + 64u] = float(half(float(r2) * 0.08838834764831845f) * svh[local + 64u]);
+    y[col + 96u] = float(half(float(r3) * 0.08838834764831845f) * svh[local + 96u]);
+}
+
+// Fused single-row EXL3 projection for MPP-enabled decodes: block-128 FWHT
+// input prologue, packed qmv, and block-128 FWHT output epilogue in one
+// threadgroup per 128 output columns. Each of the eight SIMD groups owns one
+// 16-column subtile and streams every 16-row weight tile in ascending order,
+// using the same fast_window/fast_weights decode and lane mapping as
+// qmv_coal16_fast. The prologue/epilogue reproduce project_in_batch and
+// project_out_batch bit for bit; only the row-sum reduction order differs from
+// the three-kernel qmv_coal16 path, so callers gate it on MPP mode.
+template<uint K>
+inline void project_fused_body(device const uint* packed,
+                               device const half* suh,
+                               device const half* svh,
+                               device const float* x,
+                               device float* y,
+                               constant Shape& m,
+                               threadgroup half* sx,
+                               threadgroup half* ytmp,
+                               uint group,
+                               uint simd,
+                               uint lane) {
+    const uint rows = m.rows;
+    const uint cols = m.cols;
+    const uint rows16 = rows >> 4;
+    const uint tiles_n = cols >> 4;
+    const uint col_tile = group * 8u + simd;
+    const uint blocks = rows >> 7;
+    for (uint blk = simd; blk < blocks; blk += 8u) {
+        const uint base = blk * 128u + lane;
+        float4 v;
+        v.x = float(half(x[base]) * suh[base]);
+        v.y = float(half(x[base + 32u]) * suh[base + 32u]);
+        v.z = float(half(x[base + 64u]) * suh[base + 64u]);
+        v.w = float(half(x[base + 96u]) * suh[base + 96u]);
+        v = fwht128_warp(v, lane);
+        sx[base] = half(float(half(v.x)) * 0.08838834764831845f);
+        sx[base + 32u] = half(float(half(v.y)) * 0.08838834764831845f);
+        sx[base + 64u] = half(float(half(v.z)) * 0.08838834764831845f);
+        sx[base + 96u] = half(float(half(v.w)) * 0.08838834764831845f);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint r = lane & 3u;
+    const uint c = lane >> 2u;
+    FastWindow fw = fast_window<K>(c, r);
+    device const uint* w = packed + col_tile * (8u * K);
+    const uint step = 8u * K * tiles_n;
+    float2 acc = float2(0.0f);
+    for (uint t = 0u; t < rows16; ++t, w += step) {
+        const uint b = t * 16u + 2u * r;
+        const float4 a = float4(float(sx[b]), float(sx[b + 1u]),
+                                float(sx[b + 8u]), float(sx[b + 9u]));
+        W8 ww = fast_weights<K>(w, fw);
+        acc.x += dot(a, ww.lo);
+        acc.y += dot(a, ww.hi);
+    }
+    float tx = acc.x + simd_shuffle_xor(acc.x, ushort(1));
+    tx += simd_shuffle_xor(tx, ushort(2));
+    float ty = acc.y + simd_shuffle_xor(acc.y, ushort(1));
+    ty += simd_shuffle_xor(ty, ushort(2));
+    if (r == 0u) {
+        ytmp[simd * 16u + c] = half(tx);
+        ytmp[simd * 16u + c + 8u] = half(ty);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (simd == 0u) {
+        const uint col = group * 128u + lane;
+        float4 v;
+        v.x = float(ytmp[lane]);
+        v.y = float(ytmp[lane + 32u]);
+        v.z = float(ytmp[lane + 64u]);
+        v.w = float(ytmp[lane + 96u]);
+        v = fwht128_warp(v, lane);
+        half r0 = half(v.x);
+        half r1 = half(v.y);
+        half r2 = half(v.z);
+        half r3 = half(v.w);
+        y[col] = float(half(float(r0) * 0.08838834764831845f) * svh[col]);
+        y[col + 32u] = float(half(float(r1) * 0.08838834764831845f) * svh[col + 32u]);
+        y[col + 64u] = float(half(float(r2) * 0.08838834764831845f) * svh[col + 64u]);
+        y[col + 96u] = float(half(float(r3) * 0.08838834764831845f) * svh[col + 96u]);
+    }
+}
+
+#define PROJECT_FUSED_KERNEL(NAME, K) kernel void NAME(device const uint* packed [[buffer(0)]], device const half* suh [[buffer(1)]], device const half* svh [[buffer(2)]], device const float* x [[buffer(3)]], device float* y [[buffer(4)]], constant Shape& m [[buffer(5)]], uint group [[threadgroup_position_in_grid]], uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) { threadgroup half sx[4096]; threadgroup half ytmp[128]; project_fused_body<K>(packed, suh, svh, x, y, m, sx, ytmp, group, simd, lane); }
+PROJECT_FUSED_KERNEL(project_fused_k4, 4)
+PROJECT_FUSED_KERNEL(project_fused_k5, 5)
+PROJECT_FUSED_KERNEL(project_fused_k6, 6)
+PROJECT_FUSED_KERNEL(project_fused_k7, 7)
+PROJECT_FUSED_KERNEL(project_fused_k8, 8)
+"""

@@ -1,0 +1,690 @@
+/// LFM3 Metal session. A submission can contain several causal token steps.
+///
+/// The model is fixed to the 24-layer LFM3-1.7B EXL3 geometry: layer 0 and odd
+/// layers use short convolution operators, even layers >= 2 use attention, and
+/// multiples of 4 use sliding-window attention. All activations and caches are
+/// FP32; only EXL3 temporary projection buffers are FP16.
+namespace lfm3
+
+const LAYERS: u64 = 24
+const CONV_LAYERS: u64 = 13
+const ATTENTION_LAYERS: u64 = 11
+const HIDDEN: u64 = 2048
+const Q_DIM: u64 = HIDDEN
+const KV_DIM: u64 = 512
+const FF_DIM: u64 = 7680
+const CONV_PROJ_DIM: u64 = 6144
+const MODEL_VOCAB_SIZE: u64 = 128000
+const MAX_CAPACITY: u64 = 262144
+const SLIDING_ROWS: u64 = 256
+const CONV_STATE_ELEMS: u64 = WT_CONV_WIDTH * HIDDEN
+// Check for bridge cancellation between submissions. Larger chunks amortize
+// launch and wait overhead; attention/projection kernels are sliced per 16 rows.
+const PREFILL_CHUNK: u64 = 128
+
+@derive(Copy, Eq)
+pub enum Output {
+    Hidden,
+    Greedy,
+    Logits,
+    Ranked { k: u64, repetition: f32, presence: f32 },
+}
+
+priv fn is_conv_layer(layer: u64) -> bool {
+    layer == 0 || layer % 2 == 1
+}
+
+priv fn conv_slot(layer: u64) -> u64 {
+    if layer == 0 { 0 } else { (layer + 1) / 2 }
+}
+
+priv fn attention_slot(layer: u64) -> u64 {
+    layer / 2 - 1
+}
+
+priv fn layer_prefix(layer: u64) -> str {
+    let prefix = "model.layers."
+    prefix.push_u64(layer)
+    prefix
+}
+
+priv struct Exl3Weight {
+    matrix: exl3.Matrix,
+    trellis: metal.Buffer,
+    suh: metal.Buffer,
+    svh: metal.Buffer,
+}
+
+/// The TensorOps kernels decode MCG rates K=4..8, including the uniform
+/// K=8 (8 bpw) layout. The generic EXL3 projection remains the fallback,
+/// with no dense weight expansion.
+priv fn mpp_projection_supported(matrix: exl3.Matrix) -> bool {
+    matrix.rate2 >= 8 && matrix.rate2 <= 16
+}
+
+priv fn Exl3Weight.project(
+    w: Exl3Weight,
+    kernels: exl3.Kernels,
+    mpp: Option<exl3.Mpp>,
+    enc: metal.Encoder,
+    input: metal.Buffer,
+    output: metal.Buffer,
+    tmp_in: metal.Buffer,
+    tmp_out: metal.Buffer,
+    batch: u64,
+) needs { metal.MetalSys } fails { metal.Error } {
+    if batch == 1u64 && w.matrix.cols >= 6144u64
+        && exl3.Matrix.project_fused_supported(w.matrix) {
+        match mpp {
+            .Some(_) => {
+                kernels.project_fused(
+                    enc, w.matrix, w.trellis, w.suh, w.svh, input, output,
+                )?
+                return
+            }
+            .None => {}
+        }
+    }
+    if batch > 16u64 && mpp_projection_supported(w.matrix) {
+        match mpp {
+            .Some(accelerator) => {
+                accelerator.project_batch_wide(
+                    kernels, enc, w.matrix, w.trellis, w.suh, w.svh,
+                    input, output, tmp_in, tmp_out, batch,
+                )?
+                return
+            }
+            .None => {}
+        }
+    }
+    if batch >= 8u64 && mpp_projection_supported(w.matrix) {
+        match mpp {
+            .Some(accelerator) => {
+                accelerator.project_batch(
+                    kernels, enc, w.matrix, w.trellis, w.suh, w.svh,
+                    input, output, tmp_in, tmp_out, batch, 8,
+                )?
+                return
+            }
+            .None => {}
+        }
+    }
+    kernels.project_batch(
+        enc,
+        w.matrix,
+        w.trellis,
+        w.suh,
+        w.svh,
+        input,
+        output,
+        tmp_in,
+        tmp_out,
+        batch,
+    )?
+}
+
+priv struct CommonWeights {
+    operator_norm: metal.Buffer,
+    post_operator_norm: metal.Buffer,
+    ffn_norm: metal.Buffer,
+    post_ffn_norm: metal.Buffer,
+    w1: Exl3Weight,
+    w3: Exl3Weight,
+    w2: Exl3Weight,
+}
+
+priv struct ConvWeights {
+    in_proj: Exl3Weight,
+    filter: metal.Buffer,
+    out_proj: Exl3Weight,
+}
+
+priv struct AttentionWeights {
+    q: Exl3Weight,
+    k: Exl3Weight,
+    v: Exl3Weight,
+    o: Exl3Weight,
+    q_norm: metal.Buffer,
+    k_norm: metal.Buffer,
+    gate: metal.Buffer,
+}
+
+priv struct WeightBundle {
+    embedding: metal.Buffer,
+    embedding_norm: metal.Buffer,
+    lm_head: metal.Buffer,
+    common: Vec<CommonWeights>,
+    conv: Vec<ConvWeights>,
+    attention: Vec<AttentionWeights>,
+}
+
+priv struct StateBuffers {
+    conv_states: Vec<metal.Buffer>,
+    keys: Vec<metal.Buffer>,
+    vals: Vec<metal.Buffer>,
+}
+
+priv fn StateBuffers.close(move s: StateBuffers) needs { metal.MetalSys } {
+    close_state_buffers(move s.conv_states)
+    close_state_buffers(move s.keys)
+    close_state_buffers(move s.vals)
+}
+
+priv fn close_state_buffers(move buffers: Vec<metal.Buffer>) needs { metal.MetalSys } {
+    while buffers.len() > 0 {
+        let next = try { buffers.pop()? } catch {
+            std.NotFound { .. } => break
+        }
+        next.close()
+    }
+}
+
+priv fn load_exl3(w: Weights, prefix: str) -> Exl3Weight needs { metal.MetalSys } fails { metal.Error } {
+    let matrix = w.matrix(prefix)?
+    let packed = w.get("$prefix.trellis")?
+    let suh = w.get("$prefix.suh")?
+    let svh = w.get("$prefix.svh")?
+    Exl3Weight { matrix, trellis: packed, suh, svh }
+}
+
+priv fn load_bundle(w: Weights) -> WeightBundle needs { metal.MetalSys } fails { metal.Error } {
+    let embedding = w.get("model.embed_tokens.weight")?
+    let embedding_norm = w.get("model.embedding_norm.weight")?
+    let lm_head = w.get("lm_head.weight")?
+
+    let common = Vec.with_capacity(LAYERS)
+    let conv = Vec.with_capacity(CONV_LAYERS)
+    let attention = Vec.with_capacity(ATTENTION_LAYERS)
+
+    for layer in 0..LAYERS {
+        let p = layer_prefix(layer)
+        let operator_norm = w.get("$p.operator_norm.weight")?
+        let post_operator_norm = w.get("$p.post_operator_norm.weight")?
+        let ffn_norm = w.get("$p.ffn_norm.weight")?
+        let post_ffn_norm = w.get("$p.post_ffn_norm.weight")?
+        let ff = "$p.feed_forward"
+        let w1 = load_exl3(w, "$ff.w1")?
+        let w3 = load_exl3(w, "$ff.w3")?
+        let w2 = load_exl3(w, "$ff.w2")?
+        common.push(CommonWeights {
+            operator_norm,
+            post_operator_norm,
+            ffn_norm,
+            post_ffn_norm,
+            w1,
+            w3,
+            w2,
+        })
+
+        if is_conv_layer(layer) {
+            let cp = "$p.conv"
+            let in_proj = load_exl3(w, "$cp.in_proj")?
+            let filter = w.get("$cp.conv.weight")?
+            let out_proj = load_exl3(w, "$cp.out_proj")?
+            conv.push(ConvWeights { in_proj, filter, out_proj })
+        } else {
+            let ap = "$p.self_attn"
+            let q = load_exl3(w, "$ap.q_proj")?
+            let k = load_exl3(w, "$ap.k_proj")?
+            let v = load_exl3(w, "$ap.v_proj")?
+            let o = load_exl3(w, "$ap.o_proj")?
+            let q_norm = w.get("$ap.q_norm.weight")?
+            let k_norm = w.get("$ap.k_norm.weight")?
+            let gate = w.get("$ap.gate_proj.weight")?
+            attention.push(AttentionWeights { q, k, v, o, q_norm, k_norm, gate })
+        }
+    }
+
+    WeightBundle { embedding, embedding_norm, lm_head, common, conv, attention }
+}
+
+// Even slots are full-context layers 2,6,...,22. Odd slots only need
+// the current sliding window, including when a speculative block wraps.
+priv fn alloc_kv(dev: metal.Device, full_bytes: u64) -> Vec<metal.Buffer> needs { metal.MetalSys } fails { metal.Error } {
+    let buffers = Vec.with_capacity(ATTENTION_LAYERS)
+    for slot in 0..ATTENTION_LAYERS {
+        let bytes = if slot % 2 == 1 { SLIDING_ROWS * KV_DIM * 4 } else { full_bytes }
+        let buffer = try { dev.new_buffer(bytes)? } catch {
+            metal.Error { message } => {
+                close_state_buffers(move buffers)
+                fail metal.Error { message }
+            }
+        }
+        buffers.push(buffer)
+    }
+    buffers
+}
+
+priv fn alloc_zeroed_buffers(
+    dev: metal.Device,
+    count: u64,
+    bytes: u64,
+    zeros: [f32],
+) -> Vec<metal.Buffer> needs { metal.MetalSys } fails { metal.Error } {
+    let buffers = Vec.with_capacity(count)
+    for _ in 0..count {
+        let buffer = try { dev.new_buffer(bytes)? } catch {
+            metal.Error { message } => {
+                close_state_buffers(move buffers)
+                fail metal.Error { message }
+            }
+        }
+        try {
+            buffer.write_f32(0, zeros)?
+        } catch {
+            metal.Error { message } => {
+                buffer.close()
+                close_state_buffers(move buffers)
+                fail metal.Error { message }
+            }
+        }
+        buffers.push(buffer)
+    }
+    buffers
+}
+
+priv fn allocate_state(
+    dev: metal.Device,
+    capacity: u64,
+    zeros: [f32],
+) -> StateBuffers needs { metal.MetalSys } fails { metal.Error } {
+    let conv_states = alloc_zeroed_buffers(
+        dev,
+        CONV_LAYERS,
+        CONV_STATE_ELEMS * 4,
+        zeros,
+    )?
+    let kv_bytes = try {
+        kv_cache.storage_bytes(ATTENTION_LAYERS, capacity, KV_DIM, 4)? / (2 * ATTENTION_LAYERS)
+    } catch {
+        kv_cache.Error { message } => {
+            close_state_buffers(move conv_states)
+            fail metal.Error { message }
+        }
+    }
+    let keys = try { alloc_kv(dev, kv_bytes)? } catch {
+        metal.Error { message } => {
+            close_state_buffers(move conv_states)
+            fail metal.Error { message }
+        }
+    }
+    let vals = try { alloc_kv(dev, kv_bytes)? } catch {
+        metal.Error { message } => {
+            close_state_buffers(move conv_states)
+            close_state_buffers(move keys)
+            fail metal.Error { message }
+        }
+    }
+    StateBuffers { conv_states, keys, vals }
+}
+
+@derive(Copy, Eq, Show)
+pub enum MppMode {
+    Off,
+    Exl3Only,
+    Full,
+}
+
+pub struct Model {
+    weights: Weights,
+    bundle: WeightBundle,
+    kernels: exl3.Kernels,
+    mpp: Option<exl3.Mpp>,
+    ops: Ops,
+    attention: Attention,
+    queue: metal.Queue,
+    state: StateBuffers,
+    x: metal.Buffer,
+    normed: metal.Buffer,
+    branch: metal.Buffer,
+    q: metal.Buffer,
+    k: metal.Buffer,
+    v: metal.Buffer,
+    op_out: metal.Buffer,
+    conv_proj: metal.Buffer,
+    ff_gate: metal.Buffer,
+    ff_up: metal.Buffer,
+    ff_act: metal.Buffer,
+    tmp_in: metal.Buffer,
+    tmp_out: metal.Buffer,
+    logits: metal.Buffer,
+    fast_head: FastHead,
+    selector: sampling_metal.Greedy,
+    ranker: sampling_metal.TopK,
+    speculation: Option<Speculation>,
+    drafting: bool,
+    counters: DraftCounters,
+    history: Vec<u32>,
+    valid: bool,
+    pos: u64,
+    capacity: u64,
+}
+
+pub fn Model.load(
+    dev: metal.Device,
+    model_path: str,
+    capacity: u64,
+) -> Model needs { metal.MetalSys, std.sys.Fs } fails { metal.Error } {
+    Model.load_with_options(dev, model_path, capacity, .Full)?
+}
+
+/// Load the model; `with_mpp` also builds the MPP Q4 batch head used by
+/// DFlash verification. Callers without a draft pass false to skip that
+/// compile/prepack at startup.
+pub fn Model.load_with_options(
+    dev: metal.Device,
+    model_path: str,
+    capacity: u64,
+    mpp_mode: MppMode,
+) -> Model needs { metal.MetalSys, std.sys.Fs } fails { metal.Error } {
+    let with_mpp = match mpp_mode { .Full => true, .Exl3Only => false, .Off => false }
+    let with_exl3_mpp = match mpp_mode { .Off => false, .Exl3Only => true, .Full => true }
+    if capacity == 0 || capacity > MAX_CAPACITY {
+        fail metal.Error { message: "capacity must be in 1..=$MAX_CAPACITY" }
+    }
+
+    check_config(model_path, capacity)?
+    let weights = Weights.load(dev, model_path)?
+    errdefer weights.close()
+    let bundle = load_bundle(weights)?
+
+    let kernels = exl3.Kernels.new(dev)?
+    errdefer kernels.close()
+    let mpp: Option<exl3.Mpp> = if with_exl3_mpp { exl3.Mpp.new(dev) } else { .None }
+    let ops = Ops.new(dev)?
+    errdefer ops.close()
+    let attention = if with_exl3_mpp { Attention.new(dev)? } else { Attention.new_without_mpp(dev)? }
+    errdefer attention.close()
+    let queue = dev.new_queue()?
+    errdefer queue.close()
+
+    let x = dev.new_buffer(PREFILL_CHUNK * HIDDEN * 4)?
+    errdefer x.close()
+    let normed = dev.new_buffer(PREFILL_CHUNK * HIDDEN * 4)?
+    errdefer normed.close()
+    let branch = dev.new_buffer(PREFILL_CHUNK * HIDDEN * 4)?
+    errdefer branch.close()
+    let q = dev.new_buffer(PREFILL_CHUNK * Q_DIM * 4)?
+    errdefer q.close()
+    let k = dev.new_buffer(PREFILL_CHUNK * KV_DIM * 4)?
+    errdefer k.close()
+    let v = dev.new_buffer(PREFILL_CHUNK * KV_DIM * 4)?
+    errdefer v.close()
+    let op_out = dev.new_buffer(PREFILL_CHUNK * HIDDEN * 4)?
+    errdefer op_out.close()
+    let conv_proj = dev.new_buffer(PREFILL_CHUNK * CONV_PROJ_DIM * 4)?
+    errdefer conv_proj.close()
+    let ff_gate = dev.new_buffer(PREFILL_CHUNK * FF_DIM * 4)?
+    errdefer ff_gate.close()
+    let ff_up = dev.new_buffer(PREFILL_CHUNK * FF_DIM * 4)?
+    errdefer ff_up.close()
+    let ff_act = dev.new_buffer(PREFILL_CHUNK * FF_DIM * 4)?
+    errdefer ff_act.close()
+    let tmp_in = dev.new_buffer(PREFILL_CHUNK * FF_DIM * 2)?
+    errdefer tmp_in.close()
+    let tmp_out = dev.new_buffer(PREFILL_CHUNK * FF_DIM * 2)?
+    errdefer tmp_out.close()
+    let logits = dev.new_buffer(MODEL_VOCAB_SIZE * 4)?
+    errdefer logits.close()
+    let fast_head = FastHead.new_with_mpp(dev, queue, bundle.lm_head, with_mpp)?
+    errdefer fast_head.close()
+    let selector = sampling_metal.Greedy.new(dev, MODEL_VOCAB_SIZE)?
+    errdefer selector.close()
+    // One result slot per speculative verification row plus row zero.
+    let ranker = sampling_metal.TopK.new_rows(dev, MODEL_VOCAB_SIZE, MAX_DRAFT_WIDTH + 1u64)?
+    errdefer ranker.close()
+
+    let zeros = std.Vec.filled<f32>(CONV_STATE_ELEMS, 0.0f32)
+    let state = allocate_state(dev, capacity, zeros.view_of())?
+
+    Model {
+        weights,
+        bundle,
+        kernels,
+        mpp,
+        ops,
+        attention,
+        queue,
+        state,
+        x,
+        normed,
+        branch,
+        q,
+        k,
+        v,
+        op_out,
+        conv_proj,
+        ff_gate,
+        ff_up,
+        ff_act,
+        tmp_in,
+        tmp_out,
+        logits,
+        fast_head,
+        selector,
+        ranker,
+        speculation: .None,
+        drafting: false,
+        counters: DraftCounters {},
+        history: Vec.with_capacity<u32>(capacity),
+        valid: true,
+        pos: 0,
+        capacity,
+    }
+}
+
+pub fn Model.close(move m: Model) needs { metal.MetalSys } {
+    match move m.speculation {
+        .Some(s) => close_speculation(move s),
+        .None => {}
+    }
+    match move m.mpp {
+        .Some(accelerator) => accelerator.close(),
+        .None => {}
+    }
+    m.kernels.close()
+    m.ops.close()
+    m.attention.close()
+    m.state.close()
+    m.x.close()
+    m.normed.close()
+    m.branch.close()
+    m.q.close()
+    m.k.close()
+    m.v.close()
+    m.op_out.close()
+    m.conv_proj.close()
+    m.ff_gate.close()
+    m.ff_up.close()
+    m.ff_act.close()
+    m.tmp_in.close()
+    m.tmp_out.close()
+    m.logits.close()
+    m.fast_head.close()
+    m.selector.close()
+    m.ranker.close()
+    m.queue.close()
+    m.weights.close()
+}
+
+// A convolution ring cannot be rewound by changing the KV cursor. Reuse an
+// exact extension of the *whole* resident prefix only. Old KV rows beyond the
+// cursor are unreachable, and will be overwritten before the next read.
+pub fn Model.prepare(mut m: Model, prompt: [u32]) -> u64 needs { metal.MetalSys } fails { metal.Error } {
+    if m.valid && kv_cache.reusable_prefix(m.history.view_of(), prompt) > 0 {
+        return m.pos
+    }
+    if !m.valid || m.pos > 0 {
+        m.valid = false
+        let zeros = std.Vec.filled<f32>(CONV_STATE_ELEMS, 0.0f32)
+        for i in 0..CONV_LAYERS {
+            m.state.conv_states[i].write_f32(0, zeros.view_of())?
+        }
+        m.history.clear()
+        m.pos = 0
+        m.valid = true
+    }
+    0
+}
+
+// All projections operate on row-major activations. Recurrent state is per
+// layer, so its updates must be causal within each layer, not across layers.
+priv fn encode_rows(m: Model, enc: metal.Encoder, tokens: [u32]) needs { metal.MetalSys } fails { metal.Error } {
+    let batch = tokens.len()
+    m.ops.embed_batch(enc, m.bundle.embedding, m.x, tokens, batch)?
+
+    m.ops.norm_batch(enc, m.x, m.bundle.common[0].operator_norm, m.normed, batch)?
+    for layer in 0..LAYERS {
+        if is_conv_layer(layer) {
+            let cs = conv_slot(layer)
+            // input: normed -> output: conv_proj (conv.in_proj)
+            m.bundle.conv[cs].in_proj.project(m.kernels, m.mpp, enc, m.normed, m.conv_proj, m.tmp_in, m.tmp_out, batch)?
+            m.ops.conv_batch(enc, m.conv_proj, m.bundle.conv[cs].filter,
+                m.state.conv_states[cs], m.op_out, m.pos, batch)?
+            // input: conv output -> output: branch (conv.out_proj)
+            m.bundle.conv[cs].out_proj.project(m.kernels, m.mpp, enc, m.op_out, m.branch, m.tmp_in, m.tmp_out, batch)?
+        } else {
+            let aslot = attention_slot(layer)
+            // input: normed -> outputs: q, k, v
+            m.bundle.attention[aslot].q.project(m.kernels, m.mpp, enc, m.normed, m.q, m.tmp_in, m.tmp_out, batch)?
+            m.bundle.attention[aslot].k.project(m.kernels, m.mpp, enc, m.normed, m.k, m.tmp_in, m.tmp_out, batch)?
+            m.bundle.attention[aslot].v.project(m.kernels, m.mpp, enc, m.normed, m.v, m.tmp_in, m.tmp_out, batch)?
+            let sliding_layer = layer % 4 == 0
+            if batch == 1 {
+                for row in 0..batch {
+                    m.attention.run_row(
+                        enc, m.normed, m.q, m.k, m.v,
+                        m.bundle.attention[aslot].q_norm,
+                        m.bundle.attention[aslot].k_norm,
+                        m.bundle.attention[aslot].gate,
+                        m.state.keys[aslot], m.state.vals[aslot], m.op_out,
+                        m.pos + row, sliding_layer, row,
+                    )?
+                }
+            } else if sliding_layer {
+                m.attention.run_batch_sliding(
+                    enc, m.normed, m.q, m.k, m.v,
+                    m.bundle.attention[aslot].q_norm,
+                    m.bundle.attention[aslot].k_norm,
+                    m.bundle.attention[aslot].gate,
+                    m.state.keys[aslot], m.state.vals[aslot], m.op_out,
+                    m.pos, batch,
+                )?
+            } else {
+                m.attention.run_batch(
+                    enc, m.normed, m.q, m.k, m.v,
+                    m.bundle.attention[aslot].q_norm,
+                    m.bundle.attention[aslot].k_norm,
+                    m.bundle.attention[aslot].gate,
+                    m.state.keys[aslot], m.state.vals[aslot], m.op_out,
+                    m.pos, batch,
+                )?
+            }
+            // input: gated attention -> output: branch (o_proj)
+            m.bundle.attention[aslot].o.project(m.kernels, m.mpp, enc, m.op_out, m.branch, m.tmp_in, m.tmp_out, batch)?
+        }
+
+        m.ops.residual_norm_batch(
+            enc,
+            m.x,
+            m.branch,
+            m.bundle.common[layer].post_operator_norm,
+            m.bundle.common[layer].ffn_norm,
+            m.normed,
+            batch,
+        )?
+        // input: normed -> outputs: ff_gate, ff_up
+        m.bundle.common[layer].w1.project(m.kernels, m.mpp, enc, m.normed, m.ff_gate, m.tmp_in, m.tmp_out, batch)?
+        m.bundle.common[layer].w3.project(m.kernels, m.mpp, enc, m.normed, m.ff_up, m.tmp_in, m.tmp_out, batch)?
+        m.ops.swiglu_batch(enc, m.ff_gate, m.ff_up, m.ff_act, batch)?
+        // input: swiglu activation -> output: branch (down projection)
+        m.bundle.common[layer].w2.project(m.kernels, m.mpp, enc, m.ff_act, m.branch, m.tmp_in, m.tmp_out, batch)?
+        if layer + 1 < LAYERS {
+            m.ops.residual_norm_batch(
+                enc,
+                m.x,
+                m.branch,
+                m.bundle.common[layer].post_ffn_norm,
+                m.bundle.common[layer + 1].operator_norm,
+                m.normed,
+                batch,
+            )?
+        } else {
+            m.ops.residual_batch(
+                enc,
+                m.x,
+                m.branch,
+                m.bundle.common[layer].post_ffn_norm,
+                batch,
+            )?
+        }
+        if m.drafting && m.pos + batch <= DRAFT_CONTEXT && layer % 4 == 2 && layer != 14 {
+            if m.speculation is .Some(s) {
+                let plane = if layer < 14 { layer / 4 } else { layer / 4 - 1 }
+                capture_tap(s, enc, m.x, plane, batch)?
+            }
+        }
+    }
+
+}
+
+// Only the last row in a prompt needs the vocabulary projection.
+pub fn Model.forward(mut m: Model, tokens: [u32], output: Output) -> Vec<f32> needs { metal.MetalSys } fails { metal.Error } {
+    if !m.valid || tokens.len() == 0 || tokens.len() > PREFILL_CHUNK || tokens.len() > m.capacity - m.pos {
+        fail metal.Error { message: "invalid session state or token count" }
+    }
+    for token in tokens {
+        if token.to_u64() >= MODEL_VOCAB_SIZE {
+            fail metal.Error { message: "token id is outside vocabulary" }
+        }
+    }
+    let cb = m.queue.new_command_buffer()?
+    defer cb.close()
+    let enc = cb.compute_encoder()?
+    defer enc.close()
+    encode_rows(m, enc, tokens)?
+    if m.drafting && m.pos + tokens.len() <= DRAFT_CONTEXT && m.speculation is .Some(s) {
+        s.draft.append(enc, s.taps, m.pos, tokens.len())?
+    }
+    if output != .Hidden {
+        m.ops.norm_row(enc, m.x, m.bundle.embedding_norm, m.normed, tokens.len() - 1)?
+        if output == .Greedy {
+            m.fast_head.encode(enc, m.normed, m.bundle.lm_head, m.logits)?
+            m.selector.encode(enc, m.logits, MODEL_VOCAB_SIZE)?
+        } else {
+            m.ops.head(enc, m.normed, m.bundle.lm_head, m.logits)?
+        }
+        if output is .Ranked { k, repetition, presence } {
+            // These rows aren't in history until the command buffer succeeds.
+            let recent: [u32; 20] = [0; 20]
+            let end = m.pos + tokens.len()
+            let start = if end > 20 { end - 20 } else { 0u64 }
+            for i in start..end {
+                recent[i - start] = if i < m.pos { m.history[i] } else { tokens[i - m.pos] }
+            }
+            m.ranker.encode(enc, m.logits, MODEL_VOCAB_SIZE, k, recent[0..end - start], repetition, presence)?
+        }
+    }
+
+    enc.end()?
+    m.valid = false
+    cb.commit()?
+    cb.wait()?
+    for token in tokens { m.history.push(token) }
+    m.pos += tokens.len()
+    m.valid = true
+
+    if output == .Logits {
+        let out = std.Vec.filled<f32>(MODEL_VOCAB_SIZE, 0.0f32)
+        let dst: [f32] = out.slice_mut(0, MODEL_VOCAB_SIZE)
+        m.logits.read_f32(0, mut dst)?
+        out
+    } else {
+        let empty: Vec<f32> = []
+        empty
+    }
+}
+
+pub fn Model.step(mut m: Model, token: u32, want_logits: bool) -> Vec<f32> needs { metal.MetalSys } fails { metal.Error } {
+    m.forward([token], if want_logits { Output.Logits } else { Output.Hidden })?
+}

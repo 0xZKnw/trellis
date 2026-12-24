@@ -1,0 +1,429 @@
+/// Qwen4-35B-A3B / Cyber-Frost-35B EXL3 text decoder on Metal.
+///
+/// Fixed geometry of the two installed 35B checkpoints (Qwen4 and Cyber-Frost
+/// share every shape and EXL3 rate): hidden 2048, four hyper-connection
+/// streams, 40 layers of three Gated DeltaNet mixers then one dense QSA
+/// attention layer (layers 3, 7, ..., 39). PLE is injected ahead of layer 1
+/// because ple_layer_ids = [2] is one-based in the checkpoint. The 256 routed
+/// experts (top-8, intermediate 512, Mul1 rate2 4) and the per-layer shared
+/// expert (rate2 10) are projected through MoeBank expert slots; all other
+/// EXL3 projections are resident. Context is limited to 2048 tokens so QSA
+/// stays on its dense path and the sparse indexer is never used.
+///
+/// Everything here follows native/src/qwen4_moe.rs:
+///   Layer::mix / Layer::forward (layer order), Hc::read|write,
+///   Qwen4Moe::logits (hyper_connection_mixer readout then lm_head),
+///   Moe::forward (softmax top-k normalized, shared gate sigmoid).
+///
+/// One step runs per layer: encoder A (embed on layer 0, HC read, mixer,
+/// HC write, MLP HC read, router + shared gate) -> commit/wait -> CPU reads
+/// route ids -> bank.fetch experts into slots -> encoder B (8 routed experts,
+/// shared expert, accumulate, MLP HC write) -> commit/wait. Because every
+/// submission drains before the next, expert slots are never overwritten while
+/// the GPU still reads them. A final commit performs the mixer readout and
+/// the lm_head projection when logits are requested.
+namespace lfm3
+
+const Q4MD_LAYERS: u64 = 40
+const Q4MD_HIDDEN: u64 = 2048
+const Q4MD_HC: u64 = 4
+const Q4MD_WIDTH: u64 = Q4MD_HIDDEN * Q4MD_HC
+const Q4MD_VOCAB: u64 = 248320
+const Q4MD_EXPERTS: u64 = 256
+const Q4MD_TOP: u64 = 8
+const Q4MD_EXPERT_DIM: u64 = 512
+const Q4MD_RATE2: u64 = 10
+const Q4MD_EXPERT_RATE2: u64 = 4
+const Q4MD_HEAD_RATE2: u64 = 12
+const Q4MD_PLE_LAYER: u64 = 1
+const Q4MD_MAX_CAPACITY: u64 = 2048
+const Q4MD_GDN_QKV: u64 = 8192
+const Q4MD_GDN_Z: u64 = 4096
+const Q4MD_GDN_AB: u64 = 32
+const Q4MD_HISTORY_ELEMS: u64 = 4 * 8192
+const Q4MD_STATE_ELEMS: u64 = 32 * 128 * 128
+const Q4MD_QSA_Q: u64 = 8192
+const Q4MD_QSA_KV: u64 = 512
+const Q4MD_QSA_OUT: u64 = 4096
+const Q4MD_CACHE_ROW_ELEMS: u64 = 512
+const Q4MD_LAYER_ROOT: str = "model.language_model.layers"
+const Q4MD_MIXER_ROOT: str = "model.language_model.hyper_connection_mixer"
+
+/// A loaded Qwen4-MoE checkpoint: resident weights and activations in MoeBank,
+/// the compiled Q4Ops/Q4Mix kernels, PLE storage, per-layer recurrent and
+/// attention caches, and the next decode position.
+pub struct Q4Model {
+    bank: MoeBank,
+    ops: Q4Ops,
+    mixer: Q4Mix,
+    ple: Q4Ple,
+    grouped: Grouped,
+    cache: ExpertPool,
+    capacity: u64,
+    pos: u64,
+    batch: Q4Batch,
+}
+
+priv fn q4md_layer_prefix(layer: u64) -> str {
+    "$Q4MD_LAYER_ROOT.$layer"
+}
+
+/// Full-attention layer iff index % 4 == 3 (dense QSA); the other three of each
+/// group of four are Gated DeltaNet layers.
+pub fn q4md_gdn_layer(layer: u64) -> bool {
+    layer % 4u64 != 3u64
+}
+
+priv fn q4md_load_hc(mut b: MoeBank, p: str, combine: bool) needs { std.sys.Fs, metal.MetalSys } fails { metal.Error } {
+    b.tensor("$p.hc_norm.weight", "F16", [Q4MD_WIDTH])?
+    b.tensor("$p.input_mix_weight_down.weight", "F16", [256, Q4MD_WIDTH])?
+    b.tensor("$p.input_mix_weight_up.weight", "F16", [Q4MD_WIDTH, 256])?
+    if combine {
+        b.tensor("$p.block_inject_weight.weight", "F16", [Q4MD_HC, Q4MD_WIDTH])?
+    }
+}
+
+priv fn q4md_load_gdn(mut b: MoeBank, p: str, layer: u64) needs { std.sys.Fs, metal.MetalSys } fails { metal.Error } {
+    let a = "$p.linear_attn"
+    b.linear("$a.in_proj_qkv", Q4MD_HIDDEN, Q4MD_GDN_QKV, Q4MD_RATE2)?
+    b.linear("$a.in_proj_z", Q4MD_HIDDEN, Q4MD_GDN_Z, Q4MD_RATE2)?
+    b.linear("$a.out_proj", Q4MD_GDN_Z, Q4MD_HIDDEN, Q4MD_RATE2)?
+    b.tensor("$a.in_proj_a.weight", "F16", [Q4MD_GDN_AB, Q4MD_HIDDEN])?
+    b.tensor("$a.in_proj_b.weight", "F16", [Q4MD_GDN_AB, Q4MD_HIDDEN])?
+    b.tensor("$a.conv1d.weight", "BF16", [Q4MD_GDN_QKV, 1, 4])?
+    b.tensor("$a.A_log", "BF16", [Q4MD_GDN_AB])?
+    b.tensor("$a.dt_bias", "BF16", [Q4MD_GDN_AB])?
+    b.tensor("$a.norm.weight", "BF16", [128])?
+    b.alloc("q4.l$layer.history", Q4MD_HISTORY_ELEMS * 4)?
+    b.alloc("q4.l$layer.state", Q4MD_STATE_ELEMS * 4)?
+}
+
+priv fn q4md_load_qsa(mut b: MoeBank, p: str, layer: u64, capacity: u64) needs { std.sys.Fs, metal.MetalSys } fails { metal.Error } {
+    let a = "$p.self_attn"
+    b.linear("$a.q_proj", Q4MD_HIDDEN, Q4MD_QSA_Q, Q4MD_RATE2)?
+    b.linear("$a.k_proj", Q4MD_HIDDEN, Q4MD_QSA_KV, Q4MD_RATE2)?
+    b.linear("$a.v_proj", Q4MD_HIDDEN, Q4MD_QSA_KV, Q4MD_RATE2)?
+    b.linear("$a.o_proj", Q4MD_QSA_OUT, Q4MD_HIDDEN, Q4MD_RATE2)?
+    b.tensor("$a.q_norm.weight", "BF16", [256])?
+    b.tensor("$a.k_norm.weight", "BF16", [256])?
+    let cache_bytes = capacity * Q4MD_CACHE_ROW_ELEMS * 4
+    b.alloc("q4.l$layer.kcache", cache_bytes)?
+    b.alloc("q4.l$layer.vcache", cache_bytes)?
+}
+
+priv fn q4md_load_mlp(mut b: MoeBank, p: str) needs { std.sys.Fs, metal.MetalSys } fails { metal.Error } {
+    let f = "$p.mlp"
+    b.tensor("$f.gate.weight", "F16", [Q4MD_EXPERTS, Q4MD_HIDDEN])?
+    b.tensor("$f.shared_expert_gate.weight", "F16", [1, Q4MD_HIDDEN])?
+    b.linear("$f.shared_expert.gate_proj", Q4MD_HIDDEN, Q4MD_EXPERT_DIM, Q4MD_RATE2)?
+    b.linear("$f.shared_expert.up_proj", Q4MD_HIDDEN, Q4MD_EXPERT_DIM, Q4MD_RATE2)?
+    b.linear("$f.shared_expert.down_proj", Q4MD_EXPERT_DIM, Q4MD_HIDDEN, Q4MD_RATE2)?
+}
+
+priv fn q4md_alloc_activations(mut b: MoeBank) needs { metal.MetalSys } fails { metal.Error } {
+    b.alloc("q4.streams", Q4MD_WIDTH * 4)?
+    b.alloc("q4.mixed", Q4MD_HIDDEN * 4)?
+    b.alloc("q4.branch", Q4MD_HIDDEN * 4)?
+    b.alloc("q4.gate_attn", Q4MD_HC * 4)?
+    b.alloc("q4.gate_mlp", Q4MD_HC * 4)?
+    b.alloc("q4.mlp_in", Q4MD_HIDDEN * 4)?
+    b.alloc("q4.qkv", Q4MD_GDN_QKV * 4)?
+    b.alloc("q4.z", Q4MD_GDN_Z * 4)?
+    b.alloc("q4.ab_a", Q4MD_GDN_AB * 4)?
+    b.alloc("q4.ab_b", Q4MD_GDN_AB * 4)?
+    b.alloc("q4.q", Q4MD_QSA_Q * 4)?
+    b.alloc("q4.k", Q4MD_QSA_KV * 4)?
+    b.alloc("q4.v", Q4MD_QSA_KV * 4)?
+    b.alloc("q4.mix_y", Q4MD_QSA_OUT * 4)?
+    b.alloc("q4.scores", Q4MD_EXPERTS * 4)?
+    b.alloc("q4.ids", Q4MD_TOP * 4)?
+    b.alloc("q4.weights", Q4MD_TOP * 4)?
+    b.alloc("q4.shared_gate", 4)?
+    b.alloc("q4.gate_out", 8 * Q4MD_EXPERT_DIM * 4)?
+    b.alloc("q4.up_out", 8 * Q4MD_EXPERT_DIM * 4)?
+    b.alloc("q4.expert_out", 8 * Q4MD_HIDDEN * 4)?
+    b.alloc("q4.total", Q4MD_HIDDEN * 4)?
+    b.alloc("q4.final", Q4MD_HIDDEN * 4)?
+    b.alloc("q4.logits", Q4MD_VOCAB * 4)?
+}
+
+/// Open the checkpoint directory through MoeBank, load every resident weight,
+/// reserve the 24 routed-expert slots and allocate activations and caches.
+/// Capacity must be in 1..=2048 (dense QSA limit).
+///
+/// load-opt (Option A) + mpp-m128: Qwen4/Cyber only construct the pipeline
+/// variants they use. Q4Batch.new_qwen compiles the Qwen K=5-only Mul1Mpp set
+/// from mpp-m128: legacy m16/m32/m64 for batches 1..64 plus m96 (65..96) and
+/// m128 (97..128), 7 QMV + 2 FWHT pipelines, and leaves MoeProjectionBatch
+/// empty when both extended buckets loaded. If MPP is unavailable (non-M5 or
+/// TensorOps failure) or falls back to the legacy 1..64-only instance, the
+/// exact SIMT MoeProjectionBatch.new_qwen K=5 fallback (3 pipelines, dynamic
+/// batch 1..128) is compiled so batch >64 still works bit-exactly through
+/// SIMT; without both a loaded 65..128 MPP bucket and a SIMT fallback,
+/// Q4Model.prefill fails cleanly at preflight before touching PLE/caches/pos.
+/// Grouped.new_qwen omits the Nano W1 epilogue and, when GroupedMpp is
+/// active, the SIMT batch QMV kernel; MoeBank.open_fast builds the
+/// QwenProjection K=5/K=6 subset (4 pipelines). Nano/LFM3 constructors
+/// (Q4Batch.new, Grouped.new, QwenProjection.new, MoeProjectionBatch.new,
+/// Mul1Mpp.new) are untouched.
+///
+/// Option B: TB_QWEN_LOAD_WARMUP=0 disables; unset or "1" runs the bounded
+/// scratch-only warm-up (warmup_scratch); "2" adds one 1-token dummy prefill
+/// followed by reset (warmup_deep). Warm-up failures are swallowed and never
+/// fail the load.
+///
+/// merge-v11: TB_QWEN_PF_CHUNK_MAX (1..128, default 128) caps the prefill
+/// chunk threshold stored in Q4Batch. With mpp-m128 merged, a 69-token prompt
+/// is one chunk routed to m96 (97..128 -> m128; 1..64 -> legacy m16/m32/m64).
+/// Set TB_QWEN_PF_CHUNK_MAX=64 to force legacy 64+5 chunks. Q4Model.prefill
+/// preflights every planned chunk against the available projection route
+/// before touching state.
+pub fn Q4Model.load(dev: metal.Device, dir: str, capacity: u64) -> Q4Model
+    needs { std.sys.Fs, std.sys.Env, std.os.Libc, metal.MetalSys } fails { metal.Error } {
+    if capacity == 0u64 || capacity > Q4MD_MAX_CAPACITY {
+        fail metal.Error { message: "lfm3: Q4 capacity must be in 1..=2048" }
+    }
+    let ops = Q4Ops.new(dev)?
+    errdefer ops.close()
+    let mixer = Q4Mix.new(dev)?
+    errdefer mixer.close()
+    let cache = ExpertPool.new(256)
+    let batch = Q4Batch.new_qwen(dev)?
+    errdefer batch.close()
+    batch.set_chunk_max(q4_prefill_chunk_limit_parse(std.sys.Env.var("TB_QWEN_PF_CHUNK_MAX")))
+    let grouped = Grouped.new_qwen(dev, batch.needs_simt_grouped())?
+    errdefer grouped.close()
+    let b = MoeBank.open_fast(dev, dir)?
+    errdefer b.close()
+    let ple = Q4Ple.load(dev, dir, mut b.shards)?
+    errdefer ple.close()
+
+    b.tensor("model.language_model.embed_tokens.weight", "BF16", [Q4MD_VOCAB, Q4MD_HIDDEN])?
+    b.linear("lm_head", Q4MD_HIDDEN, Q4MD_VOCAB, Q4MD_HEAD_RATE2)?
+    q4md_load_hc(mut b, Q4MD_MIXER_ROOT, false)?
+    for layer in 0..Q4MD_LAYERS {
+        let p = q4md_layer_prefix(layer)
+        q4md_load_hc(mut b, "$p.attn_hyper_connection", true)?
+        q4md_load_hc(mut b, "$p.mlp_hyper_connection", true)?
+        if q4md_gdn_layer(layer) {
+            q4md_load_gdn(mut b, p, layer)?
+        } else {
+            q4md_load_qsa(mut b, p, layer, capacity)?
+        }
+        q4md_load_mlp(mut b, p)?
+    }
+    for layer in 0..Q4MD_LAYERS {
+        pool_layer(mut b, layer, cache.capacity, false)?
+        pool_preload_qwen(mut b, layer, "$Q4MD_LAYER_ROOT.$layer.mlp.experts", cache.capacity)?
+    }
+    b.alloc("pool.ids", 32)?
+    q4md_alloc_activations(mut b)?
+    let model = Q4Model { bank: b, ops, mixer, ple, grouped, cache, capacity, pos: 0, batch }
+    let warm_level = q4pf_warmup_level(std.sys.Env.var("TB_QWEN_LOAD_WARMUP"))
+    if warm_level > 0u64 {
+        let _ = try {
+            model.warmup_scratch()?
+        } catch {
+            metal.Error { message } => {}
+        }
+        if warm_level >= 2u64 {
+            let deep_ok = try {
+                model.warmup_deep()?
+                true
+            } catch {
+                metal.Error { message } => false
+            }
+            if !deep_ok {
+                let _ = try {
+                    model.reset()?
+                } catch {
+                    metal.Error { message } => {}
+                }
+            }
+        }
+    }
+    model
+}
+
+/// Release every buffer and compiled pipeline. Close only after all queued
+/// work has completed.
+pub fn Q4Model.close(move m: Q4Model) needs { std.sys.Fs, metal.MetalSys } {
+    m.batch.close()
+    m.grouped.close()
+    m.ple.close()
+    m.mixer.close()
+    m.ops.close()
+    m.bank.close()
+}
+
+/// Clear every recurrent cache and PLE state, then restart at position 0.
+pub fn Q4Model.reset(mut m: Q4Model) needs { std.sys.Fs, metal.MetalSys } fails { metal.Error } {
+    for layer in 0..Q4MD_LAYERS {
+        if q4md_gdn_layer(layer) {
+            m.bank.zero("q4.l$layer.history")?
+            m.bank.zero("q4.l$layer.state")?
+        } else {
+            m.bank.zero("q4.l$layer.kcache")?
+            m.bank.zero("q4.l$layer.vcache")?
+        }
+    }
+    m.ple.reset()?
+    m.pos = 0
+}
+
+/// Encode the eight routed experts and the shared expert into total.
+/// Slots 0..7 scale by the router weights; slot 8 adds the shared expert
+/// scaled by sigmoid(shared_gate[0]). Leaves total as the MoE output.
+priv fn q4md_moe_experts(mut b: MoeBank, grouped: Grouped, layer: u64, o: Q4Ops, enc: metal.Encoder, p: str) needs { metal.MetalSys } fails { metal.Error } {
+    let x = b.get("q4.mlp_in")?
+    let g = b.get("q4.gate_out")?
+    let u = b.get("q4.up_out")?
+    let out = b.get("q4.expert_out")?
+    let total = b.get("q4.total")?
+    let weights = b.get("q4.weights")?
+    let gate_logit = b.get("q4.shared_gate")?
+    let ids = b.get("q4.ids")?
+    let key = "pool.$layer"
+    pool_project_qwen_records(b, grouped, enc, key, "gate_proj", 8, ids, x, g, true)?
+    pool_project_qwen_records(b, grouped, enc, key, "up_proj", 8, ids, x, u, true)?
+    o.swiglu_group(enc, g, u)?
+    pool_project_qwen_records(b, grouped, enc, key, "down_proj", 8, ids, g, out, false)?
+    for slot in 0..Q4MD_TOP {
+        o.accumulate_at(enc, total, out, weights, slot, slot * 2048 * 4)?
+    }
+    let f = "$p.mlp.shared_expert"
+    b.project(enc, "$f.gate_proj", x, g)?
+    b.project(enc, "$f.up_proj", x, u)?
+    o.swiglu(enc, g, u)?
+    b.project(enc, "$f.down_proj", g, out)?
+    o.accumulate(enc, total, out, gate_logit, Q4MD_TOP)?
+}
+
+/// Encode one complete layer block (embedding on layer 0, attention/GDN
+/// hyper-connection, mixer, MLP hyper-connection read, router and shared
+/// gate) into `enc`. Routed experts and the MLP write are appended by the
+/// caller in the same encoder.
+priv fn q4md_encode_block(
+    mut b: MoeBank,
+    o: Q4Ops,
+    mixer: Q4Mix,
+    enc: metal.Encoder,
+    layer: u64,
+    token: u32,
+    pos: u64,
+) needs { metal.MetalSys } fails { metal.Error } {
+    let p = q4md_layer_prefix(layer)
+    let streams = b.get("q4.streams")?
+    let mixed = b.get("q4.mixed")?
+    let branch = b.get("q4.branch")?
+    let gate_attn = b.get("q4.gate_attn")?
+    let gate_mlp = b.get("q4.gate_mlp")?
+    let mlp_in = b.get("q4.mlp_in")?
+    let mix_y = b.get("q4.mix_y")?
+    let qkv = b.get("q4.qkv")?
+    let z = b.get("q4.z")?
+    let ab_a = b.get("q4.ab_a")?
+    let ab_b = b.get("q4.ab_b")?
+    let q = b.get("q4.q")?
+    let k = b.get("q4.k")?
+    let v = b.get("q4.v")?
+    let scores = b.get("q4.scores")?
+    let ids = b.get("q4.ids")?
+    let weights = b.get("q4.weights")?
+    let shared_gate = b.get("q4.shared_gate")?
+
+    if layer == 0u64 {
+        o.embed(enc, b.get("model.language_model.embed_tokens.weight")?, streams, token)?
+    }
+    let ha = "$p.attn_hyper_connection"
+    o.read(enc, streams, b.get("$ha.hc_norm.weight")?, b.get("$ha.input_mix_weight_down.weight")?, b.get("$ha.input_mix_weight_up.weight")?, b.get("$ha.block_inject_weight.weight")?, gate_attn, mixed, false)?
+    if q4md_gdn_layer(layer) {
+        let a = "$p.linear_attn"
+        b.project(enc, "$a.in_proj_qkv", mixed, qkv)?
+        b.project(enc, "$a.in_proj_z", mixed, z)?
+        o.dense(enc, mixed, b.get("$a.in_proj_a.weight")?, ab_a, Q4MD_GDN_AB)?
+        o.dense(enc, mixed, b.get("$a.in_proj_b.weight")?, ab_b, Q4MD_GDN_AB)?
+        mixer.gdn(enc, qkv, z, ab_a, ab_b, b.get("$a.conv1d.weight")?, b.get("$a.A_log")?, b.get("$a.dt_bias")?, b.get("$a.norm.weight")?, b.get("q4.l$layer.history")?, b.get("q4.l$layer.state")?, mix_y)?
+        b.project(enc, "$a.out_proj", mix_y, branch)?
+    } else {
+        let a = "$p.self_attn"
+        b.project(enc, "$a.q_proj", mixed, q)?
+        b.project(enc, "$a.k_proj", mixed, k)?
+        b.project(enc, "$a.v_proj", mixed, v)?
+        mixer.attn(enc, q, k, v, b.get("$a.q_norm.weight")?, b.get("$a.k_norm.weight")?, b.get("q4.l$layer.kcache")?, b.get("q4.l$layer.vcache")?, mix_y, pos)?
+        b.project(enc, "$a.o_proj", mix_y, branch)?
+    }
+    o.write(enc, streams, gate_attn, branch)?
+    let hm = "$p.mlp_hyper_connection"
+    o.read(enc, streams, b.get("$hm.hc_norm.weight")?, b.get("$hm.input_mix_weight_down.weight")?, b.get("$hm.input_mix_weight_up.weight")?, b.get("$hm.block_inject_weight.weight")?, gate_mlp, mlp_in, false)?
+    let f = "$p.mlp"
+    o.dense(enc, mlp_in, b.get("$f.gate.weight")?, scores, Q4MD_EXPERTS)?
+    o.route(enc, scores, ids, weights)?
+    o.dense(enc, mlp_in, b.get("$f.shared_expert_gate.weight")?, shared_gate, 1u64)?
+}
+
+/// Append one token to every cache and return its logits when requested.
+/// Without logits the returned vector is empty and the final head pass is
+/// skipped (the streams still run all 40 layers and advance the position).
+pub fn Q4Model.step(mut m: Q4Model, token: u32, want_logits: bool) -> Vec<f32> needs { std.sys.Fs, std.os.Libc, metal.MetalSys } fails { metal.Error } {
+    if m.pos >= m.capacity {
+        let capacity = m.capacity
+        fail metal.Error { message: "lfm3: Q4 context is full at capacity $capacity" }
+    }
+    if token >= Q4MD_VOCAB.to_u32() {
+        fail metal.Error { message: "lfm3: Q4 token outside vocabulary: $token" }
+    }
+    let streams = m.bank.get("q4.streams")?
+    let gate_mlp = m.bank.get("q4.gate_mlp")?
+
+    // Layer 0 + its routed experts + MLP write, submitted without a wait.
+    // PLE.forward uses a separate command buffer on the same queue and waits
+    // for it, which also retires this encoder before layers 1..39.
+    let cb0 = m.bank.queue.new_command_buffer()?
+    let enc0 = cb0.compute_encoder()?
+    q4md_encode_block(mut m.bank, m.ops, m.mixer, enc0, 0u64, token, m.pos)?
+    q4md_moe_experts(mut m.bank, m.grouped, 0u64, m.ops, enc0, q4md_layer_prefix(0u64))?
+    m.ops.write(enc0, streams, gate_mlp, m.bank.get("q4.total")?)?
+    enc0.end()?
+    enc0.close()
+    cb0.commit()?
+
+    m.ple.forward(m.bank.queue, streams, token)?
+    cb0.wait()?
+    cb0.close()
+
+    // Layers 1..39, all routed experts, MLP writes and (optionally) the final
+    // readout + lm_head in one encoder: router ids never leave the GPU.
+    let cb = m.bank.queue.new_command_buffer()?
+    defer cb.close()
+    let enc = cb.compute_encoder()?
+    defer enc.close()
+    for layer in 1..Q4MD_LAYERS {
+        q4md_encode_block(mut m.bank, m.ops, m.mixer, enc, layer, token, m.pos)?
+        q4md_moe_experts(mut m.bank, m.grouped, layer, m.ops, enc, q4md_layer_prefix(layer))?
+        m.ops.write(enc, streams, gate_mlp, m.bank.get("q4.total")?)?
+    }
+    if want_logits {
+        let final_y = m.bank.get("q4.final")?
+        let logits = m.bank.get("q4.logits")?
+        let hm = Q4MD_MIXER_ROOT
+        m.ops.read(enc, streams, m.bank.get("$hm.hc_norm.weight")?, m.bank.get("$hm.input_mix_weight_down.weight")?, m.bank.get("$hm.input_mix_weight_up.weight")?, m.bank.get("$Q4MD_LAYER_ROOT.39.mlp_hyper_connection.block_inject_weight.weight")?, gate_mlp, final_y, true)?
+        m.bank.project(enc, "lm_head", final_y, logits)?
+    }
+    enc.end()?
+    cb.commit()?
+    cb.wait()?
+    m.pos += 1u64
+    if !want_logits {
+        return []
+    }
+    let out = std.Vec.filled<f32>(Q4MD_VOCAB, 0.0f32)
+    let dst: [f32] = out.slice_mut(0, Q4MD_VOCAB)
+    m.bank.get("q4.logits")?.read_f32(0, mut dst)?
+    for i in 0..Q4MD_VOCAB {
+        if !out[i].is_finite() {
+            fail metal.Error { message: "lfm3: non-finite Q4 logit at $i" }
+        }
+    }
+    out
+}

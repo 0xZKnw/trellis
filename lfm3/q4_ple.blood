@@ -1,0 +1,2688 @@
+/// Qwen4-35B-A3B / Cyber-Frost-35B PLE (per-layer embedding) for layer index 1
+/// (1-based layer 2), following native/src/qwen4_moe.rs Ple and PlainNgrams.
+///
+/// Geometry fixed by both installed 35B EXL3 checkpoints:
+///   hidden 2048, hyper-connection streams 4, stream width 8192, n-gram size 3,
+///   8 heads per n-gram -> 16 hash heads of 128 dimensions, F16 head bias
+///   [16, 128], grouped RMSNorm eps 1e-6 with zero-centered gain (1 + raw BF16
+///   weight), depthwise causal conv kernel 4 dilated by 3 (9-row history).
+/// Main shard tensors under model.language_model.layers.1.ple:
+///   key_proj.weight      F16  [8192, 2048]   (transposed: output 8192 x input 2048)
+///   value_proj.weight    F16  [2048, 2048]
+///   norm_key.weight      BF16 [8192]
+///   norm_query.weight    BF16 [8192]
+///   norm_conv.weight     BF16 [8192]
+///   conv1d.weight        F16  [8192, 1, 4]   (taps 0..3: lag 9, 6, 3, 0)
+/// The n-gram table lives in dir/ngram_embedding.safetensors (exl3_ngram_trellis,
+/// K=4, codebook mul1): head_bias F16 [16,128], head_offsets I64 [16],
+/// head_vocab_sizes I64 [16], layer_multipliers I64 [3], and 128 I16
+/// [1250028, 33] trellis shards. Only the 8-byte prefix, the bounded JSON
+/// header, the 4.4 KB metadata tensors and up to 16 rows of 66 bytes per token
+/// are ever read from that file.
+///
+/// forward() is a complete submission: it fetches and decodes the 2048-wide
+/// F16 embedding on the host, then creates, commits and waits on a new command
+/// buffer from queue that updates the FP32 streams [4, 2048] in place.
+namespace lfm3
+
+pub const Q4PLE_HIDDEN: u64 = 2048u64
+pub const Q4PLE_STREAMS: u64 = 4u64
+pub const Q4PLE_WIDTH: u64 = 8192u64
+pub const Q4PLE_HEADS: u64 = 16u64
+pub const Q4PLE_HEADS_PER_NGRAM: u64 = 8u64
+pub const Q4PLE_HEAD_DIM: u64 = 128u64
+pub const Q4PLE_NGRAM_SIZE: u64 = 3u64
+pub const Q4PLE_DILATION: u64 = 3u64
+pub const Q4PLE_HISTORY_ROWS: u64 = 9u64
+pub const Q4PLE_EPS_BITS: u32 = 0x358637bdu32
+pub const Q4PLE_EPS: f32 = 1.0e-6f32
+pub const Q4PLE_EOS: u32 = 248044u32
+pub const Q4PLE_VOCAB: u32 = 248320u32
+pub const Q4PLE_LEGACY_EOS: u32 = 248044u32
+
+pub const Q4PLE_PREFIX: str = "model.language_model.layers.1.ple"
+pub const Q4PLE_SIDECAR_FILE: str = "ngram_embedding.safetensors"
+pub const Q4PLE_NGRAM_PREFIX: str = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding"
+pub const Q4PLE_HEAD_BIAS_NAME: str = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.head_bias"
+pub const Q4PLE_HEAD_OFFSETS_NAME: str = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.head_offsets"
+pub const Q4PLE_HEAD_SIZES_NAME: str = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.head_vocab_sizes"
+pub const Q4PLE_MULTIPLIERS_NAME: str = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.layer_multipliers"
+pub const Q4PLE_SHARD_PREFIX: str = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_"
+
+pub const Q4PLE_SHARDS: u64 = 128u64
+pub const Q4PLE_SHARD_ROWS: u64 = 1250028u64
+pub const Q4PLE_TOTAL_ROWS: u64 = 160003584u64
+pub const Q4PLE_ROW_WORDS: u64 = 33u64
+pub const Q4PLE_ROW_BYTES: u64 = 66u64
+pub const Q4PLE_SHARD_BYTES: u64 = 82501848u64
+pub const Q4PLE_BIAS_BYTES: u64 = 4096u64
+pub const Q4PLE_HEADER_MAX_BYTES: u64 = 1048576u64
+pub const Q4PLE_SIDECAR_MAX_BYTES: u64 = 16000000000u64
+
+pub const Q4PLE_KEY_WEIGHT_NAME: str = "model.language_model.layers.1.ple.key_proj.weight"
+pub const Q4PLE_VALUE_WEIGHT_NAME: str = "model.language_model.layers.1.ple.value_proj.weight"
+pub const Q4PLE_NORM_KEY_NAME: str = "model.language_model.layers.1.ple.norm_key.weight"
+pub const Q4PLE_NORM_QUERY_NAME: str = "model.language_model.layers.1.ple.norm_query.weight"
+pub const Q4PLE_NORM_CONV_NAME: str = "model.language_model.layers.1.ple.norm_conv.weight"
+pub const Q4PLE_CONV_WEIGHT_NAME: str = "model.language_model.layers.1.ple.conv1d.weight"
+
+pub const Q4PLE_KEY_BYTES: u64 = Q4PLE_WIDTH * Q4PLE_HIDDEN * 2u64
+pub const Q4PLE_VALUE_BYTES: u64 = Q4PLE_HIDDEN * Q4PLE_HIDDEN * 2u64
+pub const Q4PLE_NORM_BYTES: u64 = Q4PLE_WIDTH * 2u64
+pub const Q4PLE_CONV_BYTES: u64 = Q4PLE_WIDTH * 4u64 * 2u64
+pub const Q4PLE_EMB_BYTES: u64 = Q4PLE_HIDDEN * 2u64
+pub const Q4PLE_KEY_OUT_BYTES: u64 = Q4PLE_WIDTH * 2u64
+pub const Q4PLE_F32_WIDTH_BYTES: u64 = Q4PLE_WIDTH * 4u64
+pub const Q4PLE_VALUE_OUT_BYTES: u64 = Q4PLE_HIDDEN * 2u64
+pub const Q4PLE_STREAMS_BYTES: u64 = Q4PLE_STREAMS * Q4PLE_HIDDEN * 4u64
+pub const Q4PLE_HISTORY_BYTES: u64 = Q4PLE_HISTORY_ROWS * Q4PLE_WIDTH * 4u64
+pub const Q4PLE_GRID_THREADS: u64 = 256u64
+pub const Q4PLE_PROJ_WARP_ROWS: u64 = 4u64
+pub const Q4PLE_PROJ_GROUP_ROWS: u64 = 32u64
+pub const Q4PLE_BATCH_MAX: u64 = 128u64
+pub const Q4PLE_F_RDADVISE: i32 = 44i32
+pub const Q4PLE_IO_ROWS_BYTES: u64 = Q4PLE_IO_MAX_REQS * Q4PLE_ROW_BYTES
+pub const Q4PLE_IO_MAX_REQS: u64 = Q4PLE_BATCH_MAX * Q4PLE_HEADS
+pub const Q4PLE_IO_WINDOW_MAX_BYTES: u64 = 65536u64
+pub const Q4PLE_IO_COALESCE_GAP: u64 = 4096u64
+
+// ---------------------------------------------------------------------------
+// CPU helpers (batch bounds/history plan, host decode, n-gram hash, sidecar)
+// ---------------------------------------------------------------------------
+
+/// True when count is a valid Q4Ple.forward_batch size (1..=Q4PLE_BATCH_MAX).
+pub fn q4_ple_batch_count_ok(count: u64) -> bool {
+    count >= 1u64 && count <= Q4PLE_BATCH_MAX
+}
+
+/// True when token is a valid Qwen4 PLE vocabulary id.
+pub fn q4_ple_token_ok(token: u32) -> bool {
+    token < Q4PLE_VOCAB
+}
+
+/// True when forward_batch_prepared may consume the staged batch: count is a
+/// valid batch size and matches the number of staged tokens exactly.
+pub fn q4_ple_prepared_ok(staged_count: u64, count: u64) -> bool {
+    q4_ple_batch_count_ok(count) && staged_count == count
+}
+
+/// History buffer indices after a batch of count tokens starting with history_cur:
+/// (buffer holding the state after T tokens, the other buffer holding the state
+/// after T-1 tokens (initial state for T=1), new history_cur). For T >= 1 the
+/// final buffer is history_cur XOR (T & 1) and the penultimate buffer is the other.
+pub fn q4_ple_batch_history_plan(history_cur: u64, count: u64) -> (u64, u64, u64) {
+    let old = history_cur & 1u64
+    let final_cur = (old + count) & 1u64
+    (final_cur, 1u64 - final_cur, final_cur)
+}
+
+priv fn q4_ple_checked_mul(a: u64, b: u64) -> Option<u64> {
+    if a == 0u64 || b == 0u64 {
+        return .Some(0u64)
+    }
+    if a > std.u64.MAX / b {
+        return .None
+    }
+    .Some(a * b)
+}
+
+priv fn q4_ple_checked_add(a: u64, b: u64) -> Option<u64> {
+    if a > std.u64.MAX - b {
+        return .None
+    }
+    .Some(a + b)
+}
+
+priv fn q4_ple_rshift_round_even(sig: u32, shift: u32) -> u32 {
+    if shift == 0u32 {
+        return sig
+    }
+    let q = sig >> shift
+    let half = 1u32 << (shift - 1u32)
+    let mask = (1u32 << shift) - 1u32
+    let rem = sig & mask
+    if rem > half || (rem == half && (q & 1u32) == 1u32) {
+        q + 1u32
+    } else {
+        q
+    }
+}
+
+/// IEEE binary32 to binary16 round-to-nearest-even, matching the reference tensor helper.
+pub fn q4_ple_f32_to_f16(x: f32) -> u16 {
+    let bits = std.f32.to_bits(x)
+    let sign = (bits >> 16) & 0x8000u32
+    let exp = (bits >> 23) & 0xFFu32
+    let mant = bits & 0x7FFFFFu32
+    if exp == 0xFFu32 {
+        if mant == 0u32 {
+            return (sign | 0x7C00u32).to_u16()
+        }
+        return (sign | 0x7E00u32 | (mant >> 13)).to_u16()
+    }
+    if exp == 0u32 {
+        return sign.to_u16()
+    }
+    let half_exp = exp.to_i32() - 112i32
+    if half_exp >= 31i32 {
+        return (sign | 0x7C00u32).to_u16()
+    }
+    if half_exp <= 0i32 {
+        let shift = (14i32 - half_exp).to_u32()
+        if shift > 24u32 {
+            return sign.to_u16()
+        }
+        let sig = mant | 0x800000u32
+        let q = q4_ple_rshift_round_even(sig, shift)
+        return (sign | q).to_u16()
+    }
+    let rounded = q4_ple_rshift_round_even(mant, 13u32)
+    let he = half_exp.to_u32() + (rounded >> 10)
+    if he >= 31u32 {
+        return (sign | 0x7C00u32).to_u16()
+    }
+    (sign | (he << 10) | (rounded & 0x3FFu32)).to_u16()
+}
+
+/// IEEE binary16 bits to binary32, preserving signed zero, infinities and NaN.
+pub fn q4_ple_f16_to_f32(bits: u16) -> f32 {
+    let sign = (bits & 0x8000u16).to_u32() << 16
+    let exp = ((bits >> 10) & 0x1Fu16).to_u32()
+    let mant = (bits & 0x3FFu16).to_u32()
+    if exp == 0u32 {
+        if mant == 0u32 {
+            return std.f32.from_bits(sign)
+        }
+        let k = 0u32
+        for i in 0..10u32 {
+            if ((mant >> i) & 1u32) == 1u32 {
+                k = i
+            }
+        }
+        let e = 103u32 + k
+        let m = (mant << (23u32 - k)) & 0x7FFFFFu32
+        return std.f32.from_bits(sign | (e << 23) | m)
+    }
+    if exp == 31u32 {
+        if mant == 0u32 {
+            return std.f32.from_bits(sign | 0x7F800000u32)
+        }
+        return std.f32.from_bits(sign | 0x7FC00000u32 | (mant << 13))
+    }
+    let e = exp + 112u32
+    std.f32.from_bits(sign | (e << 23) | (mant << 13))
+}
+
+priv fn q4_ple_rounded_f16(value: i64) -> u16 {
+    let n = if value < 0i64 { (-value).to_u64() } else { value.to_u64() }
+    let step = 1u64
+    let bias = 0u64
+    while n / step >= 2048u64 {
+        step = step * 2u64
+        bias = bias + 1024u64
+    }
+    let fraction = n / step
+    let rem = n % step
+    if rem * 2u64 > step || (rem * 2u64 == step && fraction % 2u64 == 1u64) {
+        fraction = fraction + 1u64
+    }
+    (bias + fraction + (if value < 0i64 { 32768u64 } else { 0u64 })).to_u16()
+}
+
+/// EXL3 Mul1 codebook: 16-bit state -> F16 codeword bits, exact integer scaling.
+pub fn q4_ple_mul1_bits(state: u16) -> u16 {
+    let v = state.to_u64() * 0x83dcd12du64
+    let sum = (v & 255u64) + ((v >> 8u64) & 255u64) + ((v >> 16u64) & 255u64) + ((v >> 24u64) & 255u64)
+    let units = (1024i64 + sum.to_i64()) * 1774i64 * 64i64 - 1329i64 * 131072i64
+    q4_ple_rounded_f16(units)
+}
+
+/// State of trellis position i: k low bits of the symbol at i and the previous
+/// 16/k - 1 symbols wrapped around a row of `width` positions, matching
+/// PlainNgrams Trellis::state. Returns None if dimensions or words are short.
+pub fn q4_ple_trellis_state(words: [u16], k: u64, width: u64, i: u64) -> Option<u16> {
+    if k == 0u64 || k > 16u64 || width == 0u64 || i >= width {
+        return .None
+    }
+    let bits = match q4_ple_checked_mul(width, k) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if bits % 16u64 != 0u64 {
+        return .None
+    }
+    let need_words = match q4_ple_checked_add(1u64, bits / 16u64) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if words.len() < need_words {
+        return .None
+    }
+    let state = 0u32
+    for m in 0..16u64 {
+        let delta = (m / k) % width
+        let pos = if i >= delta { i - delta } else { width - (delta - i) }
+        let from = match q4_ple_checked_mul(pos, k) {
+            .Some(v) => match q4_ple_checked_add(v, m % k) {
+                .Some(w) => w,
+                .None => return .None,
+            },
+            .None => return .None,
+        }
+        let word = words[1u64 + from / 16u64]
+        let bit = (word.to_u32() >> (from % 16u64).to_u32()) & 1u32
+        state |= bit << m.to_u32()
+    }
+    .Some(state.to_u16())
+}
+
+/// Token history for the 3-gram hash: [current, previous[0], EOS if previous[0] == EOS else previous[1]].
+pub fn q4_ple_segment_tokens(token: u32, previous: [u32; 2], eos: u32) -> [u32; 3] {
+    [
+        token,
+        previous[0],
+        if previous[0] == eos { eos } else { previous[1] },
+    ]
+}
+
+/// Reference n-gram row: XOR of wrapping i64 token * multiplier products, then
+/// Euclidean (signed) remainder modulo size plus offset. None on invalid n, size or overflow.
+@overflow(wrap)
+pub fn q4_ple_ngram_row(
+    tokens: [u32; 3],
+    multipliers: [u64; 3],
+    n: u64,
+    offset: u64,
+    size: u64,
+) -> Option<u64> {
+    if n < 2u64 || n > 3u64 || size == 0u64 || size > 9223372036854775807u64 {
+        return .None
+    }
+    let bits = 0u64
+    for i in 0..n {
+        bits ^= tokens[i].to_u64() * multipliers[i]
+    }
+    let r = bits % size
+    let rem = if (bits >> 63u64) == 1u64 {
+        // Signed value is bits - 2^64; compute (bits - 2^64) mod size without signed casts.
+        let half_mod = 9223372036854775808u64 % size
+        let two64_mod = (half_mod * 2u64) % size
+        (r + size - two64_mod) % size
+    } else {
+        r
+    }
+    q4_ple_checked_add(offset, rem)
+}
+
+/// Map a global n-gram row to (shard index, local row) for the 128 uniform shards.
+pub fn q4_ple_shard_location(row: u64) -> Option<(u64, u64)> {
+    if row >= Q4PLE_TOTAL_ROWS {
+        return .None
+    }
+    .Some((row / Q4PLE_SHARD_ROWS, row % Q4PLE_SHARD_ROWS))
+}
+
+// Direct k=4 / width=128 state extraction: the row nibbles live packed four
+// per u16 in words[1..33], so position i is nibble(i) | nibble(i-1)<<4 |
+// nibble(i-2)<<8 | nibble(i-3)<<12 with cyclic index wrapping modulo 128.
+priv fn q4_ple_row_nibble(words: [u16], pos: u64) -> u32 {
+    let word = words[1u64 + (pos >> 2u64)]
+    let shift = ((pos & 3u64) << 2u64).to_u32()
+    (word.to_u32() >> shift) & 15u32
+}
+
+priv fn q4_ple_trellis_state_k4_128(words: [u16], i: u64) -> u16 {
+    let n0 = q4_ple_row_nibble(words, i)
+    let n1 = q4_ple_row_nibble(words, (i + 127u64) & 127u64)
+    let n2 = q4_ple_row_nibble(words, (i + 126u64) & 127u64)
+    let n3 = q4_ple_row_nibble(words, (i + 125u64) & 127u64)
+    (n0 | (n1 << 4u32) | (n2 << 8u32) | (n3 << 12u32)).to_u16()
+}
+
+priv fn q4_ple_decode_head_push(words: [u16], bias_row: [u16], mut out: Vec<u16>) fails { metal.Error } {
+    if words.len() != Q4PLE_ROW_WORDS || bias_row.len() != Q4PLE_HEAD_DIM {
+        fail metal.Error { message: "lfm3: q4_ple invalid trellis row or bias length" }
+    }
+    let scale = q4_ple_f16_to_f32(words[0])
+    if !scale.is_finite() {
+        fail metal.Error { message: "lfm3: q4_ple nonfinite row scale" }
+    }
+    for i in 0..Q4PLE_HEAD_DIM {
+        let state = q4_ple_trellis_state_k4_128(words, i)
+        let code = q4_ple_f16_to_f32(q4_ple_mul1_bits(state))
+        let bias = q4_ple_f16_to_f32(bias_row[i])
+        let bits = q4_ple_f32_to_f16(code * scale + bias)
+        if !q4_ple_f16_to_f32(bits).is_finite() {
+            fail metal.Error { message: "lfm3: q4_ple nonfinite embedding value" }
+        }
+        out.push(bits)
+    }
+}
+
+/// Decode one 33-word trellis row and a 128-element F16 bias into 128 F16 bits.
+pub fn q4_ple_decode_head(words: [u16], bias_row: [u16]) -> Vec<u16> fails { metal.Error } {
+    let out = Vec.with_capacity(Q4PLE_HEAD_DIM)
+    q4_ple_decode_head_push(words, bias_row, mut out)?
+    out
+}
+
+/// Decode all 16 heads into a reusable output vector (cleared first).
+pub fn q4_ple_decode_embedding_into(words: [u16], bias: [u16], mut out: Vec<u16>) fails { metal.Error } {
+    if words.len() != Q4PLE_HEADS * Q4PLE_ROW_WORDS || bias.len() != Q4PLE_HEADS * Q4PLE_HEAD_DIM {
+        fail metal.Error { message: "lfm3: q4_ple invalid embedding trellis or bias length" }
+    }
+    out.clear()
+    for h in 0..Q4PLE_HEADS {
+        let w0 = h * Q4PLE_ROW_WORDS
+        let b0 = h * Q4PLE_HEAD_DIM
+        q4_ple_decode_head_push(words[w0..w0 + Q4PLE_ROW_WORDS], bias[b0..b0 + Q4PLE_HEAD_DIM], mut out)?
+    }
+}
+
+/// Decode all 16 heads: words [16*33] from row reads and F16 bias [16*128]
+/// into 2048 embedding F16 bits (heads laid out slowest, 128 dims each).
+pub fn q4_ple_decode_embedding(words: [u16], bias: [u16]) -> Vec<u16> fails { metal.Error } {
+    let out = Vec.with_capacity(Q4PLE_HEADS * Q4PLE_HEAD_DIM)
+    q4_ple_decode_embedding_into(words, bias, mut out)?
+    out
+}
+
+/// Qwen4 PLE gate from a per-stream key/query dot product:
+/// sigmoid(sign(raw) * sqrt(max(|raw|, 1e-6))), raw = dot / sqrt(2048).
+pub fn q4_ple_gate_from_dot(dot: f32) -> f32 {
+    let raw = dot / 45.25483322143555f32
+    let mag = std.f32.sqrt(std.f32.max(raw.abs(), 1.0e-6f32))
+    let sgn = if raw > 0.0f32 {
+        1.0f32
+    } else if raw < 0.0f32 {
+        -1.0f32
+    } else {
+        0.0f32
+    }
+    1.0f32 / (1.0f32 + std.f32.exp(-(sgn * mag)))
+}
+
+/// Compiled SiLU used on the depthwise convolution output: x / (1 + exp(-x)).
+pub fn q4_ple_silu(x: f32) -> f32 {
+    x * (1.0f32 / (1.0f32 + std.f32.exp(-x)))
+}
+
+// ---------------------------------------------------------------------------
+// Sidecar (ngram_embedding.safetensors) bounded header + metadata validation
+// ---------------------------------------------------------------------------
+
+pub struct Q4PleHeader {
+    pub data_start: u64,
+    pub data_len: u64,
+    pub bias_off: u64,
+    pub offsets_off: u64,
+    pub sizes_off: u64,
+    pub mult_off: u64,
+    pub shard_off: [u64; 128],
+}
+
+pub struct Q4PleSidecar {
+    pub data_start: u64,
+    pub data_len: u64,
+    pub file_size: u64,
+    pub bias_bits: [u16; 2048],
+    pub head_offsets: [u64; 16],
+    pub head_sizes: [u64; 16],
+    pub multipliers: [u64; 3],
+    pub shard_bases: [u64; 128],
+}
+
+struct Q4PleSpan {
+    start: u64,
+    end: u64,
+}
+
+priv fn q4_ple_parse_shape(node: std.json.DocNode) -> Vec<u64> fails { metal.Error } {
+    if !node.is_array() {
+        fail metal.Error { message: "lfm3: q4_ple tensor shape must be an array" }
+    }
+    let count = node.len()
+    let out = Vec.with_capacity(count)
+    for i in 0..count {
+        let item = match node.at(i) {
+            .Some(v) => v,
+            .None => fail metal.Error { message: "lfm3: q4_ple malformed tensor shape" },
+        }
+        match item.as_u64() {
+            .Some(dim) => out.push(dim),
+            .None => fail metal.Error { message: "lfm3: q4_ple tensor shape must contain non-negative integers" },
+        }
+    }
+    out
+}
+
+priv fn q4_ple_shape_is(actual: [u64], expected: [u64]) -> bool {
+    if actual.len() != expected.len() {
+        return false
+    }
+    for i in 0..expected.len() {
+        if actual[i] != expected[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn q4_ple_parse_offsets(node: std.json.DocNode) -> (u64, u64) fails { metal.Error } {
+    if !node.is_array() || node.len() != 2u64 {
+        fail metal.Error { message: "lfm3: q4_ple data_offsets must have two entries" }
+    }
+    let first = match node.at(0u64) {
+        .Some(v) => v,
+        .None => fail metal.Error { message: "lfm3: q4_ple missing data_offsets start" },
+    }
+    let second = match node.at(1u64) {
+        .Some(v) => v,
+        .None => fail metal.Error { message: "lfm3: q4_ple missing data_offsets end" },
+    }
+    let begin = match first.as_u64() {
+        .Some(v) => v,
+        .None => fail metal.Error { message: "lfm3: q4_ple invalid data_offsets start" },
+    }
+    let end = match second.as_u64() {
+        .Some(v) => v,
+        .None => fail metal.Error { message: "lfm3: q4_ple invalid data_offsets end" },
+    }
+    (begin, end)
+}
+
+priv fn q4_ple_parse_tensor(
+    node: std.json.DocNode,
+    want_dtype: str,
+    want_shape: [u64],
+    data_len: u64,
+    want_bytes: u64,
+) -> (u64, u64) fails { metal.Error } {
+    if !node.is_object() {
+        fail metal.Error { message: "lfm3: q4_ple tensor entry must be an object" }
+    }
+    let seen_dtype = false
+    let seen_shape = false
+    let seen_offsets = false
+    let begin = 0u64
+    let end = 0u64
+    let fields = node.fields()
+    loop {
+        let field = fields.next(node) ?? break
+        let key = field.key_str()
+        if key == "dtype" {
+            if seen_dtype {
+                fail metal.Error { message: "lfm3: q4_ple duplicate dtype field" }
+            }
+            let name = match field.value.as_str() {
+                .Some(s) => s,
+                .None => fail metal.Error { message: "lfm3: q4_ple tensor dtype must be a string" },
+            }
+            if name != want_dtype {
+                fail metal.Error { message: "lfm3: q4_ple unexpected tensor dtype (expected $want_dtype)" }
+            }
+            seen_dtype = true
+        } else if key == "shape" {
+            if seen_shape {
+                fail metal.Error { message: "lfm3: q4_ple duplicate shape field" }
+            }
+            let shape = q4_ple_parse_shape(field.value)?
+            if !q4_ple_shape_is(shape.view_of(), want_shape) {
+                fail metal.Error { message: "lfm3: q4_ple unexpected tensor shape" }
+            }
+            seen_shape = true
+        } else if key == "data_offsets" {
+            if seen_offsets {
+                fail metal.Error { message: "lfm3: q4_ple duplicate data_offsets field" }
+            }
+            let (b, e) = q4_ple_parse_offsets(field.value)?
+            begin = b
+            end = e
+            seen_offsets = true
+        } else {
+            fail metal.Error { message: "lfm3: q4_ple unexpected field in tensor entry" }
+        }
+    }
+    if !seen_dtype || !seen_shape || !seen_offsets {
+        fail metal.Error { message: "lfm3: q4_ple tensor entry is incomplete" }
+    }
+    if begin > end {
+        fail metal.Error { message: "lfm3: q4_ple tensor offsets begin after end" }
+    }
+    if end > data_len {
+        fail metal.Error { message: "lfm3: q4_ple tensor offsets exceed the data section" }
+    }
+    if end - begin != want_bytes {
+        fail metal.Error { message: "lfm3: q4_ple tensor byte length does not match dtype and shape" }
+    }
+    (begin, end)
+}
+
+priv fn q4_ple_meta_text(node: std.json.DocNode, key: str, expected: str) fails { metal.Error } {
+    let value = match node.get(key) {
+        .Some(v) => v,
+        .None => fail metal.Error { message: "lfm3: q4_ple missing sidecar metadata $key" },
+    }
+    let text = match value.as_str() {
+        .Some(s) => s,
+        .None => fail metal.Error { message: "lfm3: q4_ple sidecar metadata $key must be a string" },
+    }
+    if text != expected {
+        fail metal.Error { message: "lfm3: q4_ple unsupported sidecar metadata $key (expected $expected)" }
+    }
+}
+
+priv fn q4_ple_validate_metadata(node: std.json.DocNode) fails { metal.Error } {
+    if !node.is_object() {
+        fail metal.Error { message: "lfm3: q4_ple __metadata__ must be an object" }
+    }
+    q4_ple_meta_text(node, "format", "exl3_ngram_trellis")?
+    q4_ple_meta_text(node, "K", "4")?
+    q4_ple_meta_text(node, "codebook", "mul1")?
+    q4_ple_meta_text(node, "row_dim", "128")?
+    q4_ple_meta_text(node, "rows", "160003584")?
+    q4_ple_meta_text(node, "shard_rows", "1250028")?
+}
+
+/// Validate a sidecar safetensors header (bounded bytes, no payload) and return
+/// the relative data offsets of the four metadata tensors and 128 trellis shards.
+pub fn q4_ple_parse_header(header: [u8], data_start: u64, file_size: u64) -> Q4PleHeader fails { metal.Error } {
+    if header.len() == 0u64 || header[0] != 123u8 {
+        fail metal.Error { message: "lfm3: q4_ple sidecar header is empty or not a JSON object" }
+    }
+    if file_size < data_start {
+        fail metal.Error { message: "lfm3: q4_ple sidecar file is shorter than its header" }
+    }
+    let data_len = file_size - data_start
+    let doc = try {
+        std.json.Doc.parse_bytes(header)?
+    } catch {
+        std.json.Bad { .. } => fail metal.Error { message: "lfm3: q4_ple sidecar header is not valid JSON" },
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        fail metal.Error { message: "lfm3: q4_ple sidecar header root must be an object" }
+    }
+    let shard_off: [u64; 128] = [0u64; 128]
+    let seen_shards: Vec<bool> = Vec.with_capacity(Q4PLE_SHARDS)
+    for _ in 0..Q4PLE_SHARDS {
+        seen_shards.push(false)
+    }
+    let seen_metadata = false
+    let seen_bias = false
+    let seen_offsets = false
+    let seen_sizes = false
+    let seen_mult = false
+    let bias_off = 0u64
+    let offsets_off = 0u64
+    let sizes_off = 0u64
+    let mult_off = 0u64
+    let spans = Vec.with_capacity(132u64)
+    let fields = root.fields()
+    loop {
+        let field = fields.next(root) ?? break
+        let key = field.key_str()
+        if key == "__metadata__" {
+            if seen_metadata {
+                fail metal.Error { message: "lfm3: q4_ple duplicate __metadata__" }
+            }
+            q4_ple_validate_metadata(field.value)?
+            seen_metadata = true
+        } else if key == Q4PLE_HEAD_BIAS_NAME {
+            if seen_bias {
+                fail metal.Error { message: "lfm3: q4_ple duplicate head_bias" }
+            }
+            let (b, e) = q4_ple_parse_tensor(
+                field.value, "F16", [16u64, 128u64], data_len, Q4PLE_BIAS_BYTES,
+            )?
+            bias_off = b
+            spans.push(Q4PleSpan { start: b, end: e })
+            seen_bias = true
+        } else if key == Q4PLE_HEAD_OFFSETS_NAME {
+            if seen_offsets {
+                fail metal.Error { message: "lfm3: q4_ple duplicate head_offsets" }
+            }
+            let (b, e) = q4_ple_parse_tensor(
+                field.value, "I64", [16u64], data_len, 128u64,
+            )?
+            offsets_off = b
+            spans.push(Q4PleSpan { start: b, end: e })
+            seen_offsets = true
+        } else if key == Q4PLE_HEAD_SIZES_NAME {
+            if seen_sizes {
+                fail metal.Error { message: "lfm3: q4_ple duplicate head_vocab_sizes" }
+            }
+            let (b, e) = q4_ple_parse_tensor(
+                field.value, "I64", [16u64], data_len, 128u64,
+            )?
+            sizes_off = b
+            spans.push(Q4PleSpan { start: b, end: e })
+            seen_sizes = true
+        } else if key == Q4PLE_MULTIPLIERS_NAME {
+            if seen_mult {
+                fail metal.Error { message: "lfm3: q4_ple duplicate layer_multipliers" }
+            }
+            let (b, e) = q4_ple_parse_tensor(
+                field.value, "I64", [3u64], data_len, 24u64,
+            )?
+            mult_off = b
+            spans.push(Q4PleSpan { start: b, end: e })
+            seen_mult = true
+        } else if key.starts_with(Q4PLE_SHARD_PREFIX) && key.ends_with(".trellis") {
+            let slot = 128u64
+            for s in 0..Q4PLE_SHARDS {
+                if key == "${Q4PLE_SHARD_PREFIX}${s}.trellis" {
+                    slot = s
+                    break
+                }
+            }
+            if slot >= Q4PLE_SHARDS {
+                fail metal.Error { message: "lfm3: q4_ple unexpected trellis shard name" }
+            }
+            if seen_shards[slot] {
+                fail metal.Error { message: "lfm3: q4_ple duplicate trellis shard $slot" }
+            }
+            let (b, e) = q4_ple_parse_tensor(
+                field.value, "I16", [Q4PLE_SHARD_ROWS, Q4PLE_ROW_WORDS], data_len, Q4PLE_SHARD_BYTES,
+            )?
+            shard_off[slot] = b
+            spans.push(Q4PleSpan { start: b, end: e })
+            seen_shards[slot] = true
+        } else {
+            fail metal.Error { message: "lfm3: q4_ple unexpected tensor in ngram_embedding.safetensors: $key" }
+        }
+    }
+    if !seen_metadata || !seen_bias || !seen_offsets || !seen_sizes || !seen_mult {
+        fail metal.Error { message: "lfm3: q4_ple sidecar header is missing required metadata" }
+    }
+    for s in 0..Q4PLE_SHARDS {
+        if !seen_shards[s] {
+            fail metal.Error { message: "lfm3: q4_ple sidecar is missing trellis shard $s" }
+        }
+    }
+    spans.sort_by { a, b => match a.start.cmp(b.start) {
+        .Equal => a.end.cmp(b.end),
+        .Less => .Less,
+        .Greater => .Greater,
+    } }
+    let covered = 0u64
+    for span in spans {
+        if span.start != covered {
+            fail metal.Error { message: "lfm3: q4_ple sidecar data offsets have a gap or overlap" }
+        }
+        covered = span.end
+    }
+    if covered != data_len {
+        fail metal.Error { message: "lfm3: q4_ple sidecar data offsets do not cover the file data" }
+    }
+    Q4PleHeader {
+        data_start,
+        data_len,
+        bias_off,
+        offsets_off,
+        sizes_off,
+        mult_off,
+        shard_off,
+    }
+}
+
+priv fn q4_ple_u64_le(data: [u8], at: u64) -> u64 {
+    data[at].to_u64()
+        | (data[at + 1u64].to_u64() << 8u64)
+        | (data[at + 2u64].to_u64() << 16u64)
+        | (data[at + 3u64].to_u64() << 24u64)
+        | (data[at + 4u64].to_u64() << 32u64)
+        | (data[at + 5u64].to_u64() << 40u64)
+        | (data[at + 6u64].to_u64() << 48u64)
+        | (data[at + 7u64].to_u64() << 56u64)
+}
+
+priv fn q4_ple_i64_nonneg(data: [u8], at: u64, what: str) -> u64 fails { metal.Error } {
+    let value = q4_ple_u64_le(data, at)
+    if (value >> 63u64) != 0u64 {
+        fail metal.Error { message: "lfm3: q4_ple negative $what" }
+    }
+    value
+}
+
+/// Validate the four metadata tensors (bounded buffers) and build the runtime
+/// sidecar descriptor: absolute shard bases, head ranges, multipliers, F16 bias.
+pub fn q4_ple_build_sidecar(
+    layout: Q4PleHeader,
+    bias_raw: [u8],
+    offsets_raw: [u8],
+    sizes_raw: [u8],
+    mult_raw: [u8],
+) -> Q4PleSidecar fails { metal.Error } {
+    if bias_raw.len() != Q4PLE_BIAS_BYTES
+        || offsets_raw.len() != 128u64
+        || sizes_raw.len() != 128u64
+        || mult_raw.len() != 24u64 {
+        fail metal.Error { message: "lfm3: q4_ple metadata tensor byte length mismatch" }
+    }
+    let bias_bits: [u16; 2048] = [0u16; 2048]
+    for i in 0..2048u64 {
+        let lo = bias_raw[2u64 * i].to_u16()
+        let hi = bias_raw[2u64 * i + 1u64].to_u16()
+        bias_bits[i] = lo | (hi << 8u16)
+    }
+    let head_offsets: [u64; 16] = [0u64; 16]
+    let head_sizes: [u64; 16] = [0u64; 16]
+    let cumulative = 0u64
+    for h in 0..Q4PLE_HEADS {
+        let off = q4_ple_i64_nonneg(offsets_raw, h * 8u64, "head offset")?
+        let size = q4_ple_i64_nonneg(sizes_raw, h * 8u64, "head size")?
+        if size == 0u64 || off != cumulative {
+            fail metal.Error { message: "lfm3: q4_ple invalid PLE head range" }
+        }
+        if size > 9223372036854775807u64 || off > 9223372036854775807u64 - size {
+            fail metal.Error { message: "lfm3: q4_ple PLE head range overflow" }
+        }
+        head_offsets[h] = off
+        head_sizes[h] = size
+        cumulative = off + size
+    }
+    if cumulative == 0u64 || cumulative > Q4PLE_TOTAL_ROWS {
+        fail metal.Error { message: "lfm3: q4_ple PLE logical rows exceed the trellis shards" }
+    }
+    let multipliers: [u64; 3] = [0u64; 3]
+    for i in 0..3u64 {
+        multipliers[i] = q4_ple_u64_le(mult_raw, i * 8u64)
+    }
+    let shard_bases: [u64; 128] = [0u64; 128]
+    for s in 0..Q4PLE_SHARDS {
+        let base = match q4_ple_checked_add(layout.data_start, layout.shard_off[s]) {
+            .Some(v) => v,
+            .None => fail metal.Error { message: "lfm3: q4_ple sidecar shard offset overflow" },
+        }
+        let end = match q4_ple_checked_add(base, Q4PLE_SHARD_BYTES) {
+            .Some(v) => v,
+            .None => fail metal.Error { message: "lfm3: q4_ple sidecar shard end overflow" },
+        }
+        if end > layout.data_start + layout.data_len || end > 9223372036854775807u64 {
+            fail metal.Error { message: "lfm3: q4_ple sidecar shard exceeds the file" }
+        }
+        shard_bases[s] = base
+    }
+    Q4PleSidecar {
+        data_start: layout.data_start,
+        data_len: layout.data_len,
+        file_size: layout.data_start + layout.data_len,
+        bias_bits,
+        head_offsets,
+        head_sizes,
+        multipliers,
+        shard_bases,
+    }
+}
+
+/// Close a raw descriptor owned by a PLE host/sidecar handle.
+pub fn q4_ple_close_fd(fd_raw: i32) needs { std.sys.Fs } {
+    let fd = std.os.from_raw(fd_raw)
+    std.sys.close_quiet(move fd)
+}
+
+/// Open dir/ngram_embedding.safetensors once, prove it is a bounded regular
+/// file and return its raw descriptor plus file length. The caller owns the
+/// descriptor and must release it with q4_ple_close_fd.
+pub fn q4_ple_open_sidecar(dir: str) -> (i32, u64) needs { std.sys.Fs } fails { metal.Error } {
+    let path = std.path.join(dir, Q4PLE_SIDECAR_FILE)
+    let fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlock)?
+    } catch {
+        std.sys.IoError { .. } => fail metal.Error { message: "lfm3: q4_ple cannot open $path" },
+    }
+    let st = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.close_quiet(move fd)
+            fail metal.Error { message: "lfm3: q4_ple cannot stat $path" }
+        },
+    }
+    if st.kind != std.sys.FileKind.File {
+        std.sys.close_quiet(move fd)
+        fail metal.Error { message: "lfm3: q4_ple sidecar is not a regular file: $path" }
+    }
+    if st.len < 8u64 || st.len > Q4PLE_SIDECAR_MAX_BYTES {
+        std.sys.close_quiet(move fd)
+        fail metal.Error { message: "lfm3: q4_ple sidecar size outside supported bounds: $path" }
+    }
+    (std.os.into_raw(move fd), st.len)
+}
+
+/// Read through an already-open descriptor via std.sys.Fs at load time only.
+priv fn q4_ple_fs_read_at(
+    fd_raw: i32,
+    at: u64,
+    len: u64,
+    what: str,
+) -> Vec<u8> needs { std.sys.Fs } fails { metal.Error } {
+    let fd = std.os.from_raw(fd_raw)
+    let out = try {
+        std.sys.Fs.read_exact_at(fd, at, len)?
+    } catch {
+        std.sys.IoError { .. } => {
+            let _ = std.os.into_raw(move fd)
+            fail metal.Error { message: "lfm3: q4_ple cannot read $what" }
+        },
+    }
+    let _ = std.os.into_raw(move fd)
+    out
+}
+
+/// Validate the bounded header of an already-open sidecar descriptor and read
+/// only the fixed small metadata tensors. The 10.5 GB trellis payload is never loaded.
+pub fn q4_ple_load_sidecar_fd(
+    fd_raw: i32,
+    dir: str,
+    file_size: u64,
+) -> Q4PleSidecar needs { std.sys.Fs } fails { metal.Error } {
+    let path = std.path.join(dir, Q4PLE_SIDECAR_FILE)
+    if file_size < 8u64 || file_size > Q4PLE_SIDECAR_MAX_BYTES {
+        fail metal.Error { message: "lfm3: q4_ple sidecar size outside supported bounds: $path" }
+    }
+    let prefix = q4_ple_fs_read_at(fd_raw, 0u64, 8u64, "sidecar prefix")?
+    if prefix.len() != 8u64 {
+        fail metal.Error { message: "lfm3: q4_ple truncated sidecar prefix" }
+    }
+    let header_len = std.bytes.load_u64_le(prefix, 0u64)
+    if header_len == 0u64 || header_len > Q4PLE_HEADER_MAX_BYTES || header_len > file_size - 8u64 {
+        fail metal.Error { message: "lfm3: q4_ple invalid sidecar header length" }
+    }
+    let data_start = 8u64 + header_len
+    let header = q4_ple_fs_read_at(fd_raw, 8u64, header_len, "sidecar header")?
+    if header.len() != header_len {
+        fail metal.Error { message: "lfm3: q4_ple truncated sidecar header" }
+    }
+    let layout = q4_ple_parse_header(header.view_of(), data_start, file_size)?
+    let bias_raw = q4_ple_fs_read_at(fd_raw, data_start + layout.bias_off, Q4PLE_BIAS_BYTES, "head_bias")?
+    let offsets_raw = q4_ple_fs_read_at(fd_raw, data_start + layout.offsets_off, 128u64, "head_offsets")?
+    let sizes_raw = q4_ple_fs_read_at(fd_raw, data_start + layout.sizes_off, 128u64, "head_vocab_sizes")?
+    let mult_raw = q4_ple_fs_read_at(fd_raw, data_start + layout.mult_off, 24u64, "layer_multipliers")?
+    q4_ple_build_sidecar(layout, bias_raw.view_of(), offsets_raw.view_of(), sizes_raw.view_of(), mult_raw.view_of())?
+}
+
+/// Open dir/ngram_embedding.safetensors, validate its bounded header and read
+/// only the fixed small metadata tensors, closing the descriptor afterwards.
+pub fn q4_ple_read_sidecar(dir: str) -> Q4PleSidecar needs { std.sys.Fs } fails { metal.Error } {
+    let (fd_raw, file_size) = q4_ple_open_sidecar(dir)?
+    defer q4_ple_close_fd(fd_raw)
+    q4_ple_load_sidecar_fd(fd_raw, dir, file_size)?
+}
+
+priv fn q4_ple_row_byte_offset_parts(
+    base: u64,
+    file_size: u64,
+    shard: u64,
+    local: u64,
+) -> u64 fails { metal.Error } {
+    if shard >= Q4PLE_SHARDS || local >= Q4PLE_SHARD_ROWS {
+        fail metal.Error { message: "lfm3: q4_ple row outside trellis shards" }
+    }
+    let rel = local * Q4PLE_ROW_BYTES
+    let off = match q4_ple_checked_add(base, rel) {
+        .Some(v) => v,
+        .None => fail metal.Error { message: "lfm3: q4_ple row byte offset overflow" },
+    }
+    if off > file_size || file_size - off < Q4PLE_ROW_BYTES {
+        fail metal.Error { message: "lfm3: q4_ple row exceeds the sidecar file" }
+    }
+    off
+}
+
+priv fn q4_ple_row_byte_offset(side: Q4PleSidecar, shard: u64, local: u64) -> u64 fails { metal.Error } {
+    if shard >= Q4PLE_SHARDS || local >= Q4PLE_SHARD_ROWS {
+        fail metal.Error { message: "lfm3: q4_ple row outside trellis shards" }
+    }
+    q4_ple_row_byte_offset_parts(side.shard_bases[shard], side.file_size, shard, local)?
+}
+
+/// Reusable per-model host state for the PLE sidecar fetch: the descriptor
+/// opened once at load, one 66-byte row staging buffer, the decoded embedding
+/// bits vector, and precomputed Mul1 codebook / head-bias F32 tables. Removes
+/// the per-token open/stat/close, path join, 16 raw-row Vecs and 17 decode Vecs.
+pub struct Q4PleHost {
+    pub fd_raw: i32,
+    pub raw: std.bytes.Bytes,
+    pub bits: Vec<u16>,
+    pub code_f32: Vec<f32>,
+    pub bias_f32: Vec<f32>,
+    pub reqs: Vec<Q4PleReadReq>,
+    pub wins: Vec<Q4PleReadWindow>,
+    pub rows: std.bytes.Bytes,
+    pub adv_bytes: std.bytes.Bytes,
+    pub win_buf: std.bytes.Bytes,
+    pub stage_bits: Vec<u16>,
+}
+
+/// Build reusable host buffers and precomputed tables for an already-open
+/// sidecar descriptor. code_f32[s] is exactly q4_ple_f16_to_f32(q4_ple_mul1_bits(s)).
+pub fn q4_ple_host_new(fd_raw: i32, side: Q4PleSidecar) -> Q4PleHost {
+    let code_f32 = Vec.with_capacity(65536u64)
+    for s in 0..65536u64 {
+        code_f32.push(q4_ple_f16_to_f32(q4_ple_mul1_bits(s.to_u16())))
+    }
+    let bias_f32 = Vec.with_capacity(Q4PLE_HEADS * Q4PLE_HEAD_DIM)
+    for i in 0..Q4PLE_HEADS * Q4PLE_HEAD_DIM {
+        bias_f32.push(q4_ple_f16_to_f32(side.bias_bits[i]))
+    }
+    Q4PleHost {
+        fd_raw,
+        raw: std.bytes.Bytes.with_capacity(Q4PLE_ROW_BYTES),
+        bits: Vec.with_capacity(Q4PLE_HIDDEN),
+        code_f32,
+        bias_f32,
+        reqs: Vec.with_capacity(Q4PLE_IO_MAX_REQS),
+        wins: Vec.with_capacity(Q4PLE_IO_MAX_REQS),
+        rows: std.bytes.Bytes.zeroed(Q4PLE_IO_ROWS_BYTES),
+        adv_bytes: std.bytes.Bytes.with_capacity(Q4PLE_IO_MAX_REQS * 16u64),
+        win_buf: std.bytes.Bytes.with_capacity(Q4PLE_IO_WINDOW_MAX_BYTES + Q4PLE_ROW_BYTES),
+        stage_bits: Vec.with_capacity(Q4PLE_BATCH_MAX * Q4PLE_HIDDEN),
+    }
+}
+
+/// Read exactly len bytes at an absolute offset into a reusable Bytes buffer
+/// using one direct Libc pread per row (no allocation after warm-up).
+priv fn q4_ple_read_row_at(
+    fd_raw: i32,
+    at: u64,
+    len: u64,
+    mut into: std.bytes.Bytes,
+) needs { std.os.Libc } fails { metal.Error } {
+    into.clear()
+    let got = 0u64
+    while got < len {
+        let n = try {
+            std.bytes.Bytes.read_at(mut into, fd_raw, at + got, len - got)?
+        } catch {
+            std.os.Errno { .. } => fail metal.Error { message: "lfm3: q4_ple cannot read trellis row" },
+        }
+        if n == 0u64 {
+            fail metal.Error { message: "lfm3: q4_ple truncated trellis row" }
+        }
+        got += n
+    }
+    if into.len() != len {
+        fail metal.Error { message: "lfm3: q4_ple truncated trellis row" }
+    }
+}
+
+/// Same row read through the std.sys.Fs capability (used by Q4Ple.forward /
+/// forward_batch whose callers already hold std.sys.Fs): std.sys.Fs.read_at
+/// appends to the reusable Bytes buffer and internally performs the same pread.
+priv fn q4_ple_read_row_at_fs(
+    fd_raw: i32,
+    at: u64,
+    len: u64,
+    mut into: std.bytes.Bytes,
+) needs { std.sys.Fs } fails { metal.Error } {
+    into.clear()
+    let fd = std.os.from_raw(fd_raw)
+    let got = 0u64
+    while got < len {
+        let n = try {
+            std.sys.Fs.read_at(fd, at + got, len - got, mut into)?
+        } catch {
+            std.sys.IoError { .. } => {
+                let _ = std.os.into_raw(move fd)
+                fail metal.Error { message: "lfm3: q4_ple cannot read trellis row" }
+            },
+        }
+        if n == 0u64 {
+            let _ = std.os.into_raw(move fd)
+            fail metal.Error { message: "lfm3: q4_ple truncated trellis row" }
+        }
+        got += n
+    }
+    let _ = std.os.into_raw(move fd)
+    if into.len() != len {
+        fail metal.Error { message: "lfm3: q4_ple truncated trellis row" }
+    }
+}
+
+/// Fast fetch used by Q4Ple.forward: reads the 16 bounded hash rows through the
+/// cached descriptor into host.raw and decodes the 2048 F16 embedding bits into
+/// host.bits using the precomputed tables. Bit-identical to the reference
+/// formula q4_ple_decode_embedding(q4_ple_fetch_embedding path): same row hashes,
+/// same q4_ple_trellis_state_k4_128 nibbles, same q4_ple_mul1_bits (table),
+/// same F16->F32 bias conversion (table), same f32 mul/add and F16 rounding.
+/// Advances no state.
+pub fn q4_ple_fetch_embedding_into(
+    side: Q4PleSidecar,
+    mut host: Q4PleHost,
+    previous: [u32; 2],
+    token: u32,
+) needs { std.os.Libc } fails { metal.Error } {
+    if token >= Q4PLE_VOCAB {
+        fail metal.Error { message: "lfm3: q4_ple token outside vocabulary" }
+    }
+    let history = q4_ple_segment_tokens(token, previous, Q4PLE_EOS)
+    host.bits.clear()
+    let fd_raw = host.fd_raw
+    for head in 0..Q4PLE_HEADS {
+        let n = 2u64 + head / Q4PLE_HEADS_PER_NGRAM
+        let row = match q4_ple_ngram_row(
+            history,
+            side.multipliers,
+            n,
+            side.head_offsets[head],
+            side.head_sizes[head],
+        ) {
+            .Some(v) => v,
+            .None => fail metal.Error { message: "lfm3: q4_ple invalid n-gram row" },
+        }
+        let (shard, local) = match q4_ple_shard_location(row) {
+            .Some(v) => v,
+            .None => fail metal.Error { message: "lfm3: q4_ple n-gram row outside shards" },
+        }
+        let off = q4_ple_row_byte_offset_parts(side.shard_bases[shard], side.file_size, shard, local)?
+        q4_ple_read_row_at(fd_raw, off, Q4PLE_ROW_BYTES, mut host.raw)?
+        let raw = host.raw.view_of()
+        let words: [u16; 33] = [0u16; 33]
+        for w in 0..Q4PLE_ROW_WORDS {
+            let lo = raw[2u64 * w].to_u16()
+            let hi = raw[2u64 * w + 1u64].to_u16()
+            words[w] = lo | (hi << 8u16)
+        }
+        let scale = q4_ple_f16_to_f32(words[0])
+        if !scale.is_finite() {
+            fail metal.Error { message: "lfm3: q4_ple nonfinite row scale" }
+        }
+        let b0 = head * Q4PLE_HEAD_DIM
+        for i in 0..Q4PLE_HEAD_DIM {
+            let state = q4_ple_trellis_state_k4_128(words, i)
+            let code = host.code_f32[state.to_u64()]
+            let bias = host.bias_f32[b0 + i]
+            let bits = q4_ple_f32_to_f16(code * scale + bias)
+            if (bits & 0x7c00u16) == 0x7c00u16 {
+                fail metal.Error { message: "lfm3: q4_ple nonfinite embedding value" }
+            }
+            host.bits.push(bits)
+        }
+    }
+    if host.bits.len() != Q4PLE_HIDDEN {
+        fail metal.Error { message: "lfm3: q4_ple decoded embedding has wrong length" }
+    }
+}
+
+/// Same cached-fd/table fetch as q4_ple_fetch_embedding_into, but through the
+/// std.sys.Fs capability so Q4Ple.forward/forward_batch need only std.sys.Fs
+/// (already held by Q4Model.step and Q4Model.prefill). Same row hashes, tables,
+/// expressions and bits as q4_ple_fetch_embedding_into.
+priv fn q4_ple_fetch_embedding_into_fs(
+    side: Q4PleSidecar,
+    mut host: Q4PleHost,
+    previous: [u32; 2],
+    token: u32,
+) needs { std.sys.Fs } fails { metal.Error } {
+    if token >= Q4PLE_VOCAB {
+        fail metal.Error { message: "lfm3: q4_ple token outside vocabulary" }
+    }
+    let history = q4_ple_segment_tokens(token, previous, Q4PLE_EOS)
+    host.bits.clear()
+    let fd_raw = host.fd_raw
+    for head in 0..Q4PLE_HEADS {
+        let n = 2u64 + head / Q4PLE_HEADS_PER_NGRAM
+        let row = match q4_ple_ngram_row(
+            history,
+            side.multipliers,
+            n,
+            side.head_offsets[head],
+            side.head_sizes[head],
+        ) {
+            .Some(v) => v,
+            .None => fail metal.Error { message: "lfm3: q4_ple invalid n-gram row" },
+        }
+        let (shard, local) = match q4_ple_shard_location(row) {
+            .Some(v) => v,
+            .None => fail metal.Error { message: "lfm3: q4_ple n-gram row outside shards" },
+        }
+        let off = q4_ple_row_byte_offset_parts(side.shard_bases[shard], side.file_size, shard, local)?
+        q4_ple_read_row_at_fs(fd_raw, off, Q4PLE_ROW_BYTES, mut host.raw)?
+        let raw = host.raw.view_of()
+        let words: [u16; 33] = [0u16; 33]
+        for w in 0..Q4PLE_ROW_WORDS {
+            let lo = raw[2u64 * w].to_u16()
+            let hi = raw[2u64 * w + 1u64].to_u16()
+            words[w] = lo | (hi << 8u16)
+        }
+        let scale = q4_ple_f16_to_f32(words[0])
+        if !scale.is_finite() {
+            fail metal.Error { message: "lfm3: q4_ple nonfinite row scale" }
+        }
+        let b0 = head * Q4PLE_HEAD_DIM
+        for i in 0..Q4PLE_HEAD_DIM {
+            let state = q4_ple_trellis_state_k4_128(words, i)
+            let code = host.code_f32[state.to_u64()]
+            let bias = host.bias_f32[b0 + i]
+            let bits = q4_ple_f32_to_f16(code * scale + bias)
+            if (bits & 0x7c00u16) == 0x7c00u16 {
+                fail metal.Error { message: "lfm3: q4_ple nonfinite embedding value" }
+            }
+            host.bits.push(bits)
+        }
+    }
+    if host.bits.len() != Q4PLE_HIDDEN {
+        fail metal.Error { message: "lfm3: q4_ple decoded embedding has wrong length" }
+    }
+}
+
+/// Fetch the 16 bounded hash rows for token with the given 2-token history and
+/// decode the 2048 F16 embedding bits. Advances no state. Reference path kept
+/// for API compatibility and CPU parity checks (opens the sidecar per call).
+pub fn q4_ple_fetch_embedding(
+    side: Q4PleSidecar,
+    dir: str,
+    previous: [u32; 2],
+    token: u32,
+) -> Vec<u16> needs { std.sys.Fs } fails { metal.Error } {
+    if token >= Q4PLE_VOCAB {
+        fail metal.Error { message: "lfm3: q4_ple token outside vocabulary" }
+    }
+    let path = std.path.join(dir, Q4PLE_SIDECAR_FILE)
+    let fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlock)?
+    } catch {
+        std.sys.IoError { .. } => fail metal.Error { message: "lfm3: q4_ple cannot open $path" },
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let history = q4_ple_segment_tokens(token, previous, Q4PLE_EOS)
+    let words_all = Vec.with_capacity(Q4PLE_HEADS * Q4PLE_ROW_WORDS)
+    for head in 0..Q4PLE_HEADS {
+        let n = 2u64 + head / Q4PLE_HEADS_PER_NGRAM
+        let row = match q4_ple_ngram_row(
+            history,
+            side.multipliers,
+            n,
+            side.head_offsets[head],
+            side.head_sizes[head],
+        ) {
+            .Some(v) => v,
+            .None => fail metal.Error { message: "lfm3: q4_ple invalid n-gram row" },
+        }
+        let (shard, local) = match q4_ple_shard_location(row) {
+            .Some(v) => v,
+            .None => fail metal.Error { message: "lfm3: q4_ple n-gram row outside shards" },
+        }
+        let off = q4_ple_row_byte_offset(side, shard, local)?
+        let raw = try {
+            std.sys.Fs.read_exact_at(fd, off, Q4PLE_ROW_BYTES)?
+        } catch {
+            std.sys.IoError { .. } => fail metal.Error { message: "lfm3: q4_ple cannot read trellis row" },
+        }
+        if raw.len() != Q4PLE_ROW_BYTES {
+            fail metal.Error { message: "lfm3: q4_ple truncated trellis row" }
+        }
+        for w in 0..Q4PLE_ROW_WORDS {
+            let lo = raw[2u64 * w].to_u16()
+            let hi = raw[2u64 * w + 1u64].to_u16()
+            words_all.push(lo | (hi << 8u16))
+        }
+    }
+    q4_ple_decode_embedding(words_all.view_of(), side.bias_bits)?
+}
+
+// ---------------------------------------------------------------------------
+// Embedded Metal kernels (fast math disabled, precise reductions)
+// ---------------------------------------------------------------------------
+
+pub const Q4PLE_MSL: str = """
+#include <metal_stdlib>
+using namespace metal;
+#pragma clang fp contract(off)
+
+constant uint Q4P_HIDDEN = 2048u;
+constant uint Q4P_WIDTH = 8192u;
+constant uint Q4P_STREAMS = 4u;
+constant uint Q4P_THREADS = 256u;
+constant uint Q4P_PROJ_WARP_ROWS = 4u;
+constant uint Q4P_PROJ_GROUP_ROWS = 32u;
+constant float Q4P_EPS = 1.0e-6f;
+constant float Q4P_SQRT_HIDDEN = 45.254833221435546875f;
+
+inline float q4p_bf16(ushort bits) {
+    return as_type<float>(uint(bits) << 16u);
+}
+
+inline float q4p_sigmoid(float x) {
+    return 1.0f / (1.0f + metal::precise::exp(-x));
+}
+
+// F16 [rows, 2048] projection of F16 x[2048] with FP32 accumulation, F16 output.
+// One warp per row, eight rows per 256-thread group. Each warp replays the
+// original 256-thread reduction tree exactly: for each former warp part 0..7
+// the lane accumulates the same eight k steps (k = part*32 + lane + 256*t)
+// and simd_sum yields that partial; lane part keeps it; a final simd_sum over
+// lanes 0..7 combines the eight partials. Key rows 0..8191 and value rows
+// 8192..10239 are fused into one dispatch (1280 groups).
+kernel void q4p_proj_all(
+    device const half* x [[buffer(0)]],
+    device const half* key_w [[buffer(1)]],
+    device const half* value_w [[buffer(2)]],
+    device half* key_y [[buffer(3)]],
+    device half* value_y [[buffer(4)]],
+    uint group [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+    const uint row = group * 8u + sg;
+    const bool is_key = row < 8192u;
+    const uint local = is_key ? row : row - 8192u;
+    const device half* weight = is_key ? key_w : value_w;
+    device half* y = is_key ? key_y : value_y;
+    const ulong base = ulong(local) * ulong(Q4P_HIDDEN);
+    float mine = 0.0f;
+    for (uint part = 0u; part < 8u; ++part) {
+        const uint tidx = part * 32u + lane;
+        float acc = 0.0f;
+        for (uint t = 0u; t < 8u; ++t) {
+            const uint k = tidx + t * 256u;
+            acc += float(x[k]) * float(weight[base + ulong(k)]);
+        }
+        const float p = simd_sum(acc);
+        if (lane == part) {
+            mine = p;
+        }
+    }
+    const float total = simd_sum(lane < 8u ? mine : 0.0f);
+    if (lane == 0u) {
+        y[local] = half(total);
+    }
+}
+
+// Grouped zero-centered RMSNorm: groups 0..3 normalize key_f16 (F16 -> F32),
+// groups 4..7 normalize the four FP32 stream rows (F32 -> F32). Both keep the
+// original 256-thread reduction order.
+kernel void q4p_norm_both(
+    device const half* key_in [[buffer(0)]],
+    device const ushort* key_w [[buffer(1)]],
+    device float* key_out [[buffer(2)]],
+    device const float* stream_in [[buffer(3)]],
+    device const ushort* query_w [[buffer(4)]],
+    device float* query_out [[buffer(5)]],
+    uint group [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+    if (group >= 8u) return;
+    const bool is_key = group < 4u;
+    const uint stream = is_key ? group : group - 4u;
+    const ulong base = ulong(stream) * ulong(Q4P_HIDDEN);
+    threadgroup float partial[8];
+    threadgroup float result[1];
+    float acc = 0.0f;
+    if (is_key) {
+        for (uint i = tid; i < Q4P_HIDDEN; i += Q4P_THREADS) {
+            const float v = float(key_in[base + ulong(i)]);
+            acc += v * v;
+        }
+    } else {
+        for (uint i = tid; i < Q4P_HIDDEN; i += Q4P_THREADS) {
+            const float v = stream_in[base + ulong(i)];
+            acc += v * v;
+        }
+    }
+    acc = simd_sum(acc);
+    if (lane == 0u) partial[sg] = acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        const float p = lane < 8u ? partial[lane] : 0.0f;
+        const float total = simd_sum(p);
+        if (lane == 0u) result[0] = total;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv = metal::precise::rsqrt(result[0] * (1.0f / float(Q4P_HIDDEN)) + Q4P_EPS);
+    if (is_key) {
+        for (uint i = tid; i < Q4P_HIDDEN; i += Q4P_THREADS) {
+            const ulong idx = base + ulong(i);
+            const float v = float(key_in[idx]);
+            const float g = 1.0f + q4p_bf16(key_w[idx]);
+            key_out[idx] = (v * inv) * g;
+        }
+    } else {
+        for (uint i = tid; i < Q4P_HIDDEN; i += Q4P_THREADS) {
+            const ulong idx = base + ulong(i);
+            const float v = stream_in[idx];
+            const float g = 1.0f + q4p_bf16(query_w[idx]);
+            query_out[idx] = (v * inv) * g;
+        }
+    }
+}
+
+// Fused per-stream tail: signed-sqrt dot gate, value broadcast * gate,
+// norm_conv (zero-centered RMSNorm) and dilated conv + SiLU + residual add
+// with history shift. One 256-thread group per stream; every reduction order,
+// expression and rounding matches the former q4p_gate, q4p_norm_f32 and
+// q4p_conv_res kernels. gated and normed stay in registers.
+kernel void q4p_ple_tail(
+    device const float* key_norm [[buffer(0)]],
+    device const float* query [[buffer(1)]],
+    device const half* value [[buffer(2)]],
+    device const ushort* norm_conv [[buffer(3)]],
+    device const half* conv_w [[buffer(4)]],
+    device const float* hist [[buffer(5)]],
+    device float* next [[buffer(6)]],
+    device float* streams [[buffer(7)]],
+    uint group [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+    if (group >= Q4P_STREAMS) return;
+    threadgroup float partial[8];
+    threadgroup float result[1];
+    const ulong base = ulong(group) * ulong(Q4P_HIDDEN);
+    float acc = 0.0f;
+    for (uint i = tid; i < Q4P_HIDDEN; i += Q4P_THREADS) {
+        const ulong idx = base + ulong(i);
+        acc += key_norm[idx] * query[idx];
+    }
+    acc = simd_sum(acc);
+    if (lane == 0u) partial[sg] = acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        const float p = lane < 8u ? partial[lane] : 0.0f;
+        const float total = simd_sum(p);
+        if (lane == 0u) {
+            const float raw = total / Q4P_SQRT_HIDDEN;
+            const float mag = metal::precise::sqrt(fmax(fabs(raw), 1.0e-6f));
+            const float sgn = raw > 0.0f ? 1.0f : (raw < 0.0f ? -1.0f : 0.0f);
+            result[0] = q4p_sigmoid(sgn * mag);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float g = result[0];
+    float gv[8];
+    float ss = 0.0f;
+    for (uint t = 0u; t < 8u; ++t) {
+        const uint i = tid + t * Q4P_THREADS;
+        const float v = float(value[i]) * g;
+        gv[t] = v;
+        ss += v * v;
+    }
+    ss = simd_sum(ss);
+    if (lane == 0u) partial[sg] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        const float p = lane < 8u ? partial[lane] : 0.0f;
+        const float total = simd_sum(p);
+        if (lane == 0u) result[0] = total;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv = metal::precise::rsqrt(result[0] * (1.0f / float(Q4P_HIDDEN)) + Q4P_EPS);
+    for (uint t = 0u; t < 8u; ++t) {
+        const uint i = tid + t * Q4P_THREADS;
+        const ulong idx = base + ulong(i);
+        const float normed = (gv[t] * inv) * (1.0f + q4p_bf16(norm_conv[idx]));
+        const uint gid = uint(idx);
+        const uint wb = gid * 4u;
+        const float x0 = hist[gid];
+        const float x1 = hist[3u * Q4P_WIDTH + gid];
+        const float x2 = hist[6u * Q4P_WIDTH + gid];
+        const float t0 = x0 * float(conv_w[wb]);
+        const float t1 = x1 * float(conv_w[wb + 1u]);
+        const float t2 = x2 * float(conv_w[wb + 2u]);
+        const float t3 = normed * float(conv_w[wb + 3u]);
+        const float cacc = ((t0 + t1) + t2) + t3;
+        const float silu = cacc * q4p_sigmoid(cacc);
+        streams[gid] = (gv[t] + silu) + streams[gid];
+        for (uint r = 0u; r < 8u; ++r) {
+            next[r * Q4P_WIDTH + gid] = hist[(r + 1u) * Q4P_WIDTH + gid];
+        }
+        next[8u * Q4P_WIDTH + gid] = normed;
+    }
+}
+
+// Batched key/value projection for 1..128 tokens. One warp owns
+// Q4PLE_PROJ_WARP_ROWS=4 consecutive output rows (all within key or within
+// value because 8192 and 2048 are multiples of 32) and each 256-thread group
+// covers 32 rows; key rows 0..8191 and value rows 8192..10239 stay fused in
+// one dispatch (320 groups). For each 8-token block the warp loads its four
+// rows of weights once per part, loads each token's eight x values once and
+// reuses them across the four rows. Every (row, token) replays the exact
+// q4p_proj_all order and rounding (fp contract off): part 0..7, k =
+// part*32 + lane + j*256 chain acc += x * w for j 0..7, simd_sum, lane ==
+// part keeps that partial, then one simd_sum over lanes 0..7 and half(total).
+kernel void q4p_proj_batch(
+    device const half* x_batch [[buffer(0)]],
+    device const half* key_w [[buffer(1)]],
+    device const half* value_w [[buffer(2)]],
+    device half* key_y [[buffer(3)]],
+    device half* value_y [[buffer(4)]],
+    constant uint& count [[buffer(5)]],
+    uint group [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+    const uint row_base = group * Q4P_PROJ_GROUP_ROWS + sg * Q4P_PROJ_WARP_ROWS;
+    const bool is_key = row_base < 8192u;
+    const uint local_base = is_key ? row_base : row_base - 8192u;
+    const device half* weight = is_key ? key_w : value_w;
+    device half* y = is_key ? key_y : value_y;
+    const uint out_stride = is_key ? 8192u : 2048u;
+    ulong wbase[4];
+    #pragma unroll
+    for (uint ri = 0u; ri < 4u; ++ri) {
+        wbase[ri] = ulong(local_base + ri) * ulong(Q4P_HIDDEN);
+    }
+    uint ti = 0u;
+    for (; ti + 8u <= count; ti += 8u) {
+        float mine[4][8];
+        #pragma unroll
+        for (uint ri = 0u; ri < 4u; ++ri) {
+            #pragma unroll
+            for (uint bi = 0u; bi < 8u; ++bi) {
+                mine[ri][bi] = 0.0f;
+            }
+        }
+        for (uint part = 0u; part < 8u; ++part) {
+            const uint tidx = part * 32u + lane;
+            float w[4][8];
+            #pragma unroll
+            for (uint ri = 0u; ri < 4u; ++ri) {
+                #pragma unroll
+                for (uint j = 0u; j < 8u; ++j) {
+                    const uint k = tidx + j * 256u;
+                    w[ri][j] = float(weight[wbase[ri] + ulong(k)]);
+                }
+            }
+            #pragma unroll
+            for (uint bi = 0u; bi < 8u; ++bi) {
+                const ulong xb = ulong(ti + bi) * ulong(Q4P_HIDDEN);
+                float xv[8];
+                #pragma unroll
+                for (uint j = 0u; j < 8u; ++j) {
+                    const uint k = tidx + j * 256u;
+                    xv[j] = float(x_batch[xb + ulong(k)]);
+                }
+                #pragma unroll
+                for (uint ri = 0u; ri < 4u; ++ri) {
+                    float acc = 0.0f;
+                    #pragma unroll
+                    for (uint j = 0u; j < 8u; ++j) {
+                        acc += xv[j] * w[ri][j];
+                    }
+                    const float p = simd_sum(acc);
+                    if (lane == part) {
+                        mine[ri][bi] = p;
+                    }
+                }
+            }
+        }
+        #pragma unroll
+        for (uint bi = 0u; bi < 8u; ++bi) {
+            #pragma unroll
+            for (uint ri = 0u; ri < 4u; ++ri) {
+                const float total = simd_sum(lane < 8u ? mine[ri][bi] : 0.0f);
+                if (lane == 0u) {
+                    y[ulong(ti + bi) * ulong(out_stride) + ulong(local_base + ri)] = half(total);
+                }
+            }
+        }
+    }
+    if (ti < count) {
+        // Remaining 1..7 tokens are processed in one guarded partial block:
+        // weights are loaded once per part (same per-token arithmetic order
+        // as the full block and the former per-token loop).
+        const uint rem = count - ti;
+        float mine[4][8];
+        #pragma unroll
+        for (uint ri = 0u; ri < 4u; ++ri) {
+            #pragma unroll
+            for (uint bi = 0u; bi < 8u; ++bi) {
+                mine[ri][bi] = 0.0f;
+            }
+        }
+        for (uint part = 0u; part < 8u; ++part) {
+            const uint tidx = part * 32u + lane;
+            float w[4][8];
+            #pragma unroll
+            for (uint ri = 0u; ri < 4u; ++ri) {
+                #pragma unroll
+                for (uint j = 0u; j < 8u; ++j) {
+                    const uint k = tidx + j * 256u;
+                    w[ri][j] = float(weight[wbase[ri] + ulong(k)]);
+                }
+            }
+            #pragma unroll
+            for (uint bi = 0u; bi < 8u; ++bi) {
+                if (bi >= rem) break;
+                const ulong xb = ulong(ti + bi) * ulong(Q4P_HIDDEN);
+                float xv[8];
+                #pragma unroll
+                for (uint j = 0u; j < 8u; ++j) {
+                    const uint k = tidx + j * 256u;
+                    xv[j] = float(x_batch[xb + ulong(k)]);
+                }
+                #pragma unroll
+                for (uint ri = 0u; ri < 4u; ++ri) {
+                    float acc = 0.0f;
+                    #pragma unroll
+                    for (uint j = 0u; j < 8u; ++j) {
+                        acc += xv[j] * w[ri][j];
+                    }
+                    const float p = simd_sum(acc);
+                    if (lane == part) {
+                        mine[ri][bi] = p;
+                    }
+                }
+            }
+        }
+        #pragma unroll
+        for (uint bi = 0u; bi < 8u; ++bi) {
+            if (bi >= rem) break;
+            #pragma unroll
+            for (uint ri = 0u; ri < 4u; ++ri) {
+                const float total = simd_sum(lane < 8u ? mine[ri][bi] : 0.0f);
+                if (lane == 0u) {
+                    y[ulong(ti + bi) * ulong(out_stride) + ulong(local_base + ri)] = half(total);
+                }
+            }
+        }
+    }
+}
+
+// Batched zero-centred RMSNorm: groups 0..3 normalize key_f16_batch [T, 8192]
+// into key_norm_batch, groups 4..7 normalize streams [T, 8192] into
+// query_batch. Grid (8, T), one 256-thread group per (stream, token); the
+// reduction order and expressions are identical to q4p_norm_both.
+kernel void q4p_norm_both_batch(
+    device const half* key_in [[buffer(0)]],
+    device const ushort* key_w [[buffer(1)]],
+    device float* key_out [[buffer(2)]],
+    device const float* stream_in [[buffer(3)]],
+    device const ushort* query_w [[buffer(4)]],
+    device float* query_out [[buffer(5)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+    if (group.x >= 8u) return;
+    const bool is_key = group.x < 4u;
+    const uint stream = is_key ? group.x : group.x - 4u;
+    const ulong token_base = ulong(group.y) * ulong(Q4P_WIDTH);
+    const ulong base = token_base + ulong(stream) * ulong(Q4P_HIDDEN);
+    const ulong wbase = ulong(stream) * ulong(Q4P_HIDDEN);
+    threadgroup float partial[8];
+    threadgroup float result[1];
+    float acc = 0.0f;
+    if (is_key) {
+        for (uint i = tid; i < Q4P_HIDDEN; i += Q4P_THREADS) {
+            const float v = float(key_in[base + ulong(i)]);
+            acc += v * v;
+        }
+    } else {
+        for (uint i = tid; i < Q4P_HIDDEN; i += Q4P_THREADS) {
+            const float v = stream_in[base + ulong(i)];
+            acc += v * v;
+        }
+    }
+    acc = simd_sum(acc);
+    if (lane == 0u) partial[sg] = acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        const float p = lane < 8u ? partial[lane] : 0.0f;
+        const float total = simd_sum(p);
+        if (lane == 0u) result[0] = total;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv = metal::precise::rsqrt(result[0] * (1.0f / float(Q4P_HIDDEN)) + Q4P_EPS);
+    if (is_key) {
+        for (uint i = tid; i < Q4P_HIDDEN; i += Q4P_THREADS) {
+            const ulong idx = base + ulong(i);
+            const float v = float(key_in[idx]);
+            const float g = 1.0f + q4p_bf16(key_w[wbase + ulong(i)]);
+            key_out[idx] = (v * inv) * g;
+        }
+    } else {
+        for (uint i = tid; i < Q4P_HIDDEN; i += Q4P_THREADS) {
+            const ulong idx = base + ulong(i);
+            const float v = stream_in[idx];
+            const float g = 1.0f + q4p_bf16(query_w[wbase + ulong(i)]);
+            query_out[idx] = (v * inv) * g;
+        }
+    }
+}
+
+// Per-(stream, token) gate and norm_conv scale: grid (4, T), one 256-thread
+// group per stream and token. Replays the two reductions of q4p_ple_tail in
+// the same order (key_norm dot query, then value*g squared sum), writing
+// gates[t*4+stream] and invs[t*4+stream].
+kernel void q4p_tail_gate_norm_batch(
+    device const float* key_norm [[buffer(0)]],
+    device const float* query [[buffer(1)]],
+    device const half* value [[buffer(2)]],
+    device float* gates [[buffer(3)]],
+    device float* invs [[buffer(4)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+    if (group.x >= Q4P_STREAMS) return;
+    threadgroup float partial[8];
+    threadgroup float result[1];
+    const uint token = group.y;
+    const uint stream = group.x;
+    const ulong base = ulong(token) * ulong(Q4P_WIDTH) + ulong(stream) * ulong(Q4P_HIDDEN);
+    const ulong vbase = ulong(token) * ulong(Q4P_HIDDEN);
+    float acc = 0.0f;
+    for (uint i = tid; i < Q4P_HIDDEN; i += Q4P_THREADS) {
+        const ulong idx = base + ulong(i);
+        acc += key_norm[idx] * query[idx];
+    }
+    acc = simd_sum(acc);
+    if (lane == 0u) partial[sg] = acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        const float p = lane < 8u ? partial[lane] : 0.0f;
+        const float total = simd_sum(p);
+        if (lane == 0u) {
+            const float raw = total / Q4P_SQRT_HIDDEN;
+            const float mag = metal::precise::sqrt(fmax(fabs(raw), 1.0e-6f));
+            const float sgn = raw > 0.0f ? 1.0f : (raw < 0.0f ? -1.0f : 0.0f);
+            result[0] = q4p_sigmoid(sgn * mag);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float g = result[0];
+    float gv[8];
+    float ss = 0.0f;
+    for (uint t = 0u; t < 8u; ++t) {
+        const uint i = tid + t * Q4P_THREADS;
+        const float v = float(value[vbase + ulong(i)]) * g;
+        gv[t] = v;
+        ss += v * v;
+    }
+    ss = simd_sum(ss);
+    if (lane == 0u) partial[sg] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        const float p = lane < 8u ? partial[lane] : 0.0f;
+        const float total = simd_sum(p);
+        if (lane == 0u) result[0] = total;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv = metal::precise::rsqrt(result[0] * (1.0f / float(Q4P_HIDDEN)) + Q4P_EPS);
+    if (tid == 0u) {
+        gates[ulong(token) * ulong(Q4P_STREAMS) + ulong(stream)] = g;
+        invs[ulong(token) * ulong(Q4P_STREAMS) + ulong(stream)] = inv;
+    }
+}
+
+// Per-channel tail: 8192 threads (one per flattened stream/channel id), each
+// loops tokens 0..count-1 with its nine convolution-history rows in registers.
+// Every token executes the exact q4p_ple_tail expressions (value*g, norm_conv
+// RMS scale, taps rows 0/3/6 + normed, SiLU, residual add) in the same order.
+// After the loop it stores the final history into hist_final and the state
+// after count-1 tokens into hist_prev (initial state for count == 1).
+kernel void q4p_tail_channel_batch(
+    device const half* value [[buffer(0)]],
+    device const ushort* norm_conv [[buffer(1)]],
+    device const half* conv_w [[buffer(2)]],
+    device float* streams [[buffer(3)]],
+    device const float* gates [[buffer(4)]],
+    device const float* invs [[buffer(5)]],
+    device const float* hist_in [[buffer(6)]],
+    device float* hist_final [[buffer(7)]],
+    device float* hist_prev [[buffer(8)]],
+    constant uint& count [[buffer(9)]],
+    uint group [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    const uint gid = group * Q4P_THREADS + tid;
+    if (gid >= 8192u) return;
+    const uint stream = gid >> 11u;
+    const uint i = gid & 2047u;
+    const ulong stride = ulong(Q4P_WIDTH);
+    const ulong gidx = ulong(gid);
+    float h0 = hist_in[gidx];
+    float h1 = hist_in[stride + gidx];
+    float h2 = hist_in[2u * stride + gidx];
+    float h3 = hist_in[3u * stride + gidx];
+    float h4 = hist_in[4u * stride + gidx];
+    float h5 = hist_in[5u * stride + gidx];
+    float h6 = hist_in[6u * stride + gidx];
+    float h7 = hist_in[7u * stride + gidx];
+    float h8 = hist_in[8u * stride + gidx];
+    const float nc = 1.0f + q4p_bf16(norm_conv[gid]);
+    const uint wb = gid * 4u;
+    const float cw0 = float(conv_w[wb]);
+    const float cw1 = float(conv_w[wb + 1u]);
+    const float cw2 = float(conv_w[wb + 2u]);
+    const float cw3 = float(conv_w[wb + 3u]);
+    float dropped = 0.0f;
+    for (uint ti = 0u; ti < count; ++ti) {
+        const ulong gbase = ulong(ti) * ulong(Q4P_STREAMS) + ulong(stream);
+        const float g = gates[gbase];
+        const float inv = invs[gbase];
+        const float gv = float(value[ulong(ti) * ulong(Q4P_HIDDEN) + ulong(i)]) * g;
+        const float normed = (gv * inv) * nc;
+        const float t0 = h0 * cw0;
+        const float t1 = h3 * cw1;
+        const float t2 = h6 * cw2;
+        const float t3 = normed * cw3;
+        const float cacc = ((t0 + t1) + t2) + t3;
+        const float silu = cacc * q4p_sigmoid(cacc);
+        const ulong idx = ulong(ti) * stride + gidx;
+        streams[idx] = (gv + silu) + streams[idx];
+        dropped = h0;
+        h0 = h1;
+        h1 = h2;
+        h2 = h3;
+        h3 = h4;
+        h4 = h5;
+        h5 = h6;
+        h6 = h7;
+        h7 = h8;
+        h8 = normed;
+    }
+    hist_final[gidx] = h0;
+    hist_final[stride + gidx] = h1;
+    hist_final[2u * stride + gidx] = h2;
+    hist_final[3u * stride + gidx] = h3;
+    hist_final[4u * stride + gidx] = h4;
+    hist_final[5u * stride + gidx] = h5;
+    hist_final[6u * stride + gidx] = h6;
+    hist_final[7u * stride + gidx] = h7;
+    hist_final[8u * stride + gidx] = h8;
+    hist_prev[gidx] = dropped;
+    hist_prev[stride + gidx] = h0;
+    hist_prev[2u * stride + gidx] = h1;
+    hist_prev[3u * stride + gidx] = h2;
+    hist_prev[4u * stride + gidx] = h3;
+    hist_prev[5u * stride + gidx] = h4;
+    hist_prev[6u * stride + gidx] = h5;
+    hist_prev[7u * stride + gidx] = h6;
+    hist_prev[8u * stride + gidx] = h7;
+}
+"""
+
+priv fn q4_ple_pipeline(
+    dev: metal.Device,
+    lib: metal.Library,
+    name: str,
+    threads: u64,
+) -> metal.Pipeline needs { metal.MetalSys } fails { metal.Error } {
+    let f = lib.new_function(name)?
+    defer f.close()
+    let p = dev.new_pipeline(f)?
+    if p.max_threads() < threads || p.thread_execution_width() != 32u64 {
+        p.close()
+        fail metal.Error {
+            message: "lfm3: q4_ple pipeline $name requires 32-lane SIMD and $threads threads per group",
+        }
+    }
+    p
+}
+
+/// Loaded Qwen4 layer-2 PLE weights, n-gram sidecar metadata, embedded Metal
+/// pipelines and recurrent state (2-token hash history, 9-row conv history).
+/// Call close(move o) after all queued work using it has completed.
+pub struct Q4Ple {
+    proj_pipe: metal.Pipeline,
+    norm_both_pipe: metal.Pipeline,
+    tail_pipe: metal.Pipeline,
+    proj_batch_pipe: metal.Pipeline,
+    norm_both_batch_pipe: metal.Pipeline,
+    tail_gate_norm_batch_pipe: metal.Pipeline,
+    tail_channel_batch_pipe: metal.Pipeline,
+    key_w: metal.Buffer,
+    value_w: metal.Buffer,
+    norm_key_w: metal.Buffer,
+    norm_query_w: metal.Buffer,
+    norm_conv_w: metal.Buffer,
+    conv_w: metal.Buffer,
+    emb: metal.Buffer,
+    emb_batch: metal.Buffer,
+    key_f16: metal.Buffer,
+    key_norm: metal.Buffer,
+    query: metal.Buffer,
+    value_f16: metal.Buffer,
+    key_f16_batch: metal.Buffer,
+    key_norm_batch: metal.Buffer,
+    query_batch: metal.Buffer,
+    value_f16_batch: metal.Buffer,
+    gate_batch: metal.Buffer,
+    inv_batch: metal.Buffer,
+    hist0: metal.Buffer,
+    hist1: metal.Buffer,
+    side: Q4PleSidecar,
+    host: Q4PleHost,
+    previous: [u32; 2],
+    history_cur: u64,
+    staged_previous: [u32; 2],
+    staged_count: u64,
+}
+
+priv fn q4_ple_need(buf: metal.Buffer, bytes: u64, label: str) needs { metal.MetalSys } fails { metal.Error } {
+    if buf.length() < bytes {
+        fail metal.Error { message: "lfm3: q4_ple $label buffer too small" }
+    }
+}
+
+/// Load PLE weights/state for layer index 1 from NanoShards and the bounded
+/// ngram_embedding.safetensors sidecar in dir.
+pub fn Q4Ple.load(
+    dev: metal.Device,
+    dir: str,
+    mut s: NanoShards,
+) -> Q4Ple needs { std.sys.Fs, metal.MetalSys } fails { metal.Error } {
+    s.require(Q4PLE_KEY_WEIGHT_NAME, "F16", [Q4PLE_WIDTH, Q4PLE_HIDDEN])?
+    s.require(Q4PLE_VALUE_WEIGHT_NAME, "F16", [Q4PLE_HIDDEN, Q4PLE_HIDDEN])?
+    s.require(Q4PLE_NORM_KEY_NAME, "BF16", [Q4PLE_WIDTH])?
+    s.require(Q4PLE_NORM_QUERY_NAME, "BF16", [Q4PLE_WIDTH])?
+    s.require(Q4PLE_NORM_CONV_NAME, "BF16", [Q4PLE_WIDTH])?
+    s.require(Q4PLE_CONV_WEIGHT_NAME, "F16", [Q4PLE_WIDTH, 1u64, 4u64])?
+    let (sidecar_fd_raw, sidecar_size) = q4_ple_open_sidecar(dir)?
+    errdefer q4_ple_close_fd(sidecar_fd_raw)
+    let side = q4_ple_load_sidecar_fd(sidecar_fd_raw, dir, sidecar_size)?
+    let host = q4_ple_host_new(sidecar_fd_raw, side)
+
+    let opts = metal.CompileOptions.new()
+    defer opts.close()
+    opts.set_fast_math(false)
+    let lib = dev.new_library_with_options(Q4PLE_MSL, opts)?
+    defer lib.close()
+    let proj_pipe = q4_ple_pipeline(dev, lib, "q4p_proj_all", Q4PLE_GRID_THREADS)?
+    errdefer proj_pipe.close()
+    let norm_both_pipe = q4_ple_pipeline(dev, lib, "q4p_norm_both", Q4PLE_GRID_THREADS)?
+    errdefer norm_both_pipe.close()
+    let tail_pipe = q4_ple_pipeline(dev, lib, "q4p_ple_tail", Q4PLE_GRID_THREADS)?
+    errdefer tail_pipe.close()
+    let proj_batch_pipe = q4_ple_pipeline(dev, lib, "q4p_proj_batch", Q4PLE_GRID_THREADS)?
+    errdefer proj_batch_pipe.close()
+    let norm_both_batch_pipe = q4_ple_pipeline(dev, lib, "q4p_norm_both_batch", Q4PLE_GRID_THREADS)?
+    errdefer norm_both_batch_pipe.close()
+    let tail_gate_norm_batch_pipe = q4_ple_pipeline(dev, lib, "q4p_tail_gate_norm_batch", Q4PLE_GRID_THREADS)?
+    errdefer tail_gate_norm_batch_pipe.close()
+    let tail_channel_batch_pipe = q4_ple_pipeline(dev, lib, "q4p_tail_channel_batch", Q4PLE_GRID_THREADS)?
+    errdefer tail_channel_batch_pipe.close()
+
+    let key_w = s.upload(dev, Q4PLE_KEY_WEIGHT_NAME)?
+    errdefer key_w.close()
+    let value_w = s.upload(dev, Q4PLE_VALUE_WEIGHT_NAME)?
+    errdefer value_w.close()
+
+    let norm_key_w = dev.new_buffer(Q4PLE_NORM_BYTES)?
+    errdefer norm_key_w.close()
+    s.copy_into(Q4PLE_NORM_KEY_NAME, norm_key_w)?
+    let norm_query_w = dev.new_buffer(Q4PLE_NORM_BYTES)?
+    errdefer norm_query_w.close()
+    s.copy_into(Q4PLE_NORM_QUERY_NAME, norm_query_w)?
+    let norm_conv_w = dev.new_buffer(Q4PLE_NORM_BYTES)?
+    errdefer norm_conv_w.close()
+    s.copy_into(Q4PLE_NORM_CONV_NAME, norm_conv_w)?
+    let conv_w = dev.new_buffer(Q4PLE_CONV_BYTES)?
+    errdefer conv_w.close()
+    s.copy_into(Q4PLE_CONV_WEIGHT_NAME, conv_w)?
+
+    let emb = dev.new_buffer(Q4PLE_EMB_BYTES)?
+    errdefer emb.close()
+    let emb_batch = dev.new_buffer(Q4PLE_BATCH_MAX * Q4PLE_EMB_BYTES)?
+    errdefer emb_batch.close()
+    let key_f16 = dev.new_buffer(Q4PLE_KEY_OUT_BYTES)?
+    errdefer key_f16.close()
+    let key_norm = dev.new_buffer(Q4PLE_F32_WIDTH_BYTES)?
+    errdefer key_norm.close()
+    let query = dev.new_buffer(Q4PLE_F32_WIDTH_BYTES)?
+    errdefer query.close()
+    let value_f16 = dev.new_buffer(Q4PLE_VALUE_OUT_BYTES)?
+    errdefer value_f16.close()
+    let key_f16_batch = dev.new_buffer(Q4PLE_BATCH_MAX * Q4PLE_KEY_OUT_BYTES)?
+    errdefer key_f16_batch.close()
+    let key_norm_batch = dev.new_buffer(Q4PLE_BATCH_MAX * Q4PLE_F32_WIDTH_BYTES)?
+    errdefer key_norm_batch.close()
+    let query_batch = dev.new_buffer(Q4PLE_BATCH_MAX * Q4PLE_F32_WIDTH_BYTES)?
+    errdefer query_batch.close()
+    let value_f16_batch = dev.new_buffer(Q4PLE_BATCH_MAX * Q4PLE_VALUE_OUT_BYTES)?
+    errdefer value_f16_batch.close()
+    let gate_batch = dev.new_buffer(Q4PLE_BATCH_MAX * Q4PLE_STREAMS * 4u64)?
+    errdefer gate_batch.close()
+    let inv_batch = dev.new_buffer(Q4PLE_BATCH_MAX * Q4PLE_STREAMS * 4u64)?
+    errdefer inv_batch.close()
+    let hist0 = dev.new_buffer(Q4PLE_HISTORY_BYTES)?
+    errdefer hist0.close()
+    let hist1 = dev.new_buffer(Q4PLE_HISTORY_BYTES)?
+    errdefer hist1.close()
+    let zeros = std.bytes.Bytes.zeroed(Q4PLE_HISTORY_BYTES)
+    hist0.write(0, zeros.view_of())?
+    hist1.write(0, zeros.view_of())?
+    Q4Ple {
+        proj_pipe,
+        norm_both_pipe,
+        tail_pipe,
+        proj_batch_pipe,
+        norm_both_batch_pipe,
+        tail_gate_norm_batch_pipe,
+        tail_channel_batch_pipe,
+        key_w,
+        value_w,
+        norm_key_w,
+        norm_query_w,
+        norm_conv_w,
+        conv_w,
+        emb,
+        emb_batch,
+        key_f16,
+        key_norm,
+        query,
+        value_f16,
+        key_f16_batch,
+        key_norm_batch,
+        query_batch,
+        value_f16_batch,
+        gate_batch,
+        inv_batch,
+        hist0,
+        hist1,
+        side,
+        host,
+        previous: [Q4PLE_EOS, Q4PLE_EOS],
+        history_cur: 0u64,
+        staged_previous: [Q4PLE_EOS, Q4PLE_EOS],
+        staged_count: 0u64,
+    }
+}
+
+/// Reset the token hash history to [EOS, EOS] and both convolution histories to zero.
+pub fn Q4Ple.reset(mut o: Q4Ple) needs { metal.MetalSys } fails { metal.Error } {
+    let zeros = std.bytes.Bytes.zeroed(Q4PLE_HISTORY_BYTES)
+    o.hist0.write(0, zeros.view_of())?
+    o.hist1.write(0, zeros.view_of())?
+    o.previous = [Q4PLE_EOS, Q4PLE_EOS]
+    o.history_cur = 0u64
+    o.staged_previous = [Q4PLE_EOS, Q4PLE_EOS]
+    o.staged_count = 0u64
+}
+
+/// One complete PLE step: fetch/decode the token n-gram embedding on the host,
+/// submit the three fused Metal kernels for this token as a fresh command buffer
+/// on queue, wait for completion, then advance the hash and convolution
+/// histories. streams is FP32 [4, 2048] (32768 bytes) updated in place.
+pub fn Q4Ple.forward(
+    mut o: Q4Ple,
+    queue: metal.Queue,
+    streams: metal.Buffer,
+    token: u32,
+) needs { std.sys.Fs, metal.MetalSys } fails { metal.Error } {
+    if token >= Q4PLE_VOCAB {
+        fail metal.Error { message: "lfm3: q4_ple token outside vocabulary" }
+    }
+    q4_ple_need(streams, Q4PLE_STREAMS_BYTES, "streams")?
+    let side = o.side
+    let previous = o.previous
+    q4_ple_fetch_embedding_into_fs(side, mut o.host, previous, token)?
+    if o.host.bits.len() != Q4PLE_HIDDEN {
+        fail metal.Error { message: "lfm3: q4_ple decoded embedding has wrong length" }
+    }
+    o.emb.write_u16(0, o.host.bits.view_of())?
+
+    let cb = queue.new_command_buffer()?
+    defer cb.close()
+    let enc = cb.compute_encoder()?
+    defer enc.close()
+
+    // key = key_proj(embedding) and value = value_proj(embedding), both F16:
+    // one warp per output row, 8 rows per 256-thread group, 1280 groups.
+    enc.set_pipeline(o.proj_pipe)?
+    enc.set_buffers(0u64, [
+        o.emb.at(0u64),
+        o.key_w.at(0u64),
+        o.value_w.at(0u64),
+        o.key_f16.at(0u64),
+        o.value_f16.at(0u64),
+    ])?
+    enc.dispatch((Q4PLE_WIDTH + Q4PLE_HIDDEN) / 8u64, 1u64, 1u64, Q4PLE_GRID_THREADS, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+
+    // norm_key(key_f16) [4, 2048] F32 and norm_query(streams) [4, 2048] F32.
+    enc.set_pipeline(o.norm_both_pipe)?
+    enc.set_buffers(0u64, [
+        o.key_f16.at(0u64),
+        o.norm_key_w.at(0u64),
+        o.key_norm.at(0u64),
+        streams.at(0u64),
+        o.norm_query_w.at(0u64),
+        o.query.at(0u64),
+    ])?
+    enc.dispatch(8u64, 1u64, 1u64, Q4PLE_GRID_THREADS, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+
+    // Fused per-stream gate + norm_conv + conv/SiLU/residual/history shift.
+    enc.set_pipeline(o.tail_pipe)?
+    if o.history_cur == 0u64 {
+        enc.set_buffers(0u64, [
+            o.key_norm.at(0u64),
+            o.query.at(0u64),
+            o.value_f16.at(0u64),
+            o.norm_conv_w.at(0u64),
+            o.conv_w.at(0u64),
+            o.hist0.at(0u64),
+            o.hist1.at(0u64),
+            streams.at(0u64),
+        ])?
+    } else {
+        enc.set_buffers(0u64, [
+            o.key_norm.at(0u64),
+            o.query.at(0u64),
+            o.value_f16.at(0u64),
+            o.norm_conv_w.at(0u64),
+            o.conv_w.at(0u64),
+            o.hist1.at(0u64),
+            o.hist0.at(0u64),
+            streams.at(0u64),
+        ])?
+    }
+    enc.dispatch(Q4PLE_STREAMS, 1u64, 1u64, Q4PLE_GRID_THREADS, 1u64, 1u64)?
+
+    enc.end()?
+    cb.commit()?
+    cb.wait()?
+
+    o.previous = [token, o.previous[0]]
+    o.history_cur = 1u64 - o.history_cur
+    o.staged_count = 0u64
+}
+
+/// Release every Metal buffer and pipeline. Close only after queued work has completed.
+pub fn Q4Ple.close(move o: Q4Ple) needs { std.sys.Fs, metal.MetalSys } {
+    q4_ple_close_fd(o.host.fd_raw)
+    o.hist1.close()
+    o.hist0.close()
+    o.inv_batch.close()
+    o.gate_batch.close()
+    o.value_f16_batch.close()
+    o.query_batch.close()
+    o.key_norm_batch.close()
+    o.key_f16_batch.close()
+    o.value_f16.close()
+    o.query.close()
+    o.key_norm.close()
+    o.key_f16.close()
+    o.emb_batch.close()
+    o.emb.close()
+    o.conv_w.close()
+    o.norm_conv_w.close()
+    o.norm_query_w.close()
+    o.norm_key_w.close()
+    o.value_w.close()
+    o.key_w.close()
+    o.tail_channel_batch_pipe.close()
+    o.tail_gate_norm_batch_pipe.close()
+    o.norm_both_batch_pipe.close()
+    o.proj_batch_pipe.close()
+    o.tail_pipe.close()
+    o.norm_both_pipe.close()
+    o.proj_pipe.close()
+}
+
+/// Batched PLE for up to 128 consecutive tokens in ONE command buffer. The host
+/// decodes each token n-gram embedding into emb_batch with the same sequential
+/// 3-gram previous transition as forward calls, then four batched Metal
+/// kernels run: key/value projections for all tokens (weights shared across
+/// four-token blocks, exact single accumulation order), norm_both per
+/// (stream, token), gate + norm_conv scale per (stream, token), and a
+/// per-channel tail looping tokens sequentially with local history registers.
+/// streams is FP32 [T, 4, 2048] (token-major) updated in place. previous,
+/// history_cur and both history buffers end exactly as after T forward calls.
+/// Host-decode and stage up to 128 consecutive token embeddings in emb_batch
+/// (through the same sorted/coalesced/advised I/O prefetch and decode path as
+/// forward_batch) without touching any recurrent GPU state or submitting Metal
+/// work. On return the batch is ready for forward_batch_prepared. Any failure
+/// leaves previous/history_cur/hist0/hist1 and all GPU caches untouched and
+/// leaves no valid staged batch (staged_count == 0).
+pub fn Q4Ple.prepare_batch(
+    mut o: Q4Ple,
+    tokens: [u32],
+) needs { std.os.Libc, metal.MetalSys } fails { metal.Error } {
+    let count = tokens.len()
+    if !q4_ple_batch_count_ok(count) {
+        fail metal.Error { message: "lfm3: q4_ple batch must be 1..=128 tokens" }
+    }
+    for t in 0..count {
+        if !q4_ple_token_ok(tokens[t]) {
+            fail metal.Error { message: "lfm3: q4_ple token outside vocabulary" }
+        }
+    }
+    q4_ple_need(o.emb_batch, count * Q4PLE_EMB_BYTES, "emb_batch")?
+    // Host prefetch may write advisory bytes into emb_batch scratch, so any
+    // previously staged batch is invalidated from here on.
+    o.staged_count = 0u64
+    let old_previous = o.previous
+    let side = o.side
+    let fd_raw = o.host.fd_raw
+    let scratch = o.emb_batch
+    let previous = q4_ple_prefetch_batch_advised(
+        side, fd_raw, mut o.host, scratch, old_previous, tokens,
+    )?
+    // Decode and validate every token into host staging before touching
+    // emb_batch: a decode error leaves the previous buffer contents intact.
+    o.host.stage_bits.clear()
+    for t in 0..count {
+        q4_ple_decode_prefetched_token(mut o.host, t)?
+        if o.host.bits.len() != Q4PLE_HIDDEN {
+            fail metal.Error { message: "lfm3: q4_ple decoded embedding has wrong length" }
+        }
+        let bits = o.host.bits.view_of()
+        for i in 0..Q4PLE_HIDDEN {
+            o.host.stage_bits.push(bits[i])
+        }
+    }
+    o.emb_batch.write_u16(0u64, o.host.stage_bits.view_of())?
+    o.staged_previous = previous
+    o.staged_count = count
+}
+
+/// Encode a staged batch (see prepare_batch) in ONE command buffer: per token
+/// the same batched kernels, buffers, dispatch grids and barriers as
+/// forward_batch, updating streams [T, 4, 2048] in place. Validation happens
+/// before any Metal submission; previous/history_cur advance only after wait
+/// succeeds.
+pub fn Q4Ple.forward_batch_prepared(
+    mut o: Q4Ple,
+    queue: metal.Queue,
+    streams: metal.Buffer,
+    count: u64,
+) needs { metal.MetalSys } fails { metal.Error } {
+    if !q4_ple_batch_count_ok(count) {
+        fail metal.Error { message: "lfm3: q4_ple batch must be 1..=128 tokens" }
+    }
+    if !q4_ple_prepared_ok(o.staged_count, count) {
+        fail metal.Error { message: "lfm3: q4_ple batch has not been prepared" }
+    }
+    q4_ple_need(streams, count * Q4PLE_STREAMS_BYTES, "streams")?
+    q4_ple_need(o.emb_batch, count * Q4PLE_EMB_BYTES, "emb_batch")?
+    q4_ple_need(o.key_f16_batch, count * Q4PLE_KEY_OUT_BYTES, "key_f16_batch")?
+    q4_ple_need(o.value_f16_batch, count * Q4PLE_VALUE_OUT_BYTES, "value_f16_batch")?
+    q4_ple_need(o.key_norm_batch, count * Q4PLE_F32_WIDTH_BYTES, "key_norm_batch")?
+    q4_ple_need(o.query_batch, count * Q4PLE_F32_WIDTH_BYTES, "query_batch")?
+    q4_ple_need(o.gate_batch, count * Q4PLE_STREAMS * 4u64, "gate_batch")?
+    q4_ple_need(o.inv_batch, count * Q4PLE_STREAMS * 4u64, "inv_batch")?
+
+    let old_cur = o.history_cur & 1u64
+    let cb = queue.new_command_buffer()?
+    defer cb.close()
+    let enc = cb.compute_encoder()?
+    defer enc.close()
+
+    // key_proj/value_proj for every token: one warp owns four output rows,
+    // one threadgroup owns 32 rows, and tokens are processed in blocks of
+    // eight with shared weight loads and x loads reused across four rows.
+    enc.set_pipeline(o.proj_batch_pipe)?
+    enc.set_buffers(0u64, [
+        o.emb_batch.at(0u64),
+        o.key_w.at(0u64),
+        o.value_w.at(0u64),
+        o.key_f16_batch.at(0u64),
+        o.value_f16_batch.at(0u64),
+    ])?
+    enc.set_u32s(5u64, [count.to_u32()])?
+    enc.dispatch((Q4PLE_WIDTH + Q4PLE_HIDDEN) / Q4PLE_PROJ_GROUP_ROWS, 1u64, 1u64, Q4PLE_GRID_THREADS, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+
+    // norm_key(key_f16_batch) and norm_query(streams), grid (8, count).
+    enc.set_pipeline(o.norm_both_batch_pipe)?
+    enc.set_buffers(0u64, [
+        o.key_f16_batch.at(0u64),
+        o.norm_key_w.at(0u64),
+        o.key_norm_batch.at(0u64),
+        streams.at(0u64),
+        o.norm_query_w.at(0u64),
+        o.query_batch.at(0u64),
+    ])?
+    enc.dispatch(8u64, count, 1u64, Q4PLE_GRID_THREADS, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+
+    // gate and norm_conv scale for every (stream, token), grid (4, count).
+    enc.set_pipeline(o.tail_gate_norm_batch_pipe)?
+    enc.set_buffers(0u64, [
+        o.key_norm_batch.at(0u64),
+        o.query_batch.at(0u64),
+        o.value_f16_batch.at(0u64),
+        o.gate_batch.at(0u64),
+        o.inv_batch.at(0u64),
+    ])?
+    enc.dispatch(Q4PLE_STREAMS, count, 1u64, Q4PLE_GRID_THREADS, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+
+    // Per-channel tail: 8192 threads looping tokens sequentially with local
+    // history; writes final and penultimate history states to the right bufs.
+    let (final_cur, prev_cur, new_cur) = q4_ple_batch_history_plan(old_cur, count)
+    let hist_in = if old_cur == 0u64 { o.hist0.at(0u64) } else { o.hist1.at(0u64) }
+    let hist_final = if final_cur == 0u64 { o.hist0.at(0u64) } else { o.hist1.at(0u64) }
+    let hist_prev = if prev_cur == 0u64 { o.hist0.at(0u64) } else { o.hist1.at(0u64) }
+    enc.set_pipeline(o.tail_channel_batch_pipe)?
+    enc.set_buffers(0u64, [
+        o.value_f16_batch.at(0u64),
+        o.norm_conv_w.at(0u64),
+        o.conv_w.at(0u64),
+        streams.at(0u64),
+        o.gate_batch.at(0u64),
+        o.inv_batch.at(0u64),
+        hist_in,
+        hist_final,
+        hist_prev,
+    ])?
+    enc.set_u32s(9u64, [count.to_u32()])?
+    enc.dispatch(Q4PLE_WIDTH / Q4PLE_GRID_THREADS, 1u64, 1u64, Q4PLE_GRID_THREADS, 1u64, 1u64)?
+    enc.end()?
+    cb.commit()?
+    cb.wait()?
+    o.previous = o.staged_previous
+    o.history_cur = new_cur
+    o.staged_count = 0u64
+}
+
+/// Batched PLE for up to 128 consecutive tokens: prepare_batch then
+/// forward_batch_prepared, preserving the original API and one commit/wait.
+pub fn Q4Ple.forward_batch(
+    mut o: Q4Ple,
+    queue: metal.Queue,
+    streams: metal.Buffer,
+    tokens: [u32],
+) needs { std.sys.Fs, std.os.Libc, metal.MetalSys } fails { metal.Error } {
+    let count = tokens.len()
+    if !q4_ple_batch_count_ok(count) {
+        fail metal.Error { message: "lfm3: q4_ple batch must be 1..=128 tokens" }
+    }
+    for t in 0..count {
+        if !q4_ple_token_ok(tokens[t]) {
+            fail metal.Error { message: "lfm3: q4_ple token outside vocabulary" }
+        }
+    }
+    q4_ple_need(streams, count * Q4PLE_STREAMS_BYTES, "streams")?
+    q4_ple_need(o.emb_batch, count * Q4PLE_EMB_BYTES, "emb_batch")?
+    q4_ple_need(o.key_f16_batch, count * Q4PLE_KEY_OUT_BYTES, "key_f16_batch")?
+    q4_ple_need(o.value_f16_batch, count * Q4PLE_VALUE_OUT_BYTES, "value_f16_batch")?
+    q4_ple_need(o.key_norm_batch, count * Q4PLE_F32_WIDTH_BYTES, "key_norm_batch")?
+    q4_ple_need(o.query_batch, count * Q4PLE_F32_WIDTH_BYTES, "query_batch")?
+    q4_ple_need(o.gate_batch, count * Q4PLE_STREAMS * 4u64, "gate_batch")?
+    q4_ple_need(o.inv_batch, count * Q4PLE_STREAMS * 4u64, "inv_batch")?
+    o.prepare_batch(tokens)?
+    o.forward_batch_prepared(queue, streams, count)?
+}
+
+/// One bounded row read for the batch prefetch: `off` is the absolute byte
+/// offset of the 66-byte trellis row and `slot = token_index * 16 + head` is
+/// where the raw bytes are placed in Q4PleHost.rows.
+@derive(Copy)
+pub struct Q4PleReadReq {
+    pub off: u64,
+    pub slot: u32,
+}
+
+/// One coalesced read window over the sorted batch requests: `first..first+count`
+/// in Q4PleHost.reqs lie in [base, base+len).
+@derive(Copy)
+pub struct Q4PleReadWindow {
+    pub base: u64,
+    pub len: u64,
+    pub first: u32,
+    pub count: u32,
+}
+
+/// Serialize one Darwin `struct radvisory { off_t ra_offset; int ra_count; }`
+/// (16 bytes with padding) for fcntl(F_RDADVISE).
+pub fn q4_ple_radvisory_bytes(off: u64, len: u64) -> [u8; 16] {
+    let out: [u8; 16] = [0u8; 16]
+    for i in 0..8u64 {
+        out[i] = ((off >> (8u64 * i)) & 255u64).to_u8()
+    }
+    let count = len.to_u32()
+    for i in 0..4u64 {
+        out[8u64 + i] = ((count >> (8u64 * i).to_u32()) & 255u32).to_u8()
+    }
+    out
+}
+
+/// Stage one batch of up to 128 tokens: validate every token, advance the 3-gram
+/// history sequentially on the host (no I/O), compute each of the T*16 absolute
+/// row offsets through the existing q4_ple_ngram_row / q4_ple_shard_location /
+/// q4_ple_row_byte_offset_parts path, and write the requests sorted by offset
+/// (tie-break slot) into reqs (cleared first). The slot field keeps the original
+/// token/head position. Returns the final 2-token history; modifies no PLE state.
+pub fn q4_ple_plan_batch(
+    side: Q4PleSidecar,
+    previous: [u32; 2],
+    tokens: [u32],
+    mut reqs: Vec<Q4PleReadReq>,
+) -> [u32; 2] fails { metal.Error } {
+    reqs.clear()
+    let count = tokens.len()
+    if !q4_ple_batch_count_ok(count) {
+        fail metal.Error { message: "lfm3: q4_ple batch must be 1..=128 tokens" }
+    }
+    for t in 0..count {
+        if !q4_ple_token_ok(tokens[t]) {
+            fail metal.Error { message: "lfm3: q4_ple token outside vocabulary" }
+        }
+    }
+    let prev = previous
+    for t in 0..count {
+        let token = tokens[t]
+        let history = q4_ple_segment_tokens(token, prev, Q4PLE_EOS)
+        for head in 0..Q4PLE_HEADS {
+            let n = 2u64 + head / Q4PLE_HEADS_PER_NGRAM
+            let row = match q4_ple_ngram_row(
+                history,
+                side.multipliers,
+                n,
+                side.head_offsets[head],
+                side.head_sizes[head],
+            ) {
+                .Some(v) => v,
+                .None => fail metal.Error { message: "lfm3: q4_ple invalid n-gram row" },
+            }
+            let (shard, local) = match q4_ple_shard_location(row) {
+                .Some(v) => v,
+                .None => fail metal.Error { message: "lfm3: q4_ple n-gram row outside shards" },
+            }
+            let off = q4_ple_row_byte_offset_parts(side.shard_bases[shard], side.file_size, shard, local)?
+            reqs.push(Q4PleReadReq { off, slot: (t * Q4PLE_HEADS + head).to_u32() })
+        }
+        prev = [token, prev[0]]
+    }
+    reqs.sort_by { a, b => match a.off.cmp(b.off) {
+        .Equal => a.slot.cmp(b.slot),
+        .Less => .Less,
+        .Greater => .Greater,
+    } }
+    prev
+}
+
+priv fn q4_ple_read_exact_into(
+    fd_raw: i32,
+    at: u64,
+    len: u64,
+    mut into: std.bytes.Bytes,
+) needs { std.os.Libc } fails { metal.Error } {
+    into.clear()
+    let got = 0u64
+    while got < len {
+        let n = try { std.bytes.Bytes.read_at(mut into, fd_raw, at + got, len - got)? } catch {
+            std.os.Errno { .. } => fail metal.Error { message: "lfm3: q4_ple cannot read trellis row" },
+        }
+        if n == 0u64 {
+            fail metal.Error { message: "lfm3: q4_ple truncated trellis row" }
+        }
+        got += n
+    }
+    if into.len() != len {
+        fail metal.Error { message: "lfm3: q4_ple truncated trellis row" }
+    }
+}
+
+/// Issue fcntl(F_RDADVISE) on each window's serialized Radvisory entry stored
+/// at scratch_addr + i*16. Advisory only: failures are ignored and the later
+/// pread still produces the exact bytes (or fails on real EOF).
+pub fn q4_ple_advise_batch(fd_raw: i32, scratch_addr: u64, adv_bytes: [u8]) needs { std.os.Libc } {
+    if scratch_addr == 0u64 {
+        return
+    }
+    let n = adv_bytes.len() / 16u64
+    for i in 0..n {
+        let at = scratch_addr + i * 16u64
+        let _ = try { std.os.Libc.fcntl_ptr(fd_raw, Q4PLE_F_RDADVISE, at)? } catch {
+            std.os.Errno { .. } => -1i32,
+        }
+    }
+}
+
+/// Sequential sorted/coalesced pread pass: for each window read [base, base+len)
+/// with one bounded pread loop into host.win_buf, then scatter each request's
+/// 66 bytes into rows[slot*66]. After F_RDADVISE these preads hit the pages the
+/// kernel is already reading ahead; without it they remain correct.
+priv fn q4_ple_read_batch_rows(
+    fd_raw: i32,
+    mut host: Q4PleHost,
+) needs { std.os.Libc } fails { metal.Error } {
+    let reqs = host.reqs.view_of()
+    let wins = host.wins.view_of()
+    for wi in 0..wins.len() {
+        let w = wins[wi]
+        q4_ple_read_exact_into(fd_raw, w.base, w.len, mut host.win_buf)?
+        let view = host.win_buf.view_of()
+        let k = w.first.to_u64()
+        let kend = k + w.count.to_u64()
+        while k < kend {
+            let req = reqs[k]
+            let rel = req.off - w.base
+            let dst_at = req.slot.to_u64() * Q4PLE_ROW_BYTES
+            if rel > view.len() || view.len() - rel < Q4PLE_ROW_BYTES
+                || dst_at + Q4PLE_ROW_BYTES > host.rows.len() {
+                fail metal.Error { message: "lfm3: q4_ple truncated trellis row" }
+            }
+            let dst = host.rows.slice_mut(dst_at, dst_at + Q4PLE_ROW_BYTES)
+            let src = view[rel..rel + Q4PLE_ROW_BYTES]
+            let _ = std.slice.copy_bytes(mut dst, src)
+            k += 1u64
+        }
+    }
+}
+
+/// Validate the planned requests against the sidecar geometry and live file
+/// size, then build coalesced sorted read windows and their Radvisory bytes in
+/// host.wins / host.adv_bytes while sizing host.rows. No I/O is issued here.
+priv fn q4_ple_prepare_batch_rows(
+    side: Q4PleSidecar,
+    fd_raw: i32,
+    mut host: Q4PleHost,
+    count: u64,
+) needs { std.os.Libc } fails { metal.Error } {
+    let total = count * Q4PLE_HEADS
+    let reqs = host.reqs.view_of()
+    if reqs.len() != total {
+        fail metal.Error { message: "lfm3: q4_ple batch plan length mismatch" }
+    }
+    host.rows.clear()
+    host.rows.resize(total * Q4PLE_ROW_BYTES, 0u8)
+    host.wins.clear()
+    let max_end = 0u64
+    for i in 0..total {
+        let off = reqs[i].off
+        let end = match q4_ple_checked_add(off, Q4PLE_ROW_BYTES) {
+            .Some(v) => v,
+            .None => fail metal.Error { message: "lfm3: q4_ple row byte offset overflow" },
+        }
+        if end > side.file_size {
+            fail metal.Error { message: "lfm3: q4_ple row exceeds the sidecar file" }
+        }
+        if reqs[i].slot >= total.to_u32() {
+            fail metal.Error { message: "lfm3: q4_ple prefetched slot outside batch buffer" }
+        }
+        if end > max_end { max_end = end }
+    }
+    let f = std.os.from_raw(fd_raw)
+    let bfd = std.os.Fd.borrow(f)
+    let st = try { bfd.fstat()? } catch {
+        std.os.Errno { .. } => {
+            let _ = std.os.into_raw(move f)
+            fail metal.Error { message: "lfm3: q4_ple cannot stat trellis sidecar" }
+        },
+    }
+    let live_size = std.sys.stat_size(st)
+    let _ = std.os.into_raw(move f)
+    if live_size < 0i64 || live_size.to_u64() < max_end {
+        fail metal.Error { message: "lfm3: q4_ple truncated trellis row" }
+    }
+    let start = 0u64
+    while start < total {
+        let base = reqs[start].off
+        let end = base + Q4PLE_ROW_BYTES
+        let next = start + 1u64
+        while next < total {
+            let off = reqs[next].off
+            let row_end = off + Q4PLE_ROW_BYTES
+            let cur_end = if end > row_end { end } else { row_end }
+            let gap = if off > end { off - end } else { 0u64 }
+            if gap > Q4PLE_IO_COALESCE_GAP || cur_end - base > Q4PLE_IO_WINDOW_MAX_BYTES {
+                break
+            }
+            end = cur_end
+            next += 1u64
+        }
+        host.wins.push(Q4PleReadWindow {
+            base,
+            len: end - base,
+            first: start.to_u32(),
+            count: (next - start).to_u32(),
+        })
+        start = next
+    }
+    host.adv_bytes.clear()
+    let wins = host.wins.view_of()
+    for i in 0..wins.len() {
+        let w = wins[i]
+        host.adv_bytes.push_u64_le(w.base)
+        host.adv_bytes.push_u32_le(w.len.to_u32())
+        host.adv_bytes.push_u32_le(0u32)
+    }
+}
+
+/// CPU prefetch helper (no F_RDADVISE, no Metal): plan + sorted coalesced preads
+/// into host.rows. Returns the final 2-token history.
+pub fn q4_ple_prefetch_batch(
+    side: Q4PleSidecar,
+    fd_raw: i32,
+    mut host: Q4PleHost,
+    previous: [u32; 2],
+    tokens: [u32],
+) -> [u32; 2] needs { std.os.Libc } fails { metal.Error } {
+    let final_prev = q4_ple_plan_batch(side, previous, tokens, mut host.reqs)?
+    q4_ple_prepare_batch_rows(side, fd_raw, mut host, tokens.len())?
+    q4_ple_read_batch_rows(fd_raw, mut host)?
+    final_prev
+}
+
+/// Prefetch used by Q4Ple.forward_batch: plan + prepare, serialize the window
+/// Radvisory[] entries into the caller's shared Metal scratch buffer (allocated
+/// by Metal, but never dispatched to GPU), ask the kernel with F_RDADVISE to
+/// read all windows ahead asynchronously, then run the same sorted/coalesced
+/// pread scatter into host.rows. If the scratch buffer has no CPU-visible
+/// address (contents_address() == 0) the advisory step is skipped and the pread
+/// path still produces identical bytes. Returns the final 2-token history.
+pub fn q4_ple_prefetch_batch_advised(
+    side: Q4PleSidecar,
+    fd_raw: i32,
+    mut host: Q4PleHost,
+    scratch: metal.Buffer,
+    previous: [u32; 2],
+    tokens: [u32],
+) -> [u32; 2] needs { std.os.Libc, metal.MetalSys } fails { metal.Error } {
+    let final_prev = q4_ple_plan_batch(side, previous, tokens, mut host.reqs)?
+    q4_ple_prepare_batch_rows(side, fd_raw, mut host, tokens.len())?
+    let addr = scratch.contents_address()
+    if addr != 0u64 && host.adv_bytes.len() > 0u64 && scratch.length() >= host.adv_bytes.len() {
+        scratch.write(0u64, host.adv_bytes.view_of())?
+        q4_ple_advise_batch(fd_raw, addr, host.adv_bytes.view_of())
+    }
+    q4_ple_read_batch_rows(fd_raw, mut host)?
+    final_prev
+}
+
+/// Decode one raw 66-byte trellis row into 128 F16 bits appended to out with
+/// the exact reference arithmetic: little-endian words, F16 finite scale,
+/// cyclic k=4 trellis state, Mul1 table, bias addition, F32->F16 round-to-
+/// nearest-even, and F16 exponent all-ones nonfinite rejection. Same order as
+/// q4_ple_fetch_embedding_into.
+priv fn q4_ple_decode_raw_head_into(
+    raw: [u8],
+    head: u64,
+    code_f32: [f32],
+    bias_f32: [f32],
+    mut out: Vec<u16>,
+) fails { metal.Error } {
+    if raw.len() < Q4PLE_ROW_BYTES || code_f32.len() < 65536u64 || bias_f32.len() < Q4PLE_HIDDEN {
+        fail metal.Error { message: "lfm3: q4_ple invalid prefetched row or decode tables" }
+    }
+    let words: [u16; 33] = [0u16; 33]
+    for w in 0..Q4PLE_ROW_WORDS {
+        let lo = raw[2u64 * w].to_u16()
+        let hi = raw[2u64 * w + 1u64].to_u16()
+        words[w] = lo | (hi << 8u16)
+    }
+    let scale = q4_ple_f16_to_f32(words[0])
+    if !scale.is_finite() {
+        fail metal.Error { message: "lfm3: q4_ple nonfinite row scale" }
+    }
+    let b0 = head * Q4PLE_HEAD_DIM
+    for i in 0..Q4PLE_HEAD_DIM {
+        let state = q4_ple_trellis_state_k4_128(words, i)
+        let code = code_f32[state.to_u64()]
+        let bias = bias_f32[b0 + i]
+        let bits = q4_ple_f32_to_f16(code * scale + bias)
+        if (bits & 0x7c00u16) == 0x7c00u16 {
+            fail metal.Error { message: "lfm3: q4_ple nonfinite embedding value" }
+        }
+        out.push(bits)
+    }
+}
+
+/// Decode token index t of the prefetched batch in host.rows into host.bits
+/// (cleared first), head by head in the original 0..15 order.
+pub fn q4_ple_decode_prefetched_token(mut host: Q4PleHost, t: u64) fails { metal.Error } {
+    host.bits.clear()
+    let slot0 = t * Q4PLE_HEADS
+    for head in 0..Q4PLE_HEADS {
+        let slot = slot0 + head
+        let at = slot * Q4PLE_ROW_BYTES
+        let rows = host.rows.view_of()
+        if at + Q4PLE_ROW_BYTES > rows.len() {
+            fail metal.Error { message: "lfm3: q4_ple prefetched row outside batch buffer" }
+        }
+        let raw: [u8; 66] = [0u8; 66]
+        for j in 0..Q4PLE_ROW_BYTES {
+            raw[j] = rows[at + j]
+        }
+        q4_ple_decode_raw_head_into(
+            raw,
+            head,
+            host.code_f32.view_of(),
+            host.bias_f32.view_of(),
+            mut host.bits,
+        )?
+    }
+    if host.bits.len() != Q4PLE_HIDDEN {
+        fail metal.Error { message: "lfm3: q4_ple decoded embedding has wrong length" }
+    }
+}
+
+/// CPU-only helper used by parity/benchmark tests: plan, prefetch all T*16 rows
+/// for tokens with the given previous history, then decode every token into out
+/// (cleared first, T*2048 F16 bits in token/head order). Returns the final
+/// 2-token history. No Metal object is touched.
+pub fn q4_ple_fetch_batch_bits(
+    side: Q4PleSidecar,
+    fd_raw: i32,
+    mut host: Q4PleHost,
+    previous: [u32; 2],
+    tokens: [u32],
+    mut out: Vec<u16>,
+) -> [u32; 2] needs { std.os.Libc } fails { metal.Error } {
+    let final_prev = q4_ple_prefetch_batch(side, fd_raw, mut host, previous, tokens)?
+    out.clear()
+    for t in 0..tokens.len() {
+        q4_ple_decode_prefetched_token(mut host, t)?
+        for i in 0..Q4PLE_HIDDEN {
+            out.push(host.bits[i])
+        }
+    }
+    final_prev
+}
+
+
+test "q4_ple batch128: MSL batch kernels are token-dynamic and buffers double" {
+    assert Q4PLE_BATCH_MAX == 128u64
+    assert Q4PLE_IO_MAX_REQS == 2048u64
+    assert Q4PLE_IO_ROWS_BYTES == 135168u64
+    assert Q4PLE_IO_MAX_REQS * 16u64 == 32768u64
+    assert Q4PLE_BATCH_MAX * Q4PLE_HIDDEN == 262144u64
+    assert Q4PLE_BATCH_MAX * Q4PLE_KEY_OUT_BYTES == 2097152u64
+    assert Q4PLE_BATCH_MAX * Q4PLE_F32_WIDTH_BYTES == 4194304u64
+    // Projection loop is driven by the runtime count (8-token blocks + tail).
+    assert Q4PLE_MSL.contains("constant uint& count [[buffer(5)]]")
+    assert Q4PLE_MSL.contains("for (; ti + 8u <= count; ti += 8u)")
+    assert Q4PLE_MSL.contains("const uint rem = count - ti;")
+    // Norm/gate grids use T directly; tail loops tokens 0..count-1.
+    assert Q4PLE_MSL.contains("const ulong token_base = ulong(group.y) * ulong(Q4P_WIDTH);")
+    assert Q4PLE_MSL.contains("const ulong vbase = ulong(token) * ulong(Q4P_HIDDEN);")
+    assert Q4PLE_MSL.contains("for (uint ti = 0u; ti < count; ++ti)")
+    assert Q4PLE_IO_WINDOW_MAX_BYTES == 65536u64
+}

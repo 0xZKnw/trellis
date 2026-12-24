@@ -1,0 +1,177 @@
+# trellis-server
+
+Serveur HTTP OpenAI-compatible, natif Blood, pour le bridge JSONL réel de
+`lfm3_blood`. Il écoute uniquement sur `127.0.0.1`, exige un jeton porteur et
+réutilise `../blood-llm-api` (copie vendue à l'identique dans `llm_api/`) ainsi
+que le paquet officiel Blood `http`.
+
+Ce paquet ne contient ni MLX, ni Python, ni Rust à l'exécution. Le serveur ne
+charge pas de modèle : il lance `ENGINE bridge MODEL ...` et parle son protocole
+JSONL sur stdin/stdout.
+
+## Construction et vérifications
+
+Depuis `trellis-blood/server/` :
+
+```sh
+~/.blood/bin/blood check
+~/.blood/bin/blood test              # synchronise le store local puis exécute les tests
+~/.blood/bin/blood test --frozen     # une fois le store synchronisé
+~/.blood/bin/blood lint app
+~/.blood/bin/blood build trellis_server.main -o build/trellis-server
+# variante optimisée : ajouter --release
+```
+
+`make check`, `make test`, `make lint`, `make build`, `make build-release`
+enveloppent ces commandes. `make verify-vendor` compare les fichiers vendus à
+`../../blood-llm-api/llm_api` sans les modifier ; `make sync-vendor` les recopie.
+
+Les tests applicatifs sont des tests CPU isolés : le moteur est un
+`MockEngine` en mémoire, les requêtes HTTP sont analysées avec `http.next_request`
+et les réponses sont lues dans des `Bytes` locaux. Aucun socket, processus
+enfant, modèle, GPU ou fenêtre n'est ouvert. La suite vendue `llm_api_tests.blood`
+s'exécute aussi avec `blood test`.
+
+## Lancement
+
+```sh
+export TRELLIS_BLOOD_SERVER_TOKEN="$(openssl rand -hex 32)"
+./build/trellis-server \
+  --engine ../lfm3_blood \
+  --model /chemin/absolu/vers/LFM3-1.7B-EXL3-5bpw \
+  --port 8787 \
+  --context-length 2048
+```
+
+- `--engine` : exécutable du moteur (obligatoire).
+- `--model` : répertoire du modèle (obligatoire). Son nom de base est l'identifiant
+  exposé par `/v1/models` ; la requête doit utiliser exactement cet identifiant.
+- `--port` : port de boucle locale, `1..=65535`, défaut `8787`.
+- `--context-length` : `0..=262144`, défaut `2048` ; transmis à
+  `ENGINE bridge MODEL --context-length N`.
+
+Le jeton n'est accepté que par la variable d'environnement
+`TRELLIS_BLOOD_SERVER_TOKEN` (1 à 512 caractères ASCII visibles, sans espace).
+Aucune option CLI ne transporte de jeton. Le serveur refuse de démarrer si le
+jeton ou le modèle sont invalides. Le moteur enfant reçoit uniquement
+`HOME`, `PATH`, `USER`, `TMPDIR`, `LANG`, `LC_ALL` et `TRELLIS_BLOOD_DFLASH2`
+lorsqu’ils sont définis. Cette dernière variable désigne le dossier local
+du brouillon BF16 facultatif. Le jeton reste dans le processus serveur.
+
+### Ligne de disponibilité
+
+Une fois le listener loopback, le reactor HTTP et le watcher de signaux
+effectivement ouverts, `serve` écrit sur stdout une seule ligne JSONL constante :
+
+```json
+{"type":"ready"}
+```
+
+Elle ne contient jamais le jeton ni la configuration. Le listener est créé par
+`http.listen_on(http.LOOPBACK, port)` ; `http.LOOPBACK` vaut `2130706433`
+(`127.0.0.1`). Le code n'utilise jamais `http.ANY_ADDR`.
+
+## API
+
+Toutes les routes, y compris `/v1/models`, exigent
+`Authorization: Bearer <TRELLIS_BLOOD_SERVER_TOKEN>` (schéma insensible à la
+casse). Sans jeton valide : `401` JSON et `WWW-Authenticate: Bearer`.
+
+```sh
+curl -s http://127.0.0.1:8787/v1/models \
+  -H "Authorization: Bearer $TRELLIS_BLOOD_SERVER_TOKEN"
+
+curl -s http://127.0.0.1:8787/v1/chat/completions \
+  -H "Authorization: Bearer $TRELLIS_BLOOD_SERVER_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"LFM3-1.7B-EXL3-5bpw","messages":[{"role":"user","content":"Bonjour"}],"max_tokens":32}'
+
+curl -sN http://127.0.0.1:8787/v1/chat/completions \
+  -H "Authorization: Bearer $TRELLIS_BLOOD_SERVER_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"LFM3-1.7B-EXL3-5bpw","messages":[{"role":"user","content":"Bonjour"}],"stream":true,"stream_options":{"include_usage":true}}'
+```
+
+- `GET /v1/models` : un modèle `owned_by: "trellis-blood"`.
+- `POST /v1/chat/completions` non-stream : `chat.completion` JSON.
+- `POST /v1/chat/completions` stream : `text/event-stream`, chunks
+  `chat.completion.chunk`, chunk d'usage si `stream_options.include_usage`,
+  puis `data: [DONE]`.
+- Une erreur moteur en cours de flux produit `data: {"error":{...}}` suivi de
+  `data: [DONE]` dans une même trame SSE, puis ferme le flux.
+
+### Limites par défaut
+
+| Limite | Valeur |
+| --- | --- |
+| Corps de requête | 1 048 576 octets (inclus) |
+| Messages | 64 |
+| Octets par message aplati | 32 768 |
+| `max_tokens` par défaut | 512 |
+| `max_tokens` / `max_completion_tokens` maximal | 4096 |
+| Séquences `stop` | 4 (limite `llm_api`), 256 octets chacune |
+| Tours simultanés | 1 (le bridge est séquentiel) ; autre tour : `429 server_busy` |
+| Délai d'un tour | 120 000 ms |
+| File SSE par client | 262 144 octets |
+
+Le parseur `llm_api` applique aussi ses contrôles stricts (JSON, clés inconnues
+ou dupliquées, types, profondeur, `n`, etc.). Le serveur ajoute les contraintes
+du bridge : `n=1`, `frequency_penalty=0`, `seed >= 0`, rôle `developer` refusé,
+`system` uniquement en premier, dernier message `user` obligatoire, modèle
+exact. Un corps trop grand donne `413 request_too_large`.
+
+## Protocole bridge réel
+
+Le serveur lance l'enfant avec les arguments `bridge`, `MODEL_DIR`,
+`--context-length`, `N`, attend `loading` puis `ready` (`bridge_protocol: 1`),
+puis envoie une ligne `generate` par tour :
+
+```json
+{"type":"generate","request_id":"trellis-1","messages":[...],"temperature":0,"top_p":1,"max_tokens":512,"stop":[],"presence_penalty":0,"seed":0}
+```
+
+Il consomme les événements réels `context_usage`, `delta` (`phase: "answer"`),
+`complete` (`stats.prompt_tokens`, `stats.generated_tokens`, `stop_reason`,
+`assistant_context`) et `error`. Le texte final doit correspondre exactement à la
+concaténation des deltas ; `stop_reason` est traduit en `stop` ou `length`. Toute
+dérive de protocole, `request_id` inattendu ou événement inconnu donne
+`502 engine_protocol_error`.
+
+## Arrêt, processus et SIGTERM
+
+- Le serveur et le bridge sont dans **deux groupes de processus différents** :
+  `spawn_io(..., SpawnOptions.piped())` place l'enfant dans son propre groupe
+  (`own_group = true`). Le pid du bridge est le pgid de son groupe.
+- Le serveur surveille `SIGINT` et `SIGTERM` avec `std.sys.Signals`. Un `SIGTERM`
+  envoyé au pid du serveur n'arrête pas le processus brutalement : la boucle
+  sort, le reactor et le listener sont fermés, puis `Api.shutdown` appelle
+  `ChildEngine.shutdown`.
+- `ChildEngine.shutdown` ferme d'abord le stdin du bridge (EOF), attend jusqu'à
+  `SHUTDOWN_GRACE_MS` (1000 ms) sa sortie, puis appelle `abort()` s'il est encore
+  vivant (ce qui tue son groupe et le récolte). Un bridge inactif sort donc
+  immédiatement ; un tour en cours peut être interrompu par l'abort après le
+  délai.
+- Comme le bridge est dans un autre groupe, un `SIGTERM` envoyé à tout le groupe
+  du serveur n'atteint pas le bridge directement : c'est l'arrêt gracieux du
+  serveur qui le termine. Un `SIGKILL` du serveur ne peut pas s'exécuter : le
+  tube stdin se ferme alors et le bridge, après son éventuel tour en cours, lit
+  EOF et sort ; sinon il reste orphelin jusqu'à sa fin ou un kill externe.
+- Un `SIGTERM` envoyé directement au pid du bridge le termine par le
+  comportement par défaut ; le serveur constate EOF/pipe cassé et passe en
+  `503 engine_unavailable`.
+
+## Limites connues
+
+- Aucune annulation `SIGUSR1` n'est envoyée : une déconnexion client laisse le tour
+  finir côté bridge, puis les événements sont drainés sans écrire au client.
+- Après timeout, EOF ou erreur de protocole, le moteur est marqué indisponible
+  (`503 engine_unavailable`) et le serveur doit être redémarré. Le processus
+  enfant n'est récolté qu'à l'arrêt du serveur.
+- Le streaming interroge le tube du bridge par pas de 5 ms pendant un tour actif
+  (pas de thread par connexion ; le tube n'est pas enregistré dans le reactor).
+- Pas de TLS, pas d'accès réseau externe, pas d'outils, pas d'images, pas de
+  mode raisonnement, pas de `n > 1`, pas de `frequency_penalty` non nul.
+- Un seul tour à la fois ; les autres requêtes de chat reçoivent `429`.
+- Le listener et le reactor ne sont pas testés par socket dans cette suite
+  (tests CPU uniquement) ; l'intégration loopback réelle reste à faire côté
+  packaging.

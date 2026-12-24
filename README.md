@@ -1,0 +1,696 @@
+# trellis-blood
+
+Native inference on Apple Silicon with Blood 0.0.22 and Metal.
+This source tree includes the desktop app, local HTTP server and decoder.
+Bring your own model files. The only weights in this repository are a
+[small synthetic test fixture](tools/reference.py). Desktop packaging
+requires [separate icon and font assets](desktop/README.md).
+
+This repository contains four programs:
+
+- **Native desktop:** the macOS Blood UI in [desktop](desktop/README.md) connects
+  directly to the resident Blood/Metal engine.
+- **Local API:** [trellis-server](server/README.md) exposes the selected model
+  on loopback with bearer authentication and JSON or SSE responses.
+- **Native LFM3, Mistral 5 Nano and Qwen4:** the Blood/Metal decoder in `lfm3/`, built as
+  `./lfm3_blood`. It is native and runs without Python at runtime.
+- **Tiny CPU Trellis fixture:** the scalar CPU reference decoder in `runtime/`,
+  built as `./trellis_decoder`. The **Trellis** sections below apply only to
+  this tiny fixture program.
+
+## Sharded text models
+
+The same `lfm3_blood` executable selects its decoder from `config.json`.
+For Mistral 5 Nano, the supported exports are NemoChonk EXL3 Mul1 2.12 bpw
+(turboderp and WynnD QAD) with `tekken.json`. For Qwen4 35B-A3B and
+Cyber-Frost 35B, the decoder expects `qwen4_moe`, EXL3 Mul1,
+`tokenizer.json` and the separate `ngram_embedding.safetensors` table.
+Keep the index and all its shards together. The engine validates headers,
+keeps the active expert weights in reusable Metal buffers and reads the
+required n-gram rows on demand. A turn must fit in 2048 tokens including
+the answer. Only text chat is available on these models. Leave
+`TRELLIS_BLOOD_DFLASH2` unset for them.
+
+```sh
+python3 tools/build_lfm3.py --output ./lfm3_blood
+./lfm3_blood "$MODEL_DIR" --prompt "Quelle est la capitale de la France ?" --generate 32
+```
+
+With the desktop bundle built, run `python3 tools/check_moe.py --full "$MODEL_DIR"`
+for a functional check under the shared GPU lock. It checks the selected
+architecture, two short French answers, interruption and recovery.
+To compare Qwen4 logits (`forward`) or Nano greedy IDs (`nemo`) using a
+compatible external reference executable, run
+`python3 tools/compare_moe.py --rust "$RUST_ORACLE" "$MODEL_DIR"` in an
+environment with NumPy. Both processes run sequentially under the GPU lock.
+This diagnostic does not launch the installed desktop application.
+
+## Native LFM3 use
+
+Requires local LFM3 1.7B EXL3 MCG weights (5 bpw v2 or 8 bpw, FP16 output
+head) in `MODEL_DIR`, on a Metal-capable macOS host.
+
+Build:
+
+```sh
+make lfm3
+export MODEL_DIR=../mix-stq1_0/models/LFM3-1.7B-EXL3-5bpw  # or your local export
+./lfm3_blood "$MODEL_DIR" --prompt 'Quelle est la capitale du Portugal ?' --generate 32
+```
+
+`make lfm3` runs `tools/build_lfm3.py` with `$(BLOOD)` (Blood 0.0.22; the
+Makefile falls back to `~/.blood/bin/blood` off `PATH`). It creates a fresh
+temporary workspace and removes it automatically on success, failure, or
+interruption. It stages `lfm3/`, the local `sampling_metal/` package with
+independently addressable ranking rows, and the sibling `blood-*` checkouts listed
+below. The libraries are published under [0xZKnw on GitHub](https://github.com/0xZKnw?tab=repositories&q=blood-).
+To fetch the native dependencies in a fresh checkout, from `trellis-blood/`:
+
+```sh
+for lib in metal exl3 safetensors tokenizers sampling nn-metal attention \
+           sampling-metal generation jinja kv-cache compute-graph; do
+  git clone "https://github.com/0xZKnw/blood-$lib.git" "../blood-$lib"
+done
+```
+
+`make verify-libs` also tests `tensor`, `tensor-metal`, `nn`, `moe`, `quant`,
+`speculative`, `hub` and `llm-api` using the same sibling naming convention.
+The build stages `.blood` sources and `package.blood` manifests (plus `metal/shim/`,
+required by metal's FFI); model weights, fixtures, caches, and lockfiles are
+not copied. In the temporary workspace only, each library's `.Git` Metal
+dependency becomes `Dep { name: "metal", allow_ffi: true }`; FFI declarations
+are preserved. The build writes the absolute path `trellis-blood/lfm3_blood`
+using `$(BLOOD) build lfm3.main --release -o <absolute path>`. `lfm3_blood` is
+git-ignored and removed by `make clean`. The build works offline.
+
+For literal text without chat formatting, use `--raw`. For a known token
+sequence, `--tokens` bypasses the tokenizer:
+
+```sh
+./lfm3_blood "$MODEL_DIR" --raw 'La capitale du Portugal est' --generate 8
+./lfm3_blood "$MODEL_DIR" --tokens 124894,123 --generate 1 --logits FILE
+```
+
+`--logits FILE` requires a path that does not already exist and writes the
+first 128000 logits as little-endian f32 values. Add `--timings` for phase
+durations on stderr. The CLI and bridge share a limit of 262144 tokens including
+the answer. The binary handles the fixed shape/layout of
+`0xzknw/LFM3-1.7B-EXL3-v2-5bpw`. The loader also accepts the 8 bpw MCG
+layout and selects generic projections for K=8, outside the TensorOps kernel
+range. The 8 bpw path still needs numerical verification on Metal.
+It checks tensor names, shapes, types and
+codebooks, plus the layer order, dimensions and RoPE parameters in `config.json`
+when present. `safetensors.Reader` validates the layout and reads each tensor
+from the same open file in chunks of at most 1 MiB. The reader avoids retaining
+a second copy of the checkpoint alongside the Metal buffers. Keep the file
+unchanged during loading.
+
+### Resident chat and Trellis Desktop
+
+The bridge serves text chat over newline-delimited JSON on stdin/stdout.
+It keeps one tokenizer, model, Metal queue and cache in the process. Run:
+
+```sh
+export TRELLIS_BLOOD_MODEL="$(cd "$MODEL_DIR" && pwd)"
+./lfm3_blood runtime-info
+./lfm3_blood list --json
+./lfm3_blood bridge "$TRELLIS_BLOOD_MODEL" --context-length 2048
+```
+
+Send a line like:
+
+```json
+{"type":"generate","request_id":"r1","messages":[{"role":"user","content":"Quelle est la capitale du Portugal ?"}],"temperature":0,"max_tokens":32}
+```
+
+Wait for `ready` (bridge protocol 1) before sending requests. Each turn sends
+`context_usage`, `delta` events with `phase: "answer"`, then `complete` with
+the answer and timing/cache statistics. Send `SIGUSR1` to cancel generation;
+the process accepts another request after `cancelled`. EOF closes the session.
+Use a unique `request_id` and include the previous turns in `messages`.
+The optional first system message and subsequent user and assistant messages
+must contain strings; the final role must be user. Use `max_tokens: -1` for the
+remaining capacity. Context length 0 selects 262144; larger values clamp to 262144.
+An explicit smaller context reduces the allocation for the FP32 KV cache.
+Six full-attention layers reserve 6 GiB in total at maximum capacity. The
+five sliding layers use 256-row rings (5 MiB total). Position indices and
+RoPE remain absolute across wraparound. Long conversations can be passed
+through bridge stdin (maximum 8,000,000 bytes per JSON line) to avoid the
+operating system's argument length limit.
+If `max_position_embeddings` is present in `config.json`, the engine rejects
+a requested capacity above that limit.
+The bridge accepts up to 16 stop strings of 256 bytes each.
+
+To try the chat bridge in an existing Rune build, launch its executable from
+the same shell with `TRELLIS_BLOOD_MODEL` set above:
+
+```sh
+MLXL3_EXECUTABLE="$PWD/lfm3_blood" "$RUNE_EXECUTABLE"
+```
+
+This override affects only that launch. The managed engine installer and
+the bundled engine are unchanged. This is a text-only bridge for one checkpoint.
+It has no `serve` command, tool execution, image input, thinking mode, live
+Hub downloader or support for the other model families in Trellis.
+
+### DFlash2 (optional)
+
+Use the local BF16 [LiquidAI/LFM3-1.7B-DFlash2](https://huggingface.co/LiquidAI/LFM3-1.7B-DFlash2)
+directory containing `config.json` and `model.safetensors`:
+
+```sh
+./lfm3_blood "$MODEL_DIR" --dflash2 "$DRAFT_DIR" --prompt "Explain how a solar cell works." --generate 128 --timings
+./lfm3_blood bridge "$MODEL_DIR" --dflash2 "$DRAFT_DIR" --context-length 0
+make verify-dflash DRAFT_DIR="$DRAFT_DIR"
+```
+
+The loader checks the draft configuration and all 81 BF16 tensors. It
+packs each linear projection and a separate copy of the output head into
+affine Q4 in memory, in groups of 64 values. Each temporary matrix is
+released before loading the next. Norms, convolution bases and selector
+codebooks stay BF16. The checkpoints on disk are unchanged. Q4 can change
+the proposals, including how many the target accepts.
+
+The packed projection kernel specializes on the exact row count up to eight
+and computes two output columns per SIMD group from shared activation loads.
+For prefill context commits (`Draft.append`), the loader also packs a second
+copy of the `fc` projection in the affine Q4 TensorOps layout when available;
+context commits process 16-row slices through that MPP projection (padding to
+16 rows) while the other draft projections stay compact Q4. If TensorOps is
+unavailable or `TRELLIS_BLOOD_NO_MPP=1`, no second copy is packed and every
+slice uses the compact path. The greedy selector weights codebook edges at
+0.75 relative to unary scores. These changes only affect proposals; every
+target decision remains exact.
+
+With a draft loaded on Apple M5 (Metal 4), batched verification uses TensorOps
+(`MetalPerformancePrimitives` `matmul2d`) for an affine Q4 copy of the output
+head. Each verification row shortlists its top 16 candidates through that MPP
+head, then exactly rescores those 16 from the original FP16 table in FP32;
+the single-row greedy path keeps the exact INT4 screen and rescore. The MPP
+batch head is compiled and prepacked only when a draft is requested; setting
+`TRELLIS_BLOOD_NO_MPP=1` disables all MPP paths, including this head and the
+draft context projection, and keeps the exact fallback.
+
+For the bridge, `TRELLIS_BLOOD_DFLASH2` also sets the startup directory.
+The request flag `dflash2` defaults to whether a draft is loaded; `false`
+disables it for one turn. The bridge can also verify sampled proposals with
+per-row penalties and target draws. The ranked and full-logit paths use the
+target output head. `dflash_sampling_supported` and `rendered_prompt_supported`
+are available on the protocol 1 handshake. The
+draft declares 128000 positions and a training context of 32768. Speculation
+stops at the training boundary; the target keeps its full context.
+
+`--draft-width` requests 1–6 proposals per block (default 3). The input
+anchor and proposals fit in seven distinct convolution slots. The target
+scores every row and commits only through the first mismatch. It restores
+overwritten convolution and sliding KV slots after a rejection, and appends
+only committed hidden states from layers 2, 6, 10, 18 and 22 to the draft.
+The first mismatch emits the target's correction. A fully accepted block
+adds the target's next token. `--timings` reports block, proposal and
+accepted nonterminal proposal counts. Bridge `complete`
+events expose `dflash_blocks`, `dflash_proposed` and `dflash_accepted`
+in `stats`. The benchmark accepts `--dflash2 "$DRAFT_DIR"` on the candidate
+side of a paired comparison. Add `--include-target` to run the same binary
+with speculation disabled as a separate control.
+
+### Library boundaries
+
+The native engine imports the following sibling libraries directly. Directory
+names use hyphens; Blood package names replace hyphens with underscores.
+
+| Siblings | Use in LFM3 |
+|---|---|
+| `blood-metal`, `blood-safetensors`, `blood-exl3` | Metal FFI, checked checkpoint loading, packed matrix projections |
+| `blood-nn-metal`, `blood-attention` | Embeddings, RMSNorm, convolution, SwiGLU, output projection and gated GQA with partial/full RoPE |
+| `blood-compute-graph`, `blood-kv-cache` | Contiguous prefill scheduling, checked KV sizing and exact prefix reuse |
+| `blood-tokenizers`, `blood-jinja` | Byte-level BPE, incremental UTF-8 output and a text-only chat template |
+| `blood-generation`, `blood-sampling-metal`, `blood-sampling` | Length/EOS, streaming stops, GPU ranking and seeded host sampling |
+
+Prefill schedules chunks of up to 128 rows. Embeddings are gathered per batch,
+short convolutions advance their ring state for the whole chunk in one
+dispatch, and each post-operator residual update is fused with the following
+RMSNorm (the last layer keeps a plain residual). The EXL3 projections use
+`qmm` for multiple rows and `qmv` for one row, including coalesced full-tile
+kernels and a specialized K7 MCG decoder. On Apple M5 with Metal 4, prefill
+batches of at least 8 rows optionally run EXL3 projections through
+MetalPerformancePrimitives TensorOps (`half × half → float`). For batches
+17–128 a wide kernel decodes one 16×32 weight tile per threadgroup and shares
+it across 32-row TensorOps blocks (64 or 128 rows), with optional split-K;
+the batched Hadamard prologue/epilogue runs a warp-level FWHT with identical
+rounding. Full-attention batches and sliding-ring batches are processed in
+ascending 16-row slices; full 16-row slices can use the MPP attention kernel.
+Set `TRELLIS_BLOOD_NO_MPP=1` to force the exact non-MPP paths (verified
+bit-identical to the previous build on tested lengths and for prefill
+fallbacks). The MPP paths change floating-point accumulation order and can
+differ slightly (observed logits max_abs around 0.02–0.06); top-1 and generated
+tokens matched in the checked prompts, but they are not bit-exact for all
+inputs. On prefill slices overwritten sliding-ring rows are saved before the
+pass. Only the last prompt row needs the vocabulary projection. The session
+reuses a prefix only if the incoming tokens extend every resident token. Any
+other prompt starts from empty convolution state and overwrites KV rows before
+reading them. The live cache is contiguous Metal storage; the CPU paged cache
+and the general compute graph memory planner are independent library APIs.
+
+Single-row greedy decoding screens vocabulary entries with a symmetric INT4
+copy of the output weights in groups of 64, plus conservative quantization and
+accumulation bounds. It exactly rescores a provisional winner to set the
+threshold, then recomputes contenders from the original FP16 table in FP32
+before reading a 16-byte result. Nonfinite inputs or bounds trigger a full
+exact rescore. DFlash2 verification uses an MPP Q4 shortlist (top 16 per row)
+and rescores those candidates exactly per row in the original FP32
+accumulation order; with `TRELLIS_BLOOD_NO_MPP=1` it falls back to the exact
+`head_batch` path. Exported logits, sampling and ranked outputs use the full
+FP16 head.
+For `top_k` from 1 through 128, the
+GPU ranks candidates and applies repetition and presence penalties to the
+last 20 token positions, once per id. Blood samples the
+shortlist using temperature, top-p, min-p and a seed (default 0). Unbounded
+sampling or larger `top_k` transfers all logits to the host. With `--logits`,
+the first choice also uses the exported scores.
+
+Five other packages have standalone tests: `blood-moe` (routing and dispatch),
+`blood-quant` (grouped low-bit codec), `blood-speculative` (draft lookup and
+verification), `blood-hub` (metadata and byte ranges with injected transport),
+and `blood-llm-api` (OpenAI text request/response and SSE schemas, with an echo
+server example). See [integrations](integrations/README.md) for the two
+independent examples using upstream MCP and HNSW packages.
+
+Reference/chat validation tools (not runtime dependencies of `lfm3_blood`):
+
+```sh
+make test-lfm3       # chat formatting, sampling options, stop strings and scheduling
+make verify-libs     # all 20 sibling packages, release mode
+make verify-bridge   # real checkpoint, streaming, reuse, cancellation and seeded draws
+../mix-stq1_0/.venv/bin/python tools/check_lfm3.py --blood ./lfm3_blood
+../mix-stq1_0/.venv/bin/python tools/chat_lfm3.py ./lfm3_blood "$MODEL_DIR" ../mix-stq1_0/build/lfm3-dflash2/gpu.lock
+python3 tools/check_prefill.py "$SCALAR_BINARY" ./lfm3_blood "$MODEL_DIR" "$GPU_LOCK"
+python3 tools/check_rune.py "$RUNE_TEST_BINARY" ./lfm3_blood "$MODEL_DIR" "$GPU_LOCK"
+python3 tools/check_context.py ./lfm3_blood "$MODEL_DIR" "$GPU_LOCK" --context 8192 --seed 2033876888317970917
+python3 tools/check_capacity.py ./lfm3_blood "$MODEL_DIR" "$GPU_LOCK"
+python3 tools/check_position.py "$MODEL_DIR" "$GPU_LOCK"
+python3 tools/check_draft_boundary.py ./lfm3_blood "$MODEL_DIR" "$GPU_LOCK" "$DRAFT_DIR"
+```
+
+`MODEL_DIR` and `GPU_LOCK` can override the Makefile defaults. For the last six
+commands, set `GPU_LOCK` to the same shared lock used by other GPU tests.
+`SCALAR_BINARY` is a previous scalar Blood build. `RUNE_TEST_BINARY` is
+the macOS Rust test executable built by `cargo test --no-run` in MLXL3Rune;
+the script runs its existing `packaged_model_generates_through_rune_bridge`
+test against a temporary symlink. No application bundle is changed.
+`check_context.py` tests retrieval in synthetic documents at 50% and 95% of the
+requested context, cancellation and recovery, and over-limit rejection. Set
+`TRELLIS_TOKENIZER_PYTHON` to an interpreter with `tokenizers` installed if
+the sibling virtual environment is unavailable.
+`check_capacity.py` checks the default 262144-token bridge window, including
+prompt admission at 262143, rejection when no response fits, cancellation and
+cold recovery. It cancels the long prefill before completion.
+`check_position.py` stages an additional GPU test with the real target
+weights and zero-filled KV history, then evaluates position 262144 and
+rejects another input. Allow at least 9 GiB for this test. It also checks
+the greedy winning score and ID against the full output head.
+`check_draft_boundary.py` uses a 32766-token synthetic French document
+to exercise the switch from speculative to ordinary decoding.
+
+`check_lfm3.py` requires the existing Rust binary and NumPy. `chat_lfm3.py`
+requires the Python `tokenizers` package for its tests. On an Apple M5, the four
+default Rust comparison cases had identical top-five token rankings and a
+maximum KL divergence of 0.00005243 across the next-token distributions.
+Both French chat checks passed. These checks cover short prompts; they do not
+establish equivalence for all inputs or the full context limit.
+
+For a paired performance comparison, use a fresh output directory and set
+`SCALAR_BINARY` to the earlier executable. This runs the same prompts through
+both builds, alternates their order, and checks that every generated token
+sequence matches. The default power source is AC; `--power Battery` requires
+battery operation throughout. Low-power mode must be off in either case.
+
+```sh
+../mix-stq1_0/.venv/bin/python tools/measure_lfm3.py ./lfm3_blood \
+  "$MODEL_DIR" "$GPU_LOCK" .bench/comparison --compare "$SCALAR_BINARY" \
+  --desktop --runs 3
+python3 tools/summarize_lfm3.py .bench/comparison/ledger.jsonl
+```
+
+### Local measurements, 2026-12-23
+
+Apple M5, 24 GB, battery, low-power mode off, interactive desktop workload.
+The benchmark used `--desktop --power Battery --runs 3` with alternating
+builds, one excluded warm-up per build and prompt length, and 65 greedy
+tokens per process. Median values below include model startup in time to
+first token (TTFT). Decode covers the following 64 tokens.
+
+| Prompt tokens | Prefill, scalar → batched (tok/s) | TTFT, scalar → batched (s) | Decode, scalar → batched (tok/s) |
+|---:|---:|---:|---:|
+| 32 | 66.46 → 154.75 | 0.958 → 0.692 | 54.11 → 54.27 |
+| 128 | 71.11 → 183.39 | 2.284 → 1.217 | 54.29 → 54.05 |
+| 512 | 71.61 → 188.85 | 7.645 → 3.182 | 53.66 → 53.70 |
+
+Generated IDs matched for every pair and the earlier baseline. Median peak
+RSS was about 3.75 GiB for both builds. These are measurements from one
+machine. The first batching change alone had little effect on decode.
+
+### Second paired run, 2026-12-23
+
+The second run compares the four-row build above against the earlier
+16-row build with specialized EXL3 MCG matvec, wider matrix tiles and
+streaming Safetensors reads. Same M5, battery, interactive desktop, token
+budget and warm-up protocol. Each cell shows the medians of three timed
+processes per build, with the four-row reference measured again.
+
+| Prompt tokens | Prefill (tok/s) | TTFT (s) | Decode (tok/s) |
+|---:|---:|---:|---:|
+| 32 | 157.79 → 234.79 | 0.689 → 0.527 | 54.63 → 69.46 |
+| 128 | 184.54 → 294.45 | 1.182 → 0.819 | 54.46 → 68.82 |
+| 512 | 186.90 → 308.49 | 3.242 → 2.045 | 53.12 → 68.55 |
+
+Median sampled peak RSS dropped from 3.75 to 1.94 GiB. Generated token IDs
+matched the baseline for all runs. The first-step logits and four generated
+IDs also matched bit for bit at 1, 4, 5, 8, 9, 15, 16, 17, 31, 32, 128, 256,
+263 and 499 input tokens. These results cover one device and checkpoint.
+
+### Third run: target and optional DFlash2, 2026-12-23
+
+The three columns within each cell are **previous build / new target alone /
+new target with DFlash2** (width 3). The previous build is the second
+run's 16-row decoder. These are medians of six independent launches per
+configuration and length after one excluded warm-up. The same Apple M5
+ran on battery with the desktop active and low-power mode off. All 54
+measured generations matched the earlier 65-token sequences. Decode
+excludes the first token; TTFT includes loading the models.
+
+| Prompt tokens | Prefill (tok/s) | Decode (tok/s) | TTFT (s) | Accepted / proposed per run |
+|---:|---:|---:|---:|---:|
+| 32 | 249.4 / 440.3 / 440.7 | 69.0 / 80.3 / 100.9 | 0.556 / 0.511 / 0.569 | 33 / 90 |
+| 128 | 307.1 / 515.3 / 505.0 | 69.6 / 80.2 / 122.1 | 0.850 / 0.691 / 0.737 | 38 / 76 |
+| 512 | 315.8 / 541.4 / 503.3 | 68.9 / 80.3 / 116.1 | 2.060 / 1.387 / 1.556 | 38 / 77 |
+
+Median sampled peak RSS across lengths was 1984 / 1985 / 2119 MiB. RSS
+alone misses some GPU allocations: at 512 tokens the median increase in
+system-wide Metal driver memory was about 1936 / 2189 / 2705 MiB. These
+measurements use short contexts. The full KV cache alone needs about 6 GiB
+at maximum length. The target alone gave the shortest median TTFT at all
+three lengths. Speculation helps most when the target accepts several
+proposals, and can slow down less predictable workloads.
+
+In a separate long-context check on the earlier build, the model recovered
+`boussole` from the middle of a 32766-token document. Prefill took 355.9
+seconds. The target rejected the one proposal that fit and completed the
+four-token answer (including EOS) beyond 32768. The last-position test used
+synthetic KV history; a 262144-token document has not been evaluated end to
+end. The batched attention path improved paired prefill measurements from
+536 to 596 tok/s at 512 tokens and from 463 to 574 tok/s at 2048 tokens in
+separate same-protocol runs. On the sixth-run build the same 32766-token
+boundary check pre-filled in 88.0 seconds (about 4× faster) and recovered the
+same `boussole` token, rejected the one proposal and continued with the same
+`74,568,10759,124900` sequence beyond 32768.
+
+To reproduce with the earlier executable as `PREVIOUS_BINARY`:
+
+```sh
+../mix-stq1_0/.venv/bin/python tools/measure_lfm3.py ./lfm3_blood \
+  "$MODEL_DIR" "$GPU_LOCK" .bench/three-way --compare "$PREVIOUS_BINARY" \
+  --dflash2 "$DRAFT_DIR" --include-target --runs 6 --desktop --power Battery
+```
+
+### Fourth run: lossless kernel and prefill improvements, 2026-12-23
+
+Three columns per cell: **previous build / new target alone / new target with
+DFlash2** (width 3). Six measured launches after one excluded warm-up per
+cell, alternating builds, the same prompt set and tokenizer, all 54 measured
+generations matching the earlier 65-token sequences. Apple M5 on AC power,
+low-power mode off, desktop active. Decode excludes the first token; TTFT
+includes loading both resident models.
+
+| Prompt tokens | Prefill (tok/s) | Decode (tok/s) | TTFT (s) |
+|---:|---:|---:|---:|
+| 32 | 420.2 / 528.4 / 489.1 | 82.0 / 93.6 / **123.6** | 0.566 / 0.506 / 0.536 |
+| 128 | 529.3 / 598.7 / 570.7 | 80.7 / 92.2 / **159.8** | 0.750 / 0.655 / 0.675 |
+| 512 | 538.5 / 611.4 / 588.2 | 80.4 / 90.8 / **156.6** | 1.449 / 1.290 / 1.354 |
+
+Target alone gains 12.9–14.3% decode over the previous build; with DFlash2
+the gain is 50.7–98.0%. The draft candidates accepted 34/87, 40/70 and 40/71
+proposals in 30, 24 and 24 blocks. Median sampled peak RSS was 1985 / 1987 /
+2113 MiB for the three builds. These are shared-desktop observations, not
+isolated hardware ceilings; the full KV cache at 262144 positions still
+requires about 6 GiB, excluded at these short lengths.
+
+The changes combined here are: K7 decoding and coalesced `qmv`/`qmm` kernels;
+INT4 single-row and INT8 batched vocabulary screening with exact rescoring;
+batched full and sliding prefill attention; and draft row/column kernel
+specialization plus the selector edge factor. Generated tokens, DFlash2
+acceptance counters and first-step logits matched the reference checks.
+
+To reproduce from the repository root with the previous executable saved as
+`PREVIOUS_BINARY`:
+
+```sh
+../mix-stq1_0/.venv/bin/python tools/measure_lfm3.py ./lfm3_blood \
+  "$MODEL_DIR" "$GPU_LOCK" .bench/lfm3-round4 \
+  --baseline .bench/lfm3-round3-20261223/ledger.jsonl \
+  --compare "$PREVIOUS_BINARY" \
+  --dflash2 "$DRAFT_DIR" --include-target --runs 6 --desktop --power AC
+```
+
+### Fifth run: M5 TensorOps/MPP paths, 2026-12-23
+
+Three columns per cell: **pre-MPP reference / new target alone / new target
+with DFlash2** (width 3). Six measured launches after one excluded warm-up,
+alternating builds, AC power, desktop active, low-power mode off. All 54
+measured generations matched the previous baseline token hashes. MPP logits are
+not bit-identical to the exact fallback (observed max absolute logit
+difference about 0.03–0.06); top-1 and generated tokens matched on the tested
+prompts.
+
+| Prompt tokens | Prefill (tok/s) | Decode (tok/s) | TTFT (s) |
+|---:|---:|---:|---:|
+| 32 | 464.8 / 892.9 / 843.0 | 84.0 / 96.8 / **139.3** | 0.413 / 0.374 / 0.463 |
+| 128 | 540.1 / 1209.6 / 1106.8 | 83.3 / 95.7 / **171.1** | 0.579 / 0.439 / 0.544 |
+| 512 | 540.2 / 1305.0 / 1176.7 | 82.1 / 94.2 / **166.9** | 1.291 / 0.729 / 0.865 |
+
+Against the immediate predecessor (Round 4 medians), target decode rises
+3.4–3.8% and DFlash decode 6.6–12.7%; prefill improves about 1.8–2.4× over the
+pre-MPP reference depending on setup and length. Candidate DFlash accepted 34/87, 40/70 and 40/71 proposals
+in 30, 24 and 24 blocks. Median sampled peak RSS was 1985 / 1987 /
+2136 MiB for the three builds. These are shared-desktop observations.
+
+MPP paths in this build: affine-Q4 TensorOps projection API in
+`blood-nn-metal`; optional EXL3 TensorOps projections at prefill batches 8–16
+and an MPP full-attention prefill kernel (16 rows) in `blood-attention`;
+batched DFlash verification uses an MPP Q4 shortlist plus exact FP16 candidate
+rescoring (the single-row greedy path remains exact INT4). Draft proposals
+stay on the tuned compact Q4 kernel because MPP M=16 padding is slower at
+4 rows. Set `TRELLIS_BLOOD_NO_MPP=1` to force the exact fallback (verified
+bit-identical logits to the Round 4 build on 1–512 token prompts).
+
+Reproduction (previous executable saved as `PREVIOUS_BINARY`):
+
+```sh
+../mix-stq1_0/.venv/bin/python tools/measure_lfm3.py ./lfm3_blood \
+  "$MODEL_DIR" "$GPU_LOCK" .bench/lfm3-round5-mpp \
+  --baseline .bench/lfm3-round4-20261223/ledger.jsonl \
+  --compare "$PREVIOUS_BINARY" \
+  --dflash2 "$DRAFT_DIR" --include-target --runs 6 --desktop --power AC
+```
+
+The Rune packaged-engine test checks that generation completes. In that test,
+the prompt "Answer with the number only. What is two plus two?" produced the
+incorrect answer "2". The scalar Blood build emitted the same answer and Rust
+forward ranked the same token first for the same input IDs. Treat transport
+compatibility, numerical parity and answer quality as separate checks.
+
+### Sixth run: wide prefill chunks and shared-tile EXL3 MPP, 2026-12-23
+
+Three columns per cell: **Round-5 build / new target alone / new target with
+DFlash2** (width 3). Six measured launches per cell after one excluded warm-up,
+alternating builds, same prompts and tokenizer. All 54 measured generations
+matched the Round-5 token hashes and the DFlash counters matched Round 5.
+Apple M5 on AC power, desktop active, low-power mode off. Decode excludes the
+first token; TTFT includes loading both resident models.
+
+| Prompt tokens | Prefill (tok/s) | Decode (tok/s) | TTFT (s) | Accepted / proposed per run |
+|---:|---:|---:|---:|---:|
+| 32 | 923.6 / 1293.4 / 1256.6 | 99.5 / 101.8 / **144.4** | 0.590 / 0.525 / 0.456 | 34 / 87 |
+| 128 | 1275.8 / 1889.9 / 1804.7 | 100.3 / 100.8 / **179.0** | 0.655 / 0.502 / 0.594 | 40 / 70 |
+| 512 | 1350.8 / 2086.6 / 1938.5 | 97.1 / 98.5 / **173.5** | 0.936 / 0.742 / 0.703 | 40 / 71 |
+
+Target prefill improves 40–55% in throughput (29–35% less time), while target
+decode is unchanged within noise. With DFlash2, decode rises to 144–179 tok/s
+(42–78% over the target alone). Candidate DFlash used 30, 24 and 24 blocks.
+Median sampled peak RSS was 1987 / 1988 / 2134 MiB for the three builds.
+
+This run changes prefill scheduling from 16-row to 128-row chunks, gathers
+embeddings and advances ring convolutions per chunk, fuses each residual
+update with the following RMSNorm, and slices full/sliding attention into
+ascending 16-row batches. EXL3 projections on Apple M5 use wide TensorOps
+kernels that decode one 16×32 MCG weight tile per threadgroup and share it
+across 64 or 128 rows (32-row blocks with adaptive split-K), plus a warp-level
+block-128 FWHT Hadamard with unchanged rounding. DFlash context commits process
+16-row slices with an optional MPP affine-Q4 `fc` projection; if TensorOps is
+unavailable or `TRELLIS_BLOOD_NO_MPP=1` is set, the draft uses the compact
+fallback and packs no second copy. MPP logits still differ slightly from the
+exact path (max absolute difference up to about 0.05); top-1 matched on these
+lengths and benchmark tokens matched Round 5. On one synthetic 128-token test
+the wide build emitted the exact-fallback sequence while Round-5 MPP diverged
+after the first token. With `TRELLIS_BLOOD_NO_MPP=1`, logits and tokens were
+bit-identical to the Round-5 exact fallback on 1–512 tokens.
+
+Libraries updated in this round: `blood-attention` (wide batch wrappers and
+tests), `blood-nn-metal` (batch embedding, fused residual-norm, batched ring
+convolution and tests), and `blood-exl3` (shared-tile wide MPP kernels, warp
+Hadamard and tests). All 366 tests on the 20 sibling packages pass.
+
+To reproduce with the Round-5 executable saved as `PREVIOUS_BINARY`:
+
+```sh
+../mix-stq1_0/.venv/bin/python tools/measure_lfm3.py ./lfm3_blood \
+  "$MODEL_DIR" "$GPU_LOCK" .bench/lfm3-round6-prefill \
+  --baseline .bench/lfm3-round5-mpp-20261223/ledger.jsonl \
+  --compare "$PREVIOUS_BINARY" \
+  --dflash2 "$DRAFT_DIR" --include-target --runs 6 --desktop --power AC
+```
+
+## Layout
+
+- `lfm3/` — native LFM3, Nano and Qwen4 Blood/Metal decoders.
+- `tools/build_lfm3.py` — isolated LFM3 staging/build driver.
+- `tools/check_lfm3.py`, `tools/chat_lfm3.py` — LFM3 validation helpers.
+- `runtime/package.blood` — `trellis` CPU fixture manifest and dependencies.
+- `runtime/trellis.blood` — fixture model loading, forward pass, cached decode.
+- `runtime/main.blood` — fixture CLI entry point (`trellis.main`).
+- `runtime/verify_fixture.py` — fixture regression harness.
+- `workspace.blood` — fixture workspace members `runtime`, `safetensors`,
+  `tensor`, `nn`, `sampling`.
+- `fixtures/` — tiny fixture model, reference output, and reference helpers.
+
+## Trellis tiny CPU fixture
+
+The rest of this file describes only the tiny CPU `./trellis_decoder`
+fixture. It loads `fixtures/tiny.safetensors` (F32 safetensors), validates every
+weight shape, runs one pre-norm Llama-like block with a KV cache, prints the
+5x32 teacher-forced prompt logits, and greedily generates 8 new token IDs.
+
+### Tiny CPU build and test
+
+The fixture's `safetensors`, `tensor`, `nn`, and `sampling` packages live in
+sibling repositories (`../blood-safetensors/safetensors`,
+`../blood-tensor/tensor`, `../blood-nn/nn`,
+`../blood-sampling/sampling`). Blood requires members below the workspace
+root, so the Makefile stages a dedicated ignored `.stage/` workspace marked
+with `.stage/.owner`; only that owned scratch is removed. Existing top-level
+copies are left untouched and upstream modules are not vendored.
+
+```sh
+make         # stage upstreams and build ./trellis_decoder
+make test    # stage upstreams, build, run fixture regressions and tools/crosscheck.py
+make verify  # make test plus local sibling packages' release test suites
+make clean   # remove owned .stage scratch and built binaries
+```
+
+`make verify` runs `make test`, then `$(BLOOD) test <member> --release` in the
+local sibling repositories: `blood-metal` (`metal`), `blood-exl3` (`exl3`),
+`blood-tensor` (`tensor`), `blood-tensor-metal` (`tensor_metal`),
+`blood-safetensors` (`safetensors`), `blood-tokenizers` (`tokenizers`),
+`blood-sampling` (`sampling`), and `blood-nn` (`nn`).
+
+Useful variables: `BLOOD`, `PYTHON`, `DECODER`, `LFM3_BIN`, `MODEL`,
+`UPSTREAM_SAFETENSORS`, `UPSTREAM_TENSOR`, `UPSTREAM_NN`, `UPSTREAM_SAMPLING`.
+
+`make test` fails unless `trellis_decoder`:
+
+- exits successfully for prompt `1,5,9,2,7` and 8 generated IDs;
+- returns all 160 prompt logits with shape `5x32`, finite values, and maximum
+  absolute difference at most `1e-4` from `fixtures/reference.json`;
+- returns exactly the reference greedy token IDs;
+- rejects `--generate 18446744073709551615` cleanly (exit 1, error on stderr,
+  no abort or trap) without allocating;
+- rejects a temporary copy of the model with an infinity weight cleanly (exit 1,
+  error on stderr, no abort or trap);
+- produces identical output across repeated `--seed 1` runs, different generated
+  tokens for `--seed 2`, and only in-vocabulary generated IDs; and
+- passes `tools/crosscheck.py`.
+
+### Tiny CPU CLI
+
+```sh
+./trellis_decoder fixtures/tiny.safetensors
+./trellis_decoder fixtures/tiny.safetensors --prompt 1,5,9,2,7 --generate 8
+./trellis_decoder fixtures/tiny.safetensors --prompt 1,5,9,2,7 --generate 8 --seed 1
+```
+
+Defaults are prompt `1,5,9,2,7` and 8 generated tokens. Without `--seed`,
+generation is deterministic greedy selection via `sampling.greedy` (highest
+logit, lowest token index on ties), preserving `Model.decode` behavior. With
+`--seed N`, one `sampling.Rng.seeded(N)` shared across generated tokens is
+passed to `sampling.sample_with_rng(logits, sampling.Options.default(), mut rng)`
+once per token. That default is full-vocabulary softmax at temperature `1.0`
+(`top_k = 0`, `top_p = 1.0`, `min_p = 0.0`, `repetition_penalty = 1.0`), drawn
+by inverse CDF with SplitMix64. Prompt logits remain teacher-forced. Output
+lines are the same in both modes:
+
+```text
+PROMPT 5 1 5 9 2 7
+LOGITS 0 32 <32 space-separated f32 values>
+...
+LOGITS 4 32 <32 space-separated f32 values>
+GENERATED 8 16 23 8 14 21 27 14 22
+```
+
+Model loading or shape-validation errors go to stderr and exit nonzero.
+
+### Tiny CPU library API (`namespace trellis`)
+
+```blood
+pub struct Error { pub message: str }
+pub struct DecodeResult { pub prompt_logits: Vec<f32>, pub generated: Vec<u64> }
+pub struct Model { ... } // private weights
+
+pub fn Model.load_bytes(data: [u8]) -> Model fails { Error }
+pub fn Model.decode(m: Model, prompt: [u64], max_new: u64) -> DecodeResult fails { Error }
+pub fn Model.decode_seeded(m: Model, prompt: [u64], max_new: u64, seed: u64) -> DecodeResult fails { Error }
+```
+
+`Model.load_bytes` parses safetensors through `safetensors.parse`, requires
+exact F32 shapes for `embedding [32,16]`, `attn_norm [16]`, `wq [16,16]`,
+`wk [16,8]`, `wv [16,8]`, `wo [16,16]`, `ffn_norm [16]`, `gate [16,24]`,
+`up [16,24]`, `down [24,16]`, `final_norm [16]`, and `lm_head [16,32]`, rejects
+non-finite weights, and builds tensors through `tensor.from_f32`.
+
+`Model.decode` checks `prompt.len() + max_new <= 4096` using subtraction before
+adding or allocating cache/result storage, rejects non-finite linear outputs
+and logits, and returns errors instead of overflowing. Greedy selection uses
+`sampling.greedy`; `Model.decode_seeded` uses one shared
+`sampling.Rng.seeded(seed)` and `sampling.sample_with_rng` with
+`sampling.Options.default()` per generated token. The runtime uses
+`nn.rms_norm`, `nn.rope` (interleaved adjacent pairs, zero-based positions,
+theta 10000), `nn.swiglu`, and `nn.KvCache` (GQA query heads 0,1 -> KV 0 and
+2,3 -> KV 1, causal scaled dot product with scale `1/sqrt(4)`). `prompt_logits`
+is flattened row-major `[T][32]`.
+
+### Tiny CPU model contract
+
+- One pre-norm Llama-like block, no biases, untied `lm_head`.
+- `vocab = 32`, `dim = 16`, `head_dim = 4`, 4 query heads, 2 KV heads, FFN dim 24.
+- RMSNorm epsilon `1e-5`; RoPE interleaved per head, theta `10000`, zero-based position.
+- GQA groups `[0,1] -> 0`, `[2,3] -> 1`; causal attention scale `1/sqrt(4)`.
+- Linear is `x @ W` with row-major weights.
+- Residual after attention, residual after SwiGLU FFN, then final RMSNorm and `lm_head`.
+
+### Tiny CPU limitations
+
+- CPU only, scalar f32 path; no GPU/Metal kernel, quantization, batching, or fused ops.
+- Fixed to the tiny fixture architecture and exact tensor names/shapes above.
+- Greedy decoding by default; `--seed` enables repeatable stochastic decoding
+  only with the fixed full-vocabulary softmax distribution. No temperature,
+  top-k/top-p/min-p, repetition penalty, exclusions, tokenizer, chat template,
+  or checkpoint conversion; inputs are token IDs.
+- One prompt at a time with a simple contiguous `KvCache`. Total
+  `prompt.len() + max_new` is capped at 4096 before allocation; prompts must be
+  non-empty and IDs in `[0, 32)`.
+- Weights and logits must be finite; non-finite values fail explicitly.
+- Logits print through Blood's f32 formatting (about 9 significant digits).
+  The fixture reference uses Python double arithmetic over f32 weights, so exact
+  bit equality is not expected; the test allows `1e-4` absolute error.
+- `make test` requires sibling upstream packages; this repository does not
+  vendor or download them.
+- Not hardened for untrusted/malformed model files beyond propagating upstream
+  `safetensors`/`tensor` validation errors; not production software.

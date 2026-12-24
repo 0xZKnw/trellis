@@ -1,0 +1,709 @@
+namespace sampling_metal
+
+priv struct RefTop {
+    ids: Vec<u32>,
+    scores: Vec<f32>,
+}
+
+priv fn ref_topk(values: [f32], k: u64, recent: [u32], repetition: f32, presence: f32) -> RefTop {
+    let n: u64 = values.len()
+    let scored: Vec<f32> = Vec.with_capacity<f32>(n)
+    for i in 0..n {
+        let score = values[i]
+        let seen = false
+        for r in recent {
+            if r.to_u64() == i {
+                seen = true
+            }
+        }
+        if seen {
+            let adjusted = score - presence
+            if adjusted >= 0.0f32 {
+                scored.push(adjusted / repetition)
+            } else {
+                scored.push(adjusted * repetition)
+            }
+        } else {
+            scored.push(score)
+        }
+    }
+
+    // Exact descending numeric sort by FP32 value, then ascending original id.
+    // Normalize -0.0 to +0.0 so signed zeros compare equal and tie by id.
+    let ranks: Vec<u64> = Vec.with_capacity<u64>(n)
+    for i in 0..n {
+        let bits = scored[i].to_bits()
+        let norm = if (bits & 0x7fffffffu32) == 0u32 { 0u32 } else { bits }
+        let ordered = if (norm & 0x80000000u32) != 0u32 {
+            norm ^ 0xffffffffu32
+        } else {
+            norm ^ 0x80000000u32
+        }
+        let desc = ordered ^ 0xffffffffu32
+        ranks.push((desc.to_u64() << 32) | i)
+    }
+    ranks.sort()
+    let ids: Vec<u32> = Vec.with_capacity<u32>(k)
+    let scores: Vec<f32> = Vec.with_capacity<f32>(k)
+    for j in 0..k {
+        let id = (ranks[j] & 0xffffffffu64).to_u32()
+        ids.push(id)
+        scores.push(scored[id.to_u64()])
+    }
+    RefTop { ids, scores }
+}
+
+priv fn assert_matches(got: Candidates, want: RefTop, k: u64) needs { std.test.Asserts } {
+    assert got.ids.len() == k
+    assert got.scores.len() == k
+    for i in 0..k {
+        assert got.ids[i] == want.ids[i]
+        let diff = (got.scores[i] - want.scores[i]).abs()
+        let tol = 0.00001f32 * (1.0f32 + want.scores[i].abs())
+        assert diff <= tol
+        if i > 0 {
+            assert got.scores[i - 1] > got.scores[i]
+                || (got.scores[i - 1] == got.scores[i] && got.ids[i - 1] < got.ids[i])
+        }
+    }
+}
+
+priv fn run_topk(
+    dev: metal.Device,
+    q: metal.Queue,
+    s: TopK,
+    values: [f32],
+    k: u64,
+    recent: [u32],
+    repetition: f32,
+    presence: f32,
+) -> Candidates needs { metal.MetalSys } fails { metal.Error } {
+    let n: u64 = values.len()
+    let logits = dev.new_buffer(n * 4)?
+    defer logits.close()
+    logits.write_f32(0, values)?
+    let cb = q.new_command_buffer()?
+    defer cb.close()
+    let enc = cb.compute_encoder()?
+    defer enc.close()
+    s.encode(enc, logits, n, k, recent, repetition, presence)?
+    enc.end()?
+    cb.commit()?
+    cb.wait()?
+    let got = s.read(k)?
+    got
+}
+
+priv fn run_topk_rejects(
+    dev: metal.Device,
+    q: metal.Queue,
+    s: TopK,
+    values: [f32],
+    k: u64,
+    recent: [u32],
+    repetition: f32,
+    presence: f32,
+) -> bool needs { metal.MetalSys } fails { metal.Error } {
+    let n: u64 = values.len()
+    let logits = dev.new_buffer(n * 4)?
+    defer logits.close()
+    logits.write_f32(0, values)?
+    let cb = q.new_command_buffer()?
+    defer cb.close()
+    let enc = cb.compute_encoder()?
+    defer enc.close()
+    s.encode(enc, logits, n, k, recent, repetition, presence)?
+    enc.end()?
+    cb.commit()?
+    cb.wait()?
+    try {
+        let _ = s.read(k)?
+        false
+    } catch {
+        metal.Error { message } => message.contains("NaN or infinity")
+    }
+}
+
+test "seven verification rows preserve separate ranks and penalties after one wait" {
+    provide { metal.MetalSys } {
+        let dev = metal.Device.system_default()?
+        defer dev.close()
+        let q = dev.new_queue()?
+        defer q.close()
+        let n: u64 = 128000
+        let s = TopK.new_rows(dev, n, 7)?
+        defer s.close()
+        let logits = dev.new_buffer(n * 7 * 4)?
+        defer logits.close()
+        let cb = q.new_command_buffer()?
+        defer cb.close()
+        let enc = cb.compute_encoder()?
+        defer enc.close()
+        let refs: Vec<RefTop> = []
+        for row in 0..7u64 {
+            let values = Vec.with_capacity<f32>(n)
+            for i in 0..n {
+                values.push(((i * 13 + row * 17) % 4093).to_f32() * 0.001f32)
+            }
+            let id = (row * 17111).to_u32()
+            values[id.to_u64()] = 6.0f32
+            let recent: [u32; 2] = [id, id]
+            logits.write_f32(row * n, values.view_of())?
+            refs.push(ref_topk(values.view_of(), 80, recent, 1.05f32, 0.25f32))
+            s.encode_row(enc, logits, n, 80, recent, 1.05f32, 0.25f32, row)?
+        }
+        enc.end()?
+        cb.commit()?
+        cb.wait()?
+        for row in 0..7u64 {
+            assert_matches(s.read_row(80, row)?, refs[row], 80)
+        }
+        ()
+    }
+}
+
+test "topk matches CPU stable sort across arbitrary counts and k" {
+    provide { metal.MetalSys } {
+        let dev = metal.Device.system_default()?
+        defer dev.close()
+        let q = dev.new_queue()?
+        defer q.close()
+        let s = TopK.new(dev, 20000)?
+        defer s.close()
+
+        let counts: [u64; 12] = [1, 2, 3, 5, 17, 80, 128, 257, 2047, 2048, 2049, 10000]
+        let no_recent: Vec<u32> = []
+        for ci in 0..counts.len() {
+            let n = counts[ci]
+            let values: Vec<f32> = Vec.with_capacity<f32>(n)
+            for i in 0..n {
+                let t = i.to_i64()
+                let raw = ((t * 37 + t * t * 3 + 11) % 257).to_f32()
+                values.push((raw - 128.0f32) * 0.25f32)
+            }
+            let k: u64 = if n < 128 {
+                n
+            } else if n % 2 == 0 {
+                80
+            } else {
+                128
+            }
+            let want = ref_topk(values, k, no_recent, 1.0f32, 0.0f32)
+            let got = run_topk(dev, q, s, values, k, no_recent, 1.0f32, 0.0f32)?
+            assert_matches(got, want, k)
+        }
+        ()
+    }
+}
+
+test "topk k=1,80,128 handles vocabulary 128000 and full-count boundary" {
+    provide { metal.MetalSys } {
+        let dev = metal.Device.system_default()?
+        defer dev.close()
+        let q = dev.new_queue()?
+        defer q.close()
+        let s = TopK.new(dev, 128000)?
+        defer s.close()
+        let no_recent: Vec<u32> = []
+
+        let values: Vec<f32> = Vec.with_capacity<f32>(128000)
+        for i in 0..128000u64 {
+            let t = i.to_i64()
+            let raw = ((t * 29 + t * t * 7 + 3) % 1009).to_f32()
+            values.push(raw * 0.125f32 - 60.0f32)
+        }
+        values[10] = 75.0f32
+        values[126900] = 70.0f32
+        values[127000] = 70.0f32
+        values[127999] = 80.0f32
+
+        let want1 = ref_topk(values, 1, no_recent, 1.0f32, 0.0f32)
+        let got1 = run_topk(dev, q, s, values, 1, no_recent, 1.0f32, 0.0f32)?
+        assert_matches(got1, want1, 1)
+
+        let want80 = ref_topk(values, 80, no_recent, 1.0f32, 0.0f32)
+        let got80 = run_topk(dev, q, s, values, 80, no_recent, 1.0f32, 0.0f32)?
+        assert_matches(got80, want80, 80)
+
+        let want128 = ref_topk(values, 128, no_recent, 1.0f32, 0.0f32)
+        let got128 = run_topk(dev, q, s, values, 128, no_recent, 1.0f32, 0.0f32)?
+        assert_matches(got128, want128, 128)
+
+        // count == k == 128 exercises the last-tile/sentinel merge path.
+        let exact: Vec<f32> = Vec.with_capacity<f32>(128)
+        for i in 0..128u64 {
+            exact.push(((i * 53 + 7) % 128).to_f32() - 64.0f32)
+        }
+        let want_exact = ref_topk(exact, 128, no_recent, 1.0f32, 0.0f32)
+        let got_exact = run_topk(dev, q, s, exact, 128, no_recent, 1.0f32, 0.0f32)?
+        assert_matches(got_exact, want_exact, 128)
+        ()
+    }
+}
+
+test "topk tie tails pick the lowest ids across tile boundaries" {
+    provide { metal.MetalSys } {
+        let dev = metal.Device.system_default()?
+        defer dev.close()
+        let q = dev.new_queue()?
+        defer q.close()
+        let s = TopK.new(dev, 12000)?
+        defer s.close()
+        let no_recent: Vec<u32> = []
+
+        let values: Vec<f32> = Vec.with_capacity<f32>(10000)
+        for i in 0..10000u64 {
+            if i < 10 {
+                values.push(20.0f32 - i.to_f32())
+            } else {
+                values.push(5.0f32)
+            }
+        }
+        let want = ref_topk(values, 80, no_recent, 1.0f32, 0.0f32)
+        let got = run_topk(dev, q, s, values, 80, no_recent, 1.0f32, 0.0f32)?
+        assert_matches(got, want, 80)
+        // 10 distinct leaders plus the first 70 tied tail ids, in id order.
+        for i in 0..70u64 {
+            assert got.ids[10 + i] == (10 + i).to_u32()
+        }
+
+        // A tied tail spanning the 2048-element tile boundary still sorts by id.
+        let wide: Vec<f32> = Vec.with_capacity<f32>(5000)
+        for i in 0..5000u64 {
+            wide.push(-7.0f32)
+        }
+        for i in 2000u64..2050u64 {
+            wide[i] = 100.0f32
+        }
+        wide[3000] = 100.0f32
+        let want_wide = ref_topk(wide, 20, no_recent, 1.0f32, 0.0f32)
+        let got_wide = run_topk(dev, q, s, wide, 20, no_recent, 1.0f32, 0.0f32)?
+        assert_matches(got_wide, want_wide, 20)
+        for i in 0..20u64 {
+            assert got_wide.ids[i] == (2000 + i).to_u32()
+        }
+
+        // Signed-zero ties also use lower ids.
+        let zeros: Vec<f32> = Vec.with_capacity<f32>(64)
+        for i in 0..64u64 {
+            zeros.push(-1.0f32)
+        }
+        zeros[31] = -0.0f32
+        zeros[40] = 0.0f32
+        let want_zeros = ref_topk(zeros, 10, no_recent, 1.0f32, 0.0f32)
+        let got_zeros = run_topk(dev, q, s, zeros, 10, no_recent, 1.0f32, 0.0f32)?
+        assert_matches(got_zeros, want_zeros, 10)
+        assert got_zeros.ids[0] == 31u32
+        ()
+    }
+}
+
+test "topk applies presence then divide-or-multiply once per recent id" {
+    provide { metal.MetalSys } {
+        let dev = metal.Device.system_default()?
+        defer dev.close()
+        let q = dev.new_queue()?
+        defer q.close()
+        let s = TopK.new(dev, 20000)?
+        defer s.close()
+
+        // Duplicate recent id 0 must still be penalized exactly once.
+        let values: Vec<f32> = []
+        values.push(2.0f32)
+        values.push(10.0f32)
+        values.push(4.0f32)
+        values.push(-2.0f32)
+        values.push(1.0f32)
+        values.push(0.0f32)
+        let recent_ids: [u32; 5] = [0, 0, 3, 4, 5]
+        let want = ref_topk(values, 6, recent_ids, 2.0f32, 1.0f32)
+        let got = run_topk(dev, q, s, values, 6, recent_ids, 2.0f32, 1.0f32)?
+        assert_matches(got, want, 6)
+        let expected_ids: [u32; 6] = [1, 2, 0, 4, 5, 3]
+        let expected_scores: [f32; 6] = [10.0, 4.0, 0.5, 0.0, -2.0, -6.0]
+        for i in 0..6u64 {
+            assert got.ids[i] == expected_ids[i]
+            assert got.scores[i] == expected_scores[i]
+        }
+
+        // Penalty can change the greedy winner.
+        let close: [f32; 2] = [10.0, 9.0]
+        let one_recent: [u32; 1] = [0]
+        let want_one = ref_topk(close, 1, one_recent, 2.0f32, 2.0f32)
+        let got_one = run_topk(dev, q, s, close, 1, one_recent, 2.0f32, 2.0f32)?
+        assert_matches(got_one, want_one, 1)
+        assert got_one.ids[0] == 1u32
+
+        // repetition < 1 and negative presence (a boost), with 3 recent ids.
+        let odd: [f32; 3] = [-1.0, 2.0, 0.5]
+        let three_recent: [u32; 3] = [0, 1, 2]
+        let want_odd = ref_topk(odd, 3, three_recent, 0.5f32, -0.5f32)
+        let got_odd = run_topk(dev, q, s, odd, 3, three_recent, 0.5f32, -0.5f32)?
+        assert_matches(got_odd, want_odd, 3)
+
+        // The documented 20-id limit is accepted and deduplicated by membership.
+        let twenty_vals: Vec<f32> = Vec.with_capacity<f32>(5000)
+        for i in 0..5000u64 {
+            let raw = ((i * 17 + 5) % 97).to_f32()
+            twenty_vals.push(raw * 0.125f32 - 5.0f32)
+        }
+        let twenty: [u32; 20] = [0; 20]
+        for i in 0..20u64 {
+            twenty[i] = ((i * 173) % 5000).to_u32()
+        }
+        twenty[19] = twenty[0]
+        let want_twenty = ref_topk(twenty_vals, 128, twenty, 1.5f32, 0.75f32)
+        let got_twenty = run_topk(dev, q, s, twenty_vals, 128, twenty, 1.5f32, 0.75f32)?
+        assert_matches(got_twenty, want_twenty, 128)
+        ()
+    }
+}
+
+test "topk rejects nonfinite logits and penalty overflow even in losing blocks" {
+    provide { metal.MetalSys } {
+        let dev = metal.Device.system_default()?
+        defer dev.close()
+        let q = dev.new_queue()?
+        defer q.close()
+        let s = TopK.new(dev, 20000)?
+        defer s.close()
+        let no_recent: Vec<u32> = []
+        let nan = std.f32.NAN
+        let pinf = std.f32.INFINITY
+        let ninf = std.f32.NEG_INFINITY
+
+        let base: Vec<f32> = Vec.with_capacity<f32>(5000)
+        for i in 0..5000u64 {
+            base.push(if i == 0 { 100.0f32 } else { -1.0f32 })
+        }
+
+        let a = base.clone()
+        a[2500] = nan
+        assert run_topk_rejects(dev, q, s, a, 80, no_recent, 1.0f32, 0.0f32)?
+
+        let b = base.clone()
+        b[4999] = pinf
+        assert run_topk_rejects(dev, q, s, b, 80, no_recent, 1.0f32, 0.0f32)?
+
+        let c = base.clone()
+        c[2048] = ninf
+        assert run_topk_rejects(dev, q, s, c, 80, no_recent, 1.0f32, 0.0f32)?
+
+        let d = base.clone()
+        d[0] = std.f32.from_bits(0x7f800001u32)
+        assert run_topk_rejects(dev, q, s, d, 80, no_recent, 1.0f32, 0.0f32)?
+
+        // A finite logit can overflow to infinity after the penalty; reject it.
+        let overflow: [f32; 2] = [std.f32.MAX, 1.0]
+        let recent_overflow: [u32; 1] = [0]
+        assert run_topk_rejects(
+            dev,
+            q,
+            s,
+            overflow,
+            1,
+            recent_overflow,
+            1.0f32,
+            -std.f32.MAX,
+        )?
+
+        // Invalid entries beyond count are outside the row and ignored.
+        let outside: Vec<f32> = Vec.with_capacity<f32>(12)
+        for i in 0..12u64 {
+            outside.push(if i == 2 { 9.0f32 } else { 0.0f32 })
+        }
+        outside[5] = nan
+        outside[11] = pinf
+        let logits = dev.new_buffer(12 * 4)?
+        defer logits.close()
+        logits.write_f32(0, outside)?
+        let cb = q.new_command_buffer()?
+        defer cb.close()
+        let enc = cb.compute_encoder()?
+        defer enc.close()
+        s.encode(enc, logits, 5, 3, no_recent, 1.0f32, 0.0f32)?
+        enc.end()?
+        cb.commit()?
+        cb.wait()?
+        let got_outside = s.read(3)?
+        assert got_outside.ids[0] == 2u32
+
+        // A rejected row does not poison the next valid encode.
+        let good: [f32; 3] = [-4.0, -1.0, -2.0]
+        let want_good = ref_topk(good, 2, no_recent, 1.0f32, 0.0f32)
+        let got_good = run_topk(dev, q, s, good, 2, no_recent, 1.0f32, 0.0f32)?
+        assert_matches(got_good, want_good, 2)
+        ()
+    }
+}
+
+test "topk shares an encoder with greedy and reuses selector scratch" {
+    provide { metal.MetalSys } {
+        let dev = metal.Device.system_default()?
+        defer dev.close()
+        let q = dev.new_queue()?
+        defer q.close()
+        let g = Greedy.new(dev, 10000)?
+        defer g.close()
+        let s = TopK.new(dev, 12000)?
+        defer s.close()
+        let s2 = TopK.new(dev, 12000)?
+        defer s2.close()
+
+        let vals_g: Vec<f32> = Vec.with_capacity<f32>(4097)
+        for i in 0..4097u64 {
+            vals_g.push(if i == 3000 { 9.0f32 } else { 0.0f32 })
+        }
+        let vals_s: Vec<f32> = Vec.with_capacity<f32>(10000)
+        for i in 0..10000u64 {
+            let raw = ((i * 41 + i * i + 9) % 251).to_f32()
+            vals_s.push(raw * 0.25f32 - 30.0f32)
+        }
+        vals_s[7777] = 44.0f32
+        let vals_s2: Vec<f32> = Vec.with_capacity<f32>(5000)
+        for i in 0..5000u64 {
+            vals_s2.push(((i * 13 + 3) % 199).to_f32() - 100.0f32)
+        }
+        vals_s2[4321] = 60.0f32
+        let no_recent: Vec<u32> = []
+        let recent: [u32; 2] = [100, 200]
+
+        let bg = dev.new_buffer(4097 * 4)?
+        defer bg.close()
+        let bs = dev.new_buffer(10000 * 4)?
+        defer bs.close()
+        let bs2 = dev.new_buffer(5000 * 4)?
+        defer bs2.close()
+        bg.write_f32(0, vals_g)?
+        bs.write_f32(0, vals_s)?
+        bs2.write_f32(0, vals_s2)?
+
+        let cb = q.new_command_buffer()?
+        defer cb.close()
+        let enc = cb.compute_encoder()?
+        defer enc.close()
+        g.encode(enc, bg, 4097)?
+        // Same selector twice on the same encoder: the second encode must be
+        // ordered after the first by the start barrier and become the result.
+        s.encode(enc, bs, 10000, 80, recent, 1.25f32, 0.5f32)?
+        s.encode(enc, bs2, 5000, 64, no_recent, 1.0f32, 0.0f32)?
+        let want_s2 = ref_topk(vals_s2, 64, no_recent, 1.0f32, 0.0f32)
+        s2.encode(enc, bs, 10000, 128, recent, 1.25f32, 0.5f32)?
+        let want_s2b = ref_topk(vals_s, 128, recent, 1.25f32, 0.5f32)
+        enc.end()?
+        cb.commit()?
+        cb.wait()?
+
+        assert g.read()? == 3000u32
+        let got_s = s.read(64)?
+        assert_matches(got_s, want_s2, 64)
+        let got_s2 = s2.read(128)?
+        assert_matches(got_s2, want_s2b, 128)
+
+        // Reuse the same shared selector/encoder across a second command buffer.
+        let cb2 = q.new_command_buffer()?
+        defer cb2.close()
+        let enc2 = cb2.compute_encoder()?
+        defer enc2.close()
+        let want_s = ref_topk(vals_s, 80, recent, 1.25f32, 0.5f32)
+        s.encode(enc2, bs, 10000, 80, recent, 1.25f32, 0.5f32)?
+        enc2.end()?
+        cb2.commit()?
+        cb2.wait()?
+        let got_s_again = s.read(80)?
+        assert_matches(got_s_again, want_s, 80)
+        ()
+    }
+}
+
+test "topk validates capacity, count, k, recent ids, penalties and buffer bounds" {
+    provide { metal.MetalSys } {
+        let dev = metal.Device.system_default()?
+        defer dev.close()
+        let q = dev.new_queue()?
+        defer q.close()
+
+        let zero_cap: bool = try {
+            let t0 = TopK.new(dev, 0)?
+            t0.close()
+            false
+        } catch {
+            metal.Error { message } => message.contains("capacity")
+        }
+        assert zero_cap
+
+        let huge_cap: bool = try {
+            let th = TopK.new(dev, 16777217u64)?
+            th.close()
+            false
+        } catch {
+            metal.Error { message } => message.contains("capacity")
+        }
+        assert huge_cap
+
+        let s = TopK.new(dev, 7)?
+        defer s.close()
+        let no_recent: Vec<u32> = []
+        let before: bool = try {
+            let _ = s.read(1)?
+            false
+        } catch {
+            metal.Error { message } => message.contains("NaN or infinity")
+        }
+        assert before
+
+        let logits = dev.new_buffer(7 * 4)?
+        defer logits.close()
+        let vals: [f32; 7] = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]
+        logits.write_f32(0, vals)?
+        let short = dev.new_buffer(6 * 4)?
+        defer short.close()
+        let short_vals: [f32; 6] = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+        short.write_f32(0, short_vals)?
+        let too_many: [u32; 21] = [0; 21]
+        let out_of_range_id: [u32; 1] = [7]
+        let valid_recent: [u32; 1] = [6]
+
+        let cb = q.new_command_buffer()?
+        defer cb.close()
+        let enc = cb.compute_encoder()?
+        defer enc.close()
+
+        let c_zero: bool = try {
+            s.encode(enc, logits, 0, 1, no_recent, 1.0f32, 0.0f32)?
+            false
+        } catch {
+            metal.Error { message } => message.contains("count")
+        }
+        assert c_zero
+
+        let c_over: bool = try {
+            s.encode(enc, logits, 8, 1, no_recent, 1.0f32, 0.0f32)?
+            false
+        } catch {
+            metal.Error { message } => message.contains("count")
+        }
+        assert c_over
+
+        let k_zero: bool = try {
+            s.encode(enc, logits, 5, 0, no_recent, 1.0f32, 0.0f32)?
+            false
+        } catch {
+            metal.Error { message } => message.contains("k")
+        }
+        assert k_zero
+
+        let k_over_count: bool = try {
+            s.encode(enc, logits, 5, 6, no_recent, 1.0f32, 0.0f32)?
+            false
+        } catch {
+            metal.Error { message } => message.contains("k")
+        }
+        assert k_over_count
+
+        let k_over_max: bool = try {
+            s.encode(enc, logits, 7, 129, no_recent, 1.0f32, 0.0f32)?
+            false
+        } catch {
+            metal.Error { message } => message.contains("k")
+        }
+        assert k_over_max
+
+        let small_buf: bool = try {
+            s.encode(enc, short, 7, 1, no_recent, 1.0f32, 0.0f32)?
+            false
+        } catch {
+            metal.Error { message } => message.contains("buffer too small")
+        }
+        assert small_buf
+
+        let recent_over: bool = try {
+            s.encode(enc, logits, 7, 1, too_many, 1.0f32, 0.0f32)?
+            false
+        } catch {
+            metal.Error { message } => message.contains("20 recent")
+        }
+        assert recent_over
+
+        let recent_range: bool = try {
+            s.encode(enc, logits, 7, 1, out_of_range_id, 1.0f32, 0.0f32)?
+            false
+        } catch {
+            metal.Error { message } => message.contains("recent id")
+        }
+        assert recent_range
+
+        let rep_zero: bool = try {
+            s.encode(enc, logits, 7, 1, valid_recent, 0.0f32, 0.0f32)?
+            false
+        } catch {
+            metal.Error { message } => message.contains("repetition")
+        }
+        assert rep_zero
+
+        let rep_neg: bool = try {
+            s.encode(enc, logits, 7, 1, valid_recent, -2.0f32, 0.0f32)?
+            false
+        } catch {
+            metal.Error { message } => message.contains("repetition")
+        }
+        assert rep_neg
+
+        let rep_nan: bool = try {
+            s.encode(enc, logits, 7, 1, valid_recent, std.f32.NAN, 0.0f32)?
+            false
+        } catch {
+            metal.Error { message } => message.contains("repetition")
+        }
+        assert rep_nan
+
+        let rep_inf: bool = try {
+            s.encode(enc, logits, 7, 1, valid_recent, std.f32.INFINITY, 0.0f32)?
+            false
+        } catch {
+            metal.Error { message } => message.contains("repetition")
+        }
+        assert rep_inf
+
+        let pres_nan: bool = try {
+            s.encode(enc, logits, 7, 1, valid_recent, 1.0f32, std.f32.NAN)?
+            false
+        } catch {
+            metal.Error { message } => message.contains("presence")
+        }
+        assert pres_nan
+
+        let pres_inf: bool = try {
+            s.encode(enc, logits, 7, 1, valid_recent, 1.0f32, std.f32.NEG_INFINITY)?
+            false
+        } catch {
+            metal.Error { message } => message.contains("presence")
+        }
+        assert pres_inf
+
+        // None of the rejected calls dispatched work, so this encoder is still
+        // usable and the valid call produces the expected result.
+        s.encode(enc, logits, 7, 7, valid_recent, 2.0f32, 1.0f32)?
+        enc.end()?
+        cb.commit()?
+        cb.wait()?
+        let got = s.read(7)?
+        let recent: [u32; 1] = [6]
+        let want = ref_topk(vals, 7, recent, 2.0f32, 1.0f32)
+        assert_matches(got, want, 7)
+
+        let mismatch: bool = try {
+            let _ = s.read(6)?
+            false
+        } catch {
+            metal.Error { message } => message.contains("does not match")
+        }
+        assert mismatch
+
+        let read_zero: bool = try { let _ = s.read(0)?; false } catch { metal.Error { message } => message.contains("read k") }
+        assert read_zero
+        let read_big: bool = try { let _ = s.read(129)?; false } catch { metal.Error { message } => message.contains("read k") }
+        assert read_big
+        ()
+    }
+}

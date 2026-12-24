@@ -1,0 +1,480 @@
+/// Loopback HTTP facade: authentication, limits, non-streaming completions and
+/// live SSE streaming over the resident JSONL child engine.
+namespace trellis_server
+
+/// One SSE frame destined for a particular live connection.
+pub struct StreamFrame {
+    pub conn_id: http.ConnId
+    pub bytes: str
+    pub close_after: bool
+}
+
+/// HTTP-facing handler state. One engine turn can be in flight at a time because
+/// the lfm3_blood bridge processes requests sequentially.
+pub struct Api<E: Engine> {
+    pub engine: E
+    priv token: str
+    priv model_id: str
+    priv created: u64
+    priv cfg: Config
+    priv seq: u64
+    priv has_inflight: bool
+    priv deadline_ms: u64
+    priv turn: Turn
+    priv streaming: bool
+    priv conn_alive: bool
+    priv conn_id: http.ConnId
+    priv frames: Vec<StreamFrame>
+    priv engine_failed: bool
+}
+
+/// Construct a handler around an already-ready engine. `created` is a fixed Unix
+/// timestamp the server stamps on its model and completion objects.
+pub fn Api.new<E: Engine + ?Discard>(move engine: E, token: str, model_id: str, created: u64, cfg: Config) -> Api<E> {
+    Api {
+        engine,
+        token: token.clone(),
+        model_id: model_id.clone(),
+        created,
+        cfg,
+        seq: 0u64,
+        has_inflight: false,
+        deadline_ms: 0u64,
+        turn: Turn.new("", "", "", 0u64, false),
+        streaming: false,
+        conn_alive: false,
+        conn_id: http.ConnId { slot: 0u32, gen: 0u32 },
+        frames: Vec.new<StreamFrame>(),
+        engine_failed: false,
+    }
+}
+
+/// Whether the handler still needs pump turns (an active stream or a drained orphan).
+pub fn Api.active<E: Engine + ?Discard>(a: Api<E>) -> bool {
+    a.has_inflight
+}
+
+/// Move out frames produced since the previous call.
+pub fn Api.take_frames<E: Engine + ?Discard>(mut a: Api<E>) -> Vec<StreamFrame> {
+    let out = move a.frames
+    a.frames = Vec.new<StreamFrame>()
+    out
+}
+
+/// The SSE push failed (overflow/stale/closed): stop writing frames for this
+/// connection but keep draining the bridge until the current turn completes.
+pub fn Api.stream_broken<E: Engine + ?Discard>(mut a: Api<E>, id: http.ConnId) {
+    if a.streaming && a.conn_id == id {
+        a.streaming = false
+        a.conn_alive = false
+        a.frames.clear()
+    }
+}
+
+/// Client disconnected: detach output but drain the in-flight turn safely.
+priv fn Api.stream_closed<E: Engine + ?Discard>(mut a: Api<E>, id: http.ConnId) {
+    if a.streaming && a.conn_id == id {
+        a.streaming = false
+        a.conn_alive = false
+        a.frames.clear()
+    }
+}
+
+priv fn perf_ms() -> u64 {
+    std.perf.now_ns() / 1_000_000u64
+}
+
+priv fn send_json(mut tx: std.bytes.Bytes, status: u16, body: str, date: [u8], close: bool) {
+    let bytes = std.bytes.of_str(body)
+    http.write_bytes_response(mut tx, status, "application/json", bytes.view_of(), date, close)
+}
+
+priv fn send_json_with_auth_header(mut tx: std.bytes.Bytes, status: u16, body: str, date: [u8], close: bool) {
+    let bytes = std.bytes.of_str(body)
+    let r: http.ResponseWriter = http.begin_response(mut tx, status, date)
+    http.push_header_lines(mut tx, r, "WWW-Authenticate: Bearer\r\n")
+    http.push_header_lines(mut tx, r, "Content-Type: application/json\r\n")
+    if close { let _ = http.push_header(mut tx, r, "Connection", "close") }
+    let b: http.ResponseBody = http.begin_body_sized(mut tx, move r, bytes.len())
+    tx.push_bytes(bytes.view_of())
+    b.finish(mut tx)
+}
+
+priv fn authorization_value(rx: [u8], head: http.RequestHead) -> Option<str> {
+    let span = try {
+        http.header(rx, head, "Authorization")?
+    } catch {
+        std.NotFound { .. } => return Option.None,
+    }
+    let off = span.off.to_u64()
+    let end = off + span.len.to_u64()
+    if end > rx.len { return Option.None }
+    let value = try {
+        http.text(rx, off, end)?
+    } catch {
+        std.Malformed { .. } => return Option.None,
+    }
+    Option.Some(value)
+}
+
+priv fn models_body<E: Engine + ?Discard>(a: Api<E>) -> str {
+    let models: Vec<llm_api.Model> = []
+    models.push(llm_api.Model.new(a.model_id.clone(), a.created, "trellis-blood"))
+    llm_api.models_json(models)
+}
+
+priv fn Api.next_request_id<E: Engine + ?Discard>(mut a: Api<E>) -> str {
+    a.seq += 1u64
+    let n = a.seq
+    "trellis-$n"
+}
+
+priv fn Api.next_completion_id<E: Engine + ?Discard>(mut a: Api<E>) -> str {
+    let n = a.seq
+    "chatcmpl-$n"
+}
+
+priv fn Api.push_frame<E: Engine + ?Discard>(mut a: Api<E>, move bytes: str, close_after: bool) {
+    if a.streaming && a.conn_alive {
+        a.frames.push(StreamFrame { conn_id: a.conn_id, bytes, close_after })
+    }
+}
+
+priv fn Api.clear_inflight<E: Engine + ?Discard>(mut a: Api<E>) {
+    a.has_inflight = false
+    a.streaming = false
+    a.conn_alive = false
+}
+
+priv fn Api.finish_with_error_tail<E: Engine + ?Discard>(mut a: Api<E>, error: llm_api.Error) {
+    let tail = sse_error_tail(error)
+    a.push_frame(move tail, true)
+    a.clear_inflight()
+}
+
+priv fn Api.finish_complete_stream<E: Engine + ?Discard>(mut a: Api<E>) {
+    if a.streaming && a.conn_alive {
+        let finish = llm_api.FinishReason.Stop
+        let chosen = a.turn.finish_reason ?? finish
+        let done_chunk = llm_api.chunk_sse(
+            a.turn.completion_id,
+            a.turn.created,
+            a.turn.model,
+            0u64,
+            .None,
+            .None,
+            .Some(chosen),
+        )
+        a.push_frame(move done_chunk, false)
+        if a.turn.include_usage {
+            let usage = a.turn.usage ?? llm_api.Usage.new(a.turn.prompt_tokens, a.turn.completion_tokens)
+            let usage_chunk = llm_api.usage_chunk_sse(
+                a.turn.completion_id,
+                a.turn.created,
+                a.turn.model,
+                usage,
+            )
+            a.push_frame(move usage_chunk, false)
+        }
+        a.push_frame(llm_api.done_sse(), true)
+    }
+    a.clear_inflight()
+}
+
+priv fn Api.fail_protocol<E: Engine + ?Discard>(mut a: Api<E>, message: str) {
+    let error = protocol_error(message)
+    a.engine_failed = true
+    a.finish_with_error_tail(error)
+}
+
+priv fn Api.fail_engine_lost<E: Engine + ?Discard>(mut a: Api<E>, message: str) {
+    let error = engine_error(message)
+    a.engine_failed = true
+    a.finish_with_error_tail(error)
+}
+
+priv fn Api.fail_timeout<E: Engine + ?Discard>(mut a: Api<E>) {
+    let error = engine_timeout_error()
+    a.engine_failed = true
+    a.finish_with_error_tail(error)
+}
+
+priv fn Api.handle_event_line<E: Engine + ?Discard>(mut a: Api<E>, line: str) {
+    let event = try {
+        parse_event(line)?
+    } catch {
+        ProtocolError { message } => {
+            a.fail_protocol(message)
+            return
+        },
+    }
+    let step = Turn.apply(mut a.turn, event)
+    match step {
+        TurnStep.Continue { text } => {
+            match text {
+                .Some(delta) => {
+                    if delta.len() > 0u64 && a.streaming && a.conn_alive {
+                        let frame = llm_api.chunk_sse(
+                            a.turn.completion_id,
+                            a.turn.created,
+                            a.turn.model,
+                            0u64,
+                            .None,
+                            .Some(delta),
+                            .None,
+                        )
+                        a.push_frame(move frame, false)
+                    }
+                },
+                .None => {}
+            }
+        },
+        TurnStep.Complete => a.finish_complete_stream(),
+        TurnStep.EngineError { error } => a.finish_with_error_tail(error),
+        TurnStep.ProtocolError { error } => {
+            a.engine_failed = true
+            a.finish_with_error_tail(error)
+        },
+    }
+}
+
+/// Advance the active streaming (or orphaned) turn by at most 64 bridge events.
+pub fn Api.pump<E: Engine + ?Discard>(mut a: Api<E>) {
+    if !a.has_inflight { return }
+    let now = perf_ms()
+    if a.deadline_ms > 0u64 && now >= a.deadline_ms {
+        if a.streaming && a.conn_alive {
+            a.fail_timeout()
+        } else {
+            a.engine_failed = true
+            a.clear_inflight()
+        }
+        return
+    }
+    let processed: u64 = 0u64
+    while a.has_inflight && processed < 64u64 {
+        match a.engine.next_event(0u64) {
+            EnginePoll.Event { line } => {
+                a.handle_event_line(line)
+            },
+            EnginePoll.Timeout => break,
+            EnginePoll.Eof => {
+                a.fail_engine_lost("the local engine exited before the turn completed")
+                break
+            },
+            EnginePoll.Failed => {
+                a.fail_engine_lost("the local engine pipe failed before the turn completed")
+                break
+            },
+        }
+    }
+    if a.has_inflight && a.deadline_ms > 0u64 && perf_ms() >= a.deadline_ms {
+        if a.streaming && a.conn_alive {
+            a.fail_timeout()
+        } else {
+            a.engine_failed = true
+            a.clear_inflight()
+        }
+    }
+}
+
+/// Read the synchronous non-streaming turn to completion. Only one caller can run
+/// because the reactor invokes handlers serially; no persistent inflight state is used.
+priv fn Api.collect_turn<E: Engine + ?Discard>(mut a: Api<E>, request_id: str, completion_id: str, include_usage: bool) -> Result<llm_api.Completion, llm_api.Error> {
+    let turn = Turn.new(request_id.clone(), completion_id.clone(), a.model_id.clone(), a.created, include_usage)
+    let began = perf_ms()
+    let limit = std.u64.saturating_add(began, a.cfg.turn_timeout_ms)
+    loop {
+        let now = perf_ms()
+        let remaining = if now >= limit { 0u64 } else { limit - now }
+        if remaining == 0u64 {
+            a.engine_failed = true
+            return Result.Err(engine_timeout_error())
+        }
+        match a.engine.next_event(remaining) {
+            EnginePoll.Timeout => {
+                a.engine_failed = true
+                return Result.Err(engine_timeout_error())
+            },
+            EnginePoll.Eof => {
+                a.engine_failed = true
+                return Result.Err(engine_error("the local engine exited before the turn completed"))
+            },
+            EnginePoll.Failed => {
+                a.engine_failed = true
+                return Result.Err(engine_error("the local engine pipe failed before the turn completed"))
+            },
+            EnginePoll.Event { line } => {
+                let event = try {
+                    parse_event(line)?
+                } catch {
+                    ProtocolError { message } => {
+                        a.engine_failed = true
+                        return Result.Err(protocol_error(message))
+                    },
+                }
+                match Turn.apply(mut turn, event) {
+                    TurnStep.Continue { text: _ } => {}
+                    TurnStep.Complete => return Result.Ok(Turn.completion(turn)),
+                    TurnStep.EngineError { error } => return Result.Err(error),
+                    TurnStep.ProtocolError { error } => {
+                        a.engine_failed = true
+                        return Result.Err(error)
+                    },
+                }
+            },
+        }
+    }
+}
+
+priv fn Api.setup_stream<E: Engine + ?Discard>(mut a: Api<E>, conn: http.ConnId, request_id: str, completion_id: str, include_usage: bool) {
+    a.has_inflight = true
+    a.deadline_ms = std.u64.saturating_add(perf_ms(), a.cfg.turn_timeout_ms)
+    a.turn = Turn.new(request_id.clone(), completion_id.clone(), a.model_id.clone(), a.created, include_usage)
+    a.streaming = true
+    a.conn_alive = true
+    a.conn_id = conn
+    a.frames = Vec.new<StreamFrame>()
+    let first = llm_api.chunk_sse(
+        completion_id,
+        a.created,
+        a.model_id,
+        0u64,
+        .Some(llm_api.Role.Assistant),
+        .None,
+        .None,
+    )
+    a.push_frame(move first, false)
+}
+
+/// Handle `POST /v1/chat/completions` after authentication and method checks.
+priv fn Api.handle_chat<E: Engine + ?Discard>(mut a: Api<E>, id: http.ConnId, req: http.WireRequest, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) -> http.StreamAction {
+    if a.has_inflight {
+        let err = busy_error()
+        send_json(mut tx, err.status, err.json(), date, close)
+        return http.StreamAction.Respond
+    }
+    if a.engine_failed {
+        let err = engine_unavailable_error()
+        send_json(mut tx, err.status, err.json(), date, close)
+        return http.StreamAction.Respond
+    }
+    let off = req.body.off.to_u64()
+    let end = off + req.body.len.to_u64()
+    if off > rx.len || end > rx.len {
+        let err = api_error(400, "invalid_request_error", "invalid_request", "Request body is out of bounds", .None)
+        send_json(mut tx, err.status, err.json(), date, close)
+        return http.StreamAction.Respond
+    }
+    let body = rx[off..end]
+    let parsed = try {
+        llm_api.parse_request_with_limits(body, a.cfg.llm_limits())?
+    } catch {
+        err => {
+            send_json(mut tx, err.status, err.json(), date, close)
+            return http.StreamAction.Respond
+        },
+    }
+    try {
+        validate_for_bridge(parsed, a.model_id, a.cfg)?
+    } catch {
+        err => {
+            send_json(mut tx, err.status, err.json(), date, close)
+            return http.StreamAction.Respond
+        },
+    }
+    let request_id = a.next_request_id()
+    let completion_id = a.next_completion_id()
+    let line = generate_line(parsed, request_id, a.cfg)
+    if line.len + 1u64 > MAX_BRIDGE_LINE_BYTES {
+        let err = api_error(413, "invalid_request_error", "request_too_large", "The rendered request exceeds the engine line limit", .Some("messages"))
+        send_json(mut tx, err.status, err.json(), date, close)
+        return http.StreamAction.Respond
+    }
+    if !a.engine.submit(line) {
+        a.engine_failed = true
+        let err = engine_error("could not write the request to the local engine")
+        send_json(mut tx, err.status, err.json(), date, close)
+        return http.StreamAction.Respond
+    }
+    if !parsed.stream {
+        match a.collect_turn(request_id, completion_id, parsed.include_usage) {
+            Result.Ok(completion) => send_json(mut tx, 200, completion.json(), date, close),
+            Result.Err(err) => send_json(mut tx, err.status, err.json(), date, close),
+        }
+        return http.StreamAction.Respond
+    }
+    a.setup_stream(id, request_id, completion_id, parsed.include_usage)
+    http.begin_event_stream(mut tx, 200u16, date)
+    http.StreamAction.StartSse {
+        config: http.SseConfig {
+            max_queue_bytes: a.cfg.stream_queue_bytes,
+            heartbeat_ms: a.cfg.stream_heartbeat_ms,
+            write_timeout_ms: 0u64,
+        },
+    }
+}
+
+impl<E: Engine + ?Discard> http.StreamHandler for Api<E> {
+    fn check_head(mut h: Self, head: http.RequestHead, rx: [u8], date: [u8], mut tx: std.bytes.Bytes) -> bool {
+        true
+    }
+
+    fn handle(
+        mut h: Self,
+        id: http.ConnId,
+        req: http.WireRequest,
+        rx: [u8],
+        date: [u8],
+        close: bool,
+        mut tx: std.bytes.Bytes,
+    ) -> http.StreamAction {
+        let path = http.path(rx, req.head)
+        let method = req.head.method
+        let auth = authorization_value(rx, req.head)
+        let allowed = match auth {
+            .Some(value) => authorization_ok(value, h.token),
+            .None => false,
+        }
+        if !allowed {
+            let err = auth_error()
+            send_json_with_auth_header(mut tx, err.status, err.json(), date, close)
+            return http.StreamAction.Respond
+        }
+        if path == "/v1/models" {
+            if method != http.Method.Get {
+                let err = llm_api.Error.method_not_allowed()
+                send_json(mut tx, err.status, err.json(), date, close)
+                return http.StreamAction.Respond
+            }
+            send_json(mut tx, 200u16, models_body(h), date, close)
+            return http.StreamAction.Respond
+        }
+        if path == "/v1/chat/completions" {
+            if method != http.Method.Post {
+                let err = llm_api.Error.method_not_allowed()
+                send_json(mut tx, err.status, err.json(), date, close)
+                return http.StreamAction.Respond
+            }
+            return h.handle_chat(id, req, rx, date, close, mut tx)
+        }
+        let err = llm_api.Error.not_found()
+        send_json(mut tx, err.status, err.json(), date, close)
+        http.StreamAction.Respond
+    }
+
+    fn on_stream_close(mut h: Self, id: http.ConnId, reason: http.StreamCloseReason) {
+        h.stream_closed(id)
+    }
+
+    fn on_upgrade_detach(mut h: Self, move detached: http.DetachedConn) {
+        // This server never returns UpgradeDetach; consume defensively without touching sockets.
+        let (_id, _fd, _buffered) = http.DetachedConn.into_raw(move detached)
+    }
+}
+
+/// Tear down the resident child process after the reactor and listener are closed.
+pub fn Api.shutdown(move a: Api<ChildEngine>) needs { std.sys.Process } {
+    let Api { engine, .. } = move a
+    engine.shutdown()
+}

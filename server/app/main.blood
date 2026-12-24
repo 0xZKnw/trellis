@@ -1,0 +1,121 @@
+/// Loopback-only HTTP server process. No listener is opened and no engine is
+/// spawned in tests; only `main` wires the real child and 127.0.0.1 socket.
+namespace trellis_server
+
+priv fn print_stdout(text: str) needs { std.sys.Stdio } {
+    let out = std.bytes.of_str(text)
+    out.push_byte(10u8)
+    let _ = try { std.sys.Stdio.write_out(out.view_of())?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// Serve the API over 127.0.0.1 until SIGINT/SIGTERM. The reactor polls the
+/// bridge pipe with short bounded waits while a turn is active so SSE deltas
+/// reach the client without a thread per connection.
+priv fn serve(mut api: Api<ChildEngine>, port: u16, cfg: Config) -> () needs { std.sys.Host } fails { std.sys.IoError } {
+    // `http.LOOPBACK` is 2130706433 (127.0.0.1); never pass `http.ANY_ADDR` or use `listen_on(0, ..)`.
+    let listener = http.listen_on(http.LOOPBACK, port)?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let raw: i32 = listener.borrow().raw_fd()
+    let sockets = http.SocketTransport { listener: raw }
+    let net_cfg = http.Config { max_body: cfg.max_body_bytes }
+    let reactor = http.Reactor.open(net_cfg, raw, 64u64)?
+    defer reactor.close_sockets(sockets)
+    let watch: Vec<std.sys.Signal> = [std.sys.Signal.Int, std.sys.Signal.Term]
+    let watcher = std.sys.Signals.open(watch)?
+    defer std.sys.Signals.close(move watcher) ?? ()
+    // Readiness is announced only after the loopback listener, reactor and signal watcher exist.
+    // This line is intentionally constant and never contains the bearer token.
+    print_stdout(READY_LINE)
+    let dates = http.DateCache.new()
+    let running = true
+    while running {
+        let now = dates.now()
+        reactor.dispatch_stream_sockets(sockets, mut api, now)?
+        api.pump()
+        let active = Api.active(api)
+        let frames: Vec<StreamFrame> = api.take_frames()
+        for frame in move frames {
+            let StreamFrame { conn_id, bytes, close_after } = move frame
+            let wire = std.bytes.of_str(bytes)
+            let pushed = reactor.push_sse_raw_sockets(sockets, conn_id, wire.view_of(), now.ms)
+            if close_after {
+                let _ = reactor.close_stream_sockets(sockets, conn_id)
+            }
+            match pushed {
+                .Sent => {}
+                .Queued => {}
+                .Overflow | .Stale | .Closed => api.stream_broken(conn_id),
+            }
+        }
+        match std.sys.Signals.try_recv(watcher)? {
+            .Some(_signal) => running = false,
+            .None => {}
+        }
+        if running {
+            let pause: u64 = if active { 5u64 } else { 100u64 }
+            reactor.wait_capped(now.ms, pause)?
+        }
+    }
+}
+
+/// Entry point: validate environment/arguments, spawn the resident bridge, then
+/// serve loopback HTTP. Errors are printed without exposing the bearer token.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.is_empty() {
+            std.sys.Stdio.eprintln(usage_text())
+            return 2u8
+        }
+        if args[0] == "--help" || args[0] == "-h" {
+            print_stdout(usage_text())
+            return 0u8
+        }
+        let cli = try {
+            parse_cli(args.view_of())?
+        } catch {
+            CliError { message } => {
+                std.sys.Stdio.eprintln("trellis-server: $message")
+                std.sys.Stdio.eprintln(usage_text())
+                return 2u8
+            },
+        }
+        let token = match std.sys.Env.var(ENV_TOKEN) {
+            .Some(value) => value,
+            .None => "",
+        }
+        if !token_acceptable(token) {
+            std.sys.Stdio.eprintln("trellis-server: $ENV_TOKEN must be set to 1..512 visible ASCII bytes")
+            return 2u8
+        }
+        let model_id = model_id_from_path(cli.model)
+        if model_id.len() == 0u64 || model_id.len() > 256u64 {
+            std.sys.Stdio.eprintln("trellis-server: --model must name a directory with a usable basename")
+            return 2u8
+        }
+        let engine = try {
+            start_child(cli.engine, cli.model, cli.context_length)?
+        } catch {
+            BridgeStartError { message } => {
+                std.sys.Stdio.eprintln("trellis-server: $message")
+                return 1u8
+            },
+        }
+        let created_ns: i64 = std.time.wall_ns()
+        let created: u64 = (created_ns / 1_000_000_000i64).to_u64()
+        let cfg = Config {}
+        let api = Api.new(move engine, token, model_id, created, cfg)
+        let ready = try {
+            serve(mut api, cli.port, cfg)?
+            true
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("trellis-server: socket or reactor failure")
+                false
+            },
+        }
+        api.shutdown()
+        if ready { 0u8 } else { 1u8 }
+    }
+}

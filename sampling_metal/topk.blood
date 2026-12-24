@@ -1,0 +1,480 @@
+/// Deterministic GPU top-k selection over FP32 logits with optional recent-token
+/// repetition/presence penalties. Selection uses per-tile bitonic sorts followed
+/// by pairwise merges on the caller's compute encoder; the full vocabulary is
+/// never read back to the CPU.
+namespace sampling_metal
+
+const TOPK_TILE: u64 = 2048
+const TOPK_MAX_K: u64 = 128
+const TOPK_MAX_RECENT: u64 = 20
+const TOPK_MAX_COUNT: u64 = 16777216
+const TOPK_MAX_ROWS: u64 = 16
+const TOPK_THREADS: u64 = 256
+const TOPK_MERGE_THREADS: u64 = 32
+const TOPK_CANDIDATE_BYTES: u64 = 8
+const TOPK_BAD_BYTES: u64 = 8
+
+const TOPK_MSL: str = """
+#include <metal_stdlib>
+using namespace metal;
+
+struct TopKCandidate {
+    float score;
+    uint id;
+};
+
+// Word layout matches the host's [u32; 25] params block.
+struct TopKParams {
+    uint count;
+    uint k;
+    uint recent_count;
+    float repetition;
+    float presence;
+    uint recent[20];
+};
+
+struct TopKMerge {
+    uint k;
+    uint lists;
+};
+
+constant uint TOPK_TILE = 2048u;
+
+inline TopKCandidate topk_candidate(float score, uint id) {
+    TopKCandidate c;
+    c.score = score;
+    c.id = id;
+    return c;
+}
+
+inline TopKCandidate topk_sentinel() {
+    TopKCandidate c;
+    c.score = as_type<float>(0xff800000u);
+    c.id = 0xffffffffu;
+    return c;
+}
+
+inline bool topk_better(TopKCandidate a, TopKCandidate b) {
+    if (a.id == 0xffffffffu) return false;
+    if (b.id == 0xffffffffu) return true;
+    if (a.score != b.score) return a.score > b.score;
+    return a.id < b.id;
+}
+
+kernel void topk_select(device const float* logits [[buffer(0)]],
+                        device TopKCandidate* out [[buffer(1)]],
+                        device uint2* out_bad [[buffer(2)]],
+                        constant TopKParams& p [[buffer(3)]],
+                        uint group [[threadgroup_position_in_grid]],
+                        uint tid [[thread_index_in_threadgroup]]) {
+    uint start = group * TOPK_TILE;
+    uint remaining = p.count - start;
+    uint len = min(TOPK_TILE, remaining);
+    threadgroup TopKCandidate sh[TOPK_TILE];
+    threadgroup uint bads[256];
+    uint local_bad = 0u;
+
+    for (uint idx = tid; idx < TOPK_TILE; idx += 256u) {
+        if (idx < len) {
+            uint id = start + idx;
+            float v = logits[id];
+            if ((as_type<uint>(v) & 0x7f800000u) == 0x7f800000u) {
+                local_bad = 1u;
+                sh[idx] = topk_sentinel();
+            } else {
+                bool recent = false;
+                for (uint r = 0u; r < p.recent_count; ++r) {
+                    if (p.recent[r] == id) {
+                        recent = true;
+                        break;
+                    }
+                }
+                float score = v;
+                if (recent) {
+                    score = score - p.presence;
+                    if (score >= 0.0f) {
+                        score = score / p.repetition;
+                    } else {
+                        score = score * p.repetition;
+                    }
+                }
+                if ((as_type<uint>(score) & 0x7f800000u) == 0x7f800000u) {
+                    local_bad = 1u;
+                    sh[idx] = topk_sentinel();
+                } else {
+                    sh[idx] = topk_candidate(score, id);
+                }
+            }
+        } else {
+            sh[idx] = topk_sentinel();
+        }
+    }
+    bads[tid] = local_bad;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        uint any_bad = 0u;
+        for (uint t = 0u; t < 256u; ++t) {
+            any_bad |= bads[t];
+        }
+        out_bad[group] = uint2(any_bad, p.k);
+    }
+
+    // Bitonic sort descending by (score, lowest id first).
+    for (uint size = 2u; size <= TOPK_TILE; size <<= 1u) {
+        for (uint stride = size >> 1u; stride > 0u; stride >>= 1u) {
+            for (uint pair = tid; pair < TOPK_TILE / 2u; pair += 256u) {
+                uint block = pair / stride;
+                uint offset = pair - block * stride;
+                uint i = block * (stride << 1u) + offset;
+                uint j = i + stride;
+                TopKCandidate a = sh[i];
+                TopKCandidate b = sh[j];
+                bool down = ((i & size) == 0u);
+                bool swap = down ? topk_better(b, a) : topk_better(a, b);
+                if (swap) {
+                    sh[i] = b;
+                    sh[j] = a;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    uint base = group * p.k;
+    for (uint j = tid; j < p.k; j += 256u) {
+        out[base + j] = sh[j];
+    }
+}
+
+kernel void topk_merge(device const TopKCandidate* src [[buffer(0)]],
+                       device TopKCandidate* out [[buffer(1)]],
+                       device const uint2* src_bad [[buffer(2)]],
+                       device uint2* out_bad [[buffer(3)]],
+                       constant TopKMerge& m [[buffer(4)]],
+                       uint group [[threadgroup_position_in_grid]],
+                       uint tid [[thread_index_in_threadgroup]]) {
+    if (tid != 0u) return;
+    uint left = group * 2u;
+    uint right = left + 1u;
+    bool has_right = right < m.lists;
+    uint merged_bad = src_bad[left].x;
+    if (has_right) {
+        merged_bad |= src_bad[right].x;
+    }
+    out_bad[group] = uint2(merged_bad, m.k);
+
+    uint i = 0u;
+    uint j = 0u;
+    uint left_base = left * m.k;
+    uint right_base = right * m.k;
+    uint out_base = group * m.k;
+    for (uint o = 0u; o < m.k; ++o) {
+        TopKCandidate l = (i < m.k) ? src[left_base + i] : topk_sentinel();
+        TopKCandidate r = (has_right && j < m.k) ? src[right_base + j] : topk_sentinel();
+        if (topk_better(r, l)) {
+            out[out_base + o] = r;
+            j += 1u;
+        } else {
+            out[out_base + o] = l;
+            i += 1u;
+        }
+    }
+}
+"""
+
+/// One sorted top-k result. `ids` and `scores` both have length `k`; higher
+/// scores come first and equal scores are ordered by lower original id.
+pub struct Candidates {
+    pub ids: Vec<u32>,
+    pub scores: Vec<f32>,
+}
+
+/// Reusable top-k selector bound to one Metal device. It owns all ping-pong
+/// candidate buffers, bad flags, and the tiny final candidate/readback buffers.
+pub struct TopK {
+    capacity: u64,
+    rows: u64,
+    scratch_a: metal.Buffer,
+    scratch_b: metal.Buffer,
+    bad_a: metal.Buffer,
+    bad_b: metal.Buffer,
+    result: metal.Buffer,
+    result_bad: metal.Buffer,
+    select_pipe: metal.Pipeline,
+    merge_pipe: metal.Pipeline,
+}
+
+/// Compile the selection and merge pipelines and allocate bounded scratch.
+/// `capacity` is the largest FP32 logit count accepted by `encode`, from 1
+/// through 16777216. `k` is chosen per encode in 1..=128 and `k <= count`.
+pub fn TopK.new(dev: metal.Device, capacity: u64) -> TopK needs { metal.MetalSys } fails { metal.Error } {
+    TopK.new_rows(dev, capacity, 1)?
+}
+
+/// As `new`, with independent result slots for `rows` in 1..=16. Use
+/// `encode_row` and `read_row` to score several rows in one command buffer;
+/// slot 0 remains the result of plain `encode`/`read`.
+pub fn TopK.new_rows(dev: metal.Device, capacity: u64, rows: u64) -> TopK needs { metal.MetalSys } fails { metal.Error } {
+    if capacity == 0 || capacity > TOPK_MAX_COUNT {
+        fail metal.Error { message: "sampling_metal TopK capacity must be between 1 and 16777216" }
+    }
+    if rows == 0 || rows > TOPK_MAX_ROWS {
+        fail metal.Error { message: "sampling_metal TopK rows must be between 1 and 16" }
+    }
+    let groups: u64 = (capacity + TOPK_TILE - 1) / TOPK_TILE
+    let candidate_bytes: u64 = groups * TOPK_MAX_K * TOPK_CANDIDATE_BYTES
+    let bad_bytes: u64 = groups * TOPK_BAD_BYTES
+
+    let opts = metal.CompileOptions.new()
+    defer opts.close()
+    opts.set_fast_math(false)
+    let lib = dev.new_library_with_options(TOPK_MSL, opts)?
+    defer lib.close()
+    let select_fn = lib.new_function("topk_select")?
+    defer select_fn.close()
+    let select_pipe = dev.new_pipeline(select_fn)?
+    errdefer select_pipe.close()
+    let merge_fn = lib.new_function("topk_merge")?
+    defer merge_fn.close()
+    let merge_pipe = dev.new_pipeline(merge_fn)?
+    errdefer merge_pipe.close()
+    if select_pipe.max_threads() < TOPK_THREADS || merge_pipe.max_threads() < TOPK_MERGE_THREADS {
+        fail metal.Error { message: "sampling_metal TopK requires 256 select threads and 32 merge threads" }
+    }
+
+    let scratch_a = dev.new_buffer(candidate_bytes)?
+    errdefer scratch_a.close()
+    let scratch_b = dev.new_buffer(candidate_bytes)?
+    errdefer scratch_b.close()
+    let bad_a = dev.new_buffer(bad_bytes)?
+    errdefer bad_a.close()
+    let bad_b = dev.new_buffer(bad_bytes)?
+    errdefer bad_b.close()
+    let result = dev.new_buffer(rows * TOPK_MAX_K * TOPK_CANDIDATE_BYTES)?
+    errdefer result.close()
+    let result_bad = dev.new_buffer(rows * TOPK_BAD_BYTES)?
+    errdefer result_bad.close()
+    // Mark "not encoded yet" as invalid so read() before a completed encode fails.
+    let empty: [u8; 8] = [1, 0, 0, 0, 0, 0, 0, 0]
+    for i in 0..rows {
+        result_bad.write(i * TOPK_BAD_BYTES, empty)?
+    }
+
+    TopK {
+        capacity,
+        rows,
+        scratch_a,
+        scratch_b,
+        bad_a,
+        bad_b,
+        result,
+        result_bad,
+        select_pipe,
+        merge_pipe,
+    }
+}
+
+priv fn topk_is_finite(v: f32) -> bool {
+    (v.to_bits() & 0x7f800000u32) != 0x7f800000u32
+}
+
+/// Append top-k selection dispatches to `enc`. The caller ends the encoder,
+/// commits, waits, then calls `read(k)`. `count` must be in `1..=capacity`,
+/// `k` in `1..=128` with `k <= count`, `logits` at least `count * 4` bytes,
+/// `recent.len() <= 20` with every id `< count`, `repetition` finite and
+/// positive, and `presence` finite. Recent duplicates apply the penalty once
+/// per id: `score -= presence`, then divide by `repetition` when the result is
+/// nonnegative and multiply by `repetition` when it is negative.
+pub fn TopK.encode(
+    s: TopK,
+    enc: metal.Encoder,
+    logits: metal.Buffer,
+    count: u64,
+    k: u64,
+    recent: [u32],
+    repetition: f32,
+    presence: f32,
+) needs { metal.MetalSys } fails { metal.Error } {
+    s.encode_slot(enc, logits, count, k, recent, repetition, presence, 0, 0)?
+}
+
+/// Select top-k for row `row` of a contiguous logits buffer, storing its
+/// result in the same result slot. Calls are ordered by buffer barriers, so
+/// several rows can share one compute encoder and be read after one wait.
+pub fn TopK.encode_row(
+    s: TopK,
+    enc: metal.Encoder,
+    logits: metal.Buffer,
+    count: u64,
+    k: u64,
+    recent: [u32],
+    repetition: f32,
+    presence: f32,
+    row: u64,
+) needs { metal.MetalSys } fails { metal.Error } {
+    s.encode_slot(enc, logits, count, k, recent, repetition, presence, row, row)?
+}
+
+priv fn TopK.encode_slot(
+    s: TopK,
+    enc: metal.Encoder,
+    logits: metal.Buffer,
+    count: u64,
+    k: u64,
+    recent: [u32],
+    repetition: f32,
+    presence: f32,
+    logits_row: u64,
+    row: u64,
+) needs { metal.MetalSys } fails { metal.Error } {
+    if count == 0 || count > s.capacity {
+        fail metal.Error { message: "sampling_metal TopK count must be between 1 and capacity" }
+    }
+    if k == 0 || k > TOPK_MAX_K || k > count {
+        fail metal.Error { message: "sampling_metal TopK k must be between 1 and 128 and at most count" }
+    }
+    if row >= s.rows || logits_row >= s.rows {
+        fail metal.Error { message: "sampling_metal TopK result row is out of range" }
+    }
+    if logits.length() < (logits_row + 1) * count * 4 {
+        fail metal.Error { message: "sampling_metal TopK logits buffer too small" }
+    }
+    if recent.len() > TOPK_MAX_RECENT {
+        fail metal.Error { message: "sampling_metal TopK supports at most 20 recent ids" }
+    }
+    for i in 0..recent.len() {
+        if recent[i].to_u64() >= count {
+            fail metal.Error { message: "sampling_metal TopK recent id is out of range for count" }
+        }
+    }
+    if !topk_is_finite(repetition) || repetition <= 0.0f32 {
+        fail metal.Error { message: "sampling_metal TopK repetition must be finite and positive" }
+    }
+    if !topk_is_finite(presence) {
+        fail metal.Error { message: "sampling_metal TopK presence must be finite" }
+    }
+
+    let params: [u32; 25] = [0; 25]
+    params[0] = count.to_u32()
+    params[1] = k.to_u32()
+    params[2] = recent.len().to_u32()
+    params[3] = repetition.to_bits()
+    params[4] = presence.to_bits()
+    for i in 0..recent.len() {
+        params[5 + i] = recent[i]
+    }
+    let logits_offset = logits_row * count * 4
+    let result_offset = row * TOPK_MAX_K * TOPK_CANDIDATE_BYTES
+    let bad_offset = row * TOPK_BAD_BYTES
+
+    let groups: u64 = (count + TOPK_TILE - 1) / TOPK_TILE
+    // Order any prior work on this encoder before reusing the owned scratch.
+    enc.memory_barrier(.Buffers)?
+    if groups == 1 {
+        enc.set_pipeline(s.select_pipe)?
+        enc.set_buffer(0, logits, logits_offset)?
+        enc.set_buffer(1, s.result, result_offset)?
+        enc.set_buffer(2, s.result_bad, bad_offset)?
+        enc.set_u32s(3, params)?
+        enc.dispatch(1, 1, 1, TOPK_THREADS, 1, 1)?
+    } else {
+        enc.set_pipeline(s.select_pipe)?
+        enc.set_buffer(0, logits, logits_offset)?
+        enc.set_buffer(1, s.scratch_a, 0)?
+        enc.set_buffer(2, s.bad_a, 0)?
+        enc.set_u32s(3, params)?
+        enc.dispatch(groups, 1, 1, TOPK_THREADS, 1, 1)?
+
+        let src = s.scratch_a
+        let dst = s.scratch_b
+        let src_bad = s.bad_a
+        let dst_bad = s.bad_b
+        let lists = groups
+        while lists > 1 {
+            enc.memory_barrier(.Buffers)?
+            let next: u64 = (lists + 1) / 2
+            let merge_shape: [u32; 2] = [k.to_u32(), lists.to_u32()]
+            enc.set_pipeline(s.merge_pipe)?
+            enc.set_buffer(0, src, 0)?
+            enc.set_buffer(2, src_bad, 0)?
+            enc.set_u32s(4, merge_shape)?
+            if next == 1 {
+                enc.set_buffer(1, s.result, result_offset)?
+                enc.set_buffer(3, s.result_bad, bad_offset)?
+                enc.dispatch(1, 1, 1, TOPK_MERGE_THREADS, 1, 1)?
+                lists = 0
+            } else {
+                enc.set_buffer(1, dst, 0)?
+                enc.set_buffer(3, dst_bad, 0)?
+                enc.dispatch(next, 1, 1, TOPK_MERGE_THREADS, 1, 1)?
+                let tmp = src
+                src = dst
+                dst = tmp
+                let tmp_bad = src_bad
+                src_bad = dst_bad
+                dst_bad = tmp_bad
+                lists = next
+            }
+        }
+    }
+}
+
+priv fn topk_u32_at(bytes: [u8], offset: u64) -> u32 {
+    bytes[offset].to_u32()
+        | (bytes[offset + 1].to_u32() << 8)
+        | (bytes[offset + 2].to_u32() << 16)
+        | (bytes[offset + 3].to_u32() << 24)
+}
+
+/// Read the sorted `k` candidates from the last completed encode. Fails with
+/// `metal.Error` when k is outside `1..=128` or above capacity, when k does
+/// not match the last encoded k, when the last encode saw a nonfinite logit or
+/// penalty result, or when no encode has completed since construction.
+pub fn TopK.read(s: TopK, k: u64) -> Candidates needs { metal.MetalSys } fails { metal.Error } {
+    s.read_row(k, 0)?
+}
+
+/// Read the sorted `k` candidates stored in result slot `row` by the last
+/// completed `encode_row`. Slot 0 is the plain `encode`/`read` result.
+pub fn TopK.read_row(s: TopK, k: u64, row: u64) -> Candidates needs { metal.MetalSys } fails { metal.Error } {
+    if k == 0 || k > TOPK_MAX_K || k > s.capacity {
+        fail metal.Error { message: "sampling_metal TopK read k must be between 1 and 128 and at most capacity" }
+    }
+    if row >= s.rows {
+        fail metal.Error { message: "sampling_metal TopK read row is out of range" }
+    }
+    let bad_raw: [u8; 8] = [0; 8]
+    let bad_offset = row * TOPK_BAD_BYTES
+    s.result_bad.read(bad_offset, mut bad_raw)?
+    if topk_u32_at(bad_raw, 0) != 0 {
+        fail metal.Error { message: "sampling_metal TopK scores contain NaN or infinity" }
+    }
+    if topk_u32_at(bad_raw, 4) != k.to_u32() {
+        fail metal.Error { message: "sampling_metal TopK read k does not match the last encoded k" }
+    }
+    let raw: std.bytes.Bytes = std.bytes.Bytes.zeroed(k * TOPK_CANDIDATE_BYTES)
+    let dst: [u8] = raw.slice_mut(0, k * TOPK_CANDIDATE_BYTES)
+    let result_offset = row * TOPK_MAX_K * TOPK_CANDIDATE_BYTES
+    s.result.read(result_offset, mut dst)?
+    let ids: Vec<u32> = Vec.with_capacity<u32>(k)
+    let scores: Vec<f32> = Vec.with_capacity<f32>(k)
+    for i in 0..k {
+        let off = i * TOPK_CANDIDATE_BYTES
+        let bits = topk_u32_at(dst, off)
+        ids.push(topk_u32_at(dst, off + 4))
+        scores.push(std.f32.from_bits(bits))
+    }
+    Candidates { ids, scores }
+}
+
+/// Release both pipelines, all scratch buffers, and the tiny result buffers.
+pub fn TopK.close(move s: TopK) needs { metal.MetalSys } {
+    s.result_bad.close()
+    s.result.close()
+    s.bad_b.close()
+    s.bad_a.close()
+    s.scratch_b.close()
+    s.scratch_a.close()
+    s.merge_pipe.close()
+    s.select_pipe.close()
+}

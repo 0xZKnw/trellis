@@ -1,0 +1,204 @@
+/// Metal storage shared by the two sharded Mul1 text decoders. Only the
+/// non-routed weights and a fixed set of expert slots live on the device.
+/// Slot contents are replaced only after the previous submission has drained.
+namespace lfm3
+
+struct MoeBank {
+    dev: metal.Device,
+    queue: metal.Queue,
+    shards: NanoShards,
+    weights: Weights,
+    kernels: MoeProjection,
+    fast_kernels: lfm3_qwen.QwenProjection,
+    use_fast: bool,
+    tmp_in: metal.Buffer,
+    tmp_out: metal.Buffer,
+    marker: metal.Buffer,
+}
+
+fn MoeBank.open(dev: metal.Device, dir: str) -> MoeBank needs { std.sys.Fs, metal.MetalSys } fails { metal.Error } {
+    MoeBank.open_mode(dev, dir, false)?
+}
+
+fn MoeBank.open_fast(dev: metal.Device, dir: str) -> MoeBank needs { std.sys.Fs, metal.MetalSys } fails { metal.Error } {
+    MoeBank.open_mode(dev, dir, true)?
+}
+
+priv fn MoeBank.open_mode(dev: metal.Device, dir: str, fast: bool) -> MoeBank needs { std.sys.Fs, metal.MetalSys } fails { metal.Error } {
+    let shards = NanoShards.open(dir)?
+    errdefer shards.close()
+    let queue = dev.new_queue()?
+    errdefer queue.close()
+    let tmp_in = dev.new_buffer(12288 * 2)?
+    errdefer tmp_in.close()
+    let tmp_out = dev.new_buffer(262144 * 4)?
+    errdefer tmp_out.close()
+    let marker = dev.new_buffer(4)?
+    let weights = Weights {
+        name_index: std.Map.with_capacity<str, u64>(2048),
+        buffers: Vec.with_capacity<metal.Buffer>(2048),
+        matrix_index: std.Map.with_capacity<str, u64>(512),
+        matrices: Vec.with_capacity<exl3.Matrix>(512),
+    }
+    let kernels = if fast {
+        MoeProjection.empty()
+    } else {
+        MoeProjection.new(dev)?
+    }
+    let fast_kernels = if fast {
+        // Qwen4/Cyber only (open_fast): selective K=5/K=6 instance (4 pipes).
+        lfm3_qwen.QwenProjection.new_qwen(dev)?
+    } else {
+        lfm3_qwen.QwenProjection.empty()
+    }
+    MoeBank { dev: dev.clone(), queue, shards, weights, kernels, fast_kernels, use_fast: fast, tmp_in, tmp_out, marker }
+}
+
+fn MoeBank.close(move b: MoeBank) needs { std.sys.Fs, metal.MetalSys } {
+    b.shards.close()
+    b.weights.close()
+    b.fast_kernels.close()
+    b.kernels.close()
+    b.tmp_in.close()
+    b.tmp_out.close()
+    b.marker.close()
+    b.queue.close()
+}
+
+fn MoeBank.get(b: MoeBank, key: str) -> metal.Buffer fails { metal.Error } {
+    b.weights.get(key)?
+}
+
+fn MoeBank.zero(b: MoeBank, key: str) needs { metal.MetalSys } fails { metal.Error } {
+    let dst = b.get(key)?
+    let zero = std.bytes.Bytes.zeroed(dst.length())
+    dst.write(0, zero.view_of())?
+}
+
+fn MoeBank.store(mut b: MoeBank, key: str, move buf: metal.Buffer) needs { metal.MetalSys } fails { metal.Error } {
+    if b.weights.name_index.lookup_str(key) is .Some(_) {
+        buf.close()
+        fail metal.Error { message: "duplicate buffer: $key" }
+    }
+    b.weights.name_index.insert(key.clone(), b.weights.buffers.len())
+    b.weights.buffers.push(buf)
+}
+
+fn MoeBank.alloc(mut b: MoeBank, key: str, bytes: u64) needs { metal.MetalSys } fails { metal.Error } {
+    let buf = b.dev.new_buffer(bytes)?
+    b.store(key, move buf)?
+    b.zero(key)?
+}
+
+fn MoeBank.tensor(mut b: MoeBank, name: str, dtype: str, shape: [u64]) needs { std.sys.Fs, metal.MetalSys } fails { metal.Error } {
+    b.shards.require(name, dtype, shape)?
+    let buf = b.shards.upload(b.dev, name)?
+    b.store(name, move buf)?
+}
+
+fn MoeBank.reserve(mut b: MoeBank, key: str, rows: u64, cols: u64, rate2: u64) needs { metal.MetalSys } fails { metal.Error } {
+    let m = exl3.Matrix.new(rows, cols, rate2, .Mul1)?
+    let packed = b.dev.new_buffer(m.packed_bytes())?
+    b.store("$key.trellis", move packed)?
+    let suh = b.dev.new_buffer(rows * 2)?
+    b.store("$key.suh", move suh)?
+    let svh = b.dev.new_buffer(cols * 2)?
+    b.store("$key.svh", move svh)?
+    b.weights.matrix_index.insert(key.clone(), b.weights.matrices.len())
+    b.weights.matrices.push(m)
+}
+
+fn MoeBank.fetch(mut b: MoeBank, key: str, name: str) needs { std.sys.Fs, metal.MetalSys } fails { metal.Error } {
+    let m = b.weights.matrix(key)?
+    b.shards.require("$name.mul1", "I32", [])?
+    b.shards.require("$name.suh", "F16", [m.rows])?
+    b.shards.require("$name.svh", "F16", [m.cols])?
+    b.shards.require("$name.trellis", "I16", [m.rows / 16, m.cols / 16, m.rate2 * 8])?
+    b.shards.copy_into("$name.mul1", b.marker)?
+    let raw: [u8; 4] = [0; 4]
+    b.marker.read(0, mut raw)?
+    if read_u32_le(raw) != 0x83dcd12du32 {
+        fail metal.Error { message: "invalid EXL3 Mul1 marker: $name" }
+    }
+    let suh = b.get("$key.suh")?
+    let svh = b.get("$key.svh")?
+    let packed = b.get("$key.trellis")?
+    b.shards.copy_into("$name.suh", suh)?
+    b.shards.copy_into("$name.svh", svh)?
+    b.shards.copy_into("$name.trellis", packed)?
+}
+
+fn MoeBank.linear(mut b: MoeBank, name: str, rows: u64, cols: u64, rate2: u64) needs { std.sys.Fs, metal.MetalSys } fails { metal.Error } {
+    b.reserve(name, rows, cols, rate2)?
+    b.fetch(name, name)?
+}
+
+fn MoeBank.project(b: MoeBank, enc: metal.Encoder, key: str, x: metal.Buffer, y: metal.Buffer) needs { metal.MetalSys } fails { metal.Error } {
+    if b.use_fast {
+        b.fast_kernels.project(enc, b.weights.matrix(key)?, b.get("$key.trellis")?, b.get("$key.suh")?, b.get("$key.svh")?, x, y, b.tmp_in, b.tmp_out)?
+    } else {
+        b.kernels.project(enc, b.weights.matrix(key)?, b.get("$key.trellis")?, b.get("$key.suh")?, b.get("$key.svh")?, x, y, b.tmp_in, b.tmp_out)?
+    }
+}
+
+/// Projection with the shared-FFN clamped-squared ReLU fused into the
+/// prologue (Nano path, !use_fast): identical to relu2(x, m.rows, false)
+/// followed by project(key, x, y), with 3 dispatches instead of 4 and no
+/// mutation of x. The fast Qwen path falls back to that exact two-step form.
+fn MoeBank.project_relu2(b: MoeBank, o: NanoOps, enc: metal.Encoder, key: str, x: metal.Buffer, y: metal.Buffer) needs { metal.MetalSys } fails { metal.Error } {
+    let m = b.weights.matrix(key)?
+    if b.use_fast {
+        o.relu2(enc, x, m.rows, false)?
+        b.fast_kernels.project(enc, m, b.get("$key.trellis")?, b.get("$key.suh")?, b.get("$key.svh")?, x, y, b.tmp_in, b.tmp_out)?
+    } else {
+        b.kernels.project_relu2(enc, m, b.get("$key.trellis")?, b.get("$key.suh")?, b.get("$key.svh")?, x, y, b.tmp_in, b.tmp_out)?
+    }
+}
+
+/// Nano routed FFN tail: the up_proj prologue vector must already have been
+/// written to b.tmp_in by NanoOps.combine_prologue. Runs K=6 QMV + fused
+/// epilogue that adds y, updates the three streams and applies the FFN writer
+/// (same arithmetic as project(key) -> add -> write). Nano (!use_fast) only.
+fn MoeBank.project_up_add_write(b: MoeBank, enc: metal.Encoder, key: str, streams: metal.Buffer, retention_logit: metal.Buffer, write_logit: metal.Buffer, y: metal.Buffer) needs { metal.MetalSys } fails { metal.Error } {
+    if b.use_fast {
+        fail metal.Error { message: "lfm3: project_up_add_write requires the Nano projection path" }
+    }
+    let m = b.weights.matrix(key)?
+    b.kernels.project_add_write_from_prologue(enc, m, b.get("$key.trellis")?, b.get("$key.svh")?, b.tmp_in, b.tmp_out, streams, retention_logit, write_logit, y)?
+}
+
+fn MoeBank.project_batch_k6(
+    b: MoeBank,
+    enc: metal.Encoder,
+    count: u64,
+    rows: u64,
+    cols: [u64; 4],
+    k0: str,
+    k1: str,
+    k2: str,
+    k3: str,
+    x: metal.Buffer,
+    ys: [metal.Buffer; 4],
+) needs { metal.MetalSys } fails { metal.Error } {
+    let packed: [metal.Buffer; 4] = [
+        b.get("$k0.trellis")?,
+        b.get("$k1.trellis")?,
+        b.get("$k2.trellis")?,
+        b.get("$k3.trellis")?,
+    ]
+    let suh: [metal.Buffer; 4] = [
+        b.get("$k0.suh")?,
+        b.get("$k1.suh")?,
+        b.get("$k2.suh")?,
+        b.get("$k3.suh")?,
+    ]
+    let svh: [metal.Buffer; 4] = [
+        b.get("$k0.svh")?,
+        b.get("$k1.svh")?,
+        b.get("$k2.svh")?,
+        b.get("$k3.svh")?,
+    ]
+    b.kernels.project_batch_k6(
+        enc, count, rows, cols, packed, suh, svh, x, ys, b.tmp_in, b.tmp_out,
+    )?
+}

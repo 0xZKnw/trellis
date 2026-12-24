@@ -1,0 +1,2292 @@
+/// Grouped EXL3 Mul1 (K=2 / rate2 4) projections for the Mistral Nano
+/// and Qwen4 routed experts.
+///
+/// Projects `count` experts in one encoder sequence of three dispatches
+/// (prologue, QMV, epilogue) instead of `count` separate three-dispatch
+/// projections. Each expert selects its weights from contiguous weight pools
+/// with `ids[expert]`; the arithmetic of every individual expert is the same
+/// as lfm3.MoeProjection.project (Mul1 K=2), so every FP32 output element is
+/// bit-identical to a separate single-expert projection.
+///
+/// Buffer contract:
+/// - `packed`: `capacity` contiguous K=2 Mul1 matrices, each
+///   `rows * cols / 4` bytes (rows, cols multiples of 128).
+/// - `suh`: `capacity` contiguous [rows] F16 vectors (rows * 2 bytes each).
+/// - `svh`: `capacity` contiguous [cols] F16 vectors (cols * 2 bytes each).
+/// - `ids`: `count` u32 expert indices into the three pools.
+/// - `x`: FP32 [rows] when `broadcast` is true, otherwise FP32 [count, rows].
+/// - `y`: FP32 [count, cols].
+///
+/// `Grouped.project_records` offers the same arithmetic over per-expert packed
+/// record buffers: each record is `record_stride` bytes at
+/// `records + slot * record_stride`, with `slot = slot_map[ids[expert]]`
+/// (raw expert id in `ids`, 256-entry u32 map) and the suh/svh/trellis
+/// payloads at byte offsets `suh_off`, `svh_off`, `trellis_off` inside the
+/// record. In record mode ids >= 256 and mapped slots >= capacity are skipped.
+/// In pool mode (`project`) buffers 5/6 are bound to dummy valid buffers and
+/// the same kernels take the `recorded == 0` path.
+///
+/// `tmp_in` (F16 [count, rows]) and `tmp_out` (FP32 [count, cols]) are owned
+/// scratch buffers allocated by Grouped.new for the maximum 4096 * 10
+/// elements each. The caller owns the encoder's end/commit/wait lifecycle.
+///
+/// Bit-exact optimizations over the reference grouped kernels:
+/// - prologue / epilogues: register-only 128-point FWHT (one 32-lane SIMD
+///   group per 128-element block, four values per lane) replacing the
+///   threadgroup array and its nine barriers; the butterfly order, stride-8
+///   and final FP16 roundings, INV128 scaling and W1 overflow fallback are
+///   unchanged;
+/// - Mul1 lookup: direct half bit pattern (0x6400 + byte-sum, exact for all
+///   65536 states) and paired half2 FMA, identical to two scalar half FMAs;
+/// - K=2 state extraction uses only the 32-bit word (all eight windows lie in
+///   bits 2..31 of the low 32-bit window), identical states to the 64-bit
+///   form;
+/// - QMV processes two adjacent 16-column tiles per 256-thread group to share
+///   the x load/conversion per row tile and halve the loop/pointer overhead;
+///   each column keeps its exact original per-lane accumulation order
+///   (t = t0, t0+8, ...) and its exact 32-partial SIMD reduction;
+/// - one-tile software lookahead prefetches the next packed words and x
+///   before decoding/accumulating the current tile;
+/// - XOR-swizzled partial store also in the single `grouped_qmv_mul1_k2`
+///   kernel (the batch path already had it), removing its 8-way bank conflict;
+/// - `project_nano_ffn`: 5-dispatch Nano 10-expert W1 768x4096 ->
+///   relu2_routed -> W2 4096x768 chain (W1 epilogue and W2 prologue fused in
+///   `grouped_nano_w1_relu2_in2`, no hidden FFN buffer round-trip).
+namespace lfm3
+
+const GROUPED_TMP_ELEMS: u64 = 4096u64 * 10u64
+const GROUPED_NANO_TMP2_OFF_BYTES: u64 = 16384u64
+const GROUPED_BATCH_PAIRS: u64 = 1024u64
+const GROUPED_BATCH_MAX_DIM: u64 = 2048u64
+const GROUPED_BATCH_LIST_STRIDE: u64 = 1024u64
+
+/// Maximum routed pair assignments per batched projection (T=128 * top-8).
+pub fn grouped_batch_max_pairs() -> u64 {
+    GROUPED_BATCH_PAIRS
+}
+
+/// Per-expert pair-list stride in u32 elements (must match the MSL literal
+/// 1024u in grouped_build_expert_lists / grouped_qmv_mul1_k2_batch/mpp).
+pub fn grouped_batch_list_stride_elems() -> u64 {
+    GROUPED_BATCH_LIST_STRIDE
+}
+
+pub struct Grouped {
+    in_pipe: metal.Pipeline,
+    in_batch_pipe: metal.Pipeline,
+    qmv2_pipe: metal.Pipeline,
+    qmv_batch_pipe: metal.Pipeline,
+    build_pipe: metal.Pipeline,
+    out_pipe: metal.Pipeline,
+    out_w1_pipe: metal.Pipeline,
+    nano_w1_pipe: metal.Pipeline,
+    tmp_in: metal.Buffer,
+    tmp_out: metal.Buffer,
+    pair_counts: metal.Buffer,
+    pair_lists: metal.Buffer,
+}
+
+const GROUPED_MSL: str = """
+#include <metal_stdlib>
+using namespace metal;
+
+struct GroupedShape {
+    uint rows;
+    uint cols;
+    uint capacity;
+    uint broadcast;
+    uint recorded;
+    uint record_stride;
+    uint suh_off;
+    uint svh_off;
+    uint trellis_off;
+};
+
+constant float GROUPED_INV128 = 0.08838834764831845f;
+
+// Register-only 128-point Walsh-Hadamard transform: one 32-lane SIMD group
+// holds one 128-element block as four values per lane (lane + 32*j).  The
+// butterfly order and the stride-8 / final FP16 roundings are identical to
+// the former threadgroup implementation.
+inline half4 grouped_fwht128_rounded(float4 v, uint lane) {
+    #pragma unroll
+    for (uint step = 0u; step < 5u; ++step) {
+        ushort bit = ushort(1u << step);
+        float px = simd_shuffle_xor(v.x, bit);
+        float py = simd_shuffle_xor(v.y, bit);
+        float pz = simd_shuffle_xor(v.z, bit);
+        float pw = simd_shuffle_xor(v.w, bit);
+        bool hi = (lane & uint(bit)) != 0u;
+        v.x = hi ? px - v.x : v.x + px;
+        v.y = hi ? py - v.y : v.y + py;
+        v.z = hi ? pz - v.z : v.z + pz;
+        v.w = hi ? pw - v.w : v.w + pw;
+        if (step == 3u) {
+            v.x = float(half(v.x));
+            v.y = float(half(v.y));
+            v.z = float(half(v.z));
+            v.w = float(half(v.w));
+        }
+    }
+    float a0 = v.x + v.y;
+    float a1 = v.x - v.y;
+    float a2 = v.z + v.w;
+    float a3 = v.z - v.w;
+    return half4(half(a0 + a2), half(a1 + a3), half(a0 - a2), half(a1 - a3));
+}
+
+// Wide FP32 variant of the same butterfly tree with no intermediate or final
+// FP16 rounding.
+inline float4 grouped_fwht128_fp32(float4 v, uint lane) {
+    #pragma unroll
+    for (uint step = 0u; step < 5u; ++step) {
+        ushort bit = ushort(1u << step);
+        float px = simd_shuffle_xor(v.x, bit);
+        float py = simd_shuffle_xor(v.y, bit);
+        float pz = simd_shuffle_xor(v.z, bit);
+        float pw = simd_shuffle_xor(v.w, bit);
+        bool hi = (lane & uint(bit)) != 0u;
+        v.x = hi ? px - v.x : v.x + px;
+        v.y = hi ? py - v.y : v.y + py;
+        v.z = hi ? pz - v.z : v.z + pz;
+        v.w = hi ? pw - v.w : v.w + pw;
+    }
+    float a0 = v.x + v.y;
+    float a1 = v.x - v.y;
+    float a2 = v.z + v.w;
+    float a3 = v.z - v.w;
+    return float4(a0 + a2, a1 + a3, a0 - a2, a1 - a3);
+}
+
+struct GroupedFwhtPair {
+    half4 narrow;
+    float4 wide;
+};
+
+// Narrow (FP16-rounded at stride 8 and at the end) and wide (pure FP32)
+// transforms evaluated together for the W1 overflow epilogue.
+inline GroupedFwhtPair grouped_fwht128_pair(float4 n, float4 w, uint lane) {
+    #pragma unroll
+    for (uint step = 0u; step < 5u; ++step) {
+        ushort bit = ushort(1u << step);
+        float nx = simd_shuffle_xor(n.x, bit);
+        float ny = simd_shuffle_xor(n.y, bit);
+        float nz = simd_shuffle_xor(n.z, bit);
+        float nw = simd_shuffle_xor(n.w, bit);
+        float wx = simd_shuffle_xor(w.x, bit);
+        float wy = simd_shuffle_xor(w.y, bit);
+        float wz = simd_shuffle_xor(w.z, bit);
+        float ww = simd_shuffle_xor(w.w, bit);
+        bool hi = (lane & uint(bit)) != 0u;
+        n.x = hi ? nx - n.x : n.x + nx;
+        n.y = hi ? ny - n.y : n.y + ny;
+        n.z = hi ? nz - n.z : n.z + nz;
+        n.w = hi ? nw - n.w : n.w + nw;
+        w.x = hi ? wx - w.x : w.x + wx;
+        w.y = hi ? wy - w.y : w.y + wy;
+        w.z = hi ? wz - w.z : w.z + wz;
+        w.w = hi ? ww - w.w : w.w + ww;
+        if (step == 3u) {
+            n.x = float(half(n.x));
+            n.y = float(half(n.y));
+            n.z = float(half(n.z));
+            n.w = float(half(n.w));
+        }
+    }
+    float na0 = n.x + n.y;
+    float na1 = n.x - n.y;
+    float na2 = n.z + n.w;
+    float na3 = n.z - n.w;
+    float wa0 = w.x + w.y;
+    float wa1 = w.x - w.y;
+    float wa2 = w.z + w.w;
+    float wa3 = w.z - w.w;
+    GroupedFwhtPair out;
+    out.narrow = half4(half(na0 + na2), half(na1 + na3), half(na0 - na2), half(na1 - na3));
+    out.wide = float4(wa0 + wa2, wa1 + wa3, wa0 - wa2, wa1 - wa3);
+    return out;
+}
+
+// Identical to moe_project_in, one 128-element block per warp; four warps per
+// threadgroup, dispatched as (ceil(rows/128 / 4), count). broadcast selects
+// x[col] or x[expert, col].
+kernel void grouped_project_in(device const float* x [[buffer(0)]],
+                               device const half* suh [[buffer(1)]],
+                               device const uint* ids [[buffer(2)]],
+                               device half* tmp [[buffer(3)]],
+                               constant GroupedShape& m [[buffer(4)]],
+                               device const uchar* records [[buffer(5)]],
+                               device const uint* slot_map [[buffer(6)]],
+                               uint2 group [[threadgroup_position_in_grid]],
+                               uint warp [[simdgroup_index_in_threadgroup]],
+                               uint lane [[thread_index_in_simdgroup]]) {
+    uint colblock = group.x * 4u + warp;
+    uint nblocks = m.rows / 128u;
+    if (colblock >= nblocks) return;
+    uint expert = group.y;
+    uint slot = ids[expert];
+    if (m.recorded != 0u) {
+        if (slot >= 256u) return;
+        slot = slot_map[slot];
+    }
+    if (slot >= m.capacity) return;
+    uint col = colblock * 128u + lane;
+    ulong x_base = m.broadcast != 0u ? 0ul : ulong(expert) * ulong(m.rows);
+    device const half* suh_slot;
+    if (m.recorded != 0u) {
+        suh_slot = (device const half*)(records + ulong(slot) * ulong(m.record_stride) + ulong(m.suh_off));
+    } else {
+        suh_slot = suh + ulong(slot) * ulong(m.rows);
+    }
+    device const float* xp = x + x_base + ulong(col);
+    device const half* sp = suh_slot + ulong(col);
+    float4 xv = float4(xp[0], xp[32], xp[64], xp[96]);
+    half4 su = half4(sp[0], sp[32], sp[64], sp[96]);
+    half s0 = half(xv.x) * su.x;
+    half s1 = half(xv.y) * su.y;
+    half s2 = half(xv.z) * su.z;
+    half s3 = half(xv.w) * su.w;
+    float4 v = float4(float(s0), float(s1), float(s2), float(s3));
+    half4 r = grouped_fwht128_rounded(v, lane);
+    device half* tp = tmp + ulong(expert) * ulong(m.rows) + ulong(col);
+    tp[0] = half(float(r.x) * GROUPED_INV128);
+    tp[32] = half(float(r.y) * GROUPED_INV128);
+    tp[64] = half(float(r.z) * GROUPED_INV128);
+    tp[96] = half(float(r.w) * GROUPED_INV128);
+}
+
+// Batched prologue variant: one warp per 128-row block and pair.  pair p
+// reads x[(p / repeat) * rows + col] so repeat=8 consumes the routed tensor
+// [tokens, rows] directly (token = p >> 3) without an x8 expansion, while
+// tmp_in keeps its per-pair layout.  repeat == 1 is the former prologue.
+kernel void grouped_project_in_batch(device const float* x [[buffer(0)]],
+                                     device const half* suh [[buffer(1)]],
+                                     device const uint* ids [[buffer(2)]],
+                                     device half* tmp [[buffer(3)]],
+                                     constant GroupedShape& m [[buffer(4)]],
+                                     device const uchar* records [[buffer(5)]],
+                                     device const uint* slot_map [[buffer(6)]],
+                                     constant uint& repeat [[buffer(7)]],
+                                     uint2 group [[threadgroup_position_in_grid]],
+                                     uint warp [[simdgroup_index_in_threadgroup]],
+                                     uint lane [[thread_index_in_simdgroup]]) {
+    uint colblock = group.x * 4u + warp;
+    uint nblocks = m.rows / 128u;
+    if (colblock >= nblocks) return;
+    uint pair = group.y;
+    uint slot = ids[pair];
+    if (m.recorded != 0u) {
+        if (slot >= 256u) return;
+        slot = slot_map[slot];
+    }
+    if (slot >= m.capacity) return;
+    uint col = colblock * 128u + lane;
+    uint rep = repeat == 0u ? 1u : repeat;
+    ulong x_base = m.broadcast != 0u ? 0ul : ulong(pair / rep) * ulong(m.rows);
+    device const half* suh_slot;
+    if (m.recorded != 0u) {
+        suh_slot = (device const half*)(records + ulong(slot) * ulong(m.record_stride) + ulong(m.suh_off));
+    } else {
+        suh_slot = suh + ulong(slot) * ulong(m.rows);
+    }
+    device const float* xp = x + x_base + ulong(col);
+    device const half* sp = suh_slot + ulong(col);
+    float4 xv = float4(xp[0], xp[32], xp[64], xp[96]);
+    half4 su = half4(sp[0], sp[32], sp[64], sp[96]);
+    half s0 = half(xv.x) * su.x;
+    half s1 = half(xv.y) * su.y;
+    half s2 = half(xv.z) * su.z;
+    half s3 = half(xv.w) * su.w;
+    float4 v = float4(float(s0), float(s1), float(s2), float(s3));
+    half4 r = grouped_fwht128_rounded(v, lane);
+    device half* tp = tmp + ulong(pair) * ulong(m.rows) + ulong(col);
+    tp[0] = half(float(r.x) * GROUPED_INV128);
+    tp[32] = half(float(r.y) * GROUPED_INV128);
+    tp[64] = half(float(r.z) * GROUPED_INV128);
+    tp[96] = half(float(r.w) * GROUPED_INV128);
+}
+
+// EXL3 Mul1 codebook lookup, bit-identical to exl3 lookup(ushort, 2).
+// For every 16-bit state the integer sum is in [1024, 2044], exactly the
+// half exponent 10 range, so as_type<half>(0x6400 + sum) is bit-identical to
+// half(1024 + sum) without an int-to-half conversion.
+inline uint grouped_mul1_half_bits(ushort s) {
+    uint v = uint(s) * 0x83dcd12du;
+    uint sums = (v & 0x00ff00ffu) + ((v >> 8u) & 0x00ff00ffu);
+    return 0x6400u + (sums & 65535u) + (sums >> 16u);
+}
+
+// Two independent scalar half FMAs (fma(h, 0x1eee, 0xc931)) packed as one
+// half2 FMA; lane-wise identical rounding and conversion to float2.
+inline float2 grouped_mul1_lookup2(ushort s0, ushort s1) {
+    uint h0 = grouped_mul1_half_bits(s0);
+    uint h1 = grouped_mul1_half_bits(s1);
+    half2 h = as_type<half2>(h0 | (h1 << 16u));
+    half2 w = fma(h, as_type<half2>(0x1eee1eeeu), as_type<half2>(0xc931c931u));
+    return float2(w);
+}
+
+struct GroupedW8 {
+    float4 lo;
+    float4 hi;
+};
+
+// Eight consecutive 16-bit states from the 32-bit K=2 packed stream window.
+// State j (j=0..7) is the 16-bit window starting at bit (16 - 2*j) of the low
+// word; this is exactly the old 64-bit (lo, hi) extraction truncated to the
+// low 32 bits, since all eight windows end at or below bit 31.
+inline GroupedW8 grouped_fast_weights_k2(uint lo) {
+    ushort s0 = ushort(lo >> 16u);
+    ushort s1 = ushort(lo >> 14u);
+    ushort s2 = ushort(lo >> 12u);
+    ushort s3 = ushort(lo >> 10u);
+    ushort s4 = ushort(lo >> 8u);
+    ushort s5 = ushort(lo >> 6u);
+    ushort s6 = ushort(lo >> 4u);
+    ushort s7 = ushort(lo >> 2u);
+    float2 p01 = grouped_mul1_lookup2(s0, s1);
+    float2 p23 = grouped_mul1_lookup2(s2, s3);
+    float2 p45 = grouped_mul1_lookup2(s4, s5);
+    float2 p67 = grouped_mul1_lookup2(s6, s7);
+    GroupedW8 out;
+    out.lo = float4(p01.x, p01.y, p23.x, p23.y);
+    out.hi = float4(p45.x, p45.y, p67.x, p67.y);
+    return out;
+}
+
+// Coalesced 16-column QMV tile pair for one (column-tile pair, expert) group.
+// Two adjacent 16-column tiles share the x load/conversion and loop control;
+// every column keeps the exact reference accumulation order and 32-partial
+// SIMD reduction. Each SIMD group walks rows/128 tiles with one-tile lookahead.
+kernel void grouped_qmv_mul1_k2(device const uint* packed [[buffer(0)]],
+                                device const half2* tmp_in [[buffer(1)]],
+                                device float* raw_out [[buffer(2)]],
+                                device const uint* ids [[buffer(3)]],
+                                constant GroupedShape& m [[buffer(4)]],
+                                device const uchar* records [[buffer(5)]],
+                                device const uint* slot_map [[buffer(6)]],
+                                uint2 group [[threadgroup_position_in_grid]],
+                                uint simd [[simdgroup_index_in_threadgroup]],
+                                uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float partials[1024];
+    uint col_tile = group.x * 2u;
+    uint expert = group.y;
+    uint slot = ids[expert];
+    if (m.recorded != 0u) {
+        if (slot >= 256u) return;
+        slot = slot_map[slot];
+    }
+    if (slot >= m.capacity) return;
+    uint r = lane & 3u;
+    uint c = lane >> 2u;
+    uint t0 = simd;
+    // K=2 fast window: 16 tile words, two adjacent words per lane.
+    uint base = 32u * c + 8u * r;
+    uint start = (base + 1u) * 2u + (base == 0u ? 16u * 32u : 0u) - 16u;
+    uint offset = ((8u * r + 1u) * 2u - 16u) & 31u;
+    uint i0 = start >> 5u;
+    uint i1 = i0 + 1u;
+    if (i1 == 16u) i1 = 0u;
+    uint col_tiles = m.cols / 16u;
+    uint iters = m.rows / 128u;
+    ulong words_per_expert = ulong(m.rows / 16u) * ulong(col_tiles) * 16ul;
+    uint stride = 128u * col_tiles;
+    device const uint* w_base;
+    if (m.recorded != 0u) {
+        w_base = (device const uint*)(records + ulong(slot) * ulong(m.record_stride) + ulong(m.trellis_off));
+    } else {
+        w_base = packed + ulong(slot) * words_per_expert;
+    }
+    device const uint* w = w_base + ulong(t0 * col_tiles + col_tile) * 16ul;
+    device const half2* xp = tmp_in + ulong(expert) * ulong(m.rows / 2u) + t0 * 8u + r;
+    // Preload the first row tile.
+    uint a0 = w[i0];
+    uint a1 = w[i1];
+    uint b0 = w[16u + i0];
+    uint b1 = w[16u + i1];
+    half2 x0 = xp[0];
+    half2 x1 = xp[4];
+    float2 acc_a = float2(0.0f, 0.0f);
+    float2 acc_b = float2(0.0f, 0.0f);
+    for (uint it = 1u; it < iters; ++it) {
+        w += stride;
+        xp += 64u;
+        // Issue the next-tile loads before decoding the current tile.
+        uint na0 = w[i0];
+        uint na1 = w[i1];
+        uint nb0 = w[16u + i0];
+        uint nb1 = w[16u + i1];
+        half2 nx0 = xp[0];
+        half2 nx1 = xp[4];
+        float4 xf = float4(half4(x0, x1));
+        uint wa_lo = (a0 << offset) | (a1 >> (32u - offset));
+        uint wb_lo = (b0 << offset) | (b1 >> (32u - offset));
+        GroupedW8 wa = grouped_fast_weights_k2(wa_lo);
+        GroupedW8 wb = grouped_fast_weights_k2(wb_lo);
+        acc_a.x += dot(xf, wa.lo);
+        acc_a.y += dot(xf, wa.hi);
+        acc_b.x += dot(xf, wb.lo);
+        acc_b.y += dot(xf, wb.hi);
+        a0 = na0;
+        a1 = na1;
+        b0 = nb0;
+        b1 = nb1;
+        x0 = nx0;
+        x1 = nx1;
+    }
+    float4 xf = float4(half4(x0, x1));
+    uint wa_lo = (a0 << offset) | (a1 >> (32u - offset));
+    uint wb_lo = (b0 << offset) | (b1 >> (32u - offset));
+    GroupedW8 wa = grouped_fast_weights_k2(wa_lo);
+    GroupedW8 wb = grouped_fast_weights_k2(wb_lo);
+    acc_a.x += dot(xf, wa.lo);
+    acc_a.y += dot(xf, wa.hi);
+    acc_b.x += dot(xf, wb.lo);
+    acc_b.y += dot(xf, wb.hi);
+    uint l_old = 4u * t0 + r;
+    // Same XOR-swizzle as grouped_qmv_batch_run: removes the 8-way bank
+    // conflict on the 32-lane partial store without changing any slot's value.
+    uint idx = l_old ^ (4u * c);
+    partials[c * 32u + idx] = acc_a.x;
+    partials[(c + 8u) * 32u + idx] = acc_a.y;
+    partials[(c + 16u) * 32u + idx] = acc_b.x;
+    partials[(c + 24u) * 32u + idx] = acc_b.y;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    device float* out = raw_out + ulong(expert) * ulong(m.cols);
+    uint slot_out = simd * 2u;
+    for (uint u = 0u; u < 2u; ++u) {
+        uint s = slot_out + u;
+        uint ridx = lane ^ ((s & 7u) * 4u);
+        float total_a = simd_sum(partials[s * 32u + ridx]);
+        float total_b = simd_sum(partials[(s + 16u) * 32u + ridx]);
+        if (lane == 0u) {
+            uint local_c = s & 7u;
+            uint col = col_tile * 16u + local_c + (s >= 8u ? 8u : 0u);
+            out[col] = total_a;
+            out[col + 16u] = total_b;
+        }
+    }
+}
+
+// Narrow epilogue: identical to moe_project_out per 128-column block; one
+// warp per block, four warps per threadgroup.
+kernel void grouped_project_out(device const float* raw [[buffer(0)]],
+                                device const half* svh [[buffer(1)]],
+                                device const uint* ids [[buffer(2)]],
+                                device float* y [[buffer(3)]],
+                                constant GroupedShape& m [[buffer(4)]],
+                                device const uchar* records [[buffer(5)]],
+                                device const uint* slot_map [[buffer(6)]],
+                                uint2 group [[threadgroup_position_in_grid]],
+                                uint warp [[simdgroup_index_in_threadgroup]],
+                                uint lane [[thread_index_in_simdgroup]]) {
+    uint colblock = group.x * 4u + warp;
+    uint nblocks = m.cols / 128u;
+    if (colblock >= nblocks) return;
+    uint expert = group.y;
+    uint slot = ids[expert];
+    if (m.recorded != 0u) {
+        if (slot >= 256u) return;
+        slot = slot_map[slot];
+    }
+    if (slot >= m.capacity) return;
+    uint col = colblock * 128u + lane;
+    ulong output = ulong(expert) * ulong(m.cols) + ulong(col);
+    device const half* svh_slot;
+    if (m.recorded != 0u) {
+        svh_slot = (device const half*)(records + ulong(slot) * ulong(m.record_stride) + ulong(m.svh_off));
+    } else {
+        svh_slot = svh + ulong(slot) * ulong(m.cols);
+    }
+    device const float* rp = raw + output;
+    float4 rv = float4(rp[0], rp[32], rp[64], rp[96]);
+    float4 v = float4(float(half(rv.x)), float(half(rv.y)),
+                      float(half(rv.z)), float(half(rv.w)));
+    half4 r = grouped_fwht128_rounded(v, lane);
+    device const half* sp = svh_slot + ulong(col);
+    half4 sv = half4(sp[0], sp[32], sp[64], sp[96]);
+    half rot0 = half(float(r.x) * GROUPED_INV128);
+    half rot1 = half(float(r.y) * GROUPED_INV128);
+    half rot2 = half(float(r.z) * GROUPED_INV128);
+    half rot3 = half(float(r.w) * GROUPED_INV128);
+    device float* yp = y + output;
+    yp[0] = float(rot0 * sv.x);
+    yp[32] = float(rot1 * sv.y);
+    yp[64] = float(rot2 * sv.z);
+    yp[96] = float(rot3 * sv.w);
+}
+
+// Routed expert W1 epilogue for the wide Nano fallback (768 x 4096, K=2):
+// normal path identical to moe_project_out; where the narrow half result is
+// non-finite, use the FP32 Hadamard result rounded to half (moe_project_out_w1).
+inline float grouped_out_w1_value(half rounded, float wide, half sv) {
+    half rotated = half(float(rounded) * GROUPED_INV128);
+    half scaled = rotated * sv;
+    if ((as_type<ushort>(scaled) & 0x7c00u) == 0x7c00u) {
+        half fallback = half((wide * GROUPED_INV128) * float(sv));
+        return float(fallback);
+    }
+    return float(scaled);
+}
+
+// LFM3_GROUPED_QWEN drops the Nano W1 epilogue (rows 768 x cols 4096) and
+// optionally the SIMT batch QMV (when GroupedMpp / MPP is active).
+#ifndef LFM3_GROUPED_QWEN
+kernel void grouped_project_out_w1(device const float* raw [[buffer(0)]],
+                                   device const half* svh [[buffer(1)]],
+                                   device const uint* ids [[buffer(2)]],
+                                   device float* y [[buffer(3)]],
+                                   constant GroupedShape& m [[buffer(4)]],
+                                   device const uchar* records [[buffer(5)]],
+                                   device const uint* slot_map [[buffer(6)]],
+                                   uint2 group [[threadgroup_position_in_grid]],
+                                   uint warp [[simdgroup_index_in_threadgroup]],
+                                   uint lane [[thread_index_in_simdgroup]]) {
+    uint colblock = group.x * 4u + warp;
+    uint nblocks = m.cols / 128u;
+    if (colblock >= nblocks) return;
+    uint expert = group.y;
+    uint slot = ids[expert];
+    if (m.recorded != 0u) {
+        if (slot >= 256u) return;
+        slot = slot_map[slot];
+    }
+    if (slot >= m.capacity) return;
+    uint col = colblock * 128u + lane;
+    ulong output = ulong(expert) * ulong(m.cols) + ulong(col);
+    device const half* svh_slot;
+    if (m.recorded != 0u) {
+        svh_slot = (device const half*)(records + ulong(slot) * ulong(m.record_stride) + ulong(m.svh_off));
+    } else {
+        svh_slot = svh + ulong(slot) * ulong(m.cols);
+    }
+    device const float* rp = raw + output;
+    float4 rv = float4(rp[0], rp[32], rp[64], rp[96]);
+    float4 narrow_in = float4(float(half(rv.x)), float(half(rv.y)),
+                              float(half(rv.z)), float(half(rv.w)));
+    GroupedFwhtPair p = grouped_fwht128_pair(narrow_in, rv, lane);
+    device const half* sp = svh_slot + ulong(col);
+    half4 sv = half4(sp[0], sp[32], sp[64], sp[96]);
+    device float* yp = y + output;
+    yp[0] = grouped_out_w1_value(p.narrow.x, p.wide.x, sv.x);
+    yp[32] = grouped_out_w1_value(p.narrow.y, p.wide.y, sv.y);
+    yp[64] = grouped_out_w1_value(p.narrow.z, p.wide.z, sv.z);
+    yp[96] = grouped_out_w1_value(p.narrow.w, p.wide.w, sv.w);
+}
+
+// Clamped-squared ReLU for the routed FFN hidden activation: identical scalar
+// expression to nano_ops' nano_relu2_routed (FP16-rounded positive clamp).
+inline float grouped_relu2_routed_value(float x) {
+    const float v = tanh(x * 0.0625f) * 16.0f;
+    const float p = fmax(v, 0.0f);
+    const float rounded = float(half(p));
+    return rounded * rounded;
+}
+
+// Fused Nano routed-FFN bridge for the 10 pooled experts (W1 768x4096 ->
+// relu2_routed -> W2 4096x768 prologue). One warp per 128-column block,
+// four warps per threadgroup, same grid as grouped_project_out_w1 with
+// m.cols = 4096:
+//   1. compute the exact grouped_project_out_w1 value for each lane's four
+//      outputs (narrow FWHT + svh1, with the wide W1 fallback);
+//   2. apply grouped_relu2_routed_value element-wise (the old hidden buffer
+//      value, without writing/reading hidden);
+//   3. immediately run the exact grouped_project_in transform of W2 on those
+//      128 activated values (half * suh2, rounded 128-point FWHT * INV128)
+//      and write tmp2[expert, 4096].
+// The W2 QMV then consumes tmp2; the caller reuses tmp_out for its raw output.
+kernel void grouped_nano_w1_relu2_in2(device const float* raw [[buffer(0)]],
+                                      device const half* svh1 [[buffer(1)]],
+                                      device const uint* ids [[buffer(2)]],
+                                      device const half* suh2 [[buffer(3)]],
+                                      device half* tmp2 [[buffer(4)]],
+                                      constant GroupedShape& m [[buffer(5)]],
+                                      uint2 group [[threadgroup_position_in_grid]],
+                                      uint warp [[simdgroup_index_in_threadgroup]],
+                                      uint lane [[thread_index_in_simdgroup]]) {
+    uint colblock = group.x * 4u + warp;
+    uint nblocks = m.cols / 128u;
+    if (colblock >= nblocks) return;
+    uint expert = group.y;
+    uint slot = ids[expert];
+    if (slot >= m.capacity) return;
+    uint col = colblock * 128u + lane;
+    ulong output = ulong(expert) * ulong(m.cols) + ulong(col);
+    device const float* rp = raw + output;
+    float4 rv = float4(rp[0], rp[32], rp[64], rp[96]);
+    float4 narrow_in = float4(float(half(rv.x)), float(half(rv.y)),
+                              float(half(rv.z)), float(half(rv.w)));
+    GroupedFwhtPair p = grouped_fwht128_pair(narrow_in, rv, lane);
+    device const half* sp = svh1 + ulong(slot) * ulong(m.cols) + ulong(col);
+    half4 sv = half4(sp[0], sp[32], sp[64], sp[96]);
+    float a0 = grouped_out_w1_value(p.narrow.x, p.wide.x, sv.x);
+    float a1 = grouped_out_w1_value(p.narrow.y, p.wide.y, sv.y);
+    float a2 = grouped_out_w1_value(p.narrow.z, p.wide.z, sv.z);
+    float a3 = grouped_out_w1_value(p.narrow.w, p.wide.w, sv.w);
+    a0 = grouped_relu2_routed_value(a0);
+    a1 = grouped_relu2_routed_value(a1);
+    a2 = grouped_relu2_routed_value(a2);
+    a3 = grouped_relu2_routed_value(a3);
+    device const half* sp2 = suh2 + ulong(slot) * ulong(m.cols) + ulong(col);
+    half4 su = half4(sp2[0], sp2[32], sp2[64], sp2[96]);
+    half s0 = half(a0) * su.x;
+    half s1 = half(a1) * su.y;
+    half s2 = half(a2) * su.z;
+    half s3 = half(a3) * su.w;
+    half4 r2 = grouped_fwht128_rounded(float4(float(s0), float(s1), float(s2), float(s3)), lane);
+    device half* tp = tmp2 + output;
+    tp[0] = half(float(r2.x) * GROUPED_INV128);
+    tp[32] = half(float(r2.y) * GROUPED_INV128);
+    tp[64] = half(float(r2.z) * GROUPED_INV128);
+    tp[96] = half(float(r2.w) * GROUPED_INV128);
+}
+
+#endif
+
+// Build per-expert pair lists for a batched prefill chunk. One thread per
+// expert id (0..255); pair_count <= 1024 (T<=128, top-8). Pairs for expert e
+// are written to lists[e * 1024 + 0..counts[e]). ids[p] is the routed expert
+// id of pair p. Stride 1024 must match GROUPED_BATCH_LIST_STRIDE.
+kernel void grouped_build_expert_lists(device const uint* ids [[buffer(0)]],
+                                       device uint* counts [[buffer(1)]],
+                                       device uint* lists [[buffer(2)]],
+                                       constant uint& pair_count [[buffer(3)]],
+                                       uint expert [[thread_position_in_grid]]) {
+    if (expert >= 256u) return;
+    uint c = 0u;
+    for (uint p = 0u; p < pair_count; ++p) {
+        if (ids[p] == expert) {
+            lists[expert * 1024u + c] = p;
+            ++c;
+        }
+    }
+    counts[expert] = c;
+}
+
+// Expert-centric batched Mul1 K=2 QMV: one threadgroup per (32-column tile
+// pair, expert id). Weights are decoded once per row tile for up to four
+// assigned pairs; each pair keeps the exact accumulation and SIMD reduction
+// order of grouped_qmv_mul1_k2, so every pair's output is bit-identical to a
+// separate single call. Pairs beyond four iterate in further weight passes.
+//
+// Optimizations over the original batch kernel (all bit-exact):
+// - compile-time NP specialization (1..4) removes the bi < np branches;
+// - pair x/output pointers are hoisted out of the row-tile loop;
+// - one-tile software lookahead preloads next weights and x;
+// - threadgroup partials use an XOR-swizzled section index (section*32 +
+//   (l_old ^ ((section & 7) * 4))) so both the per-lane stores and the
+//   reduction reads touch 32 distinct banks (the old [c*32 + l_old] store
+//   pattern was an 8-way bank conflict);
+// - the trailing barrier is only issued when another 4-pair pass follows.
+template <uint NP>
+inline void grouped_qmv_batch_run(device const uint* w,
+                                  device const half2* tmp_in,
+                                  device float* raw_out,
+                                  threadgroup float* partials,
+                                  uint4 pairs_v,
+                                  uint rows_half,
+                                  uint cols,
+                                  uint col_tile,
+                                  uint stride,
+                                  uint iters,
+                                  uint i0,
+                                  uint i1,
+                                  uint offset,
+                                  uint c,
+                                  uint r,
+                                  uint t0,
+                                  uint l_old,
+                                  uint simd,
+                                  uint lane) {
+    device const half2* xp[NP];
+    float2 acc_a[NP];
+    float2 acc_b[NP];
+    #pragma unroll
+    for (uint bi = 0u; bi < NP; ++bi) {
+        uint pair = pairs_v[bi];
+        xp[bi] = tmp_in + ulong(pair) * ulong(rows_half) + ulong(t0) * 8ul + r;
+        acc_a[bi] = float2(0.0f, 0.0f);
+        acc_b[bi] = float2(0.0f, 0.0f);
+    }
+    uint a0 = w[i0];
+    uint a1 = w[i1];
+    uint b0 = w[16u + i0];
+    uint b1 = w[16u + i1];
+    half2 x0[NP];
+    half2 x1[NP];
+    #pragma unroll
+    for (uint bi = 0u; bi < NP; ++bi) {
+        x0[bi] = xp[bi][0];
+        x1[bi] = xp[bi][4];
+    }
+    for (uint it = 1u; it < iters; ++it) {
+        w += stride;
+        uint na0 = w[i0];
+        uint na1 = w[i1];
+        uint nb0 = w[16u + i0];
+        uint nb1 = w[16u + i1];
+        half2 nx0[NP];
+        half2 nx1[NP];
+        #pragma unroll
+        for (uint bi = 0u; bi < NP; ++bi) {
+            xp[bi] += 64u;
+            nx0[bi] = xp[bi][0];
+            nx1[bi] = xp[bi][4];
+        }
+        uint wa_lo = (a0 << offset) | (a1 >> (32u - offset));
+        uint wb_lo = (b0 << offset) | (b1 >> (32u - offset));
+        GroupedW8 wa = grouped_fast_weights_k2(wa_lo);
+        GroupedW8 wb = grouped_fast_weights_k2(wb_lo);
+        #pragma unroll
+        for (uint bi = 0u; bi < NP; ++bi) {
+            float4 xf = float4(half4(x0[bi], x1[bi]));
+            acc_a[bi].x += dot(xf, wa.lo);
+            acc_a[bi].y += dot(xf, wa.hi);
+            acc_b[bi].x += dot(xf, wb.lo);
+            acc_b[bi].y += dot(xf, wb.hi);
+            x0[bi] = nx0[bi];
+            x1[bi] = nx1[bi];
+        }
+        a0 = na0;
+        a1 = na1;
+        b0 = nb0;
+        b1 = nb1;
+    }
+    uint wa_lo = (a0 << offset) | (a1 >> (32u - offset));
+    uint wb_lo = (b0 << offset) | (b1 >> (32u - offset));
+    GroupedW8 wa = grouped_fast_weights_k2(wa_lo);
+    GroupedW8 wb = grouped_fast_weights_k2(wb_lo);
+    #pragma unroll
+    for (uint bi = 0u; bi < NP; ++bi) {
+        float4 xf = float4(half4(x0[bi], x1[bi]));
+        acc_a[bi].x += dot(xf, wa.lo);
+        acc_a[bi].y += dot(xf, wa.hi);
+        acc_b[bi].x += dot(xf, wb.lo);
+        acc_b[bi].y += dot(xf, wb.hi);
+    }
+    uint sw = c * 4u;
+    uint idx = l_old ^ sw;
+    #pragma unroll
+    for (uint bi = 0u; bi < NP; ++bi) {
+        uint po = bi * 1024u;
+        partials[po + c * 32u + idx] = acc_a[bi].x;
+        partials[po + (c + 8u) * 32u + idx] = acc_a[bi].y;
+        partials[po + (c + 16u) * 32u + idx] = acc_b[bi].x;
+        partials[po + (c + 24u) * 32u + idx] = acc_b[bi].y;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint slot_out = simd * 2u;
+    #pragma unroll
+    for (uint bi = 0u; bi < NP; ++bi) {
+        uint po = bi * 1024u;
+        device float* out = raw_out + ulong(pairs_v[bi]) * ulong(cols);
+        #pragma unroll
+        for (uint u = 0u; u < 2u; ++u) {
+            uint s = slot_out + u;
+            uint ridx = lane ^ ((s & 7u) * 4u);
+            float total_a = simd_sum(partials[po + s * 32u + ridx]);
+            float total_b = simd_sum(partials[po + (s + 16u) * 32u + ridx]);
+            if (lane == 0u) {
+                uint local_c = s & 7u;
+                uint col = col_tile * 16u + local_c + (s >= 8u ? 8u : 0u);
+                out[col] = total_a;
+                out[col + 16u] = total_b;
+            }
+        }
+    }
+}
+
+#ifndef LFM3_GROUPED_QWEN_NO_SIMT_BATCH
+kernel void grouped_qmv_mul1_k2_batch(device const uint* packed [[buffer(0)]],
+                                device const half2* tmp_in [[buffer(1)]],
+                                device float* raw_out [[buffer(2)]],
+                                device const uint* ids [[buffer(3)]],
+                                constant GroupedShape& m [[buffer(4)]],
+                                device const uchar* records [[buffer(5)]],
+                                device const uint* slot_map [[buffer(6)]],
+                                device const uint* exp_counts [[buffer(7)]],
+                                device const uint* exp_lists [[buffer(8)]],
+                                uint2 group [[threadgroup_position_in_grid]],
+                                uint simd [[simdgroup_index_in_threadgroup]],
+                                uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float partials[4096];
+    uint col_tile = group.x * 2u;
+    uint expert = group.y;
+    uint count = exp_counts[expert];
+    if (count == 0u) return;
+    uint slot = expert;
+    if (m.recorded != 0u) {
+        if (slot >= 256u) return;
+        slot = slot_map[slot];
+    }
+    if (slot >= m.capacity) return;
+    uint r = lane & 3u;
+    uint c = lane >> 2u;
+    uint t0 = simd;
+    uint base = 32u * c + 8u * r;
+    uint start = (base + 1u) * 2u + (base == 0u ? 16u * 32u : 0u) - 16u;
+    uint offset = ((8u * r + 1u) * 2u - 16u) & 31u;
+    uint i0 = start >> 5u;
+    uint i1 = i0 + 1u;
+    if (i1 == 16u) i1 = 0u;
+    uint col_tiles = m.cols / 16u;
+    uint iters = m.rows / 128u;
+    ulong words_per_expert = ulong(m.rows / 16u) * ulong(col_tiles) * 16ul;
+    uint stride = 128u * col_tiles;
+    device const uint* w_base;
+    if (m.recorded != 0u) {
+        w_base = (device const uint*)(records + ulong(slot) * ulong(m.record_stride) + ulong(m.trellis_off));
+    } else {
+        w_base = packed + ulong(slot) * words_per_expert;
+    }
+    device const uint* w_start = w_base + ulong(t0 * col_tiles + col_tile) * 16ul;
+    uint l_old = 4u * t0 + r;
+    uint rows_half = m.rows / 2u;
+    for (uint base_idx = 0u; base_idx < count; base_idx += 4u) {
+        uint np = count - base_idx;
+        if (np > 4u) np = 4u;
+        uint list_base = expert * 1024u + base_idx;
+        uint p0 = exp_lists[list_base];
+        uint p1 = np > 1u ? exp_lists[list_base + 1u] : 0u;
+        uint p2 = np > 2u ? exp_lists[list_base + 2u] : 0u;
+        uint p3 = np > 3u ? exp_lists[list_base + 3u] : 0u;
+        uint4 pairs_v = uint4(p0, p1, p2, p3);
+        if (np == 4u) {
+            grouped_qmv_batch_run<4u>(w_start, tmp_in, raw_out, partials, pairs_v,
+                rows_half, m.cols, col_tile, stride, iters, i0, i1, offset,
+                c, r, t0, l_old, simd, lane);
+        } else if (np == 3u) {
+            grouped_qmv_batch_run<3u>(w_start, tmp_in, raw_out, partials, pairs_v,
+                rows_half, m.cols, col_tile, stride, iters, i0, i1, offset,
+                c, r, t0, l_old, simd, lane);
+        } else if (np == 2u) {
+            grouped_qmv_batch_run<2u>(w_start, tmp_in, raw_out, partials, pairs_v,
+                rows_half, m.cols, col_tile, stride, iters, i0, i1, offset,
+                c, r, t0, l_old, simd, lane);
+        } else {
+            grouped_qmv_batch_run<1u>(w_start, tmp_in, raw_out, partials, pairs_v,
+                rows_half, m.cols, col_tile, stride, iters, i0, i1, offset,
+                c, r, t0, l_old, simd, lane);
+        }
+        if (base_idx + 4u < count) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+}
+#endif
+
+"""
+
+/// True when a Grouped projection shape uses the Nano W1 wide epilogue.
+pub fn grouped_shape_uses_w1(rows: u64, cols: u64) -> bool {
+    rows == 768u64 && cols == 4096u64
+}
+
+priv fn grouped_pipeline(dev: metal.Device, lib: metal.Library, name: str, min_threads: u64) -> metal.Pipeline needs { metal.MetalSys } fails { metal.Error } {
+    let f = lib.new_function(name)?
+    defer f.close()
+    let p = dev.new_pipeline(f)?
+    if p.max_threads() < min_threads || p.thread_execution_width() != 32u64 {
+        p.close()
+        fail metal.Error { message: "lfm3: Grouped requires 32-lane SIMD and $min_threads threads per group" }
+    }
+    p
+}
+
+/// Compile the grouped Mul1 K=2 pipelines once per device and allocate the
+/// shared scratch buffers (max 4096 * 10 elements each).
+pub fn Grouped.new(dev: metal.Device) -> Grouped needs { metal.MetalSys } fails { metal.Error } {
+    let opts = metal.CompileOptions.new()
+    defer opts.close()
+    opts.set_fast_math(false)
+    let lib = dev.new_library_with_options(GROUPED_MSL, opts)?
+    defer lib.close()
+    let in_pipe = grouped_pipeline(dev, lib, "grouped_project_in", 128u64)?
+    errdefer in_pipe.close()
+    let in_batch_pipe = grouped_pipeline(dev, lib, "grouped_project_in_batch", 128u64)?
+    errdefer in_batch_pipe.close()
+    let qmv2_pipe = grouped_pipeline(dev, lib, "grouped_qmv_mul1_k2", 256u64)?
+    errdefer qmv2_pipe.close()
+    let qmv_batch_pipe = grouped_pipeline(dev, lib, "grouped_qmv_mul1_k2_batch", 256u64)?
+    errdefer qmv_batch_pipe.close()
+    let build_pipe = grouped_pipeline(dev, lib, "grouped_build_expert_lists", 32u64)?
+    errdefer build_pipe.close()
+    let out_pipe = grouped_pipeline(dev, lib, "grouped_project_out", 128u64)?
+    errdefer out_pipe.close()
+    let out_w1_pipe = grouped_pipeline(dev, lib, "grouped_project_out_w1", 128u64)?
+    errdefer out_w1_pipe.close()
+    let nano_w1_pipe = grouped_pipeline(dev, lib, "grouped_nano_w1_relu2_in2", 128u64)?
+    errdefer nano_w1_pipe.close()
+    let batch_tmp_elems = GROUPED_BATCH_PAIRS * GROUPED_BATCH_MAX_DIM
+    let tmp_in = dev.new_buffer(batch_tmp_elems * 2u64)?
+    errdefer tmp_in.close()
+    let tmp_out = dev.new_buffer(batch_tmp_elems * 4u64)?
+    errdefer tmp_out.close()
+    let pair_counts = dev.new_buffer(256u64 * 4u64)?
+    errdefer pair_counts.close()
+    let pair_lists = dev.new_buffer(256u64 * GROUPED_BATCH_LIST_STRIDE * 4u64)?
+    errdefer pair_lists.close()
+    Grouped { in_pipe, in_batch_pipe, qmv2_pipe, qmv_batch_pipe, build_pipe, out_pipe, out_w1_pipe, nano_w1_pipe, tmp_in, tmp_out, pair_counts, pair_lists }
+}
+
+/// Qwen4/Cyber selective instance (load-opt): compiles the in / in_batch /
+/// qmv2 / build / out pipelines needed by Qwen decode (project_records),
+/// prefill list builds and the MPP or SIMT batch projections. The Nano W1
+/// epilogue is preprocessed out; the SIMT batch QMV kernel (and its pipeline)
+/// is only compiled when need_simt_batch is true (GroupedMpp unavailable or
+/// failed), so 5 or 6 pipelines are created instead of 7. Grouped.new is
+/// unchanged for Nano/LFM3.
+pub fn Grouped.new_qwen(dev: metal.Device, need_simt_batch: bool) -> Grouped needs { metal.MetalSys } fails { metal.Error } {
+    let opts = metal.CompileOptions.new()
+    defer opts.close()
+    opts.set_fast_math(false)
+    let prefix = if need_simt_batch {
+        "#define LFM3_GROUPED_QWEN 1\n"
+    } else {
+        "#define LFM3_GROUPED_QWEN 1\n#define LFM3_GROUPED_QWEN_NO_SIMT_BATCH 1\n"
+    }
+    let source = std.text.concat(prefix, GROUPED_MSL)
+    let lib = dev.new_library_with_options(source, opts)?
+    defer lib.close()
+    let in_pipe = grouped_pipeline(dev, lib, "grouped_project_in", 128u64)?
+    errdefer in_pipe.close()
+    let in_batch_pipe = grouped_pipeline(dev, lib, "grouped_project_in_batch", 128u64)?
+    errdefer in_batch_pipe.close()
+    let qmv2_pipe = grouped_pipeline(dev, lib, "grouped_qmv_mul1_k2", 256u64)?
+    errdefer qmv2_pipe.close()
+    let qmv_batch_pipe = if need_simt_batch {
+        grouped_pipeline(dev, lib, "grouped_qmv_mul1_k2_batch", 256u64)?
+    } else {
+        metal.Pipeline.empty()
+    }
+    errdefer qmv_batch_pipe.close()
+    let build_pipe = grouped_pipeline(dev, lib, "grouped_build_expert_lists", 32u64)?
+    errdefer build_pipe.close()
+    let out_pipe = grouped_pipeline(dev, lib, "grouped_project_out", 128u64)?
+    errdefer out_pipe.close()
+    let out_w1_pipe = metal.Pipeline.empty()
+    let nano_w1_pipe = metal.Pipeline.empty()
+    let batch_tmp_elems = GROUPED_BATCH_PAIRS * GROUPED_BATCH_MAX_DIM
+    let tmp_in = dev.new_buffer(batch_tmp_elems * 2u64)?
+    errdefer tmp_in.close()
+    let tmp_out = dev.new_buffer(batch_tmp_elems * 4u64)?
+    errdefer tmp_out.close()
+    let pair_counts = dev.new_buffer(256u64 * 4u64)?
+    errdefer pair_counts.close()
+    let pair_lists = dev.new_buffer(256u64 * GROUPED_BATCH_LIST_STRIDE * 4u64)?
+    errdefer pair_lists.close()
+    Grouped { in_pipe, in_batch_pipe, qmv2_pipe, qmv_batch_pipe, build_pipe, out_pipe, out_w1_pipe, nano_w1_pipe, tmp_in, tmp_out, pair_counts, pair_lists }
+}
+
+/// Release the pipelines and scratch buffers. Close only after queued work has drained.
+pub fn Grouped.close(move k: Grouped) needs { metal.MetalSys } {
+    k.pair_lists.close()
+    k.pair_counts.close()
+    k.tmp_out.close()
+    k.tmp_in.close()
+    k.nano_w1_pipe.close()
+    k.out_w1_pipe.close()
+    k.out_pipe.close()
+    k.build_pipe.close()
+    k.qmv_batch_pipe.close()
+    k.qmv2_pipe.close()
+    k.in_batch_pipe.close()
+    k.in_pipe.close()
+}
+
+/// Grouped Mul1 K=2 projection of `count` experts in three dispatches
+/// (prologue, QMV, epilogue). Every expert's result matches a separate
+/// MoeProjection.project bit for bit; rows == 768 and cols == 4096 use the
+/// wide Nano W1 fallback epilogue.
+pub fn Grouped.project(
+    k: Grouped,
+    enc: metal.Encoder,
+    rows: u64,
+    cols: u64,
+    count: u64,
+    packed: metal.Buffer,
+    suh: metal.Buffer,
+    svh: metal.Buffer,
+    ids: metal.Buffer,
+    x: metal.Buffer,
+    y: metal.Buffer,
+    broadcast: bool,
+) needs { metal.MetalSys } fails { metal.Error } {
+    if rows == 0u64 || cols == 0u64 || rows % 128u64 != 0u64 || cols % 128u64 != 0u64 {
+        fail metal.Error { message: "lfm3: Grouped requires positive 128-aligned rows and cols" }
+    }
+    if count == 0u64 || count > 10u64 {
+        fail metal.Error { message: "lfm3: Grouped requires 1..10 experts" }
+    }
+    if rows > 4096u64 || cols > 4096u64 || rows * count > GROUPED_TMP_ELEMS || cols * count > GROUPED_TMP_ELEMS {
+        fail metal.Error { message: "lfm3: Grouped shape exceeds the 4096 * 10 scratch limit" }
+    }
+    let packed_per_expert = rows * cols / 4u64
+    let x_bytes = if broadcast { rows * 4u64 } else { count * rows * 4u64 }
+    if packed.length() < packed_per_expert
+        || suh.length() < rows * 2u64
+        || svh.length() < cols * 2u64
+        || ids.length() < count * 4u64
+        || x.length() < x_bytes
+        || y.length() < count * cols * 4u64 {
+        fail metal.Error { message: "lfm3: Grouped project buffer too small" }
+    }
+
+    let capacity = packed.length() / packed_per_expert
+    if capacity > 512 || suh.length() < capacity * rows * 2 || svh.length() < capacity * cols * 2 {
+        fail metal.Error { message: "inconsistent expert pool capacity" }
+    }
+    let shape: [u32; 9] = [
+        rows.to_u32(),
+        cols.to_u32(),
+        capacity.to_u32(),
+        if broadcast { 1u32 } else { 0u32 },
+        0u32, 0u32, 0u32, 0u32, 0u32,
+    ]
+
+    enc.set_pipeline(k.in_pipe)?
+    enc.set_buffer(0u64, x, 0u64)?
+    enc.set_buffer(1u64, suh, 0u64)?
+    enc.set_buffer(2u64, ids, 0u64)?
+    enc.set_buffer(3u64, k.tmp_in, 0u64)?
+    enc.set_u32s(4u64, shape)?
+    enc.set_buffer(5u64, packed, 0u64)?
+    enc.set_buffer(6u64, ids, 0u64)?
+    enc.dispatch((rows / 128u64 + 3u64) / 4u64, count, 1u64, 128u64, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+
+    enc.set_pipeline(k.qmv2_pipe)?
+    enc.set_buffer(0u64, packed, 0u64)?
+    enc.set_buffer(1u64, k.tmp_in, 0u64)?
+    enc.set_buffer(2u64, k.tmp_out, 0u64)?
+    enc.set_buffer(3u64, ids, 0u64)?
+    enc.set_u32s(4u64, shape)?
+    enc.set_buffer(5u64, packed, 0u64)?
+    enc.set_buffer(6u64, ids, 0u64)?
+    enc.dispatch(cols / 32u64, count, 1u64, 256u64, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+
+    let out = if rows == 768u64 && cols == 4096u64 {
+        k.out_w1_pipe
+    } else {
+        k.out_pipe
+    }
+    enc.set_pipeline(out)?
+    enc.set_buffer(0u64, k.tmp_out, 0u64)?
+    enc.set_buffer(1u64, svh, 0u64)?
+    enc.set_buffer(2u64, ids, 0u64)?
+    enc.set_buffer(3u64, y, 0u64)?
+    enc.set_u32s(4u64, shape)?
+    enc.set_buffer(5u64, packed, 0u64)?
+    enc.set_buffer(6u64, ids, 0u64)?
+    enc.dispatch((cols / 128u64 + 3u64) / 4u64, count, 1u64, 128u64, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+}
+
+/// Fused Nano routed FFN for 1..10 pooled experts: W1 (768x4096, wide W1
+/// fallback) -> relu2_routed -> W2 (4096x768). Five dispatches / five
+/// barriers replace the seven dispatches / seven barriers of
+/// project(W1) -> relu2_routed -> project(W2):
+///   1. grouped_project_in (W1)
+///   2. grouped_qmv_mul1_k2 (W1)
+///   3. grouped_nano_w1_relu2_in2 (W1 epilogue + relu2 + W2 prologue)
+///   4. grouped_qmv_mul1_k2 (W2)
+///   5. grouped_project_out (W2)
+/// Pool mode only (slot = ids[expert]); each output is bit-identical to the
+/// old chain because every arithmetic boundary is unchanged. W1 raw output
+/// lives at tmp_out[0..count*4096); W2 prologue scratch lives in tmp_in at
+/// byte offset GROUPED_NANO_TMP2_OFF_BYTES (W1 tmp_in occupies only the
+/// first count*768*2 <= 15360 bytes), then W2 QMV reuses tmp_out[0..count*768).
+/// Callers must not run another Grouped.project concurrently on this Grouped.
+pub fn Grouped.project_nano_ffn(
+    k: Grouped,
+    enc: metal.Encoder,
+    count: u64,
+    packed1: metal.Buffer,
+    suh1: metal.Buffer,
+    svh1: metal.Buffer,
+    packed2: metal.Buffer,
+    suh2: metal.Buffer,
+    svh2: metal.Buffer,
+    ids: metal.Buffer,
+    x: metal.Buffer,
+    y: metal.Buffer,
+) needs { metal.MetalSys } fails { metal.Error } {
+    if count == 0u64 || count > 10u64 {
+        fail metal.Error { message: "lfm3: Grouped Nano FFN requires 1..10 experts" }
+    }
+    let w1_bytes = 768u64 * 4096u64 / 4u64
+    let w2_bytes = 4096u64 * 768u64 / 4u64
+    let capacity = packed1.length() / w1_bytes
+    if capacity == 0u64 || capacity > 512u64
+        || packed2.length() / w2_bytes < capacity
+        || suh1.length() < capacity * 768u64 * 2u64
+        || svh1.length() < capacity * 4096u64 * 2u64
+        || suh2.length() < capacity * 4096u64 * 2u64
+        || svh2.length() < capacity * 768u64 * 2u64 {
+        fail metal.Error { message: "lfm3: Grouped Nano FFN inconsistent expert pool capacity" }
+    }
+    if ids.length() < count * 4u64 || x.length() < 768u64 * 4u64 || y.length() < count * 768u64 * 4u64 {
+        fail metal.Error { message: "lfm3: Grouped Nano FFN ids/x/y buffer too small" }
+    }
+    if k.tmp_out.length() < count * 4096u64 * 4u64
+        || k.tmp_in.length() < GROUPED_NANO_TMP2_OFF_BYTES + count * 4096u64 * 2u64 {
+        fail metal.Error { message: "lfm3: Grouped Nano FFN scratch too small" }
+    }
+    let shape1: [u32; 9] = [
+        768u32, 4096u32, capacity.to_u32(), 1u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+    ]
+    let shape2: [u32; 9] = [
+        4096u32, 768u32, capacity.to_u32(), 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+    ]
+
+    enc.set_pipeline(k.in_pipe)?
+    enc.set_buffer(0u64, x, 0u64)?
+    enc.set_buffer(1u64, suh1, 0u64)?
+    enc.set_buffer(2u64, ids, 0u64)?
+    enc.set_buffer(3u64, k.tmp_in, 0u64)?
+    enc.set_u32s(4u64, shape1)?
+    enc.set_buffer(5u64, packed1, 0u64)?
+    enc.set_buffer(6u64, ids, 0u64)?
+    enc.dispatch(2u64, count, 1u64, 128u64, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+
+    enc.set_pipeline(k.qmv2_pipe)?
+    enc.set_buffer(0u64, packed1, 0u64)?
+    enc.set_buffer(1u64, k.tmp_in, 0u64)?
+    enc.set_buffer(2u64, k.tmp_out, 0u64)?
+    enc.set_buffer(3u64, ids, 0u64)?
+    enc.set_u32s(4u64, shape1)?
+    enc.set_buffer(5u64, packed1, 0u64)?
+    enc.set_buffer(6u64, ids, 0u64)?
+    enc.dispatch(128u64, count, 1u64, 256u64, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+
+    enc.set_pipeline(k.nano_w1_pipe)?
+    enc.set_buffer(0u64, k.tmp_out, 0u64)?
+    enc.set_buffer(1u64, svh1, 0u64)?
+    enc.set_buffer(2u64, ids, 0u64)?
+    enc.set_buffer(3u64, suh2, 0u64)?
+    enc.set_buffer(4u64, k.tmp_in, GROUPED_NANO_TMP2_OFF_BYTES)?
+    enc.set_u32s(5u64, shape1)?
+    enc.dispatch(8u64, count, 1u64, 128u64, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+
+    enc.set_pipeline(k.qmv2_pipe)?
+    enc.set_buffer(0u64, packed2, 0u64)?
+    enc.set_buffer(1u64, k.tmp_in, GROUPED_NANO_TMP2_OFF_BYTES)?
+    enc.set_buffer(2u64, k.tmp_out, 0u64)?
+    enc.set_buffer(3u64, ids, 0u64)?
+    enc.set_u32s(4u64, shape2)?
+    enc.set_buffer(5u64, packed2, 0u64)?
+    enc.set_buffer(6u64, ids, 0u64)?
+    enc.dispatch(24u64, count, 1u64, 256u64, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+
+    enc.set_pipeline(k.out_pipe)?
+    enc.set_buffer(0u64, k.tmp_out, 0u64)?
+    enc.set_buffer(1u64, svh2, 0u64)?
+    enc.set_buffer(2u64, ids, 0u64)?
+    enc.set_buffer(3u64, y, 0u64)?
+    enc.set_u32s(4u64, shape2)?
+    enc.set_buffer(5u64, packed2, 0u64)?
+    enc.set_buffer(6u64, ids, 0u64)?
+    enc.dispatch(2u64, count, 1u64, 128u64, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+}
+
+/// Grouped Mul1 K=2 projection of `count` experts from packed record buffers.
+/// Each record holds every projection of one expert at `records + slot * record_stride`;
+/// `slot = slot_map[ids[expert]]` (256-entry u32 map), and the suh/svh/trellis
+/// payloads live at byte offsets `suh_off`, `svh_off`, `trellis_off` inside the
+/// record. Arithmetic and dispatch shapes are identical to `project`.
+pub fn Grouped.project_records(
+    k: Grouped,
+    enc: metal.Encoder,
+    rows: u64,
+    cols: u64,
+    count: u64,
+    records: metal.Buffer,
+    record_stride: u64,
+    suh_off: u64,
+    svh_off: u64,
+    trellis_off: u64,
+    slot_map: metal.Buffer,
+    ids: metal.Buffer,
+    x: metal.Buffer,
+    y: metal.Buffer,
+    broadcast: bool,
+) needs { metal.MetalSys } fails { metal.Error } {
+    if rows == 0u64 || cols == 0u64 || rows % 128u64 != 0u64 || cols % 128u64 != 0u64 {
+        fail metal.Error { message: "lfm3: Grouped requires positive 128-aligned rows and cols" }
+    }
+    if count == 0u64 || count > 10u64 {
+        fail metal.Error { message: "lfm3: Grouped requires 1..10 experts" }
+    }
+    if rows > 4096u64 || cols > 4096u64 || rows * count > GROUPED_TMP_ELEMS || cols * count > GROUPED_TMP_ELEMS {
+        fail metal.Error { message: "lfm3: Grouped shape exceeds the 4096 * 10 scratch limit" }
+    }
+    let packed_per_expert = rows * cols / 4u64
+    let x_bytes = if broadcast { rows * 4u64 } else { count * rows * 4u64 }
+    if record_stride == 0u64 || record_stride % 4u64 != 0u64
+        || trellis_off % 4u64 != 0u64 || suh_off % 2u64 != 0u64 || svh_off % 2u64 != 0u64
+        || suh_off > record_stride || record_stride - suh_off < rows * 2u64
+        || svh_off > record_stride || record_stride - svh_off < cols * 2u64
+        || trellis_off > record_stride || record_stride - trellis_off < packed_per_expert
+        || record_stride > 4294967295u64 || suh_off > 4294967295u64
+        || svh_off > 4294967295u64 || trellis_off > 4294967295u64 {
+        fail metal.Error { message: "lfm3: Grouped invalid record layout" }
+    }
+    if ids.length() < count * 4u64
+        || x.length() < x_bytes
+        || y.length() < count * cols * 4u64
+        || slot_map.length() < 256u64 * 4u64
+        || records.length() < record_stride {
+        fail metal.Error { message: "lfm3: Grouped record buffer too small" }
+    }
+    let capacity = records.length() / record_stride
+    if capacity == 0u64 || capacity > 512u64 {
+        fail metal.Error { message: "lfm3: inconsistent Grouped record capacity" }
+    }
+    let shape: [u32; 9] = [
+        rows.to_u32(),
+        cols.to_u32(),
+        capacity.to_u32(),
+        if broadcast { 1u32 } else { 0u32 },
+        1u32,
+        record_stride.to_u32(),
+        suh_off.to_u32(),
+        svh_off.to_u32(),
+        trellis_off.to_u32(),
+    ]
+
+    enc.set_pipeline(k.in_pipe)?
+    enc.set_buffer(0u64, x, 0u64)?
+    enc.set_buffer(1u64, records, 0u64)?
+    enc.set_buffer(2u64, ids, 0u64)?
+    enc.set_buffer(3u64, k.tmp_in, 0u64)?
+    enc.set_u32s(4u64, shape)?
+    enc.set_buffer(5u64, records, 0u64)?
+    enc.set_buffer(6u64, slot_map, 0u64)?
+    enc.dispatch((rows / 128u64 + 3u64) / 4u64, count, 1u64, 128u64, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+
+    enc.set_pipeline(k.qmv2_pipe)?
+    enc.set_buffer(0u64, records, 0u64)?
+    enc.set_buffer(1u64, k.tmp_in, 0u64)?
+    enc.set_buffer(2u64, k.tmp_out, 0u64)?
+    enc.set_buffer(3u64, ids, 0u64)?
+    enc.set_u32s(4u64, shape)?
+    enc.set_buffer(5u64, records, 0u64)?
+    enc.set_buffer(6u64, slot_map, 0u64)?
+    enc.dispatch(cols / 32u64, count, 1u64, 256u64, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+
+    let out = if rows == 768u64 && cols == 4096u64 {
+        k.out_w1_pipe
+    } else {
+        k.out_pipe
+    }
+    enc.set_pipeline(out)?
+    enc.set_buffer(0u64, k.tmp_out, 0u64)?
+    enc.set_buffer(1u64, records, 0u64)?
+    enc.set_buffer(2u64, ids, 0u64)?
+    enc.set_buffer(3u64, y, 0u64)?
+    enc.set_u32s(4u64, shape)?
+    enc.set_buffer(5u64, records, 0u64)?
+    enc.set_buffer(6u64, slot_map, 0u64)?
+    enc.dispatch((cols / 128u64 + 3u64) / 4u64, count, 1u64, 128u64, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+}
+
+// Number of distinct x rows consumed by pair_count pairs grouped by repeat.
+priv fn grouped_batch_tokens(pair_count: u64, repeat: u64) -> u64 {
+    (pair_count + repeat - 1u64) / repeat
+}
+
+/// Build the per-expert pair lists for a batched routed projection. ids
+/// holds pair_count raw expert ids (1..=1024); the lists and counts live in the
+/// Grouped scratch until the next call to this method (project_records_batch
+/// also rebuilds them). A memory barrier is issued after the build.
+pub fn Grouped.prepare_records_batch_lists(
+    k: Grouped,
+    enc: metal.Encoder,
+    pair_count: u64,
+    ids: metal.Buffer,
+) needs { metal.MetalSys } fails { metal.Error } {
+    if pair_count == 0u64 || pair_count > GROUPED_BATCH_PAIRS {
+        fail metal.Error { message: "lfm3: Grouped batch pair_count must be in 1..=1024" }
+    }
+    if ids.length() < pair_count * 4u64 {
+        fail metal.Error { message: "lfm3: Grouped batch ids buffer too small" }
+    }
+    let pcount: [u32; 1] = [pair_count.to_u32()]
+    enc.set_pipeline(k.build_pipe)?
+    enc.set_buffer(0u64, ids, 0u64)?
+    enc.set_buffer(1u64, k.pair_counts, 0u64)?
+    enc.set_buffer(2u64, k.pair_lists, 0u64)?
+    enc.set_u32s(3u64, pcount)?
+    enc.dispatch(256u64, 1u64, 1u64, 32u64, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+}
+
+/// Batched routed-expert projection reusing the pair lists built by
+/// prepare_records_batch_lists for the same pair_count/ids. repeat groups
+/// repeat consecutive pairs on one x row: x is FP32
+/// [ceil(pair_count/repeat), rows] and pair p reads token p / repeat
+/// (repeat == 1: per-pair x; repeat == 8: gate/up read [T, rows] directly).
+/// y stays FP32 [pair_count, cols], tmp_in stays per pair. Arithmetic is the
+/// exact per-pair arithmetic of project_records.
+pub fn Grouped.project_records_batch_prepared(
+    k: Grouped,
+    enc: metal.Encoder,
+    rows: u64,
+    cols: u64,
+    pair_count: u64,
+    records: metal.Buffer,
+    record_stride: u64,
+    suh_off: u64,
+    svh_off: u64,
+    trellis_off: u64,
+    slot_map: metal.Buffer,
+    ids: metal.Buffer,
+    x: metal.Buffer,
+    y: metal.Buffer,
+    repeat: u64,
+) needs { metal.MetalSys } fails { metal.Error } {
+    if rows == 0u64 || cols == 0u64 || rows % 128u64 != 0u64 || cols % 128u64 != 0u64 {
+        fail metal.Error { message: "lfm3: Grouped batch requires positive 128-aligned rows and cols" }
+    }
+    if rows > GROUPED_BATCH_MAX_DIM || cols > GROUPED_BATCH_MAX_DIM {
+        fail metal.Error { message: "lfm3: Grouped batch rows/cols exceed 2048" }
+    }
+    if pair_count == 0u64 || pair_count > GROUPED_BATCH_PAIRS {
+        fail metal.Error { message: "lfm3: Grouped batch pair_count must be in 1..=1024" }
+    }
+    if repeat == 0u64 || repeat > 64u64 {
+        fail metal.Error { message: "lfm3: Grouped batch repeat must be in 1..=64" }
+    }
+    let packed_per_expert = rows * cols / 4u64
+    if record_stride == 0u64 || record_stride % 4u64 != 0u64
+        || trellis_off % 4u64 != 0u64 || suh_off % 2u64 != 0u64 || svh_off % 2u64 != 0u64
+        || suh_off > record_stride || record_stride - suh_off < rows * 2u64
+        || svh_off > record_stride || record_stride - svh_off < cols * 2u64
+        || trellis_off > record_stride || record_stride - trellis_off < packed_per_expert
+        || record_stride > 4294967295u64 || suh_off > 4294967295u64
+        || svh_off > 4294967295u64 || trellis_off > 4294967295u64 {
+        fail metal.Error { message: "lfm3: Grouped batch invalid record layout" }
+    }
+    let tokens = grouped_batch_tokens(pair_count, repeat)
+    if ids.length() < pair_count * 4u64
+        || x.length() < tokens * rows * 4u64
+        || y.length() < pair_count * cols * 4u64
+        || slot_map.length() < 256u64 * 4u64
+        || records.length() < record_stride {
+        fail metal.Error { message: "lfm3: Grouped batch buffer too small" }
+    }
+    let capacity = records.length() / record_stride
+    if capacity == 0u64 || capacity > 512u64 {
+        fail metal.Error { message: "lfm3: inconsistent Grouped batch record capacity" }
+    }
+    let shape: [u32; 9] = [
+        rows.to_u32(), cols.to_u32(), capacity.to_u32(), 0u32,
+        1u32, record_stride.to_u32(), suh_off.to_u32(),
+        svh_off.to_u32(), trellis_off.to_u32(),
+    ]
+    let reps: [u32; 1] = [repeat.to_u32()]
+    enc.set_pipeline(k.in_batch_pipe)?
+    enc.set_buffer(0u64, x, 0u64)?
+    enc.set_buffer(1u64, records, 0u64)?
+    enc.set_buffer(2u64, ids, 0u64)?
+    enc.set_buffer(3u64, k.tmp_in, 0u64)?
+    enc.set_u32s(4u64, shape)?
+    enc.set_buffer(5u64, records, 0u64)?
+    enc.set_buffer(6u64, slot_map, 0u64)?
+    enc.set_u32s(7u64, reps)?
+    enc.dispatch((rows / 128u64 + 3u64) / 4u64, pair_count, 1u64, 128u64, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+
+    enc.set_pipeline(k.qmv_batch_pipe)?
+    enc.set_buffer(0u64, records, 0u64)?
+    enc.set_buffer(1u64, k.tmp_in, 0u64)?
+    enc.set_buffer(2u64, k.tmp_out, 0u64)?
+    enc.set_buffer(3u64, ids, 0u64)?
+    enc.set_u32s(4u64, shape)?
+    enc.set_buffer(5u64, records, 0u64)?
+    enc.set_buffer(6u64, slot_map, 0u64)?
+    enc.set_buffer(7u64, k.pair_counts, 0u64)?
+    enc.set_buffer(8u64, k.pair_lists, 0u64)?
+    enc.dispatch(cols / 32u64, 256u64, 1u64, 256u64, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+
+    enc.set_pipeline(k.out_pipe)?
+    enc.set_buffer(0u64, k.tmp_out, 0u64)?
+    enc.set_buffer(1u64, records, 0u64)?
+    enc.set_buffer(2u64, ids, 0u64)?
+    enc.set_buffer(3u64, y, 0u64)?
+    enc.set_u32s(4u64, shape)?
+    enc.set_buffer(5u64, records, 0u64)?
+    enc.set_buffer(6u64, slot_map, 0u64)?
+    enc.dispatch((cols / 128u64 + 3u64) / 4u64, pair_count, 1u64, 128u64, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+}
+
+/// Batched routed-expert projection from records: pair_count (1..=1024)
+/// independent expert assignments sharing one packed records buffer. ids[p]
+/// is the raw expert id (0..255); the GPU builds per-expert pair lists, decodes
+/// each expert's weights once per row tile for up to four assigned pairs, and
+/// keeps the exact per-pair arithmetic of project_records. x is FP32
+/// [pair_count, rows] (non-broadcast), y FP32 [pair_count, cols]. Only
+/// rows/cols up to 2048 and recorded mode are supported. Caller owns barriers /
+/// encoder lifecycle; four dispatches total: lists, prologue, qmv, epilogue.
+/// This is the unchanged repeat=1 API; callers sharing one ids across several
+/// projections (gate/up/down) can call prepare_records_batch_lists once and
+/// project_records_batch_prepared three times (3 dispatches each: prologue,
+/// qmv, epilogue; 10 dispatches per layer including one list build instead of
+/// 4 per projection).
+pub fn Grouped.project_records_batch(
+    k: Grouped,
+    enc: metal.Encoder,
+    rows: u64,
+    cols: u64,
+    pair_count: u64,
+    records: metal.Buffer,
+    record_stride: u64,
+    suh_off: u64,
+    svh_off: u64,
+    trellis_off: u64,
+    slot_map: metal.Buffer,
+    ids: metal.Buffer,
+    x: metal.Buffer,
+    y: metal.Buffer,
+) needs { metal.MetalSys } fails { metal.Error } {
+    if rows == 0u64 || cols == 0u64 || rows % 128u64 != 0u64 || cols % 128u64 != 0u64 {
+        fail metal.Error { message: "lfm3: Grouped batch requires positive 128-aligned rows and cols" }
+    }
+    if rows > GROUPED_BATCH_MAX_DIM || cols > GROUPED_BATCH_MAX_DIM {
+        fail metal.Error { message: "lfm3: Grouped batch rows/cols exceed 2048" }
+    }
+    if pair_count == 0u64 || pair_count > GROUPED_BATCH_PAIRS {
+        fail metal.Error { message: "lfm3: Grouped batch pair_count must be in 1..=1024" }
+    }
+    let packed_per_expert = rows * cols / 4u64
+    if record_stride == 0u64 || record_stride % 4u64 != 0u64
+        || trellis_off % 4u64 != 0u64 || suh_off % 2u64 != 0u64 || svh_off % 2u64 != 0u64
+        || suh_off > record_stride || record_stride - suh_off < rows * 2u64
+        || svh_off > record_stride || record_stride - svh_off < cols * 2u64
+        || trellis_off > record_stride || record_stride - trellis_off < packed_per_expert
+        || record_stride > 4294967295u64 || suh_off > 4294967295u64
+        || svh_off > 4294967295u64 || trellis_off > 4294967295u64 {
+        fail metal.Error { message: "lfm3: Grouped batch invalid record layout" }
+    }
+    if ids.length() < pair_count * 4u64
+        || x.length() < pair_count * rows * 4u64
+        || y.length() < pair_count * cols * 4u64
+        || slot_map.length() < 256u64 * 4u64
+        || records.length() < record_stride {
+        fail metal.Error { message: "lfm3: Grouped batch buffer too small" }
+    }
+    let capacity = records.length() / record_stride
+    if capacity == 0u64 || capacity > 512u64 {
+        fail metal.Error { message: "lfm3: inconsistent Grouped batch record capacity" }
+    }
+    k.prepare_records_batch_lists(enc, pair_count, ids)?
+    k.project_records_batch_prepared(
+        enc, rows, cols, pair_count, records, record_stride,
+        suh_off, svh_off, trellis_off, slot_map, ids, x, y, 1u64)?
+}
+
+
+/// Build per-slot pair lists for pool-mode pair batching (Nano routed
+/// experts). ids[p] holds the already-resolved pool slot of pair p
+/// (0..capacity-1, capacity <= 256); counts/lists use the same scratch as
+/// project_records_batch_prepared.
+pub fn Grouped.prepare_pool_lists(
+    k: Grouped,
+    enc: metal.Encoder,
+    pair_count: u64,
+    ids: metal.Buffer,
+) needs { metal.MetalSys } fails { metal.Error } {
+    if pair_count == 0u64 || pair_count > GROUPED_BATCH_PAIRS {
+        fail metal.Error { message: "lfm3: Grouped pool pair_count must be in 1..=1024" }
+    }
+    if ids.length() < pair_count * 4u64 {
+        fail metal.Error { message: "lfm3: Grouped pool ids buffer too small" }
+    }
+    let pcount: [u32; 1] = [pair_count.to_u32()]
+    enc.set_pipeline(k.build_pipe)?
+    enc.set_buffer(0u64, ids, 0u64)?
+    enc.set_buffer(1u64, k.pair_counts, 0u64)?
+    enc.set_buffer(2u64, k.pair_lists, 0u64)?
+    enc.set_u32s(3u64, pcount)?
+    enc.dispatch(256u64, 1u64, 1u64, 32u64, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+}
+
+/// Pair-batched Mul1 K=2 projection over pool buffers, reusing the pair lists
+/// built by prepare_pool_lists for the same pair_count/ids. Each pair p reads
+/// expert slot ids[p]; x row is p/repeat (repeat=10 consumes Nano latent
+/// [tokens, 768] for routed w1; repeat=1 consumes per-pair hidden [pairs,
+/// 4096] for w2). x_byte_offset lets a wave start at latent row w0 without
+/// copying. Prologue/qmv/epilogue are the unchanged group kernels; the W1
+/// wide epilogue is selected for the 768x4096 Nano shape exactly like
+/// Grouped.project. Arithmetic per pair is bit-identical to project() with
+/// one expert per call.
+pub fn Grouped.project_pool_batch_prepared(
+    k: Grouped,
+    enc: metal.Encoder,
+    rows: u64,
+    cols: u64,
+    capacity: u64,
+    pair_count: u64,
+    packed: metal.Buffer,
+    suh: metal.Buffer,
+    svh: metal.Buffer,
+    ids: metal.Buffer,
+    x: metal.Buffer,
+    x_byte_offset: u64,
+    y: metal.Buffer,
+    tmp_in: metal.Buffer,
+    tmp_out: metal.Buffer,
+    repeat: u64,
+) needs { metal.MetalSys } fails { metal.Error } {
+    if rows == 0u64 || cols == 0u64 || rows % 128u64 != 0u64 || cols % 128u64 != 0u64 {
+        fail metal.Error { message: "lfm3: Grouped pool batch requires positive 128-aligned rows and cols" }
+    }
+    if rows > 4096u64 || cols > 4096u64 {
+        fail metal.Error { message: "lfm3: Grouped pool batch rows/cols exceed 4096" }
+    }
+    if pair_count == 0u64 || pair_count > GROUPED_BATCH_PAIRS {
+        fail metal.Error { message: "lfm3: Grouped pool batch pair_count must be in 1..=1024" }
+    }
+    if capacity == 0u64 || capacity > 256u64 {
+        fail metal.Error { message: "lfm3: Grouped pool batch capacity must be in 1..=256" }
+    }
+    if repeat == 0u64 || repeat > 64u64 {
+        fail metal.Error { message: "lfm3: Grouped pool batch repeat must be in 1..=64" }
+    }
+    let packed_per_expert = rows * cols / 4u64
+    if packed.length() < capacity * packed_per_expert
+        || suh.length() < capacity * rows * 2u64
+        || svh.length() < capacity * cols * 2u64 {
+        fail metal.Error { message: "lfm3: Grouped pool batch pool buffers too small" }
+    }
+    let tokens = grouped_batch_tokens(pair_count, repeat)
+    let x_bytes = tokens * rows * 4u64
+    if ids.length() < pair_count * 4u64
+        || x_byte_offset > x.length() || x.length() - x_byte_offset < x_bytes
+        || y.length() < pair_count * cols * 4u64
+        || tmp_in.length() < pair_count * rows * 2u64
+        || tmp_out.length() < pair_count * cols * 4u64 {
+        fail metal.Error { message: "lfm3: Grouped pool batch buffer too small" }
+    }
+
+    let shape: [u32; 9] = [
+        rows.to_u32(), cols.to_u32(), capacity.to_u32(), 0u32,
+        0u32, 0u32, 0u32, 0u32, 0u32,
+    ]
+    let reps: [u32; 1] = [repeat.to_u32()]
+
+    enc.set_pipeline(k.in_batch_pipe)?
+    enc.set_buffer(0u64, x, x_byte_offset)?
+    enc.set_buffer(1u64, suh, 0u64)?
+    enc.set_buffer(2u64, ids, 0u64)?
+    enc.set_buffer(3u64, tmp_in, 0u64)?
+    enc.set_u32s(4u64, shape)?
+    enc.set_buffer(5u64, packed, 0u64)?
+    enc.set_buffer(6u64, ids, 0u64)?
+    enc.set_u32s(7u64, reps)?
+    enc.dispatch((rows / 128u64 + 3u64) / 4u64, pair_count, 1u64, 128u64, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+
+    enc.set_pipeline(k.qmv_batch_pipe)?
+    enc.set_buffer(0u64, packed, 0u64)?
+    enc.set_buffer(1u64, tmp_in, 0u64)?
+    enc.set_buffer(2u64, tmp_out, 0u64)?
+    enc.set_buffer(3u64, ids, 0u64)?
+    enc.set_u32s(4u64, shape)?
+    enc.set_buffer(5u64, packed, 0u64)?
+    enc.set_buffer(6u64, ids, 0u64)?
+    enc.set_buffer(7u64, k.pair_counts, 0u64)?
+    enc.set_buffer(8u64, k.pair_lists, 0u64)?
+    enc.dispatch(cols / 32u64, capacity, 1u64, 256u64, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+
+    let out = if rows == 768u64 && cols == 4096u64 {
+        k.out_w1_pipe
+    } else {
+        k.out_pipe
+    }
+    enc.set_pipeline(out)?
+    enc.set_buffer(0u64, tmp_out, 0u64)?
+    enc.set_buffer(1u64, svh, 0u64)?
+    enc.set_buffer(2u64, ids, 0u64)?
+    enc.set_buffer(3u64, y, 0u64)?
+    enc.set_u32s(4u64, shape)?
+    enc.set_buffer(5u64, packed, 0u64)?
+    enc.set_buffer(6u64, ids, 0u64)?
+    enc.dispatch((cols / 128u64 + 3u64) / 4u64, pair_count, 1u64, 128u64, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+}
+
+// ---------------------------------------------------------------------------
+// mpp-expert prototype: expert-batched Mul1 K=2 QMV on TensorOps (matmul2d,
+// half x half -> float FP32 accumulation).
+//
+// One 128-thread group (4 warps) owns one routed expert and one 32-column
+// block of records[slot]. A warp decodes its own [BK=16, BN=32] half weight
+// tile from the EXL3 K=2 packed stream for every 16-row tile (k_tile =
+// simd + step*4), gathers a zero-padded [BM=16, BK=16] half x tile with the
+// assigned pairs of the expert from tmp_in, and runs
+// tensor_ops::matmul2d<M=16, N=32, K=16> (half x half -> float). The weight
+// tile is decoded once per expert per chunk and reused across all assigned
+// pairs (up to 16 per chunk; counts > 16 loop in further chunks). Partial
+// accumulators of splits 0..2 are reduced into split 3.
+//
+// The block-128 FWHT prologue and epilogue are NOT duplicated: the host
+// method dispatches the existing Grouped pipelines in_batch_pipe
+// (grouped_project_in_batch) and out_pipe (grouped_project_out), so both
+// stay bit-identical to Grouped.project_records_batch_prepared. Only the QMV
+// summation order differs from the SIMT grouped_qmv_mul1_k2_batch kernel.
+const GROUPED_MPP_TILE_M: u64 = 16u64
+const GROUPED_MPP_TILE_N: u64 = 32u64
+const GROUPED_MPP_TILE_K: u64 = 16u64
+const GROUPED_MPP_SPLITS: u64 = 4u64
+const GROUPED_MPP_THREADS: u64 = 128u64
+const GROUPED_MPP_W_HALVES: u64 = 4096u64
+const GROUPED_MPP_X_HALVES: u64 = 2048u64
+const GROUPED_MPP_SHARED_BYTES: u64 = 12288u64
+const GROUPED_MPP_PARTIAL_BYTES: u64 = 6144u64
+
+const GROUPED_MPP_MSL: str = """
+#include <metal_stdlib>
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+using namespace metal;
+using namespace mpp;
+
+struct GroupedMppShape {
+    uint rows;
+    uint cols;
+    uint capacity;
+    uint broadcast;
+    uint recorded;
+    uint record_stride;
+    uint suh_off;
+    uint svh_off;
+    uint trellis_off;
+};
+
+// EXL3 Mul1 K=2 codebook lookup, bit-identical to lfm3 grouped_mul1_lookup2:
+//   h = as_type<half>(0x6400 + byte_sum(state))
+//   w = fma(h, 0x1eee, 0xc931)
+inline uint gmp_half_bits(ushort s) {
+    uint v = uint(s) * 0x83dcd12du;
+    uint sums = (v & 0x00ff00ffu) + ((v >> 8u) & 0x00ff00ffu);
+    return 0x6400u + (sums & 65535u) + (sums >> 16u);
+}
+
+inline half2 gmp_lookup2(ushort s0, ushort s1) {
+    uint h0 = gmp_half_bits(s0);
+    uint h1 = gmp_half_bits(s1);
+    half2 h = as_type<half2>(h0 | (h1 << 16u));
+    return fma(h, as_type<half2>(0x1eee1eeeu), as_type<half2>(0xc931c931u));
+}
+
+// Decode one K=2 Mul1 weight block for two adjacent 16-column tiles
+// (32 packed words = 128 B -> half [BK=16, BN=32] row-major tile) of row
+// tile k_tile. Lane l owns output column l and scans row groups rr=0..3;
+// each window is a 16-bit state ending at symbol end, extracted from two
+// cyclic words of its 16-word tile. Adjacent columns are exchanged with
+// simd_shuffle_xor(..., 1), packed as half2 and stored by even lanes:
+// 16 active lanes over 16 distinct banks, zero threadgroup bank conflicts.
+inline void gmp_decode_k2_tile(device const uint* w_all,
+                               threadgroup half* tile,
+                               uint col_tiles,
+                               uint col_block,
+                               uint k_tile,
+                               uint lane) {
+    uint base = (k_tile * col_tiles + col_block * 2u) * 16u;
+    device const uint* wt = w_all + base;
+    uint ct = lane >> 4u;
+    uint t = lane & 15u;
+    uint c = t & 7u;
+    uint grp = t >> 3u;
+    uint w_prev = ct * 16u + ((2u * c + 15u) & 15u);
+    uint w_cur = ct * 16u + 2u * c;
+    uint w_next = ct * 16u + ((2u * c + 1u) & 15u);
+    uint p_prev = wt[w_prev];
+    uint p_cur = wt[w_cur];
+    uint p_next = wt[w_next];
+    ulong merged01 = (ulong(p_prev) << 32) | ulong(p_cur);
+    ulong merged23 = (ulong(p_cur) << 32) | ulong(p_next);
+    #pragma unroll
+    for (uint rr = 0u; rr < 4u; ++rr) {
+        ulong merged = (rr < 2u) ? merged01 : merged23;
+        uint shift = 24u - 8u * (2u * (rr & 1u) + grp);
+        uint bits = uint(merged >> shift);
+        ushort s0 = ushort((bits >> 6u) & 0xffffu);
+        ushort s1 = ushort((bits >> 4u) & 0xffffu);
+        ushort s2 = ushort((bits >> 2u) & 0xffffu);
+        ushort s3 = ushort(bits & 0xffffu);
+        half2 w01 = gmp_lookup2(s0, s1);
+        half2 w23 = gmp_lookup2(s2, s3);
+        uint u01 = as_type<uint>(w01);
+        uint u23 = as_type<uint>(w23);
+        uint q01 = simd_shuffle_xor(u01, 1u);
+        uint q23 = simd_shuffle_xor(u23, 1u);
+        if ((lane & 1u) == 0u) {
+            uint col = lane;
+            uint r0 = 2u * rr;
+            uint r8 = r0 + 8u;
+            threadgroup half2* t2 = reinterpret_cast<threadgroup half2*>(tile);
+            t2[(r0 * 32u + col) >> 1u] =
+                as_type<half2>((u01 & 0xffffu) | ((q01 & 0xffffu) << 16u));
+            t2[((r0 + 1u) * 32u + col) >> 1u] =
+                as_type<half2>((u01 >> 16u) | (q01 & 0xffff0000u));
+            t2[(r8 * 32u + col) >> 1u] =
+                as_type<half2>((u23 & 0xffffu) | ((q23 & 0xffffu) << 16u));
+            t2[((r8 + 1u) * 32u + col) >> 1u] =
+                as_type<half2>((u23 >> 16u) | (q23 & 0xffff0000u));
+        }
+    }
+}
+
+// Expert-batched Mul1 K=2 QMV with TensorOps matmul2d<M=16, N=32, K=16>
+// (half x half -> float). One 128-thread group (4 warps) owns one expert and
+// one 32-column block. Each warp splits the K=16 row tiles, decodes its own
+// double-buffered [16,32] weight tile, gathers its [16,16] x tile from
+// tmp_in for all pairs assigned to the expert (up to 16 per chunk, zero
+// padded), and accumulates with split-K matmul2d. Weight tiles are decoded
+// once per expert per chunk and reused across every assigned pair.
+// Threadgroup memory: 12 KiB = 8 KiB weights + 4 KiB x; the 6 KiB split
+// partials alias the weight region after a threadgroup barrier.
+kernel void grouped_qmv_mul1_k2_mpp(device const uchar* records [[buffer(0)]],
+                                    device const half* tmp_in [[buffer(1)]],
+                                    device float* raw_out [[buffer(2)]],
+                                    device const uint* slot_map [[buffer(3)]],
+                                    device const uint* exp_counts [[buffer(4)]],
+                                    device const uint* exp_lists [[buffer(5)]],
+                                    constant GroupedMppShape& m [[buffer(6)]],
+                                    uint2 group [[threadgroup_position_in_grid]],
+                                    uint simd [[simdgroup_index_in_threadgroup]],
+                                    uint lane [[thread_index_in_simdgroup]]) {
+    constexpr uint BM = 16u;
+    constexpr uint BN = 32u;
+    constexpr uint BK = 16u;
+    constexpr uint S = 4u;
+    constexpr uint WT = BK * BN;   // 512 halves per weight tile
+    constexpr uint XT = BM * BK;   // 256 halves per x tile
+    alignas(16) threadgroup uint shared[3072];
+    threadgroup half* w_tiles = reinterpret_cast<threadgroup half*>(shared);
+    threadgroup half* x_tiles = w_tiles + S * 2u * WT;
+
+    uint expert = group.y;
+    uint count = exp_counts[expert];
+    if (count == 0u) return;
+    uint slot = slot_map[expert];
+    if (slot >= m.capacity) return;
+    uint col_block = group.x;
+    uint col_tiles = m.cols >> 4u;
+    uint steps = (m.rows >> 4u) / S;
+    device const uint* w_all =
+        reinterpret_cast<device const uint*>(records + ulong(slot) * ulong(m.record_stride) + ulong(m.trellis_off));
+
+    constexpr auto desc = tensor_ops::matmul2d_descriptor(
+        BM, BN, BK, false, false, false,
+        tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    tensor_ops::matmul2d<desc, execution_simdgroup> op;
+    using left_type = tensor<threadgroup half, dextents<int, 2>, tensor_inline>;
+    using right_type = tensor<threadgroup half, dextents<int, 2>, tensor_inline>;
+    auto acc = op.get_destination_cooperative_tensor<left_type, right_type, float>();
+
+    uint gm = lane >> 1u;
+    uint gk = (lane & 1u) * 8u;
+    uint list_base = expert * 1024u;
+
+    for (uint base = 0u; base < count; base += BM) {
+        uint valid = count - base;
+        if (valid > BM) valid = BM;
+        for (ushort i = 0; i < acc.get_capacity(); ++i)
+            if (acc.is_valid_element(i)) acc[i] = 0.0f;
+        uint my_pair = (gm < valid) ? exp_lists[list_base + base + gm] : 0u;
+        for (uint step = 0u; step < steps; ++step) {
+            uint buf = step & 1u;
+            uint k_tile = simd + step * S;
+            threadgroup half* wt = w_tiles + (simd * 2u + buf) * WT;
+            threadgroup half* xt = x_tiles + (simd * 2u + buf) * XT;
+            gmp_decode_k2_tile(w_all, wt, col_tiles, col_block, k_tile, lane);
+            #pragma unroll
+            for (uint j = 0u; j < 4u; ++j) {
+                half2 v = half2(0.0h, 0.0h);
+                if (gm < valid) {
+                    v = *reinterpret_cast<device const half2*>(
+                        tmp_in + ulong(my_pair) * ulong(m.rows) + ulong(k_tile) * 16ul + ulong(gk) + 2ul * j);
+                }
+                *reinterpret_cast<threadgroup half2*>(xt + gm * 16u + gk + 2u * j) = v;
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            auto left = tensor(xt, dextents<int, 2>{int(BK), int(BM)},
+                               array<int, 2>{1, int(BM)});
+            auto right = tensor(wt, dextents<int, 2>{int(BN), int(BK)},
+                                array<int, 2>{1, int(BN)});
+            op.run(left, right, acc);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        // Partials alias the (now dead) weight-tile region.
+        threadgroup float* partials = reinterpret_cast<threadgroup float*>(shared);
+        if (simd < S - 1u) {
+            for (ushort i = 0; i < acc.get_capacity(); ++i) {
+                if (!acc.is_valid_element(i)) continue;
+                auto ij = acc.get_multidimensional_index(i);
+                uint row = uint(ij[1]);
+                uint col = uint(ij[0]);
+                partials[(simd * BM + row) * BN + col] = acc[i];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (simd == S - 1u) {
+            for (ushort i = 0; i < acc.get_capacity(); ++i) {
+                if (!acc.is_valid_element(i)) continue;
+                auto ij = acc.get_multidimensional_index(i);
+                uint row = uint(ij[1]);
+                uint col = uint(ij[0]);
+                if (row >= valid) continue;
+                float sum = acc[i];
+                #pragma unroll
+                for (uint sp = 0u; sp < S - 1u; ++sp)
+                    sum += partials[(sp * BM + row) * BN + col];
+                uint pair = exp_lists[list_base + base + row];
+                raw_out[ulong(pair) * ulong(m.cols) + ulong(col_block * BN + col)] = sum;
+            }
+        }
+        if (base + BM < count) threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+#ifdef LFM3_GROUPED_MPP_OPT
+// Optimized bit-exact variant (TB_QWEN_GROUPED_OPT): same geometry, decode
+// mapping, lookup and split-K reduction order as grouped_qmv_mul1_k2_mpp.
+// Schedule-only changes:
+//   - tile word offsets hoisted out of the k loop; next tile's three packed
+//     words are prefetched into registers before decoding the current tile;
+//   - the redundant simdgroup_barrier between weight decode and x gather is
+//     removed (each warp's wt/xt slices are private; one barrier remains
+//     after both writes, before op.run);
+//   - x rows >= valid are zeroed once per chunk (both double buffers) and
+//     skipped in the per-step gather store loop;
+//   - split-K partial stores skip rows >= valid (unused output rows).
+kernel void grouped_qmv_mul1_k2_mpp_opt(device const uchar* records [[buffer(0)]],
+                                        device const half* tmp_in [[buffer(1)]],
+                                        device float* raw_out [[buffer(2)]],
+                                        device const uint* slot_map [[buffer(3)]],
+                                        device const uint* exp_counts [[buffer(4)]],
+                                        device const uint* exp_lists [[buffer(5)]],
+                                        constant GroupedMppShape& m [[buffer(6)]],
+                                        uint2 group [[threadgroup_position_in_grid]],
+                                        uint simd [[simdgroup_index_in_threadgroup]],
+                                        uint lane [[thread_index_in_simdgroup]]) {
+    constexpr uint BM = 16u;
+    constexpr uint BN = 32u;
+    constexpr uint BK = 16u;
+    constexpr uint S = 4u;
+    constexpr uint WT = BK * BN;
+    constexpr uint XT = BM * BK;
+    alignas(16) threadgroup uint shared[3072];
+    threadgroup half* w_tiles = reinterpret_cast<threadgroup half*>(shared);
+    threadgroup half* x_tiles = w_tiles + S * 2u * WT;
+
+    uint expert = group.y;
+    uint count = exp_counts[expert];
+    if (count == 0u) return;
+    uint slot = slot_map[expert];
+    if (slot >= m.capacity) return;
+    uint col_block = group.x;
+    uint col_tiles = m.cols >> 4u;
+    uint steps = (m.rows >> 4u) / S;
+    device const uint* w_all =
+        reinterpret_cast<device const uint*>(records + ulong(slot) * ulong(m.record_stride) + ulong(m.trellis_off));
+
+    constexpr auto desc = tensor_ops::matmul2d_descriptor(
+        BM, BN, BK, false, false, false,
+        tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    tensor_ops::matmul2d<desc, execution_simdgroup> op;
+    using left_type = tensor<threadgroup half, dextents<int, 2>, tensor_inline>;
+    using right_type = tensor<threadgroup half, dextents<int, 2>, tensor_inline>;
+    auto acc = op.get_destination_cooperative_tensor<left_type, right_type, float>();
+
+    uint gm = lane >> 1u;
+    uint gk = (lane & 1u) * 8u;
+    uint list_base = expert * 1024u;
+
+    uint ct = lane >> 4u;
+    uint t = lane & 15u;
+    uint c = t & 7u;
+    uint grp = t >> 3u;
+    uint w_prev = ct * 16u + ((2u * c + 15u) & 15u);
+    uint w_cur = ct * 16u + 2u * c;
+    uint w_next = ct * 16u + ((2u * c + 1u) & 15u);
+    uint w_step_words = S * col_tiles * 16u;
+    device const uint* w_base =
+        w_all + (ulong(simd) * ulong(col_tiles) + ulong(col_block * 2u)) * 16ul;
+
+    for (uint base = 0u; base < count; base += BM) {
+        uint valid = count - base;
+        if (valid > BM) valid = BM;
+        for (ushort i = 0; i < acc.get_capacity(); ++i)
+            if (acc.is_valid_element(i)) acc[i] = 0.0f;
+        uint my_pair = (gm < valid) ? exp_lists[list_base + base + gm] : 0u;
+
+        threadgroup half* x0 = x_tiles + (simd * 2u) * XT;
+        threadgroup half* x1 = x_tiles + (simd * 2u + 1u) * XT;
+        if (gm >= valid) {
+            #pragma unroll
+            for (uint j = 0u; j < 4u; ++j) {
+                *reinterpret_cast<threadgroup half2*>(x0 + gm * 16u + gk + 2u * j) = half2(0.0h, 0.0h);
+                *reinterpret_cast<threadgroup half2*>(x1 + gm * 16u + gk + 2u * j) = half2(0.0h, 0.0h);
+            }
+        }
+        uint pf_prev = w_base[w_prev];
+        uint pf_cur = w_base[w_cur];
+        uint pf_next = w_base[w_next];
+        for (uint step = 0u; step < steps; ++step) {
+            uint k_tile = simd + step * S;
+            uint p_prev = pf_prev;
+            uint p_cur = pf_cur;
+            uint p_next = pf_next;
+            if (step + 1u < steps) {
+                device const uint* wn = w_base + ulong(step + 1u) * ulong(w_step_words);
+                pf_prev = wn[w_prev];
+                pf_cur = wn[w_cur];
+                pf_next = wn[w_next];
+            }
+            threadgroup half* wt = w_tiles + (simd * 2u + (step & 1u)) * WT;
+            threadgroup half* xt = x_tiles + (simd * 2u + (step & 1u)) * XT;
+            ulong merged01 = (ulong(p_prev) << 32) | ulong(p_cur);
+            ulong merged23 = (ulong(p_cur) << 32) | ulong(p_next);
+            #pragma unroll
+            for (uint rr = 0u; rr < 4u; ++rr) {
+                ulong merged = (rr < 2u) ? merged01 : merged23;
+                uint shift = 24u - 8u * (2u * (rr & 1u) + grp);
+                uint bits = uint(merged >> shift);
+                ushort s0 = ushort((bits >> 6u) & 0xffffu);
+                ushort s1 = ushort((bits >> 4u) & 0xffffu);
+                ushort s2 = ushort((bits >> 2u) & 0xffffu);
+                ushort s3 = ushort(bits & 0xffffu);
+                half2 w01 = gmp_lookup2(s0, s1);
+                half2 w23 = gmp_lookup2(s2, s3);
+                uint u01 = as_type<uint>(w01);
+                uint u23 = as_type<uint>(w23);
+                uint q01 = simd_shuffle_xor(u01, 1u);
+                uint q23 = simd_shuffle_xor(u23, 1u);
+                if ((lane & 1u) == 0u) {
+                    uint col = lane;
+                    uint r0 = 2u * rr;
+                    uint r8 = r0 + 8u;
+                    threadgroup half2* t2w = reinterpret_cast<threadgroup half2*>(wt);
+                    t2w[(r0 * 32u + col) >> 1u] =
+                        as_type<half2>((u01 & 0xffffu) | ((q01 & 0xffffu) << 16u));
+                    t2w[((r0 + 1u) * 32u + col) >> 1u] =
+                        as_type<half2>((u01 >> 16u) | (q01 & 0xffff0000u));
+                    t2w[(r8 * 32u + col) >> 1u] =
+                        as_type<half2>((u23 & 0xffffu) | ((q23 & 0xffffu) << 16u));
+                    t2w[((r8 + 1u) * 32u + col) >> 1u] =
+                        as_type<half2>((u23 >> 16u) | (q23 & 0xffff0000u));
+                }
+            }
+            if (gm < valid) {
+                #pragma unroll
+                for (uint j = 0u; j < 4u; ++j) {
+                    half2 v = *reinterpret_cast<device const half2*>(
+                        tmp_in + ulong(my_pair) * ulong(m.rows) + ulong(k_tile) * 16ul + ulong(gk) + 2ul * j);
+                    *reinterpret_cast<threadgroup half2*>(xt + gm * 16u + gk + 2u * j) = v;
+                }
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            auto left = tensor(xt, dextents<int, 2>{int(BK), int(BM)},
+                               array<int, 2>{1, int(BM)});
+            auto right = tensor(wt, dextents<int, 2>{int(BN), int(BK)},
+                                array<int, 2>{1, int(BN)});
+            op.run(left, right, acc);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup float* partials = reinterpret_cast<threadgroup float*>(shared);
+        if (simd < S - 1u) {
+            for (ushort i = 0; i < acc.get_capacity(); ++i) {
+                if (!acc.is_valid_element(i)) continue;
+                auto ij = acc.get_multidimensional_index(i);
+                uint row = uint(ij[1]);
+                uint col = uint(ij[0]);
+                if (row >= valid) continue;
+                partials[(simd * BM + row) * BN + col] = acc[i];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (simd == S - 1u) {
+            for (ushort i = 0; i < acc.get_capacity(); ++i) {
+                if (!acc.is_valid_element(i)) continue;
+                auto ij = acc.get_multidimensional_index(i);
+                uint row = uint(ij[1]);
+                uint col = uint(ij[0]);
+                if (row >= valid) continue;
+                float sum = acc[i];
+                #pragma unroll
+                for (uint sp = 0u; sp < S - 1u; ++sp)
+                    sum += partials[(sp * BM + row) * BN + col];
+                uint pair = exp_lists[list_base + base + row];
+                raw_out[ulong(pair) * ulong(m.cols) + ulong(col_block * BN + col)] = sum;
+            }
+        }
+        if (base + BM < count) threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+#endif
+"""
+
+/// Optional TensorOps QMV pipeline for Grouped. Creation returns None on
+/// non-M5 devices or when Metal cannot compile/load the TensorOps library,
+/// so callers can keep Grouped.project_records_batch_prepared as a bit-exact
+/// SIMT fallback. Grouped itself is unchanged and holds the shared scratch.
+pub struct GroupedMpp {
+    qmv_pipe: metal.Pipeline,
+    opt_pipe: metal.Pipeline,
+    has_opt: bool,
+}
+
+pub fn GroupedMpp.new(dev: metal.Device) -> Option<GroupedMpp> needs { metal.MetalSys } {
+    let name = dev.name()
+    if !(name == "Apple M5" || name.starts_with("Apple M5 ")) {
+        return Option<GroupedMpp>.None
+    }
+    let attempt: Option<GroupedMpp> = try {
+        let opts = metal.CompileOptions.new()
+        defer opts.close()
+        opts.set_fast_math(false)
+        opts.set_language_version(metal.LanguageVersion.V4_0)?
+        let lib = dev.new_library_with_options(GROUPED_MPP_MSL, opts)?
+        defer lib.close()
+        let f = lib.new_function("grouped_qmv_mul1_k2_mpp")?
+        defer f.close()
+        let p = dev.new_pipeline(f)?
+        if p.max_threads() < GROUPED_MPP_THREADS || p.thread_execution_width() != 32u64 {
+            p.close()
+            fail metal.Error { message: "lfm3: GroupedMpp requires 32-lane SIMD and 128 threads per group" }
+        }
+        Option<GroupedMpp>.Some(GroupedMpp { qmv_pipe: p, opt_pipe: metal.Pipeline.empty(), has_opt: false })
+    } catch {
+        metal.Error { message } => Option<GroupedMpp>.None,
+    }
+    attempt
+}
+
+/// Optimized bit-exact GroupedMpp variant (TB_QWEN_GROUPED_OPT): creates the
+/// same base pipeline plus grouped_qmv_mul1_k2_mpp_opt (prefetched packed
+/// words, hoisted tile offsets, single barrier per step, valid-row-only x and
+/// partial stores). want_opt=false or any compile error falls back to new().
+pub fn GroupedMpp.new_qwen_opt(dev: metal.Device, want_opt: bool) -> Option<GroupedMpp> needs { metal.MetalSys } {
+    if !want_opt {
+        return GroupedMpp.new(dev)
+    }
+    let name = dev.name()
+    if !(name == "Apple M5" || name.starts_with("Apple M5 ")) {
+        return Option<GroupedMpp>.None
+    }
+    let attempt: Option<GroupedMpp> = try {
+        let opts = metal.CompileOptions.new()
+        defer opts.close()
+        opts.set_fast_math(false)
+        opts.set_language_version(metal.LanguageVersion.V4_0)?
+        let source = std.text.concat("#define LFM3_GROUPED_MPP_OPT 1\n", GROUPED_MPP_MSL)
+        let lib = dev.new_library_with_options(source, opts)?
+        defer lib.close()
+        let f = lib.new_function("grouped_qmv_mul1_k2_mpp")?
+        defer f.close()
+        let p = dev.new_pipeline(f)?
+        if p.max_threads() < GROUPED_MPP_THREADS || p.thread_execution_width() != 32u64 {
+            p.close()
+            fail metal.Error { message: "lfm3: GroupedMpp requires 32-lane SIMD and 128 threads per group" }
+        }
+        errdefer p.close()
+        let fo = lib.new_function("grouped_qmv_mul1_k2_mpp_opt")?
+        defer fo.close()
+        let po = dev.new_pipeline(fo)?
+        if po.max_threads() < GROUPED_MPP_THREADS || po.thread_execution_width() != 32u64 {
+            po.close()
+            fail metal.Error { message: "lfm3: GroupedMpp opt requires 32-lane SIMD and 128 threads per group" }
+        }
+        Option<GroupedMpp>.Some(GroupedMpp { qmv_pipe: p, opt_pipe: po, has_opt: true })
+    } catch {
+        metal.Error { message } => Option<GroupedMpp>.None,
+    }
+    match attempt {
+        .Some(m) => Option<GroupedMpp>.Some(m),
+        .None => GroupedMpp.new(dev),
+    }
+}
+
+pub fn grouped_qmv_mul1_k2_mpp_opt_enabled(raw: Option<str>) -> bool {
+    match raw {
+        .None => true,
+        .Some(text) => {
+            let s = text.trim()
+            !(s == "0" || s == "off" || s == "false" || s == "no")
+        }
+    }
+}
+
+pub fn GroupedMpp.close(move m: GroupedMpp) needs { metal.MetalSys } {
+    m.opt_pipe.close()
+    m.qmv_pipe.close()
+}
+
+/// Number of M=16 padded pair chunks for an expert with count assigned pairs.
+pub fn grouped_mpp_chunks(count: u64) -> u64 {
+    (count + GROUPED_MPP_TILE_M - 1u64) / GROUPED_MPP_TILE_M
+}
+
+/// K-tile steps per warp for an MPP projection with rows K (0 if unsupported).
+pub fn grouped_mpp_steps(rows: u64) -> u64 {
+    let span = GROUPED_MPP_TILE_K * GROUPED_MPP_SPLITS
+    if rows == 0u64 || rows % span != 0u64 {
+        0u64
+    } else {
+        rows / span
+    }
+}
+
+/// Host-testable shape contract of the MPP kernel (same 128-aligned 1..=2048
+/// rows/cols as the batch contract; cols divisible by the BN=32 block).
+pub fn grouped_mpp_shape_ok(rows: u64, cols: u64) -> bool {
+    rows > 0u64 && cols > 0u64 && rows % 128u64 == 0u64 && cols % 128u64 == 0u64
+        && rows <= GROUPED_BATCH_MAX_DIM && cols <= GROUPED_BATCH_MAX_DIM
+        && grouped_mpp_steps(rows) > 0u64 && cols % GROUPED_MPP_TILE_N == 0u64
+}
+
+/// Batched routed-expert projection with the TensorOps QMV core, reusing the
+/// pair lists built by prepare_records_batch_lists for the same pair_count
+/// and ids (same precondition as project_records_batch_prepared). The
+/// prologue (grouped_project_in_batch, repeat semantics identical) and
+/// epilogue (grouped_project_out) are the unchanged Grouped kernels; only
+/// the QMV stage is replaced by grouped_qmv_mul1_k2_mpp. Outputs y are FP32
+/// [pair_count, cols]; raw QMV sums are FP32 tmp_out [pair_count, cols] with
+/// TensorOps accumulation order (not bit-identical to the SIMT QMV).
+/// Fallback: call project_records_batch_prepared when GroupedMpp.new returns
+/// None or when bit-exact SIMT output is required.
+pub fn Grouped.project_records_batch_mpp_prepared(
+    k: Grouped,
+    mpp: GroupedMpp,
+    enc: metal.Encoder,
+    rows: u64,
+    cols: u64,
+    pair_count: u64,
+    records: metal.Buffer,
+    record_stride: u64,
+    suh_off: u64,
+    svh_off: u64,
+    trellis_off: u64,
+    slot_map: metal.Buffer,
+    ids: metal.Buffer,
+    x: metal.Buffer,
+    y: metal.Buffer,
+    repeat: u64,
+) needs { metal.MetalSys } fails { metal.Error } {
+    if rows == 0u64 || cols == 0u64 || rows % 128u64 != 0u64 || cols % 128u64 != 0u64 {
+        fail metal.Error { message: "lfm3: Grouped batch requires positive 128-aligned rows and cols" }
+    }
+    if rows > GROUPED_BATCH_MAX_DIM || cols > GROUPED_BATCH_MAX_DIM {
+        fail metal.Error { message: "lfm3: Grouped batch rows/cols exceed 2048" }
+    }
+    if pair_count == 0u64 || pair_count > GROUPED_BATCH_PAIRS {
+        fail metal.Error { message: "lfm3: Grouped batch pair_count must be in 1..=1024" }
+    }
+    if repeat == 0u64 || repeat > 64u64 {
+        fail metal.Error { message: "lfm3: Grouped batch repeat must be in 1..=64" }
+    }
+    let packed_per_expert = rows * cols / 4u64
+    if record_stride == 0u64 || record_stride % 4u64 != 0u64
+        || trellis_off % 4u64 != 0u64 || suh_off % 2u64 != 0u64 || svh_off % 2u64 != 0u64
+        || suh_off > record_stride || record_stride - suh_off < rows * 2u64
+        || svh_off > record_stride || record_stride - svh_off < cols * 2u64
+        || trellis_off > record_stride || record_stride - trellis_off < packed_per_expert
+        || record_stride > 4294967295u64 || suh_off > 4294967295u64
+        || svh_off > 4294967295u64 || trellis_off > 4294967295u64 {
+        fail metal.Error { message: "lfm3: Grouped batch invalid record layout" }
+    }
+    let tokens = grouped_batch_tokens(pair_count, repeat)
+    if ids.length() < pair_count * 4u64
+        || x.length() < tokens * rows * 4u64
+        || y.length() < pair_count * cols * 4u64
+        || slot_map.length() < 256u64 * 4u64
+        || records.length() < record_stride {
+        fail metal.Error { message: "lfm3: Grouped batch buffer too small" }
+    }
+    let capacity = records.length() / record_stride
+    if capacity == 0u64 || capacity > 512u64 {
+        fail metal.Error { message: "lfm3: inconsistent Grouped batch record capacity" }
+    }
+    let shape: [u32; 9] = [
+        rows.to_u32(), cols.to_u32(), capacity.to_u32(), 0u32,
+        1u32, record_stride.to_u32(), suh_off.to_u32(),
+        svh_off.to_u32(), trellis_off.to_u32(),
+    ]
+    let reps: [u32; 1] = [repeat.to_u32()]
+
+    // 1) Exact prologue: grouped_project_in_batch (unchanged Grouped kernel).
+    enc.set_pipeline(k.in_batch_pipe)?
+    enc.set_buffer(0u64, x, 0u64)?
+    enc.set_buffer(1u64, records, 0u64)?
+    enc.set_buffer(2u64, ids, 0u64)?
+    enc.set_buffer(3u64, k.tmp_in, 0u64)?
+    enc.set_u32s(4u64, shape)?
+    enc.set_buffer(5u64, records, 0u64)?
+    enc.set_buffer(6u64, slot_map, 0u64)?
+    enc.set_u32s(7u64, reps)?
+    enc.dispatch((rows / 128u64 + 3u64) / 4u64, pair_count, 1u64, 128u64, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+
+    // 2) TensorOps QMV: one group per (32-column block, expert id).
+    if mpp.has_opt {
+        enc.set_pipeline(mpp.opt_pipe)?
+    } else {
+        enc.set_pipeline(mpp.qmv_pipe)?
+    }
+    enc.set_buffer(0u64, records, 0u64)?
+    enc.set_buffer(1u64, k.tmp_in, 0u64)?
+    enc.set_buffer(2u64, k.tmp_out, 0u64)?
+    enc.set_buffer(3u64, slot_map, 0u64)?
+    enc.set_buffer(4u64, k.pair_counts, 0u64)?
+    enc.set_buffer(5u64, k.pair_lists, 0u64)?
+    enc.set_u32s(6u64, shape)?
+    enc.dispatch(cols / GROUPED_MPP_TILE_N, 256u64, 1u64, GROUPED_MPP_THREADS, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+
+    // 3) Exact epilogue: grouped_project_out (unchanged Grouped kernel).
+    enc.set_pipeline(k.out_pipe)?
+    enc.set_buffer(0u64, k.tmp_out, 0u64)?
+    enc.set_buffer(1u64, records, 0u64)?
+    enc.set_buffer(2u64, ids, 0u64)?
+    enc.set_buffer(3u64, y, 0u64)?
+    enc.set_u32s(4u64, shape)?
+    enc.set_buffer(5u64, records, 0u64)?
+    enc.set_buffer(6u64, slot_map, 0u64)?
+    enc.dispatch((cols / 128u64 + 3u64) / 4u64, pair_count, 1u64, 128u64, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+}
+
+
+test "grouped batch128: pair list stride 1024 matches MSL and covers 1024 pairs" {
+    assert grouped_batch_max_pairs() == 1024u64
+    assert grouped_batch_list_stride_elems() == 1024u64
+    assert GROUPED_BATCH_PAIRS == Q4PF_PAIRS
+    // Both SIMT and MPP QMV kernels and the builder use the 1024 stride.
+    assert GROUPED_MSL.contains("lists[expert * 1024u + c] = p;")
+    assert GROUPED_MSL.contains("uint list_base = expert * 1024u + base_idx;")
+    assert GROUPED_MPP_MSL.contains("uint list_base = expert * 1024u;")
+    // Worst case all 1024 pairs routed to one expert fit in one list.
+    let slots = 256u64 * GROUPED_BATCH_LIST_STRIDE
+    assert slots == 262144u64
+    assert slots * 4u64 == 1048576u64
+    assert 1023u64 < GROUPED_BATCH_LIST_STRIDE
+    assert 1024u64 * GROUPED_BATCH_MAX_DIM * 2u64 == 4194304u64
+    assert 1024u64 * GROUPED_BATCH_MAX_DIM * 4u64 == 8388608u64
+}

@@ -1,0 +1,256 @@
+namespace trellis
+
+priv fn wire_str(value: str) -> std.json.Value {
+    std.json.Value.Str { value: value.clone() }
+}
+
+priv fn wire_message(role: str, content: str) -> std.json.Value {
+    let m = std.json.object()
+    m.push("role", wire_str(role))
+    m.push("content", wire_str(content))
+    m.finish()
+}
+
+fn draft_enabled(s: App) -> bool {
+    s.prefs.dflash && !s.prefs.draft_model.is_empty() && model_supports_dflash(s)
+}
+
+/// The UI reserves an empty assistant turn before dispatch. Never include it
+/// in the request, even on a retry after an interrupted stream.
+fn request_line(s: App, rendered: str) -> str {
+    if !has_task(s) || s.request_id.is_empty() { return "".clone() }
+    let ix = s.active.to_u64()
+    let count = s.tasks[ix].turns.len()
+    if count < 2 || s.tasks[ix].turns[count - 2].role != "user" ||
+        s.tasks[ix].turns[count - 1].role != "assistant" { return "".clone() }
+    let req = std.json.object()
+    req.push("type", wire_str("generate"))
+    req.push("request_id", wire_str(s.request_id))
+    if !rendered.is_empty() {
+        req.push("rendered_prompt", wire_str(rendered))
+    } else {
+        let items = std.buf.new<std.json.Value>()
+        let system = s.prefs.system_prompt.clone()
+        if !system.is_empty() { items.push(wire_message("system", system)) }
+        for i in 0..(count - 1) {
+            let role = s.tasks[ix].turns[i].role
+            let body = s.tasks[ix].turns[i].content
+            if role == "user" || (role == "assistant" && !body.is_empty()) {
+                items.push(wire_message(role, body))
+            }
+        }
+        req.push("messages", std.json.Value.List { items })
+    }
+    req.push("temperature", std.json.Value.from_f64(s.prefs.temperature))
+    req.push("top_k", std.json.Value.from_u64(s.prefs.top_k))
+    req.push("top_p", std.json.Value.from_f64(s.prefs.top_p))
+    req.push("repetition_penalty", std.json.Value.from_f64(s.prefs.repetition))
+    req.push("presence_penalty", std.json.Value.from_f64(s.prefs.presence))
+    req.push("max_tokens", std.json.Value.from_u64(s.prefs.max_tokens))
+    req.push("dflash2", std.json.Value.Bool { value: draft_enabled(s) })
+    std.json.encode<std.json.Value>(req.finish())
+}
+
+fn finish_turn(mut s: App, reason: str) {
+    s.busy = false
+    s.submitted = false
+    s.stopping = false
+    s.request_id = ""
+    s.pending_call = ""
+    s.edit_review = .None
+    s.transcript = ""
+    s.tool_round = 0u64
+    s.status = ""
+    // A delayed save can fail while tokens are still arriving. Completion
+    // must not erase the only explanation for the resulting read-only state.
+    if !s.readonly || !s.error.starts_with("Stockage") { s.error = reason.clone() }
+    s.dirty = true
+}
+
+fn short_title(body: str) -> str {
+    let first = body.trim().split("\n")
+    if first.len() == 0 { return "".clone() }
+    if first[0].len() <= 72 { return first[0].clone() }
+    let end = 72u64
+    while end > 0 && (first[0].byte(end) & 0xC0u8) == 0x80u8 { end -= 1 }
+    let out = first[0][0..end].clone()
+    out.push("…")
+    out
+}
+
+fn sync_draft(mut s: App) {
+    if has_task(s) { s.tasks[s.active.to_u64()].draft = s.draft.clone() }
+    else { s.home_draft = s.draft.clone() }
+    s.dirty = true
+}
+
+fn select_task(mut s: App, ix: i64) {
+    if s.busy || ix < -1 || (ix >= 0 && ix.to_u64() >= s.tasks.len()) { return }
+    sync_draft(mut s)
+    s.editor = ConvEditor {}
+    s.propose_edits = false
+    s.edit_review = .None
+    s.active = ix
+    s.page = "agent"
+    s.query = ""
+    s.overlay = ""
+    s.error = ""
+    if ix >= 0 {
+        s.draft = s.tasks[ix.to_u64()].draft.clone()
+        s.project = s.tasks[ix.to_u64()].project.clone()
+    } else { s.draft = s.home_draft.clone() }
+}
+
+fn next_request(mut s: App) {
+    s.serial += 1
+    s.request_id = "turn-${s.serial}"
+    s.submitted = false
+    s.last_event = std.perf.now_ns()
+}
+
+fn start_turn(mut s: App, retry: bool) -> bool {
+    if s.busy || s.readonly { return false }
+    if s.prefs.model.is_empty() {
+        s.error = tr(s, "Choisissez un modèle dans Modèles.", "Choose a model in Models.")
+        s.page = "models"
+        return false
+    }
+    if retry {
+        if !has_task(s) { return false }
+        let t = s.active.to_u64()
+        let n = s.tasks[t].turns.len()
+        if n < 2 || s.tasks[t].turns[n - 1].role != "assistant" || s.tasks[t].turns[n - 2].role != "user" { return false }
+        s.tasks[t].turns[n - 1] = Turn { role: "assistant" }
+    } else {
+        if s.draft.trim().is_empty() { return false }
+        if !has_task(s) {
+            let stamp = std.perf.now_ns()
+            s.active = s.tasks.len().to_i64()
+            s.tasks.push(Task { id: "task-$stamp", title: short_title(s.draft), project: s.project.clone() })
+            s.home_draft = ""
+        }
+        let t = s.active.to_u64()
+        s.tasks[t].turns.push(Turn { role: "user", content: s.draft.clone() })
+        s.tasks[t].turns.push(Turn { role: "assistant" })
+        s.draft = ""
+        s.editor = ConvEditor {}
+        sync_draft(mut s)
+    }
+    s.busy = true
+    s.dirty = true
+    s.error = ""
+    s.overlay = ""
+    s.page = "agent"
+    s.status = tr(s, "Préparation…", "Preparing…")
+    next_request(mut s)
+    true
+}
+
+priv fn wire_text(obj: std.json.Value, key: str) -> str {
+    if obj.get_view(key) is .Some(v) && v.as_str() is .Some(text) { return text }
+    "".clone()
+}
+
+priv fn wire_u64_opt(obj: std.json.Value, key: str) -> Option<u64> {
+    if obj.get_view(key) is .Some(v) && v.as_u64() is .Some(n) { return .Some(n) }
+    .None
+}
+
+priv fn wire_stats(obj: std.json.Value) -> str {
+    let text = ""
+    if obj.get_view("generated_tokens") is .Some(n) && n.as_u64() is .Some(count) {
+        text.push("$count tokens")
+    }
+    if obj.get_view("decode_tps") is .Some(v) && v.as_f64() is .Some(rate) && rate > 0.0 && rate < 1e9 {
+        let scaled = (rate * 10.0 + 0.5).to_u64()
+        if !text.is_empty() { text.push(" · ") }
+        text.push("${scaled / 10}.${scaled % 10} tok/s")
+    }
+    text
+}
+
+/// Return an action for the transport owner. A stale event must never write
+/// into the new assistant turn, including after a cancelled request.
+fn receive_line(mut s: App, line: str) -> str {
+    let evt = try { std.json.decode_value_bytes(line, 32)? } catch {
+        std.json.Bad { .. } => return "invalid",
+    }
+    let kind = wire_text(evt, "type")
+    if kind == "loading" && !s.ready { return "loading" }
+    if kind == "ready" && !s.ready {
+        if wire_text(evt, "backend") != "metal" { return "invalid" }
+        if !(evt.get_view("bridge_protocol") is .Some(v) && v.as_u64() is .Some(n) && n == 1) { return "invalid" }
+        if !(evt.get_view("mlx_enabled") is .Some(m) && m.as_bool() is .Some(flag) && !flag) { return "invalid" }
+        // The engine reports the negotiated `context_limit` and the model's
+        // capacity (`model_context_limit`). Older/limited bridges may omit
+        // them: leaving context_limit at 0 selects the safe 2,048 fallback.
+        let cap = wire_u64_opt(evt, "model_context_limit") ?? 0u64
+        if cap > 0u64 { s.model_context_limit = cap }
+        let reported = wire_u64_opt(evt, "context_limit") ?? 0u64
+        if reported > 0u64 {
+            s.context_limit = reported
+        } else if s.model_context_limit > 0u64 {
+            let requested = effective_context(s)
+            s.context_limit = if requested < s.model_context_limit { requested } else { s.model_context_limit }
+        } else {
+            s.context_limit = 0u64
+        }
+        if s.context_limit > 0u64 && s.model_context_limit > 0u64 && s.context_limit > s.model_context_limit {
+            s.context_limit = s.model_context_limit
+        }
+        s.ready = true
+        return "ready"
+    }
+    let rid = wire_text(evt, "request_id")
+    if !rid.is_empty() && rid != s.request_id { return "stale" }
+    if kind == "error" {
+        let reason = wire_text(evt, "message")
+        if reason.is_empty() { return "invalid" }
+        finish_turn(mut s, reason)
+        return "error"
+    }
+    if !s.busy || rid.is_empty() || !s.submitted || !has_task(s) { return "invalid" }
+    let t = s.active.to_u64()
+    let n = s.tasks[t].turns.len()
+    if n == 0 || s.tasks[t].turns[n - 1].role != "assistant" { return "invalid" }
+    if kind == "context_usage" {
+        if wire_u64_opt(evt, "used_tokens") is .Some(used) { s.context_used = used }
+        if wire_u64_opt(evt, "context_limit") is .Some(limit) && limit > 0u64 {
+            s.context_limit = if s.model_context_limit > 0u64 && limit > s.model_context_limit { s.model_context_limit } else { limit }
+        }
+        return "context"
+    }
+    if kind == "cancelled" {
+        finish_turn(mut s, "")
+        return "cancelled"
+    }
+    if kind == "delta" {
+        let part = wire_text(evt, "text")
+        if part.is_empty() { return "invalid" }
+        if !s.stopping {
+            if wire_text(evt, "phase") == "reasoning" { s.tasks[t].turns[n - 1].reasoning.push(part) }
+            else { s.tasks[t].turns[n - 1].content.push(part) }
+            s.status = ""
+            s.dirty = true
+        }
+        return "delta"
+    }
+    if kind != "complete" { return "invalid" }
+    if s.stopping {
+        finish_turn(mut s, "")
+        return "cancelled"
+    }
+    let .Some(stats) = evt.get_view("stats") else { return "invalid" }
+    if !(stats.get_view("generated_tokens") is .Some(tokens) && tokens.as_u64().is_some()) { return "invalid" }
+    let .Some(final_text) = evt.get_view("assistant_context") else { return "invalid" }
+    let .Some(answer) = final_text.as_str() else { return "invalid" }
+    if answer != s.tasks[t].turns[n - 1].content { return "invalid" }
+    if wire_u64_opt(stats, "context_limit") is .Some(limit) && limit > 0u64 {
+        s.context_limit = if s.model_context_limit > 0u64 && limit > s.model_context_limit { s.model_context_limit } else { limit }
+    }
+    if wire_u64_opt(stats, "context_used") is .Some(used) { s.context_used = used }
+    s.tasks[t].turns[n - 1].stats = wire_stats(stats)
+    s.tasks[t].turns[n - 1].metrics = std.json.encode<std.json.Value>(stats)
+    s.submitted = false
+    "complete"
+}

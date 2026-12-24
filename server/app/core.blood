@@ -1,0 +1,572 @@
+/// Pure request, protocol and auth rules for the loopback Trellis server.
+///
+/// Nothing in this file performs I/O: request validation, bridge JSONL
+/// encoding/decoding, turn state and error envelopes are deterministic data
+/// transformations shared by the HTTP layer and its isolated CPU tests.
+namespace trellis_server
+
+/// Environment variable carrying the mandatory loopback bearer token.
+pub const ENV_TOKEN: str = "TRELLIS_BLOOD_SERVER_TOKEN"
+
+/// Default loopback port.
+pub const DEFAULT_PORT: u16 = 8787
+
+/// Default KV-cache capacity handed to the bridge (keeps the usual deployment small).
+pub const DEFAULT_CONTEXT_LENGTH: u64 = 2048
+
+/// The LFM3 bridge's own maximum stdin line, including the trailing newline budget.
+pub const MAX_BRIDGE_LINE_BYTES: u64 = 8_000_000
+
+/// Largest bearer token accepted from the environment or an Authorization header.
+pub const MAX_TOKEN_BYTES: u64 = 512
+
+/// Exact JSONL line printed on stdout once the listener, reactor and signal watcher are open.
+/// It never contains configuration or the bearer token.
+pub const READY_LINE: str = "{\"type\":\"ready\"}"
+
+/// Server-side limits layered on top of `llm_api.Limits`.
+@derive(Copy)
+pub struct Config {
+    /// Maximum decoded request body bytes (inclusive).
+    pub max_body_bytes: u64 = 1_048_576
+    /// Maximum messages in one request.
+    pub max_messages: u64 = 64
+    /// Maximum flattened bytes per message.
+    pub max_message_bytes: u64 = 32_768
+    /// `max_tokens` when the request names neither token field.
+    pub default_max_tokens: u64 = 512
+    /// Largest `max_tokens` / `max_completion_tokens` accepted.
+    pub max_tokens_cap: u64 = 4096
+    /// Wall-clock budget for one bridge turn.
+    pub turn_timeout_ms: u64 = 120_000
+    /// Per-client SSE queue ceiling enforced by the HTTP reactor.
+    pub stream_queue_bytes: u64 = 262_144
+    /// Optional SSE keep-alive interval in milliseconds (0 disables).
+    pub stream_heartbeat_ms: u64 = 0
+}
+
+/// Limits passed to `llm_api.parse_request_with_limits`.
+pub fn Config.llm_limits(cfg: Config) -> llm_api.Limits {
+    llm_api.Limits {
+        max_body_bytes: cfg.max_body_bytes,
+        max_messages: cfg.max_messages,
+        max_message_bytes: cfg.max_message_bytes,
+        max_tokens_limit: cfg.max_tokens_cap,
+    }
+}
+
+/// Bad command-line invocation.
+pub struct CliError {
+    pub message: str,
+}
+
+/// Validated server arguments (the bearer token is never a CLI argument).
+pub struct Cli {
+    pub engine: str
+    pub model: str
+    pub port: u16
+    pub context_length: u64
+}
+
+/// Short usage text printed for `--help` and argument errors.
+pub fn usage_text() -> str {
+    let out = "usage: trellis-server --engine PATH --model DIR [--port PORT] [--context-length N]\n"
+    out.push("environment: $ENV_TOKEN (required bearer token; never accepted on the command line)\n")
+    out.push("listens only on 127.0.0.1")
+    out
+}
+
+fn parse_u64_arg(text: str, flag: str, low: u64, high: u64) -> u64 fails { CliError } {
+    let value = try {
+        std.num.parse_u64(text)?
+    } catch {
+        std.Malformed { .. } => fail CliError { message: "$flag expects a non-negative integer" },
+        std.Overflow { .. } => fail CliError { message: "$flag is out of range" },
+    }
+    if value < low || value > high {
+        fail CliError { message: "$flag must be in $low..=$high" }
+    }
+    value
+}
+
+/// Parse argv excluding the program name. Engine and model are required; port and
+/// context length have bounded defaults. There are no positional arguments.
+pub fn parse_cli(args: [str]) -> Cli fails { CliError } {
+    let engine = ""
+    let model = ""
+    let port: u16 = DEFAULT_PORT
+    let context_length: u64 = DEFAULT_CONTEXT_LENGTH
+    let saw_engine = false
+    let saw_model = false
+    let saw_port = false
+    let saw_context = false
+    let i: u64 = 0
+    while i < args.len {
+        let flag = args[i]
+        if !flag.starts_with("--") {
+            fail CliError { message: "unexpected positional argument: $flag" }
+        }
+        if i + 1 >= args.len {
+            fail CliError { message: "$flag requires a value" }
+        }
+        let value = args[i + 1]
+        if value.len() == 0 {
+            fail CliError { message: "$flag requires a non-empty value" }
+        }
+        if flag == "--engine" {
+            if saw_engine { fail CliError { message: "--engine was supplied more than once" } }
+            engine = value.clone()
+            saw_engine = true
+        } else if flag == "--model" {
+            if saw_model { fail CliError { message: "--model was supplied more than once" } }
+            model = value.clone()
+            saw_model = true
+        } else if flag == "--port" {
+            if saw_port { fail CliError { message: "--port was supplied more than once" } }
+            port = parse_u64_arg(value, "--port", 1u64, 65535u64)?.to_u16()
+            saw_port = true
+        } else if flag == "--context-length" {
+            if saw_context { fail CliError { message: "--context-length was supplied more than once" } }
+            context_length = parse_u64_arg(value, "--context-length", 0u64, 262_144u64)?
+            saw_context = true
+        } else {
+            fail CliError { message: "unknown option: $flag" }
+        }
+        i += 2
+    }
+    if !saw_engine { fail CliError { message: "missing required option: --engine" } }
+    if !saw_model { fail CliError { message: "missing required option: --model" } }
+    Cli {
+        engine,
+        model,
+        port,
+        context_length,
+    }
+}
+
+/// Arguments appended after the engine executable: `bridge MODEL --context-length N`.
+pub fn bridge_args(model: str, context_length: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    out.push("bridge")
+    out.push(model.clone())
+    out.push("--context-length")
+    let n = ""
+    n.push_u64(context_length)
+    out.push(n)
+    out
+}
+
+/// Model id advertised by `/v1/models`: the final path component of the configured model directory.
+pub fn model_id_from_path(path: str) -> str {
+    let trimmed = path.trim()
+    if trimmed.len() == 0 { return "" }
+    let base = std.path.file_name(trimmed) ?? ""
+    base
+}
+
+/// A token must be 1..=512 visible ASCII bytes with no whitespace or control bytes.
+pub fn token_acceptable(token: str) -> bool {
+    if token.len() == 0 || token.len() > MAX_TOKEN_BYTES { return false }
+    for i in 0..token.len() {
+        let b = token.byte(i)
+        if b < 33u8 || b > 126u8 { return false }
+    }
+    true
+}
+
+/// Length-independent byte comparison for bearer tokens.
+pub fn constant_time_eq(a: str, b: str) -> bool {
+    let diff: u64 = if a.len() == b.len() { 0u64 } else { 1u64 }
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..n {
+        diff |= (a.byte(i) ^ b.byte(i)).to_u64()
+    }
+    diff == 0
+}
+
+/// Check `Authorization: Bearer TOKEN` (scheme compared ASCII-insensitively).
+/// Rejects missing, multi-space-free, non-ASCII or trailing control variants.
+pub fn authorization_ok(value: str, expected: str) -> bool {
+    let sp = try { value.find(" ") ? } catch { std.NotFound { .. } => return false }
+    if sp == 0 { return false }
+    let scheme = value[0..sp]
+    if !scheme.eq_ignore_ascii_case("bearer") { return false }
+    let token = value[sp + 1..]
+    if !token_acceptable(token) { return false }
+    constant_time_eq(token, expected)
+}
+
+/// Construct an error envelope entry that `llm_api.Error.json()` can serialize.
+pub fn api_error(status: u16, kind: str, code: str, message: str, move param: Option<str>) -> llm_api.Error {
+    llm_api.Error {
+        message: message.clone(),
+        status,
+        kind: kind.clone(),
+        code: code.clone(),
+        param,
+    }
+}
+
+/// Stable errors owned by this server (authentication, overload and engine failures).
+pub fn auth_error() -> llm_api.Error {
+    api_error(401, "authentication_error", "invalid_api_key", "Invalid or missing bearer token", .None)
+}
+
+pub fn busy_error() -> llm_api.Error {
+    api_error(429, "server_error", "server_busy", "Another generation is already in progress", .None)
+}
+
+pub fn engine_unavailable_error() -> llm_api.Error {
+    api_error(503, "server_error", "engine_unavailable", "The local engine is unavailable; restart the server", .None)
+}
+
+pub fn engine_timeout_error() -> llm_api.Error {
+    api_error(504, "server_error", "engine_timeout", "The local engine did not finish within the turn deadline", .None)
+}
+
+pub fn engine_error(message: str) -> llm_api.Error {
+    let safe = sanitize_message(message, 512)
+    let text = if safe.len == 0 { "The local engine reported an error" } else { safe }
+    let out = "Local engine error: "
+    out.push(text)
+    api_error(502, "server_error", "engine_error", out, .None)
+}
+
+pub fn protocol_error(message: str) -> llm_api.Error {
+    let text = "Invalid response from the local engine: "
+    text.push(sanitize_message(message, 256))
+    api_error(502, "server_error", "engine_protocol_error", text, .None)
+}
+
+/// Bounded UTF-8-safe copy of an engine message for an API error.
+pub fn sanitize_message(message: str, limit: u64) -> str {
+    let trimmed = message.trim()
+    if trimmed.len() <= limit { return trimmed.clone() }
+    let end = trimmed.floor_char_boundary(limit)
+    let out = trimmed[0..end].clone()
+    out
+}
+
+/// Server-side compatibility checks that `llm_api` deliberately leaves to the server.
+/// The bridge supports one choice, no frequency penalty, non-negative seeds, initial
+/// system messages only, and a final user turn.
+pub fn validate_for_bridge(req: llm_api.ChatRequest, model_id: str, cfg: Config) -> () fails { llm_api.Error } {
+    if req.model != model_id {
+        fail llm_api.Error.model_not_found(req.model)
+    }
+    if req.n != 1u64 {
+        fail api_error(400, "invalid_request_error", "invalid_value", "The local engine supports only n=1", .Some("n"))
+    }
+    if req.frequency_penalty != 0.0 {
+        fail api_error(400, "invalid_request_error", "invalid_value", "The local engine does not support frequency_penalty", .Some("frequency_penalty"))
+    }
+    if req.seed is .Some(seed) && seed < 0i64 {
+        fail api_error(400, "invalid_request_error", "invalid_value", "seed must be a non-negative integer for the local engine", .Some("seed"))
+    }
+    let count = req.messages.len()
+    if count == 0 {
+        fail api_error(400, "invalid_request_error", "invalid_value", "messages must not be empty", .Some("messages"))
+    }
+    for i in 0..count {
+        let role = req.messages[i].role
+        let path = "messages[$i].role"
+        if role is llm_api.Role.Developer {
+            fail api_error(400, "invalid_request_error", "invalid_value", "The developer role is not supported by the local engine", .Some(path))
+        }
+        if role is llm_api.Role.System && i != 0 {
+            fail api_error(400, "invalid_request_error", "invalid_value", "Only the first message may have the system role", .Some(path))
+        }
+    }
+    let last = req.messages[count - 1].role
+    if last is llm_api.Role.User {
+        // Supported final turn.
+    } else {
+        fail api_error(400, "invalid_request_error", "invalid_value", "The final message must have the user role", .Some("messages"))
+    }
+    let requested = req.token_limit(cfg.default_max_tokens)
+    if requested == 0 || requested > cfg.max_tokens_cap {
+        fail api_error(400, "invalid_request_error", "invalid_value", "max_tokens must be in 1..=${cfg.max_tokens_cap}", .Some("max_tokens"))
+    }
+}
+
+priv fn js_str(value: str) -> std.json.Value {
+    std.json.Value.Str { value: value.clone() }
+}
+
+priv fn message_json(message: llm_api.Message) -> std.json.Value {
+    let m = std.json.object()
+    m.push("role", js_str(message.role.name()))
+    m.push("content", js_str(message.content))
+    m.finish()
+}
+
+/// Encode one bridge `generate` request line (without the trailing newline).
+pub fn generate_line(req: llm_api.ChatRequest, request_id: str, cfg: Config) -> str {
+    let o = std.json.object()
+    o.push("type", js_str("generate"))
+    o.push("request_id", js_str(request_id))
+    let messages = std.buf.new<std.json.Value>()
+    for i in 0..req.messages.len() {
+        messages.push(message_json(req.messages[i]))
+    }
+    o.push("messages", std.json.Value.List { items: messages })
+    o.push("temperature", std.json.Value.from_f64(req.temperature))
+    o.push("top_p", std.json.Value.from_f64(req.top_p))
+    o.push("max_tokens", std.json.Value.from_u64(req.token_limit(cfg.default_max_tokens)))
+    let stops = std.buf.new<std.json.Value>()
+    for i in 0..req.stop.len() {
+        stops.push(js_str(req.stop[i]))
+    }
+    o.push("stop", std.json.Value.List { items: stops })
+    o.push("presence_penalty", std.json.Value.from_f64(req.presence_penalty))
+    let seed = match req.seed {
+        .Some(value) => value.to_u64(),
+        .None => 0u64,
+    }
+    o.push("seed", std.json.Value.from_u64(seed))
+    std.json.encode<std.json.Value>(o.finish())
+}
+
+/// A request id is non-empty and at most 512 bytes (mirrors the bridge contract).
+pub fn request_id_valid(id: str) -> bool {
+    id.len() > 0 && id.len() <= 512
+}
+
+/// Decoded bridge event. Fields mirror the real `lfm3_blood bridge` JSONL protocol.
+pub enum BridgeEvent {
+    Loading
+    Ready { bridge_protocol: u64 }
+    ContextUsage { request_id: str, used_tokens: u64, context_limit: u64 }
+    Delta { request_id: str, phase: str, text: str }
+    Complete {
+        request_id: str,
+        prompt_tokens: u64,
+        generated_tokens: u64,
+        stop_reason: str,
+        assistant_context: str,
+    }
+    Cancelled { request_id: str }
+    Error { request_id: Option<str>, message: str }
+}
+
+/// Bridge protocol violation with a short diagnostic.
+pub struct ProtocolError {
+    pub message: str,
+}
+
+priv fn bad(move message: str) -> ProtocolError {
+    ProtocolError { message }
+}
+
+priv fn event_str(value: view std.json.Value, key: str) -> str fails { ProtocolError } {
+    let .Some(field) = value.get_view(key) else { fail bad("missing string field '$key'") }
+    let .Some(text) = field.as_str() else { fail bad("field '$key' must be a string") }
+    text.clone()
+}
+
+priv fn event_u64(value: view std.json.Value, key: str) -> u64 fails { ProtocolError } {
+    let .Some(field) = value.get_view(key) else { fail bad("missing integer field '$key'") }
+    let .Some(number) = field.as_u64() else { fail bad("field '$key' must be an unsigned integer") }
+    number
+}
+
+priv fn event_req_id(value: view std.json.Value) -> str fails { ProtocolError } {
+    let id = event_str(value, "request_id")?
+    if !request_id_valid(id) { fail bad("request_id is empty or exceeds 512 bytes") }
+    id
+}
+
+/// Parse one complete JSONL bridge event. Unknown event types and missing fields
+/// are rejected so a desynchronised child cannot be mistaken for a valid turn.
+pub fn parse_event(line: str) -> BridgeEvent fails { ProtocolError } {
+    let value = try {
+        std.json.decode_value_bytes(std.bytes.of_str(line), 32)?
+    } catch {
+        std.json.Bad { .. } => fail bad("event is not valid JSON"),
+    }
+    let kind = event_str(value, "type")?
+    if kind == "loading" {
+        return BridgeEvent.Loading
+    }
+    if kind == "ready" {
+        let protocol = event_u64(value, "bridge_protocol")?
+        if protocol != 1u64 { fail bad("unsupported bridge_protocol $protocol") }
+        return BridgeEvent.Ready { bridge_protocol: protocol }
+    }
+    if kind == "context_usage" {
+        let request_id = event_req_id(value)?
+        let used_tokens = event_u64(value, "used_tokens")?
+        let context_limit = event_u64(value, "context_limit")?
+        if context_limit == 0u64 || used_tokens > context_limit {
+            fail bad("context_usage values are inconsistent")
+        }
+        return BridgeEvent.ContextUsage { request_id, used_tokens, context_limit }
+    }
+    if kind == "delta" {
+        let request_id = event_req_id(value)?
+        let phase = event_str(value, "phase")?
+        let text = event_str(value, "text")?
+        return BridgeEvent.Delta { request_id, phase, text }
+    }
+    if kind == "complete" {
+        let request_id = event_req_id(value)?
+        let .Some(stats) = value.get_view("stats") else { fail bad("complete is missing stats") }
+        let prompt_tokens = event_u64(stats, "prompt_tokens")?
+        let generated_tokens = event_u64(stats, "generated_tokens")?
+        let stop_reason = event_str(value, "stop_reason")?
+        let assistant_context = event_str(value, "assistant_context")?
+        return BridgeEvent.Complete {
+            request_id,
+            prompt_tokens,
+            generated_tokens,
+            stop_reason,
+            assistant_context,
+        }
+    }
+    if kind == "cancelled" {
+        return BridgeEvent.Cancelled { request_id: event_req_id(value)? }
+    }
+    if kind == "error" {
+        let message = event_str(value, "message")?
+        let id: Option<str> = if value.get_view("request_id") is .Some(_) {
+            let rid = event_str(value, "request_id")?
+            if rid.len() == 0 { Option.None } else { Option.Some(rid) }
+        } else { Option.None }
+        return BridgeEvent.Error { request_id: id, message }
+    }
+    fail bad("unsupported bridge event type '$kind'")
+}
+
+/// How one bridge event advances the active turn.
+pub enum TurnStep {
+    Continue { text: Option<str> }
+    Complete
+    EngineError { error: llm_api.Error }
+    ProtocolError { error: llm_api.Error }
+}
+
+/// Accumulates one generation turn and validates ordering/integrity.
+pub struct Turn {
+    pub request_id: str
+    pub completion_id: str
+    pub model: str
+    pub created: u64
+    pub include_usage: bool
+    pub text: str
+    pub prompt_tokens: u64
+    pub completion_tokens: u64
+    pub finish_reason: Option<llm_api.FinishReason>
+    pub usage: Option<llm_api.Usage>
+    pub done: bool
+}
+
+/// Create a fresh turn with deterministic ids supplied by the server.
+pub fn Turn.new(move request_id: str, move completion_id: str, move model: str, created: u64, include_usage: bool) -> Turn {
+    Turn {
+        request_id,
+        completion_id,
+        model,
+        created,
+        include_usage,
+        text: "",
+        prompt_tokens: 0,
+        completion_tokens: 0,
+        finish_reason: Option.None,
+        usage: Option.None,
+        done: false,
+    }
+}
+
+/// Apply one bridge event to `turn`. On `.Complete` the turn holds final usage and finish reason.
+pub fn Turn.apply(mut turn: Turn, event: BridgeEvent) -> TurnStep {
+    if turn.done { return TurnStep.ProtocolError { error: protocol_error("event arrived after complete") } }
+    match event {
+        BridgeEvent.Loading => TurnStep.ProtocolError { error: protocol_error("loading event arrived during a turn") },
+        BridgeEvent.Ready { .. } => TurnStep.ProtocolError { error: protocol_error("ready event arrived during a turn") },
+        BridgeEvent.ContextUsage { request_id, used_tokens: _, context_limit: _ } => {
+            if request_id != turn.request_id {
+                return TurnStep.ProtocolError { error: protocol_error("request_id mismatch in context_usage") }
+            }
+            TurnStep.Continue { text: Option.None }
+        },
+        BridgeEvent.Delta { request_id, phase, text } => {
+            if request_id != turn.request_id {
+                return TurnStep.ProtocolError { error: protocol_error("request_id mismatch in delta") }
+            }
+            if phase != "answer" {
+                return TurnStep.ProtocolError { error: protocol_error("unsupported delta phase '$phase'") }
+            }
+            turn.text.push(text)
+            if text.len() == 0 {
+                TurnStep.Continue { text: Option.None }
+            } else {
+                TurnStep.Continue { text: Option.Some(text.clone()) }
+            }
+        },
+        BridgeEvent.Complete { request_id, prompt_tokens, generated_tokens, stop_reason, assistant_context } => {
+            if request_id != turn.request_id {
+                return TurnStep.ProtocolError { error: protocol_error("request_id mismatch in complete") }
+            }
+            if assistant_context != turn.text {
+                return TurnStep.ProtocolError { error: protocol_error("complete text does not match streamed deltas") }
+            }
+            let finish: llm_api.FinishReason = if stop_reason == "stop" {
+                llm_api.FinishReason.Stop
+            } else if stop_reason == "length" {
+                llm_api.FinishReason.Length
+            } else {
+                return TurnStep.ProtocolError { error: protocol_error("unsupported stop_reason '$stop_reason'") }
+            }
+            let usage = llm_api.Usage.new(prompt_tokens, generated_tokens)
+            turn.prompt_tokens = prompt_tokens
+            turn.completion_tokens = generated_tokens
+            turn.usage = Option.Some(usage)
+            turn.finish_reason = Option.Some(finish)
+            turn.done = true
+            TurnStep.Complete
+        },
+        BridgeEvent.Cancelled { request_id } => {
+            if request_id != turn.request_id {
+                return TurnStep.ProtocolError { error: protocol_error("request_id mismatch in cancelled") }
+            }
+            TurnStep.EngineError { error: engine_error("generation was cancelled") }
+        },
+        BridgeEvent.Error { request_id, message } => {
+            match request_id {
+                .Some(id) => if id != turn.request_id {
+                    return TurnStep.ProtocolError { error: protocol_error("request_id mismatch in error") }
+                },
+                .None => {}
+            }
+            TurnStep.EngineError { error: engine_error(message) }
+        },
+    }
+}
+
+/// Final `llm_api.Completion` from a completed turn (assumes `turn.done`).
+pub fn Turn.completion(turn: Turn) -> llm_api.Completion {
+    let text: str = turn.text.clone()
+    let choices: Vec<llm_api.Choice> = []
+    choices.push(llm_api.Choice.new(
+        0u64,
+        text,
+        turn.finish_reason ?? llm_api.FinishReason.Stop,
+    ))
+    let usage = turn.usage ?? llm_api.Usage.new(turn.prompt_tokens, turn.completion_tokens)
+    llm_api.Completion.new(turn.completion_id.clone(), turn.created, turn.model.clone(), choices, usage)
+}
+
+/// SSE frame carrying one arbitrary pre-serialized JSON object (for mid-stream errors).
+pub fn sse_json_data(json: str) -> str {
+    let out = "data: "
+    out.push(json)
+    out.push("\n\n")
+    out
+}
+
+/// Optionally append an error envelope and always append `[DONE]`.
+pub fn sse_error_tail(error: llm_api.Error) -> str {
+    let out = sse_json_data(error.json())
+    out.push(llm_api.done_sse())
+    out
+}

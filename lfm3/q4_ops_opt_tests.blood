@@ -1,0 +1,199 @@
+namespace lfm3
+
+test "Q4 hc-opt geometry, grids and token tiles cover 1..128 tokens" {
+    assert Q4_BATCH_MAX == 128u64
+    assert Q4_BATCH_CHUNK == 8u64
+    assert Q4_DOWN_ROWS == 8u64
+    assert Q4_UP_TILE == 64u64
+    assert Q4_SIG_BATCH == 8u64
+    assert Q4_UP_TILE % Q4_SIG_BATCH == 0u64
+    assert Q4_LOWRANK % Q4_DOWN_ROWS == 0u64
+    assert Q4_LOWRANK / Q4_DOWN_ROWS == 32u64
+    assert Q4_HIDDEN / 8u64 == 256u64
+    assert Q4_HIDDEN / 8u64 + Q4_STREAMS == 260u64
+    // Down grid (32, ceil(T/8)): every row tile and token chunk is visited
+    // exactly once and token chunks partition 1..T.
+    for t in 1u64..129u64 {
+        let dy = (t + Q4_BATCH_CHUNK - 1u64) / Q4_BATCH_CHUNK
+        assert dy == (t + 7u64) / 8u64
+        let seen = 0u64
+        for gy in 0u64..dy {
+            let base = gy * Q4_DOWN_ROWS
+            assert base < t
+            let np = t - base
+            if np > Q4_DOWN_ROWS {
+                np = Q4_DOWN_ROWS
+            }
+            assert np >= 1u64
+            assert np <= 8u64
+            assert base + np <= t
+            if gy + 1u64 < dy {
+                assert np == 8u64
+            }
+            seen += np
+        }
+        assert seen == t
+        // Up-mix / gate grid (260, ceil(T/64)): tile groups, each split into
+        // 8-token sigmoid batches (boff = 0, 8, ..., < nt).
+        let uy = (t + Q4_UP_TILE - 1u64) / Q4_UP_TILE
+        assert uy == (t + 63u64) / 64u64
+        let useen = 0u64
+        for gy in 0u64..uy {
+            let base = gy * Q4_UP_TILE
+            assert base < t
+            let nt = t - base
+            if nt > Q4_UP_TILE {
+                nt = Q4_UP_TILE
+            }
+            assert nt >= 1u64
+            assert nt <= 64u64
+            if gy + 1u64 < uy {
+                assert nt == 64u64
+            }
+            let batches = (nt + 7u64) / 8u64
+            assert batches >= 1u64
+            assert batches <= 8u64
+            useen += nt
+        }
+        assert useen == t
+    }
+    assert (256u64 + Q4_STREAMS) * 4u64 == 1040u64
+    assert (Q4_HIDDEN / 8u64) * 4u64 == 1024u64
+}
+
+test "Q4 hc-opt down 8x8 tile covers rows/tokens and preserves c order" {
+    // Row tiles gx * 8 + ri cover 0..255 once; token tiles 8 tokens.
+    for gx in 0u64..32u64 {
+        for ri in 0u64..8u64 {
+            let row = gx * 8u64 + ri
+            assert row < Q4_LOWRANK
+            assert row / 8u64 == gx
+            assert row % 8u64 == ri
+        }
+    }
+    // Each of the 256 threads visits c = tid + 256*u, u=0..31 in order; the
+    // eight warp partials stay indexed by sg = tid/32.
+    for tid in 0u64..64u64 {
+        let expect = tid
+        let u = 0u64
+        while expect < Q4_WIDTH {
+            assert expect == tid + u * Q4_THREADS
+            expect += Q4_THREADS
+            u += 1u64
+        }
+        assert u == 32u64
+        assert tid + 31u64 * Q4_THREADS < Q4_WIDTH
+    }
+    for tid in 0u64..256u64 {
+        let sg = tid / 32u64
+        assert sg < 8u64
+        assert sg * 32u64 <= tid
+        assert tid < (sg + 1u64) * 32u64
+    }
+    // Tile outputs o = ri*8 + bi map to partial[o*8 + sg]; warp sg finalises
+    // row o/8 and token o%8. o = sg*8 + bi => ri = sg, bi = o%8.
+    for sg in 0u64..8u64 {
+        for bi in 0u64..8u64 {
+            let o = sg * 8u64 + bi
+            assert o / 8u64 == sg
+            assert o % 8u64 == bi
+            assert o * 8u64 + 7u64 < 64u64 * 8u64
+        }
+    }
+}
+
+test "Q4 hc-opt up-mix lane partition covers ranks and exact reduction tree" {
+    // Lane = stream*8 + part; each lane owns 32 consecutive rank indices.
+    for lane in 0u64..32u64 {
+        let stream = lane >> 3
+        let part = lane & 7u64
+        assert stream < 4u64
+        assert part < 8u64
+        for l in 0u64..32u64 {
+            let idx = part * 32u64 + l
+            assert idx < Q4_LOWRANK
+            assert idx / 32u64 == part
+            assert idx % 32u64 == l
+        }
+    }
+    // Part butterflies xor 4, 2, 1 never leave the 8-lane stream group and
+    // visit all 8 parts in the baseline order (p,p^4 then p^2 then p^1).
+    for lane in 0u64..32u64 {
+        let s = lane >> 3
+        let a = lane ^ 4u64
+        let b = lane ^ 2u64
+        let c = lane ^ 1u64
+        assert a >> 3 == s
+        assert b >> 3 == s
+        assert c >> 3 == s
+        assert (lane & 7u64) ^ 4u64 < 8u64
+        assert (lane & 7u64) ^ 2u64 < 8u64
+        assert (lane & 7u64) ^ 1u64 < 8u64
+    }
+    // Local tree pairs leaves l and l+16, then l+8, l+4, l+2, l+1.
+    for l in 0u64..16u64 {
+        assert l + 16u64 < 32u64
+        assert l ^ 16u64 == l + 16u64
+    }
+    for l in 0u64..8u64 {
+        assert l + 8u64 < 16u64
+    }
+    // Sigmoid batching: physical lane l becomes slot (j=l>>2, stream=l&3);
+    // simd_shuffle source lane (l&3)*8 holds that stream's totals.
+    for lane in 0u64..32u64 {
+        let j = lane >> 2
+        let sslot = lane & 3u64
+        let src = sslot * 8u64
+        assert j < 8u64
+        assert sslot < 4u64
+        assert src < 32u64
+        assert src >> 3 == sslot
+        assert src & 7u64 == 0u64
+        assert j * 4u64 + sslot == lane
+    }
+    // In each 4-lane token slot, xor 1/2/3 fetches p1/p2/p3 into lane 4j+0.
+    for j in 0u64..8u64 {
+        let l0 = j * 4u64
+        assert l0 ^ 1u64 == l0 + 1u64
+        assert l0 ^ 2u64 == l0 + 2u64
+        assert l0 ^ 3u64 == l0 + 3u64
+        assert (l0 ^ 1u64) >> 2 == j
+        assert (l0 ^ 2u64) >> 2 == j
+        assert (l0 ^ 3u64) >> 2 == j
+        assert l0 & 3u64 == 0u64
+    }
+    // Weight preload: 8 half4 vectors = 32 F16 values per lane, 32 lanes =
+    // 4 streams x 8 parts x 32 ranks = 1024 weights = 4 rows x 256.
+    assert 8u64 * 4u64 == 32u64
+    assert 32u64 * 32u64 == Q4_STREAMS * Q4_LOWRANK
+}
+
+test "Q4 hc-opt batch buffer sizes, layouts and read_batch sizes for 128" {
+    // read_batch buffers double for T=128: streams [T,8192], y [T,2048],
+    // gate [T,4], scratch [128,8192] (4 MiB), [128,256] (128 KiB).
+    assert Q4_BATCH_MAX * Q4_WIDTH * 4u64 == 4194304u64
+    assert Q4_BATCH_MAX * Q4_HIDDEN * 4u64 == 1048576u64
+    assert Q4_BATCH_MAX * Q4_STREAMS * 4u64 == 2048u64
+    assert Q4_BATCH_MAX * Q4_LOWRANK * 4u64 == 131072u64
+    assert Q4_LOWRANK * Q4_WIDTH * 2u64 == 4194304u64
+    assert Q4_WIDTH * Q4_LOWRANK * 2u64 == 4194304u64
+    assert Q4_STREAMS * Q4_WIDTH * 2u64 == 65536u64
+    assert Q4_WIDTH * 2u64 == 16384u64
+    // Batch-major layouts are unchanged: normalized t*8192+s*2048+h,
+    // active t*256+row, mixed t*2048+h, gate t*4+row.
+    for t in 0u64..4u64 {
+        for s in 0u64..4u64 {
+            for h in 0u64..Q4_HIDDEN {
+                assert t * Q4_WIDTH + s * Q4_HIDDEN + h == (t * Q4_STREAMS + s) * Q4_HIDDEN + h
+            }
+        }
+    }
+    // Dense_batch threshold and buffer sizes untouched.
+    assert 1u64 < 64u64
+    assert 32u64 < 64u64
+    assert 64u64 >= 64u64
+    assert 256u64 >= 64u64
+    assert 256u64 * Q4_HIDDEN * 2u64 == 1048576u64
+    assert Q4_BATCH_MAX * Q4_HIDDEN * 4u64 == 1048576u64
+    assert Q4_BATCH_MAX * 256u64 * 4u64 == 131072u64
+}

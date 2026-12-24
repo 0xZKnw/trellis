@@ -1,0 +1,2084 @@
+/// Qwen4-MoE hyper-connection and MoE helper kernels for the 35B-A3B layout.
+///
+/// Fixed geometry (matches `native/src/qwen4_moe.rs` Hc/Norm and
+/// `native/src/qwen35.rs` Moe for Qwen4-35B-A3B):
+///   hidden 2048, 4 residual streams (width 8192), hyper-connection low rank
+///   256, zero-centred RMSNorm eps 1e-6, intermediate 512, 256 routed experts,
+///   top-8 routing, one shared expert.
+///
+/// All activations, scratch and caches are FP32. Raw HF weights are read in
+/// place: the BF16 token embedding table, F16 hyper-connection matrices and F16
+/// dense projections. Every method validates its buffers, encodes its
+/// dispatches with buffer barriers into the caller-owned encoder, and expects
+/// the caller to end/commit/wait before CPU reads and to close buffers and
+/// [Q4Ops] after all queued work has completed.
+namespace lfm3
+
+const Q4_HIDDEN: u64 = 2048u64
+const Q4_STREAMS: u64 = 4u64
+const Q4_WIDTH: u64 = 8192u64
+const Q4_LOWRANK: u64 = 256u64
+const Q4_VOCAB: u64 = 248320u64
+const Q4_EXPERTS: u64 = 256u64
+const Q4_TOP: u64 = 8u64
+const Q4_INTERMEDIATE: u64 = 512u64
+const Q4_THREADS: u64 = 256u64
+const Q4_BATCH_MAX: u64 = 128u64
+const Q4_BATCH_CHUNK: u64 = 8u64
+const Q4_DOWN_ROWS: u64 = 8u64
+const Q4_UP_TILE: u64 = 64u64
+const Q4_SIG_BATCH: u64 = 8u64
+const Q4_WARP_ROWS: u64 = 4u64
+const Q4_ROUTER_ROWS: u64 = 256u64
+
+const Q4_OPS_MSL: str = """
+#include <metal_stdlib>
+using namespace metal;
+
+constant uint Q4_DIM = 2048u;
+constant uint Q4_STREAMS = 4u;
+constant uint Q4_WIDTH = 8192u;
+constant uint Q4_LOWRANK = 256u;
+constant uint Q4_THREADS = 256u;
+constant uint Q4_VOCAB = 248320u;
+constant uint Q4_DOWN_ROWS = 8u;
+constant uint Q4_DOWN_TOKENS = 8u;
+constant uint Q4_UP_TILE = 64u;
+constant uint Q4_SIG_BATCH = 8u;
+constant uint Q4_WARP_ROWS = 4u;
+constant uint Q4_ROUTER_ROWS = 256u;
+
+inline float q4_bf16(ushort bits) {
+    return as_type<float>(uint(bits) << 16);
+}
+
+inline float q4_sigmoid(float x) {
+    return 1.0f / (1.0f + precise::exp(-x));
+}
+
+inline float q4_sigmoid_stable(float x) {
+    const float tail = 1.0f / (1.0f + precise::exp(fabs(x)));
+    return x < 0.0f ? tail : 1.0f - tail;
+}
+
+// Token embedding row (raw BF16 [vocab, 2048]) copied to all four FP32 streams.
+kernel void q4_embed(device const ushort* table [[buffer(0)]],
+                     device float* streams [[buffer(1)]],
+                     constant uint& token [[buffer(2)]],
+                     uint h [[thread_position_in_grid]]) {
+    if (h >= Q4_DIM) {
+        return;
+    }
+    const float v = q4_bf16(table[ulong(token) * ulong(Q4_DIM) + ulong(h)]);
+    for (uint s = 0u; s < Q4_STREAMS; ++s) {
+        streams[ulong(s) * ulong(Q4_DIM) + ulong(h)] = v;
+    }
+}
+
+// Zero-centred RMSNorm of the four FP32 streams with raw F16 gain [8192]:
+// out[stream, h] = (x * rsqrt(mean(x^2) + eps)) * (1 + gain). eps 1e-6.
+// Matches the MLX 0.32.2 reduction order of qwen4_hc_norm.metal (512 threads
+// per stream, four contiguous elements per thread, printed 1/2048 constant).
+kernel void q4_hc_norm(device const float* x [[buffer(0)]],
+                       device const half* gain [[buffer(1)]],
+                       device float* out [[buffer(2)]],
+                       uint t [[thread_index_in_threadgroup]],
+                       uint lane [[thread_index_in_simdgroup]],
+                       uint sg [[simdgroup_index_in_threadgroup]],
+                       uint group [[threadgroup_position_in_grid]]) {
+    #pragma clang fp contract(off)
+    threadgroup float shared[32];
+    threadgroup float result[1];
+    const uint base = group * Q4_DIM + t * 4u;
+    float v[4];
+    for (int i = 0; i < 4; ++i) {
+        v[i] = x[base + uint(i)];
+    }
+    float total = 0.0f;
+    for (int i = 0; i < 4; ++i) {
+        const float square = v[i] * v[i];
+        total = square + total;
+    }
+    total = simd_sum(total);
+    if (lane == 0u) {
+        shared[sg] = total;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float value = (t < 16u) ? shared[t] : 0.0f;
+    total = simd_sum(value);
+    if (t == 0u) {
+        result[0] = total;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float mean = result[0] * as_type<float>(0x39fffffeu);
+    const float scale = precise::rsqrt(mean + as_type<float>(0x358637bdu));
+    const uint stream = group & 3u;
+    for (int i = 0; i < 4; ++i) {
+        const float y = v[i] * scale;
+        const float g = 1.0f + float(gain[stream * Q4_DIM + t * 4u + uint(i)]);
+        out[base + uint(i)] = y * g;
+    }
+}
+
+// Hyper-connection low-rank down projection [8192 -> 256] with raw F16 weight
+// [256, 8192], followed by qwen4_hc_activate(down): y = down / 4;
+// active = y * sigmoid(y). One threadgroup per output row.
+kernel void q4_hc_down(device const float* normalized [[buffer(0)]],
+                       device const half* weight [[buffer(1)]],
+                       device float* active [[buffer(2)]],
+                       uint row [[threadgroup_position_in_grid]],
+                       uint tid [[thread_index_in_threadgroup]],
+                       uint lane [[thread_index_in_simdgroup]],
+                       uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float partial[8];
+    const ulong base = ulong(row) * ulong(Q4_WIDTH);
+    float acc = 0.0f;
+    for (uint c = tid; c < Q4_WIDTH; c += Q4_THREADS) {
+        acc += float(weight[base + ulong(c)]) * normalized[c];
+    }
+    acc = simd_sum(acc);
+    if (lane == 0u) {
+        partial[sg] = acc;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        const float total = simd_sum(lane < 8u ? partial[lane] : 0.0f);
+        if (lane == 0u) {
+            const float y = total * 0.25f;
+            active[row] = y * q4_sigmoid(y);
+        }
+    }
+}
+
+// Hyper-connection up projection [256 -> 8192] with raw F16 weight [8192, 256],
+// stream mix and (when requested) injection gate [4, 8192], fused into one
+// dispatch. Up-mix: one warp per column h (h = group * 8 + sg, group < 256)
+// replays the exact 256-thread reduction tree: for each former warp part 0..7
+// the lane computes weight[row, part*32 + lane] * active[part*32 + lane],
+// simd_sum gives that warp partial, lane part keeps it, and a final simd_sum
+// over lanes 0..7 combines the eight partials. No threadgroup barrier is needed.
+// Gate groups (group >= 256, row = group - 256) keep the original 256-thread
+// dot product and threadgroup reduction, with its original contraction scope.
+kernel void q4_hc_up_mix(device const float* active [[buffer(0)]],
+                         device const half* weight [[buffer(1)]],
+                         device const float* normalized [[buffer(2)]],
+                         device float* mixed [[buffer(3)]],
+                         device const half* inject [[buffer(4)]],
+                         device float* gate [[buffer(5)]],
+                         uint group [[threadgroup_position_in_grid]],
+                         uint tid [[thread_index_in_threadgroup]],
+                         uint lane [[thread_index_in_simdgroup]],
+                         uint sg [[simdgroup_index_in_threadgroup]]) {
+#pragma clang fp contract(off)
+    if (group < 256u) {
+        const uint h = group * 8u + sg;
+        float total = 0.0f;
+        for (uint s = 0u; s < 4u; ++s) {
+            const ulong row = ulong(s) * ulong(Q4_DIM) + ulong(h);
+            const ulong base = row * ulong(Q4_LOWRANK);
+            float mine = 0.0f;
+            for (uint part = 0u; part < 8u; ++part) {
+                const uint idx = part * 32u + lane;
+                const float a = active[idx];
+                const float acc = float(weight[base + ulong(idx)]) * a;
+                const float p = simd_sum(acc);
+                if (lane == part) {
+                    mine = p;
+                }
+            }
+            const float totals = simd_sum(lane < 8u ? mine : 0.0f);
+            const float g = q4_sigmoid_stable(totals);
+            const float p = g * normalized[ulong(s) * ulong(Q4_DIM) + ulong(h)];
+            total = p + total;
+        }
+        if (lane == 0u) {
+            mixed[h] = total * 0.25f;
+        }
+        return;
+    }
+    {
+#pragma clang fp contract(on)
+        const uint row = group - 256u;
+        threadgroup float partial[8];
+        const ulong base = ulong(row) * ulong(Q4_WIDTH);
+        float acc = 0.0f;
+        for (uint c = tid; c < Q4_WIDTH; c += Q4_THREADS) {
+            acc += float(inject[base + ulong(c)]) * normalized[c];
+        }
+        acc = simd_sum(acc);
+        if (lane == 0u) {
+            partial[sg] = acc;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u) {
+            const float total = simd_sum(lane < 8u ? partial[lane] : 0.0f);
+            if (lane == 0u) {
+                const float y = total * 0.25f;
+                gate[row] = 2.0f * q4_sigmoid(y);
+            }
+        }
+    }
+}
+
+// streams[stream, h] += gate[stream] * y[h] in place over FP32 [4, 2048].
+kernel void q4_write(device float* streams [[buffer(0)]],
+                     device const float* gate [[buffer(1)]],
+                     device const float* y [[buffer(2)]],
+                     uint i [[thread_position_in_grid]]) {
+    #pragma clang fp contract(off)
+    if (i >= Q4_WIDTH) {
+        return;
+    }
+    const uint stream = i / Q4_DIM;
+    const uint h = i - stream * Q4_DIM;
+    const float product = y[h] * gate[stream];
+    streams[i] = streams[i] + product;
+}
+
+// y[row] = dot(weight[row, :], x), raw F16 row-major weight [n, 2048], FP32 x/y.
+kernel void q4_dense(device const float* x [[buffer(0)]],
+                     device const half* weight [[buffer(1)]],
+                     device float* y [[buffer(2)]],
+                     uint row [[threadgroup_position_in_grid]],
+                     uint tid [[thread_index_in_threadgroup]],
+                     uint lane [[thread_index_in_simdgroup]],
+                     uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float partial[8];
+    const ulong base = ulong(row) * ulong(Q4_DIM);
+    float acc = 0.0f;
+    for (uint k = tid; k < Q4_DIM; k += Q4_THREADS) {
+        acc += float(weight[base + ulong(k)]) * x[k];
+    }
+    acc = simd_sum(acc);
+    if (lane == 0u) {
+        partial[sg] = acc;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        const float total = simd_sum(lane < 8u ? partial[lane] : 0.0f);
+        if (lane == 0u) {
+            y[row] = total;
+        }
+    }
+}
+
+// Dense FP16-weight projection for large n: one warp per output row
+// (row = group * 8 + sg). Each warp replays the exact 256-thread reduction
+// tree of q4_dense: for each former warp index part 0..7 the lane accumulates
+// the same eight-step chain over k = part * 32 + lane + 256 * t, simd_sum
+// yields that warp partial into lane part, and a final simd_sum over lanes
+// 0..7 combines the eight partials. No threadgroup barrier.
+kernel void q4_dense_warp(device const float* x [[buffer(0)]],
+                          device const half* weight [[buffer(1)]],
+                          device float* y [[buffer(2)]],
+                          constant uint& n [[buffer(3)]],
+                          uint group [[threadgroup_position_in_grid]],
+                          uint lane [[thread_index_in_simdgroup]],
+                          uint sg [[simdgroup_index_in_threadgroup]]) {
+    const uint row = group * 8u + sg;
+    if (row >= n) {
+        return;
+    }
+    const ulong base = ulong(row) * ulong(Q4_DIM);
+    float mine = 0.0f;
+    for (uint part = 0u; part < 8u; ++part) {
+        const uint c0 = part * 32u + lane;
+        float acc = 0.0f;
+        for (uint t = 0u; t < 8u; ++t) {
+            const uint k = c0 + t * 256u;
+            acc += float(weight[base + ulong(k)]) * x[k];
+        }
+        const float p = simd_sum(acc);
+        if (lane == part) {
+            mine = p;
+        }
+    }
+    const float total = simd_sum(lane < 8u ? mine : 0.0f);
+    if (lane == 0u) {
+        y[row] = total;
+    }
+}
+
+// Raw FP32 router logits scores[256] -> precise softmax -> top-8 expert ids
+// (u32[8]) and probabilities renormalized to sum 1 (f32[8]). Matches
+// router::topk(softmax_precise(scores), 8, normalize=true): descending key is
+// (monotone float bits << 32) | expert id, slot 0 is the lowest selected
+// probability and slot 7 the highest; normalization sums selected[0..7] in
+// that order and divides each by the float sum.
+kernel void q4_route(device const float* scores [[buffer(0)]],
+                     device uint* ids [[buffer(1)]],
+                     device float* weights [[buffer(2)]],
+                     uint tid [[thread_position_in_threadgroup]],
+                     uint lane [[thread_index_in_simdgroup]],
+                     uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float partial[32];
+    threadgroup float maximum[1];
+    threadgroup float total[1];
+    threadgroup ulong keys[256];
+    threadgroup float selected[8];
+
+    const float v = scores[tid];
+    float m = v;
+    for (ushort d = 16u; d >= 1u; d >>= 1u) {
+        m = max(m, simd_shuffle_xor(m, d));
+    }
+    if (lane == 0u) {
+        partial[sg] = m;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        float z = lane < 8u ? partial[lane] : -INFINITY;
+        for (ushort d = 16u; d >= 1u; d >>= 1u) {
+            z = max(z, simd_shuffle_xor(z, d));
+        }
+        if (lane == 0u) {
+            maximum[0] = z;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float e = precise::exp(v - maximum[0]);
+    float esum = simd_sum(e);
+    if (lane == 0u) {
+        partial[sg] = esum;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        esum = simd_sum(lane < 8u ? partial[lane] : 0.0f);
+        if (lane == 0u) {
+            total[0] = esum;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float p = e / total[0];
+    const uint bits = p == 0.0f ? 0u : as_type<uint>(p);
+    const uint monotonic = isnan(p) ? 0xffffffffu
+        : bits ^ uint((int(bits) >> 31) | int(0x80000000u));
+    const ulong key = (ulong(monotonic) << 32) | ulong(tid);
+    keys[tid] = key;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint above = 0u;
+    for (uint i = 0u; i < 256u; ++i) {
+        above += keys[i] > key ? 1u : 0u;
+    }
+    if (above < 8u) {
+        const uint slot = 7u - above;
+        ids[slot] = tid;
+        selected[slot] = p;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float sum = 0.0f;
+        for (uint i = 0u; i < 8u; ++i) {
+            sum = selected[i] + sum;
+        }
+        for (uint i = 0u; i < 8u; ++i) {
+            weights[i] = selected[i] / sum;
+        }
+    }
+}
+
+// In-place SwiGLU over 512 FP32 values: g = (g * sigmoid(g)) * u.
+kernel void q4_swiglu(device float* gate [[buffer(0)]],
+                      device const float* up [[buffer(1)]],
+                      uint i [[thread_position_in_grid]]) {
+    if (i >= 4096u) {
+        return;
+    }
+    const float x = gate[i];
+    gate[i] = (x * q4_sigmoid(x)) * up[i];
+}
+
+// MoE expert accumulation over FP32 total/out [2048]. slot 0..7 is a routed
+// expert: total = weights[slot] * out, initializing total when slot == 0.
+// slot 8 is the shared expert: total += sigmoid(weights[0]) * out with raw
+// weights[0] logit.
+kernel void q4_accumulate(device float* total [[buffer(0)]],
+                          device const float* out [[buffer(1)]],
+                          device const float* weights [[buffer(2)]],
+                          constant uint& slot [[buffer(3)]],
+                          uint i [[thread_position_in_grid]]) {
+    if (i >= Q4_DIM) {
+        return;
+    }
+    float scale;
+    if (slot < 8u) {
+        scale = weights[slot];
+    } else {
+        scale = q4_sigmoid(weights[0]);
+    }
+    const float v = out[i] * scale;
+    total[i] = (slot == 0u) ? v : total[i] + v;
+}
+
+// Batch token embedding: for each token t in 0..T-1 copy the raw BF16 row
+// table[tokens[t], 0..2048] into the four FP32 streams at streams[t*8192 +
+// s*2048 + h]. Grid (2, T) groups of 256 threads; each thread handles one
+// aligned quad h4 (one ushort4 BF16 load, four float4 stream stores),
+// covering all 512 quads of the 2048-wide row. Token ids are read on GPU;
+// ids >= Q4_VOCAB are skipped. Bit-identical to q4_embed.
+kernel void q4_embed_batch(device const ushort* table [[buffer(0)]],
+                           device float* streams [[buffer(1)]],
+                           device const uint* tokens [[buffer(2)]],
+                           uint2 group [[threadgroup_position_in_grid]],
+                           uint tid [[thread_index_in_threadgroup]]) {
+    const uint h4 = group.x * 256u + tid;
+    if (h4 >= Q4_DIM / 4u) {
+        return;
+    }
+    const uint token = tokens[group.y];
+    if (token >= Q4_VOCAB) {
+        return;
+    }
+    const ushort4 raw = reinterpret_cast<device const ushort4*>(
+        table + ulong(token) * ulong(Q4_DIM))[h4];
+    const float4 v = float4{q4_bf16(raw.x), q4_bf16(raw.y),
+                            q4_bf16(raw.z), q4_bf16(raw.w)};
+    const ulong base4 = ulong(group.y) * (ulong(Q4_WIDTH) / 4ul) + ulong(h4);
+    device float4* out = reinterpret_cast<device float4*>(streams);
+    #pragma unroll
+    for (uint s = 0u; s < Q4_STREAMS; ++s) {
+        out[base4 + ulong(s) * (ulong(Q4_DIM) / 4ul)] = v;
+    }
+}
+
+// Batch zero-centred RMSNorm: same reduction order and expressions as
+// q4_hc_norm for each token t and stream s. x is streams [T, 8192], out is
+// normalized [T, 8192] batch-major. Grid (4, T) groups of 512 threads. The
+// four contiguous elements per thread are loaded/stored as float4 and the
+// four gain halves as half4; the arithmetic order per element is unchanged.
+kernel void q4_hc_norm_batch(device const float* x [[buffer(0)]],
+                             device const half* gain [[buffer(1)]],
+                             device float* out [[buffer(2)]],
+                             uint2 group [[threadgroup_position_in_grid]],
+                             uint t [[thread_index_in_threadgroup]],
+                             uint lane [[thread_index_in_simdgroup]],
+                             uint sg [[simdgroup_index_in_threadgroup]]) {
+    #pragma clang fp contract(off)
+    threadgroup float shared[32];
+    threadgroup float result[1];
+    const uint stream = group.x;
+    const ulong token_base = ulong(group.y) * ulong(Q4_WIDTH);
+    const ulong stream_base = token_base + ulong(stream) * ulong(Q4_DIM);
+    const float4 v = reinterpret_cast<device const float4*>(x + stream_base)[t];
+    const half4 gh = reinterpret_cast<device const half4*>(gain + ulong(stream) * ulong(Q4_DIM))[t];
+    float total = 0.0f;
+    total = v.x * v.x + total;
+    total = v.y * v.y + total;
+    total = v.z * v.z + total;
+    total = v.w * v.w + total;
+    total = simd_sum(total);
+    if (lane == 0u) {
+        shared[sg] = total;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float value = (t < 16u) ? shared[t] : 0.0f;
+    total = simd_sum(value);
+    if (t == 0u) {
+        result[0] = total;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float mean = result[0] * as_type<float>(0x39fffffeu);
+    const float scale = precise::rsqrt(mean + as_type<float>(0x358637bdu));
+    const float y0 = v.x * scale;
+    const float y1 = v.y * scale;
+    const float y2 = v.z * scale;
+    const float y3 = v.w * scale;
+    const float g0 = 1.0f + float(gh.x);
+    const float g1 = 1.0f + float(gh.y);
+    const float g2 = 1.0f + float(gh.z);
+    const float g3 = 1.0f + float(gh.w);
+    reinterpret_cast<device float4*>(out + stream_base)[t] =
+        float4{y0 * g0, y1 * g1, y2 * g2, y3 * g3};
+}
+
+// Batch hyper-connection down projection [8192 -> 256] with activate.
+// Grid (Q4_LOWRANK / Q4_DOWN_ROWS, ceil(T / Q4_DOWN_TOKENS)) = (32, ceil(T/8))
+// groups of 256 threads. Each group computes an 8-row x 8-token tile: for each
+// c = tid + 256*u (u = 0..31) it loads the normalized values once for up to 8
+// tokens and one F16 weight per row, reusing both across the tile. Every
+// (row, token) keeps q4_hc_down's exact accumulation chain (acc += w * n in u
+// order), simd_sum tree, partial[8] reduction and activation expression.
+// normalized is [T, 8192], weight [256, 8192], active is [T, 256].
+kernel void q4_hc_down_batch(device const float* normalized [[buffer(0)]],
+                             device const half* weight [[buffer(1)]],
+                             device float* active [[buffer(2)]],
+                             constant uint& token_count [[buffer(3)]],
+                             uint2 group [[threadgroup_position_in_grid]],
+                             uint tid [[thread_index_in_threadgroup]],
+                             uint lane [[thread_index_in_simdgroup]],
+                             uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float partial[64 * 8];
+    const uint row0 = group.x * Q4_DOWN_ROWS;
+    const uint base_t = group.y * Q4_DOWN_TOKENS;
+    uint np = token_count - base_t;
+    if (np > Q4_DOWN_TOKENS) {
+        np = Q4_DOWN_TOKENS;
+    }
+    float acc[8][8];
+    #pragma unroll
+    for (uint ri = 0u; ri < 8u; ++ri) {
+        #pragma unroll
+        for (uint bi = 0u; bi < 8u; ++bi) {
+            acc[ri][bi] = 0.0f;
+        }
+    }
+    if (np == 8u) {
+        ulong nb[8];
+        #pragma unroll
+        for (uint bi = 0u; bi < 8u; ++bi) {
+            nb[bi] = ulong(base_t + bi) * ulong(Q4_WIDTH);
+        }
+        for (uint u = 0u; u < 32u; ++u) {
+            const uint c = tid + u * Q4_THREADS;
+            float n[8];
+            #pragma unroll
+            for (uint bi = 0u; bi < 8u; ++bi) {
+                n[bi] = normalized[nb[bi] + ulong(c)];
+            }
+            #pragma unroll
+            for (uint ri = 0u; ri < 8u; ++ri) {
+                const float w = float(weight[ulong(row0 + ri) * ulong(Q4_WIDTH) + ulong(c)]);
+                #pragma unroll
+                for (uint bi = 0u; bi < 8u; ++bi) {
+                    acc[ri][bi] += w * n[bi];
+                }
+            }
+        }
+    } else {
+        for (uint u = 0u; u < 32u; ++u) {
+            const uint c = tid + u * Q4_THREADS;
+            #pragma unroll
+            for (uint ri = 0u; ri < 8u; ++ri) {
+                const float w = float(weight[ulong(row0 + ri) * ulong(Q4_WIDTH) + ulong(c)]);
+                #pragma unroll
+                for (uint bi = 0u; bi < 8u; ++bi) {
+                    if (bi < np) {
+                        acc[ri][bi] += w *
+                            normalized[ulong(base_t + bi) * ulong(Q4_WIDTH) + ulong(c)];
+                    }
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (uint ri = 0u; ri < 8u; ++ri) {
+        #pragma unroll
+        for (uint bi = 0u; bi < 8u; ++bi) {
+            if (bi < np) {
+                const float a = simd_sum(acc[ri][bi]);
+                if (lane == 0u) {
+                    partial[(ri * 8u + bi) * 8u + sg] = a;
+                }
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // Warp sg finalises row row0 + sg, one token at a time. The reduction is
+    // literally simd_sum(lane < 8 ? partial[o, lane] : 0), identical to the
+    // baseline final simd_sum tree (including its +0 terms).
+    #pragma unroll
+    for (uint bi = 0u; bi < 8u; ++bi) {
+        if (bi < np) {
+            const uint o = sg * 8u + bi;
+            const float total = simd_sum(lane < 8u ? partial[o * 8u + lane] : 0.0f);
+            if (lane == 0u) {
+                const float y = total * 0.25f;
+                active[ulong(base_t + bi) * ulong(Q4_LOWRANK) + ulong(row0 + sg)] =
+                    y * q4_sigmoid(y);
+            }
+        }
+    }
+}
+
+// Batch hyper-connection up projection, stream mix and injection gate.
+// Grid (256 + 4, ceil(T / Q4_UP_TILE)) = (260, ceil(T/16)) groups of 256
+// threads (or (256, ceil(T/16)) for the final readout). Each up-mix warp
+// handles one column h (h = group.x*8 + sg) and a 16-token chunk. Its 32 lanes
+// hold the (4 streams x 8 parts) of the 256-term dot product: lane = s*8 + p
+// computes the 32 products of part p and reduces them locally with the exact
+// binary tree of the baseline's 32-lane simd_sum (pairs l,l+16 then
+// +8,+4,+2,+1), then three simd_shuffle_xor butterflies (4,2,1) combine the 8
+// parts in the same order as the baseline's final simd_sum. Streams are then
+// batched over 8 tokens: each lane evaluates one (token, stream) sigmoid
+// (32 lanes = 8 tokens x 4 streams), p = g * normalized is shuffled within
+// each 4-lane token group and combined in stream order 0..3. Gate groups
+// (group.x 256..259, row = group.x - 256) handle Q4_UP_TILE tokens per group
+// with the original 256-thread dot product/threadgroup reduction and exact
+// contract scope. active [T, 256], weight [8192, 256], normalized [T, 8192],
+// mixed [T, 2048], inject [4, 8192], gate [T, 4].
+kernel void q4_hc_up_mix_batch(device const float* active [[buffer(0)]],
+                               device const half* weight [[buffer(1)]],
+                               device const float* normalized [[buffer(2)]],
+                               device float* mixed [[buffer(3)]],
+                               device const half* inject [[buffer(4)]],
+                               device float* gate [[buffer(5)]],
+                               constant uint& token_count [[buffer(6)]],
+                               uint2 group [[threadgroup_position_in_grid]],
+                               uint tid [[thread_index_in_threadgroup]],
+                               uint lane [[thread_index_in_simdgroup]],
+                               uint sg [[simdgroup_index_in_threadgroup]]) {
+#pragma clang fp contract(off)
+    if (group.x < 256u) {
+        const uint h = group.x * 8u + sg;
+        const uint stream = lane >> 3;
+        const uint part = lane & 7u;
+        // Runtime +0.0f (lane < 32 => bit 31 clear). The two T + pzero adds
+        // encode the two zero-lane levels of the baseline final
+        // simd_sum(lane < 8 ? mine : 0.0f) tree. LLVM may merge duplicate
+        // +0 adds into one fadd; (x + 0) + 0 == x + 0 bit-for-bit, including
+        // signed zero (+0 result), so that merge preserves the tree result.
+        const float pzero = as_type<float>(lane & 0x80000000u);
+        const ulong wbase = (ulong(stream) * ulong(Q4_DIM) + ulong(h)) * ulong(Q4_LOWRANK) +
+                            ulong(part * 32u);
+        float w[32];
+        #pragma unroll
+        for (uint g = 0u; g < 8u; ++g) {
+            const half4 hw = reinterpret_cast<device const half4*>(weight + wbase)[g];
+            w[g * 4u + 0u] = float(hw.x);
+            w[g * 4u + 1u] = float(hw.y);
+            w[g * 4u + 2u] = float(hw.z);
+            w[g * 4u + 3u] = float(hw.w);
+        }
+        const uint chunk_base = group.y * Q4_UP_TILE;
+        for (uint boff = 0u; boff < Q4_UP_TILE; boff += Q4_SIG_BATCH) {
+            const uint base_b = chunk_base + boff;
+            if (base_b >= token_count) {
+                break;
+            }
+            uint nj = token_count - base_b;
+            if (nj > Q4_SIG_BATCH) {
+                nj = Q4_SIG_BATCH;
+            }
+            float mine = 0.0f;
+            for (uint j = 0u; j < nj; ++j) {
+                const uint tj = base_b + j;
+                const ulong abase = ulong(tj) * ulong(Q4_LOWRANK) + ulong(part * 32u);
+                float q[32];
+                #pragma unroll
+                for (uint g = 0u; g < 8u; ++g) {
+                    const float4 av = reinterpret_cast<device const float4*>(active + abase)[g];
+                    q[g * 4u + 0u] = w[g * 4u + 0u] * av.x;
+                    q[g * 4u + 1u] = w[g * 4u + 1u] * av.y;
+                    q[g * 4u + 2u] = w[g * 4u + 2u] * av.z;
+                    q[g * 4u + 3u] = w[g * 4u + 3u] * av.w;
+                }
+                #pragma unroll
+                for (uint l = 0u; l < 16u; ++l) {
+                    q[l] = q[l] + q[l + 16u];
+                }
+                #pragma unroll
+                for (uint l = 0u; l < 8u; ++l) {
+                    q[l] = q[l] + q[l + 8u];
+                }
+                #pragma unroll
+                for (uint l = 0u; l < 4u; ++l) {
+                    q[l] = q[l] + q[l + 4u];
+                }
+                #pragma unroll
+                for (uint l = 0u; l < 2u; ++l) {
+                    q[l] = q[l] + q[l + 2u];
+                }
+                float T = q[0] + q[1];
+                T = T + pzero;
+                T = T + pzero;
+                T = T + simd_shuffle_xor(T, ushort(4u));
+                T = T + simd_shuffle_xor(T, ushort(2u));
+                T = T + simd_shuffle_xor(T, ushort(1u));
+                const float cand = simd_shuffle(T, ushort((lane & 3u) * 8u));
+                if ((lane >> 2) == j) {
+                    mine = cand;
+                }
+            }
+            const float g = q4_sigmoid_stable(mine);
+            const uint jslot = lane >> 2;
+            const uint sslot = lane & 3u;
+            const uint tslot = base_b + jslot;
+            float nval = 0.0f;
+            if (tslot < token_count) {
+                nval = normalized[ulong(tslot) * ulong(Q4_WIDTH) +
+                                  ulong(sslot) * ulong(Q4_DIM) + ulong(h)];
+            }
+            const float pv = g * nval;
+            const float p1 = simd_shuffle_xor(pv, ushort(1u));
+            const float p2 = simd_shuffle_xor(pv, ushort(2u));
+            const float p3 = simd_shuffle_xor(pv, ushort(3u));
+            float total = pv + pzero;
+            total = p1 + total;
+            total = p2 + total;
+            total = p3 + total;
+            if (sslot == 0u && tslot < token_count) {
+                mixed[ulong(tslot) * ulong(Q4_DIM) + ulong(h)] = total * 0.25f;
+            }
+        }
+        return;
+    }
+    {
+#pragma clang fp contract(on)
+        const uint row = group.x - 256u;
+        const uint base_t = group.y * Q4_UP_TILE;
+        uint nt = token_count - base_t;
+        if (nt > Q4_UP_TILE) {
+            nt = Q4_UP_TILE;
+        }
+        threadgroup float partial[8];
+        const ulong base = ulong(row) * ulong(Q4_WIDTH);
+        float w[32];
+        #pragma unroll
+        for (uint u = 0u; u < 32u; ++u) {
+            const uint c = tid + u * Q4_THREADS;
+            w[u] = float(inject[base + ulong(c)]);
+        }
+        for (uint toff = 0u; toff < nt; ++toff) {
+            const uint tn = base_t + toff;
+            const ulong nbase = ulong(tn) * ulong(Q4_WIDTH);
+            float acc = 0.0f;
+            #pragma unroll
+            for (uint u = 0u; u < 32u; ++u) {
+                const uint c = tid + u * Q4_THREADS;
+                acc += w[u] * normalized[nbase + ulong(c)];
+            }
+            acc = simd_sum(acc);
+            if (lane == 0u) {
+                partial[sg] = acc;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg == 0u) {
+                const float total = simd_sum(lane < 8u ? partial[lane] : 0.0f);
+                if (lane == 0u) {
+                    const float y = total * 0.25f;
+                    gate[ulong(tn) * ulong(Q4_STREAMS) + ulong(row)] = 2.0f * q4_sigmoid(y);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+}
+
+// Batch hyper-connection write in place: same expression and order as
+// q4_write per token, streams [T, 8192], gate [T, 4], y [T, 2048]. Grid
+// (2, T) groups of 256 threads. Each thread owns one aligned float4 of
+// y[t, h..h+3], loads it once, and updates those same four h values in all
+// four streams with fp contract off (fmul then fadd per element,
+// bit-identical to the scalar kernel).
+kernel void q4_write_batch(device float* streams [[buffer(0)]],
+                           device const float* gate [[buffer(1)]],
+                           device const float* y [[buffer(2)]],
+                           uint2 group [[threadgroup_position_in_grid]],
+                           uint tid [[thread_index_in_threadgroup]]) {
+#pragma clang fp contract(off)
+    const uint h4 = group.x * 256u + tid;
+    if (h4 >= Q4_DIM / 4u) {
+        return;
+    }
+    const uint token = group.y;
+    const ulong yq = ulong(token) * (ulong(Q4_DIM) / 4ul) + ulong(h4);
+    const float4 yv = reinterpret_cast<device const float4*>(y)[yq];
+    const ulong sq = ulong(token) * (ulong(Q4_WIDTH) / 4ul) + ulong(h4);
+    device float4* out = reinterpret_cast<device float4*>(streams);
+    #pragma unroll
+    for (uint s = 0u; s < Q4_STREAMS; ++s) {
+        const float g = gate[ulong(token) * ulong(Q4_STREAMS) + ulong(s)];
+        const float4 sv = out[sq + ulong(s) * (ulong(Q4_DIM) / 4ul)];
+        const float4 product = yv * g;
+        out[sq + ulong(s) * (ulong(Q4_DIM) / 4ul)] = sv + product;
+    }
+}
+
+// Fused hyper-connection write + next zero-centred RMSNorm: updates
+// streams[t, s, h] += y[t, h] * gate[t, s] in place (exact fmul then fadd
+// with contract off) and immediately normalises the updated streams with
+// the exact q4_hc_norm_batch tree, expressions and float4/half4 layout.
+// Grid (4, T) groups of 512 threads, one group per (stream, token).
+kernel void q4_write_norm_batch(device float* streams [[buffer(0)]],
+                                device const float* gate [[buffer(1)]],
+                                device const float* y [[buffer(2)]],
+                                device const half* gain [[buffer(3)]],
+                                device float* out [[buffer(4)]],
+                                uint2 group [[threadgroup_position_in_grid]],
+                                uint t [[thread_index_in_threadgroup]],
+                                uint lane [[thread_index_in_simdgroup]],
+                                uint sg [[simdgroup_index_in_threadgroup]]) {
+    #pragma clang fp contract(off)
+    threadgroup float shared[32];
+    threadgroup float result[1];
+    const uint stream = group.x;
+    const uint token = group.y;
+    const ulong token_base = ulong(token) * ulong(Q4_WIDTH);
+    const ulong stream_base = token_base + ulong(stream) * ulong(Q4_DIM);
+    device float4* svec = reinterpret_cast<device float4*>(streams);
+    const ulong quad_base = stream_base / 4ul;
+    const float4 sv = svec[quad_base + ulong(t)];
+    const float4 yv = reinterpret_cast<device const float4*>(
+        y + ulong(token) * ulong(Q4_DIM))[t];
+    const float g = gate[ulong(token) * ulong(Q4_STREAMS) + ulong(stream)];
+    const float4 product = yv * g;
+    const float4 v = sv + product;
+    svec[quad_base + ulong(t)] = v;
+    const half4 gh = reinterpret_cast<device const half4*>(
+        gain + ulong(stream) * ulong(Q4_DIM))[t];
+    float total = 0.0f;
+    total = v.x * v.x + total;
+    total = v.y * v.y + total;
+    total = v.z * v.z + total;
+    total = v.w * v.w + total;
+    total = simd_sum(total);
+    if (lane == 0u) {
+        shared[sg] = total;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float value = (t < 16u) ? shared[t] : 0.0f;
+    total = simd_sum(value);
+    if (t == 0u) {
+        result[0] = total;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float mean = result[0] * as_type<float>(0x39fffffeu);
+    const float scale = precise::rsqrt(mean + as_type<float>(0x358637bdu));
+    const float y0 = v.x * scale;
+    const float y1 = v.y * scale;
+    const float y2 = v.z * scale;
+    const float y3 = v.w * scale;
+    const float g0 = 1.0f + float(gh.x);
+    const float g1 = 1.0f + float(gh.y);
+    const float g2 = 1.0f + float(gh.z);
+    const float g3 = 1.0f + float(gh.w);
+    reinterpret_cast<device float4*>(out + stream_base)[t] =
+        float4{y0 * g0, y1 * g1, y2 * g2, y3 * g3};
+}
+
+// Batch dense FP16-weight projection (rows < 64): same 256-thread reduction
+// tree and per-token loop order as q4_dense. Each group (row, 8-token chunk)
+// preloads its eight F16 weights per thread once and computes up to eight
+// tokens with the exact k = tid; k < 2048; k += 256 chain per token. x is
+// [T, 2048], weight [n, 2048], y is [T, n]. Grid (n, ceil(T/8)) groups of
+// 256 threads.
+kernel void q4_dense_batch(device const float* x [[buffer(0)]],
+                           device const half* weight [[buffer(1)]],
+                           device float* y [[buffer(2)]],
+                           constant uint& n [[buffer(3)]],
+                           constant uint& token_count [[buffer(4)]],
+                           uint2 group [[threadgroup_position_in_grid]],
+                           uint tid [[thread_index_in_threadgroup]],
+                           uint lane [[thread_index_in_simdgroup]],
+                           uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float partial[64];
+    const uint row = group.x;
+    const uint base_t = group.y * 8u;
+    uint np = token_count - base_t;
+    if (np > 8u) {
+        np = 8u;
+    }
+    const ulong base = ulong(row) * ulong(Q4_DIM);
+    float w[8];
+    #pragma unroll
+    for (uint u = 0u; u < 8u; ++u) {
+        const uint k = tid + u * Q4_THREADS;
+        w[u] = float(weight[base + ulong(k)]);
+    }
+    float acc[8];
+    #pragma unroll
+    for (uint bi = 0u; bi < 8u; ++bi) {
+        acc[bi] = 0.0f;
+    }
+    if (np == 8u) {
+        ulong xb[8];
+        #pragma unroll
+        for (uint bi = 0u; bi < 8u; ++bi) {
+            xb[bi] = ulong(base_t + bi) * ulong(Q4_DIM);
+        }
+        #pragma unroll
+        for (uint u = 0u; u < 8u; ++u) {
+            const uint k = tid + u * Q4_THREADS;
+            #pragma unroll
+            for (uint bi = 0u; bi < 8u; ++bi) {
+                acc[bi] += w[u] * x[xb[bi] + ulong(k)];
+            }
+        }
+    } else {
+        #pragma unroll
+        for (uint u = 0u; u < 8u; ++u) {
+            const uint k = tid + u * Q4_THREADS;
+            #pragma unroll
+            for (uint bi = 0u; bi < 8u; ++bi) {
+                if (bi < np) {
+                    acc[bi] += w[u] * x[ulong(base_t + bi) * ulong(Q4_DIM) + ulong(k)];
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (uint bi = 0u; bi < 8u; ++bi) {
+        if (bi < np) {
+            const float a = simd_sum(acc[bi]);
+            if (lane == 0u) {
+                partial[bi * 8u + sg] = a;
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        #pragma unroll
+        for (uint bi = 0u; bi < 8u; ++bi) {
+            if (bi < np) {
+                const float total = simd_sum(lane < 8u ? partial[bi * 8u + lane] : 0.0f);
+                if (lane == 0u) {
+                    y[ulong(base_t + bi) * ulong(n) + ulong(row)] = total;
+                }
+            }
+        }
+    }
+}
+
+// Batch dense FP16-weight projection (rows >= 64): one warp owns
+// Q4_WARP_ROWS=4 consecutive rows and an 8-token chunk per threadgroup.
+// Each warp preloads its four rows of eight F16 weights per former warp part
+// once, loads each token's eight x values once and reuses them across the
+// four rows. Every (row, token) keeps q4_dense_warp's exact reduction tree
+// (part=0..7, j=0..7 chain k=part*32+lane+j*256 with acc += w * x, simd_sum,
+// lane part keeps partial, final simd_sum). Grid (ceil(n/32), ceil(T/8))
+// groups of 256 threads.
+kernel void q4_dense_warp_batch(device const float* x [[buffer(0)]],
+                                device const half* weight [[buffer(1)]],
+                                device float* y [[buffer(2)]],
+                                constant uint& n [[buffer(3)]],
+                                constant uint& token_count [[buffer(4)]],
+                                uint2 group [[threadgroup_position_in_grid]],
+                                uint lane [[thread_index_in_simdgroup]],
+                                uint sg [[simdgroup_index_in_threadgroup]]) {
+    const uint row_base = group.x * (8u * Q4_WARP_ROWS) + sg * Q4_WARP_ROWS;
+    const uint base_t = group.y * 8u;
+    uint np = token_count - base_t;
+    if (np > 8u) {
+        np = 8u;
+    }
+    ulong wbase[Q4_WARP_ROWS];
+    bool valid[Q4_WARP_ROWS];
+    #pragma unroll
+    for (uint ri = 0u; ri < Q4_WARP_ROWS; ++ri) {
+        const uint row = row_base + ri;
+        valid[ri] = row < n;
+        const uint safe_row = valid[ri] ? row : (n - 1u);
+        wbase[ri] = ulong(safe_row) * ulong(Q4_DIM);
+    }
+    float mine[Q4_WARP_ROWS][8];
+    #pragma unroll
+    for (uint ri = 0u; ri < Q4_WARP_ROWS; ++ri) {
+        #pragma unroll
+        for (uint bi = 0u; bi < 8u; ++bi) {
+            mine[ri][bi] = 0.0f;
+        }
+    }
+    for (uint part = 0u; part < 8u; ++part) {
+        const uint c0 = part * 32u + lane;
+        float w[Q4_WARP_ROWS][8];
+        #pragma unroll
+        for (uint ri = 0u; ri < Q4_WARP_ROWS; ++ri) {
+            #pragma unroll
+            for (uint j = 0u; j < 8u; ++j) {
+                const uint k = c0 + j * 256u;
+                w[ri][j] = float(weight[wbase[ri] + ulong(k)]);
+            }
+        }
+        #pragma unroll
+        for (uint bi = 0u; bi < 8u; ++bi) {
+            if (bi < np) {
+                const ulong xb = ulong(base_t + bi) * ulong(Q4_DIM);
+                float xv[8];
+                #pragma unroll
+                for (uint j = 0u; j < 8u; ++j) {
+                    const uint k = c0 + j * 256u;
+                    xv[j] = x[xb + ulong(k)];
+                }
+                #pragma unroll
+                for (uint ri = 0u; ri < Q4_WARP_ROWS; ++ri) {
+                    float acc = 0.0f;
+                    #pragma unroll
+                    for (uint j = 0u; j < 8u; ++j) {
+                        acc += w[ri][j] * xv[j];
+                    }
+                    const float p = simd_sum(acc);
+                    if (lane == part) {
+                        mine[ri][bi] = p;
+                    }
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (uint bi = 0u; bi < 8u; ++bi) {
+        if (bi < np) {
+            #pragma unroll
+            for (uint ri = 0u; ri < Q4_WARP_ROWS; ++ri) {
+                const float total = simd_sum(lane < 8u ? mine[ri][bi] : 0.0f);
+                if (lane == 0u && valid[ri]) {
+                    y[ulong(base_t + bi) * ulong(n) + ulong(row_base + ri)] = total;
+                }
+            }
+        }
+    }
+}
+
+// Router-specialised dense batch (256 rows) with fused shared-expert gate.
+// Grid (8, ceil(T/8)) groups of 256 threads. The main body is the same
+// 4-rows-per-warp x 8-token exact q4_dense_warp_batch tree for rows 0..255,
+// writing scores [T, 256]. Group.x == 0 additionally computes the single-row
+// shared-expert gate with the exact q4_dense_batch 256-thread tree
+// (k = tid + 256*u, acc += w * x, simd_sum, partial[8], final simd_sum) for
+// the same token chunk and writes shared_gate [T], overlapping that small
+// dot product with the router work of the other seven row groups.
+kernel void q4_dense_router_batch(device const float* x [[buffer(0)]],
+                                  device const half* weight [[buffer(1)]],
+                                  device const half* shared_weight [[buffer(2)]],
+                                  device float* scores [[buffer(3)]],
+                                  device float* shared_gate [[buffer(4)]],
+                                  constant uint& token_count [[buffer(5)]],
+                                  uint2 group [[threadgroup_position_in_grid]],
+                                  uint tid [[thread_index_in_threadgroup]],
+                                  uint lane [[thread_index_in_simdgroup]],
+                                  uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float partial[64];
+    const uint row_base = group.x * (8u * Q4_WARP_ROWS) + sg * Q4_WARP_ROWS;
+    const uint base_t = group.y * 8u;
+    uint np = token_count - base_t;
+    if (np > 8u) {
+        np = 8u;
+    }
+    ulong wbase[Q4_WARP_ROWS];
+    #pragma unroll
+    for (uint ri = 0u; ri < Q4_WARP_ROWS; ++ri) {
+        wbase[ri] = ulong(row_base + ri) * ulong(Q4_DIM);
+    }
+    float mine[Q4_WARP_ROWS][8];
+    #pragma unroll
+    for (uint ri = 0u; ri < Q4_WARP_ROWS; ++ri) {
+        #pragma unroll
+        for (uint bi = 0u; bi < 8u; ++bi) {
+            mine[ri][bi] = 0.0f;
+        }
+    }
+    for (uint part = 0u; part < 8u; ++part) {
+        const uint c0 = part * 32u + lane;
+        float w[Q4_WARP_ROWS][8];
+        #pragma unroll
+        for (uint ri = 0u; ri < Q4_WARP_ROWS; ++ri) {
+            #pragma unroll
+            for (uint j = 0u; j < 8u; ++j) {
+                const uint k = c0 + j * 256u;
+                w[ri][j] = float(weight[wbase[ri] + ulong(k)]);
+            }
+        }
+        #pragma unroll
+        for (uint bi = 0u; bi < 8u; ++bi) {
+            if (bi < np) {
+                const ulong xb = ulong(base_t + bi) * ulong(Q4_DIM);
+                float xv[8];
+                #pragma unroll
+                for (uint j = 0u; j < 8u; ++j) {
+                    const uint k = c0 + j * 256u;
+                    xv[j] = x[xb + ulong(k)];
+                }
+                #pragma unroll
+                for (uint ri = 0u; ri < Q4_WARP_ROWS; ++ri) {
+                    float acc = 0.0f;
+                    #pragma unroll
+                    for (uint j = 0u; j < 8u; ++j) {
+                        acc += w[ri][j] * xv[j];
+                    }
+                    const float p = simd_sum(acc);
+                    if (lane == part) {
+                        mine[ri][bi] = p;
+                    }
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (uint bi = 0u; bi < 8u; ++bi) {
+        if (bi < np) {
+            #pragma unroll
+            for (uint ri = 0u; ri < Q4_WARP_ROWS; ++ri) {
+                const float total = simd_sum(lane < 8u ? mine[ri][bi] : 0.0f);
+                if (lane == 0u) {
+                    scores[ulong(base_t + bi) * ulong(Q4_ROUTER_ROWS) +
+                           ulong(row_base + ri)] = total;
+                }
+            }
+        }
+    }
+    if (group.x == 0u) {
+        float sw[8];
+        #pragma unroll
+        for (uint u = 0u; u < 8u; ++u) {
+            const uint k = tid + u * 256u;
+            sw[u] = float(shared_weight[k]);
+        }
+        float acc[8];
+        #pragma unroll
+        for (uint bi = 0u; bi < 8u; ++bi) {
+            acc[bi] = 0.0f;
+        }
+        #pragma unroll
+        for (uint u = 0u; u < 8u; ++u) {
+            const uint k = tid + u * 256u;
+            #pragma unroll
+            for (uint bi = 0u; bi < 8u; ++bi) {
+                if (bi < np) {
+                    acc[bi] += sw[u] * x[ulong(base_t + bi) * ulong(Q4_DIM) + ulong(k)];
+                }
+            }
+        }
+        #pragma unroll
+        for (uint bi = 0u; bi < 8u; ++bi) {
+            if (bi < np) {
+                const float a = simd_sum(acc[bi]);
+                if (lane == 0u) {
+                    partial[bi * 8u + sg] = a;
+                }
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (group.x == 0u && sg == 0u) {
+        #pragma unroll
+        for (uint bi = 0u; bi < 8u; ++bi) {
+            if (bi < np) {
+                const float total = simd_sum(lane < 8u ? partial[bi * 8u + lane] : 0.0f);
+                if (lane == 0u) {
+                    shared_gate[base_t + bi] = total;
+                }
+            }
+        }
+    }
+}
+
+// Batch router selection: identical q4_route algorithm for each token, one
+// threadgroup of 256 threads per token (grid T groups). scores [T, 256],
+// ids [T, 8], weights [T, 8].
+kernel void q4_route_batch(device const float* scores [[buffer(0)]],
+                           device uint* ids [[buffer(1)]],
+                           device float* weights [[buffer(2)]],
+                           uint2 group [[threadgroup_position_in_grid]],
+                           uint tid [[thread_index_in_threadgroup]],
+                           uint lane [[thread_index_in_simdgroup]],
+                           uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float partial[32];
+    threadgroup float maximum[1];
+    threadgroup float total[1];
+    threadgroup ulong keys[256];
+    threadgroup float selected[8];
+
+    const ulong token = ulong(group.x);
+    const ulong score_base = token * ulong(256u);
+    const float v = scores[score_base + ulong(tid)];
+    float m = v;
+    for (ushort d = 16u; d >= 1u; d >>= 1u) {
+        m = max(m, simd_shuffle_xor(m, d));
+    }
+    if (lane == 0u) {
+        partial[sg] = m;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        float z = lane < 8u ? partial[lane] : -INFINITY;
+        for (ushort d = 16u; d >= 1u; d >>= 1u) {
+            z = max(z, simd_shuffle_xor(z, d));
+        }
+        if (lane == 0u) {
+            maximum[0] = z;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float e = precise::exp(v - maximum[0]);
+    float esum = simd_sum(e);
+    if (lane == 0u) {
+        partial[sg] = esum;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        esum = simd_sum(lane < 8u ? partial[lane] : 0.0f);
+        if (lane == 0u) {
+            total[0] = esum;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float p = e / total[0];
+    const uint bits = p == 0.0f ? 0u : as_type<uint>(p);
+    const uint monotonic = isnan(p) ? 0xffffffffu
+        : bits ^ uint((int(bits) >> 31) | int(0x80000000u));
+    const ulong key = (ulong(monotonic) << 32) | ulong(tid);
+    keys[tid] = key;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint above = 0u;
+    for (uint i = 0u; i < 256u; ++i) {
+        above += keys[i] > key ? 1u : 0u;
+    }
+    if (above < 8u) {
+        const uint slot = 7u - above;
+        ids[token * ulong(8u) + ulong(slot)] = tid;
+        selected[slot] = p;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float sum = 0.0f;
+        for (uint i = 0u; i < 8u; ++i) {
+            sum = selected[i] + sum;
+        }
+        for (uint i = 0u; i < 8u; ++i) {
+            weights[token * ulong(8u) + ulong(i)] = selected[i] / sum;
+        }
+    }
+}
+
+// Flat SwiGLU over count FP32 elements: same expression as q4_swiglu.
+// Grid (ceil(count/1024), 1) groups of 256 threads; each thread loads one
+// aligned float4 from gate and up, evaluates the same scalar sigmoid
+// expression per component, and stores one float4 back.
+kernel void q4_swiglu_flat(device float* gate [[buffer(0)]],
+                           device const float* up [[buffer(1)]],
+                           constant uint& count [[buffer(2)]],
+                           uint i [[thread_position_in_grid]]) {
+    const ulong base = ulong(i) * 4ul;
+    if (base >= ulong(count)) {
+        return;
+    }
+    device float4* g4 = reinterpret_cast<device float4*>(gate);
+    const device float4* u4 = reinterpret_cast<device const float4*>(up);
+    const float4 gv = g4[i];
+    const float4 uv = u4[i];
+    float4 r;
+    const float x0 = gv.x;
+    r.x = (x0 * q4_sigmoid(x0)) * uv.x;
+    const float x1 = gv.y;
+    r.y = (x1 * q4_sigmoid(x1)) * uv.y;
+    const float x2 = gv.z;
+    r.z = (x2 * q4_sigmoid(x2)) * uv.z;
+    const float x3 = gv.w;
+    r.w = (x3 * q4_sigmoid(x3)) * uv.w;
+    g4[i] = r;
+}
+"""
+
+/// Compiled Qwen4 hyper-connection and MoE helper pipelines plus HC scratch.
+pub struct Q4Ops {
+    embed_pipe: metal.Pipeline,
+    hc_norm_pipe: metal.Pipeline,
+    hc_down_pipe: metal.Pipeline,
+    hc_up_mix_pipe: metal.Pipeline,
+    write_pipe: metal.Pipeline,
+    dense_pipe: metal.Pipeline,
+    dense_warp_pipe: metal.Pipeline,
+    route_pipe: metal.Pipeline,
+    swiglu_pipe: metal.Pipeline,
+    accumulate_pipe: metal.Pipeline,
+    embed_batch_pipe: metal.Pipeline,
+    hc_norm_batch_pipe: metal.Pipeline,
+    hc_down_batch_pipe: metal.Pipeline,
+    hc_up_mix_batch_pipe: metal.Pipeline,
+    write_batch_pipe: metal.Pipeline,
+    write_norm_batch_pipe: metal.Pipeline,
+    dense_batch_pipe: metal.Pipeline,
+    dense_warp_batch_pipe: metal.Pipeline,
+    dense_router_batch_pipe: metal.Pipeline,
+    route_batch_pipe: metal.Pipeline,
+    swiglu_flat_pipe: metal.Pipeline,
+    normalized: metal.Buffer,
+    active: metal.Buffer,
+    batch_normalized: metal.Buffer,
+    batch_active: metal.Buffer,
+}
+
+priv fn q4_ops_pipeline(
+    dev: metal.Device,
+    lib: metal.Library,
+    name: str,
+    threads: u64,
+) -> metal.Pipeline needs { metal.MetalSys } fails { metal.Error } {
+    let f = lib.new_function(name)?
+    defer f.close()
+    let p = dev.new_pipeline(f)?
+    if p.max_threads() < threads || p.thread_execution_width() != 32 {
+        p.close()
+        fail metal.Error {
+            message: "lfm3: q4_ops pipeline $name requires 32-lane SIMD and $threads threads per group",
+        }
+    }
+    p
+}
+
+/// Compile every Q4Ops pipeline once per device with fast math disabled.
+pub fn Q4Ops.new(dev: metal.Device) -> Q4Ops needs { metal.MetalSys } fails { metal.Error } {
+    let opts = metal.CompileOptions.new()
+    defer opts.close()
+    opts.set_fast_math(false)
+    let lib = dev.new_library_with_options(Q4_OPS_MSL, opts)?
+    defer lib.close()
+    let embed_pipe = q4_ops_pipeline(dev, lib, "q4_embed", 256u64)?
+    errdefer embed_pipe.close()
+    let hc_norm_pipe = q4_ops_pipeline(dev, lib, "q4_hc_norm", 512u64)?
+    errdefer hc_norm_pipe.close()
+    let hc_down_pipe = q4_ops_pipeline(dev, lib, "q4_hc_down", 256u64)?
+    errdefer hc_down_pipe.close()
+    let hc_up_mix_pipe = q4_ops_pipeline(dev, lib, "q4_hc_up_mix", 256u64)?
+    errdefer hc_up_mix_pipe.close()
+    let write_pipe = q4_ops_pipeline(dev, lib, "q4_write", 256u64)?
+    errdefer write_pipe.close()
+    let dense_pipe = q4_ops_pipeline(dev, lib, "q4_dense", 256u64)?
+    errdefer dense_pipe.close()
+    let dense_warp_pipe = q4_ops_pipeline(dev, lib, "q4_dense_warp", 256u64)?
+    errdefer dense_warp_pipe.close()
+    let route_pipe = q4_ops_pipeline(dev, lib, "q4_route", 256u64)?
+    errdefer route_pipe.close()
+    let swiglu_pipe = q4_ops_pipeline(dev, lib, "q4_swiglu", 256u64)?
+    errdefer swiglu_pipe.close()
+    let accumulate_pipe = q4_ops_pipeline(dev, lib, "q4_accumulate", 256u64)?
+    errdefer accumulate_pipe.close()
+    let embed_batch_pipe = q4_ops_pipeline(dev, lib, "q4_embed_batch", 256u64)?
+    errdefer embed_batch_pipe.close()
+    let hc_norm_batch_pipe = q4_ops_pipeline(dev, lib, "q4_hc_norm_batch", 512u64)?
+    errdefer hc_norm_batch_pipe.close()
+    let hc_down_batch_pipe = q4_ops_pipeline(dev, lib, "q4_hc_down_batch", 256u64)?
+    errdefer hc_down_batch_pipe.close()
+    let hc_up_mix_batch_pipe = q4_ops_pipeline(dev, lib, "q4_hc_up_mix_batch", 256u64)?
+    errdefer hc_up_mix_batch_pipe.close()
+    let write_batch_pipe = q4_ops_pipeline(dev, lib, "q4_write_batch", 256u64)?
+    errdefer write_batch_pipe.close()
+    let write_norm_batch_pipe = q4_ops_pipeline(dev, lib, "q4_write_norm_batch", 512u64)?
+    errdefer write_norm_batch_pipe.close()
+    let dense_batch_pipe = q4_ops_pipeline(dev, lib, "q4_dense_batch", 256u64)?
+    errdefer dense_batch_pipe.close()
+    let dense_warp_batch_pipe = q4_ops_pipeline(dev, lib, "q4_dense_warp_batch", 256u64)?
+    errdefer dense_warp_batch_pipe.close()
+    let dense_router_batch_pipe = q4_ops_pipeline(dev, lib, "q4_dense_router_batch", 256u64)?
+    errdefer dense_router_batch_pipe.close()
+    let route_batch_pipe = q4_ops_pipeline(dev, lib, "q4_route_batch", 256u64)?
+    errdefer route_batch_pipe.close()
+    let swiglu_flat_pipe = q4_ops_pipeline(dev, lib, "q4_swiglu_flat", 256u64)?
+    errdefer swiglu_flat_pipe.close()
+    let normalized = dev.new_buffer(Q4_WIDTH * 4u64)?
+    errdefer normalized.close()
+    let active = dev.new_buffer(Q4_LOWRANK * 4u64)?
+    errdefer active.close()
+    let batch_normalized = dev.new_buffer(Q4_BATCH_MAX * Q4_WIDTH * 4u64)?
+    errdefer batch_normalized.close()
+    let batch_active = dev.new_buffer(Q4_BATCH_MAX * Q4_LOWRANK * 4u64)?
+    errdefer batch_active.close()
+    Q4Ops {
+        embed_pipe,
+        hc_norm_pipe,
+        hc_down_pipe,
+        hc_up_mix_pipe,
+        write_pipe,
+        dense_pipe,
+        dense_warp_pipe,
+        route_pipe,
+        swiglu_pipe,
+        accumulate_pipe,
+        embed_batch_pipe,
+        hc_norm_batch_pipe,
+        hc_down_batch_pipe,
+        hc_up_mix_batch_pipe,
+        write_batch_pipe,
+        write_norm_batch_pipe,
+        dense_batch_pipe,
+        dense_warp_batch_pipe,
+        dense_router_batch_pipe,
+        route_batch_pipe,
+        swiglu_flat_pipe,
+        normalized,
+        active,
+        batch_normalized,
+        batch_active,
+    }
+}
+
+/// Release every compiled pipeline and HC scratch buffer. Close only after
+/// queued work using them has completed.
+pub fn Q4Ops.close(move o: Q4Ops) needs { metal.MetalSys } {
+    o.batch_active.close()
+    o.batch_normalized.close()
+    o.active.close()
+    o.normalized.close()
+    o.swiglu_flat_pipe.close()
+    o.dense_router_batch_pipe.close()
+    o.route_batch_pipe.close()
+    o.dense_warp_batch_pipe.close()
+    o.dense_batch_pipe.close()
+    o.write_norm_batch_pipe.close()
+    o.write_batch_pipe.close()
+    o.hc_up_mix_batch_pipe.close()
+    o.hc_down_batch_pipe.close()
+    o.hc_norm_batch_pipe.close()
+    o.embed_batch_pipe.close()
+    o.accumulate_pipe.close()
+    o.swiglu_pipe.close()
+    o.route_pipe.close()
+    o.dense_warp_pipe.close()
+    o.dense_pipe.close()
+    o.write_pipe.close()
+    o.hc_up_mix_pipe.close()
+    o.hc_down_pipe.close()
+    o.hc_norm_pipe.close()
+    o.embed_pipe.close()
+}
+
+priv fn q4_ops_need(buf: metal.Buffer, bytes: u64, label: str) needs { metal.MetalSys } fails { metal.Error } {
+    if buf.length() < bytes {
+        fail metal.Error { message: "lfm3: q4_ops $label buffer too small" }
+    }
+}
+
+priv fn q4_ops_count(n: u64, label: str) -> u64 fails { metal.Error } {
+    if n == 0u64 || n > 4294967295u64 {
+        fail metal.Error { message: "lfm3: q4_ops $label count must be in 1..=4294967295" }
+    }
+    n
+}
+
+/// Embedding row: copy raw BF16 table[token, 0..2048] into each of the four
+/// FP32 streams [4, 2048]. One dispatch.
+pub fn Q4Ops.embed(
+    o: Q4Ops,
+    enc: metal.Encoder,
+    table: metal.Buffer,
+    streams: metal.Buffer,
+    token: u32,
+) needs { metal.MetalSys } fails { metal.Error } {
+    if token.to_u64() >= Q4_VOCAB {
+        fail metal.Error { message: "lfm3: q4_ops embedding token out of range" }
+    }
+    q4_ops_need(table, Q4_VOCAB * Q4_HIDDEN * 2u64, "embed table")?
+    q4_ops_need(streams, Q4_WIDTH * 4u64, "embed streams")?
+    enc.set_pipeline(o.embed_pipe)?
+    enc.set_buffer(0u64, table, 0u64)?
+    enc.set_buffer(1u64, streams, 0u64)?
+    enc.set_u32s(2u64, [token])?
+    enc.dispatch(8u64, 1u64, 1u64, Q4_THREADS, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+}
+
+/// Hyper-connection read for one token: zero-centred RMSNorm of streams[4, 2048]
+/// (raw F16 hc_norm [8192]), down [256, 8192] -> 256, activate, up [8192, 256]
+/// -> 8192, stream mix -> y [2048]. When final_layer is false, the injection
+/// weight [4, 8192] also produces gate [4]. When final_layer is true inject and
+/// gate are ignored (not validated or dispatched). Three dispatches: RMSNorm,
+/// down+activate, and the fused up/mix+gate kernel (256 groups for up-mix plus
+/// 4 gate groups when not final).
+pub fn Q4Ops.read(
+    o: Q4Ops,
+    enc: metal.Encoder,
+    streams: metal.Buffer,
+    hc_norm: metal.Buffer,
+    down: metal.Buffer,
+    up: metal.Buffer,
+    inject: metal.Buffer,
+    gate: metal.Buffer,
+    y: metal.Buffer,
+    final_layer: bool,
+) needs { metal.MetalSys } fails { metal.Error } {
+    q4_ops_need(streams, Q4_WIDTH * 4u64, "read streams")?
+    q4_ops_need(hc_norm, Q4_WIDTH * 2u64, "read hc_norm")?
+    q4_ops_need(down, Q4_LOWRANK * Q4_WIDTH * 2u64, "read down")?
+    q4_ops_need(up, Q4_WIDTH * Q4_LOWRANK * 2u64, "read up")?
+    q4_ops_need(y, Q4_HIDDEN * 4u64, "read y")?
+    if !final_layer {
+        q4_ops_need(inject, Q4_STREAMS * Q4_WIDTH * 2u64, "read inject")?
+        q4_ops_need(gate, Q4_STREAMS * 4u64, "read gate")?
+    }
+
+    enc.set_pipeline(o.hc_norm_pipe)?
+    enc.set_buffer(0u64, streams, 0u64)?
+    enc.set_buffer(1u64, hc_norm, 0u64)?
+    enc.set_buffer(2u64, o.normalized, 0u64)?
+    enc.dispatch(Q4_STREAMS, 1u64, 1u64, 512u64, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+
+    enc.set_pipeline(o.hc_down_pipe)?
+    enc.set_buffer(0u64, o.normalized, 0u64)?
+    enc.set_buffer(1u64, down, 0u64)?
+    enc.set_buffer(2u64, o.active, 0u64)?
+    enc.dispatch(Q4_LOWRANK, 1u64, 1u64, Q4_THREADS, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+
+    enc.set_pipeline(o.hc_up_mix_pipe)?
+    enc.set_buffer(0u64, o.active, 0u64)?
+    enc.set_buffer(1u64, up, 0u64)?
+    enc.set_buffer(2u64, o.normalized, 0u64)?
+    enc.set_buffer(3u64, y, 0u64)?
+    if final_layer {
+        // The gate groups are never launched for the final readout; bind valid
+        // buffers so Metal validation is satisfied without touching inject/gate.
+        enc.set_buffer(4u64, up, 0u64)?
+        enc.set_buffer(5u64, y, 0u64)?
+        enc.dispatch(Q4_HIDDEN / 8u64, 1u64, 1u64, Q4_THREADS, 1u64, 1u64)?
+    } else {
+        enc.set_buffer(4u64, inject, 0u64)?
+        enc.set_buffer(5u64, gate, 0u64)?
+        enc.dispatch(Q4_HIDDEN / 8u64 + Q4_STREAMS, 1u64, 1u64, Q4_THREADS, 1u64, 1u64)?
+    }
+    enc.memory_barrier(.Buffers)?
+}
+
+/// Hyper-connection write in place: streams[stream, h] += gate[stream] * y[h]
+/// over FP32 streams [4, 2048], gate [4], branch y [2048]. One dispatch.
+pub fn Q4Ops.write(
+    o: Q4Ops,
+    enc: metal.Encoder,
+    streams: metal.Buffer,
+    gate: metal.Buffer,
+    y: metal.Buffer,
+) needs { metal.MetalSys } fails { metal.Error } {
+    q4_ops_need(streams, Q4_WIDTH * 4u64, "write streams")?
+    q4_ops_need(gate, Q4_STREAMS * 4u64, "write gate")?
+    q4_ops_need(y, Q4_HIDDEN * 4u64, "write y")?
+    enc.set_pipeline(o.write_pipe)?
+    enc.set_buffer(0u64, streams, 0u64)?
+    enc.set_buffer(1u64, gate, 0u64)?
+    enc.set_buffer(2u64, y, 0u64)?
+    enc.dispatch(32u64, 1u64, 1u64, Q4_THREADS, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+}
+
+/// Dense FP16-weight projection: y[row] = dot(weight[row, :], x) for row in
+/// 0..n. x is FP32 [2048], weight is raw F16 row-major [n, 2048], y is FP32
+/// [n]. n must be in 1..=4294967295. Rows below 64 use the original
+/// 256-thread-per-row kernel; larger n uses one warp per row with the exact
+/// same reduction tree (ceil(n/8) groups of 256 threads).
+pub fn Q4Ops.dense(
+    o: Q4Ops,
+    enc: metal.Encoder,
+    x: metal.Buffer,
+    weight: metal.Buffer,
+    y: metal.Buffer,
+    n: u64,
+) needs { metal.MetalSys } fails { metal.Error } {
+    let rows = q4_ops_count(n, "dense")?
+    q4_ops_need(x, Q4_HIDDEN * 4u64, "dense x")?
+    q4_ops_need(weight, rows * Q4_HIDDEN * 2u64, "dense weight")?
+    q4_ops_need(y, rows * 4u64, "dense y")?
+    if rows < 64u64 {
+        enc.set_pipeline(o.dense_pipe)?
+        enc.set_buffer(0u64, x, 0u64)?
+        enc.set_buffer(1u64, weight, 0u64)?
+        enc.set_buffer(2u64, y, 0u64)?
+        enc.dispatch(rows, 1u64, 1u64, Q4_THREADS, 1u64, 1u64)?
+    } else {
+        enc.set_pipeline(o.dense_warp_pipe)?
+        enc.set_buffer(0u64, x, 0u64)?
+        enc.set_buffer(1u64, weight, 0u64)?
+        enc.set_buffer(2u64, y, 0u64)?
+        enc.set_u32s(3u64, [rows.to_u32()])?
+        enc.dispatch((rows + 7u64) / 8u64, 1u64, 1u64, Q4_THREADS, 1u64, 1u64)?
+    }
+    enc.memory_barrier(.Buffers)?
+}
+
+/// Router selection from raw FP32 logits scores[256]. Applies precise softmax,
+/// selects the top 8 probabilities (higher expert id wins equal keys; slot 0
+/// holds the lowest selected probability, slot 7 the highest), writes expert
+/// ids u32[8] and renormalized FP32 probabilities weights[8] summing to 1.
+/// One threadgroup. Zero total probability yields non-finite weights.
+pub fn Q4Ops.route(
+    o: Q4Ops,
+    enc: metal.Encoder,
+    scores: metal.Buffer,
+    ids: metal.Buffer,
+    weights: metal.Buffer,
+) needs { metal.MetalSys } fails { metal.Error } {
+    q4_ops_need(scores, Q4_EXPERTS * 4u64, "route scores")?
+    q4_ops_need(ids, Q4_TOP * 4u64, "route ids")?
+    q4_ops_need(weights, Q4_TOP * 4u64, "route weights")?
+    enc.set_pipeline(o.route_pipe)?
+    enc.set_buffer(0u64, scores, 0u64)?
+    enc.set_buffer(1u64, ids, 0u64)?
+    enc.set_buffer(2u64, weights, 0u64)?
+    enc.dispatch(1u64, 1u64, 1u64, Q4_THREADS, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+}
+
+/// In-place SwiGLU over FP32 g[512] and u[512]: g = (g * sigmoid(g)) * u.
+pub fn Q4Ops.swiglu(
+    o: Q4Ops,
+    enc: metal.Encoder,
+    g: metal.Buffer,
+    u: metal.Buffer,
+) needs { metal.MetalSys } fails { metal.Error } {
+    q4_ops_need(g, Q4_INTERMEDIATE * 4u64, "swiglu g")?
+    q4_ops_need(u, Q4_INTERMEDIATE * 4u64, "swiglu u")?
+    enc.set_pipeline(o.swiglu_pipe)?
+    enc.set_buffer(0u64, g, 0u64)?
+    enc.set_buffer(1u64, u, 0u64)?
+    enc.dispatch(2u64, 1u64, 1u64, Q4_THREADS, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+}
+
+/// MoE expert accumulation over FP32 total[2048] and out[2048]. slot 0..7 is
+/// a routed expert: total = weights[slot] * out, with slot 0 initializing
+/// total; other slots add. slot 8 is the shared expert: total +=
+/// sigmoid(weights[0]) * out, where weights[0] is the raw shared-gate logit.
+/// weights must hold at least 8 floats for routed slots and at least 1 float
+/// for slot 8. One dispatch.
+pub fn Q4Ops.accumulate(
+    o: Q4Ops,
+    enc: metal.Encoder,
+    total: metal.Buffer,
+    out: metal.Buffer,
+    weights: metal.Buffer,
+    slot: u64,
+) needs { metal.MetalSys } fails { metal.Error } {
+    if slot > 8u64 {
+        fail metal.Error { message: "lfm3: q4_ops accumulate slot must be in 0..=8" }
+    }
+    q4_ops_need(total, Q4_HIDDEN * 4u64, "accumulate total")?
+    q4_ops_need(out, Q4_HIDDEN * 4u64, "accumulate out")?
+    if slot < 8u64 {
+        q4_ops_need(weights, Q4_TOP * 4u64, "accumulate weights")?
+    } else {
+        q4_ops_need(weights, 4u64, "accumulate shared weights")?
+    }
+    enc.set_pipeline(o.accumulate_pipe)?
+    enc.set_buffer(0u64, total, 0u64)?
+    enc.set_buffer(1u64, out, 0u64)?
+    enc.set_buffer(2u64, weights, 0u64)?
+    enc.set_u32s(3u64, [slot.to_u32()])?
+    enc.dispatch(8u64, 1u64, 1u64, Q4_THREADS, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+}
+
+pub fn Q4Ops.swiglu_group(
+    o: Q4Ops,
+    enc: metal.Encoder,
+    g: metal.Buffer,
+    u: metal.Buffer,
+) needs { metal.MetalSys } fails { metal.Error } {
+    q4_ops_need(g, 8 * Q4_INTERMEDIATE * 4u64, "swiglu g")?
+    q4_ops_need(u, 8 * Q4_INTERMEDIATE * 4u64, "swiglu u")?
+    enc.set_pipeline(o.swiglu_pipe)?
+    enc.set_buffer(0u64, g, 0u64)?
+    enc.set_buffer(1u64, u, 0u64)?
+    enc.dispatch(16u64, 1u64, 1u64, Q4_THREADS, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+}
+
+
+pub fn Q4Ops.accumulate_at(
+    o: Q4Ops,
+    enc: metal.Encoder,
+    total: metal.Buffer,
+    out: metal.Buffer,
+    weights: metal.Buffer,
+    slot: u64,
+    off: u64,
+) needs { metal.MetalSys } fails { metal.Error } {
+    if slot > 8u64 {
+        fail metal.Error { message: "lfm3: q4_ops accumulate slot must be in 0..=8" }
+    }
+    q4_ops_need(total, Q4_HIDDEN * 4u64, "accumulate total")?
+    q4_ops_need(out, off + Q4_HIDDEN * 4u64, "accumulate out")?
+    if slot < 8u64 {
+        q4_ops_need(weights, Q4_TOP * 4u64, "accumulate weights")?
+    } else {
+        q4_ops_need(weights, 4u64, "accumulate shared weights")?
+    }
+    enc.set_pipeline(o.accumulate_pipe)?
+    enc.set_buffer(0u64, total, 0u64)?
+    enc.set_buffer(1u64, out, off)?
+    enc.set_buffer(2u64, weights, 0u64)?
+    enc.set_u32s(3u64, [slot.to_u32()])?
+    enc.dispatch(8u64, 1u64, 1u64, Q4_THREADS, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+}
+
+
+priv fn q4_ops_batch_count(t: u64, label: str) -> u64 fails { metal.Error } {
+    if t == 0u64 || t > Q4_BATCH_MAX {
+        fail metal.Error { message: "lfm3: q4_ops $label batch size must be in 1..=128" }
+    }
+    t
+}
+
+/// Batch embedding for T tokens (1 <= T <= 128): copies the raw BF16 row
+/// table[tokens[t], 2048] into the four FP32 streams of stream row t at
+/// streams[t*8192 + s*2048 + h]. tokens is a GPU buffer of T u32 token ids;
+/// values must be < 248320 (out-of-range ids are skipped by the kernel because
+/// the host cannot inspect a GPU buffer without waiting). One dispatch, grid
+/// (2, T) groups of 256 threads; each thread handles an aligned BF16/FP32
+/// float4 quad (same values/order as the scalar kernel).
+pub fn Q4Ops.embed_batch(
+    o: Q4Ops,
+    enc: metal.Encoder,
+    table: metal.Buffer,
+    streams: metal.Buffer,
+    tokens: metal.Buffer,
+    t: u64,
+) needs { metal.MetalSys } fails { metal.Error } {
+    let count = q4_ops_batch_count(t, "embed_batch")?
+    q4_ops_need(table, Q4_VOCAB * Q4_HIDDEN * 2u64, "embed_batch table")?
+    q4_ops_need(streams, count * Q4_WIDTH * 4u64, "embed_batch streams")?
+    q4_ops_need(tokens, count * 4u64, "embed_batch tokens")?
+    enc.set_pipeline(o.embed_batch_pipe)?
+    enc.set_buffer(0u64, table, 0u64)?
+    enc.set_buffer(1u64, streams, 0u64)?
+    enc.set_buffer(2u64, tokens, 0u64)?
+    enc.dispatch(2u64, count, 1u64, Q4_THREADS, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+}
+
+/// Batch hyper-connection zero-centred RMSNorm for T tokens (1 <= T <= 128):
+/// streams [T, 8192] FP32, raw F16 gain [8192]. Writes normalized [T, 8192]
+/// FP32 (layout t*8192 + s*2048 + h) into the internal batch scratch. One
+/// dispatch, grid (4, T) groups of 512 threads; bit-identical per token to
+/// [Q4Ops.read]'s first kernel. Use [Q4Ops.read_batch] for the full chain.
+pub fn Q4Ops.hc_norm_batch(
+    o: Q4Ops,
+    enc: metal.Encoder,
+    streams: metal.Buffer,
+    hc_norm: metal.Buffer,
+    t: u64,
+) needs { metal.MetalSys } fails { metal.Error } {
+    let count = q4_ops_batch_count(t, "hc_norm_batch")?
+    q4_ops_need(streams, count * Q4_WIDTH * 4u64, "hc_norm_batch streams")?
+    q4_ops_need(hc_norm, Q4_WIDTH * 2u64, "hc_norm_batch hc_norm")?
+    enc.set_pipeline(o.hc_norm_batch_pipe)?
+    enc.set_buffer(0u64, streams, 0u64)?
+    enc.set_buffer(1u64, hc_norm, 0u64)?
+    enc.set_buffer(2u64, o.batch_normalized, 0u64)?
+    enc.dispatch(Q4_STREAMS, count, 1u64, 512u64, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+}
+
+/// Batch hyper-connection read for T tokens (1 <= T <= 128): runs the same
+/// three kernel chains as [Q4Ops.read] (RMSNorm -> down+activate -> fused
+/// up/mix+gate), bit-identical per token. Grids: (4, T) norm,
+/// (256/8, ceil(T/8)) down (8-row x 8-token register tile reusing weights and
+/// activations) and (260, ceil(T/16)) up/mix+gate (or (256, ceil(T/16)) for
+/// final_readout, each warp handling one column h and a 16-token chunk with
+/// 8-token sigmoid batches). Batch-major layouts: streams [T, 8192],
+/// gate [T, 4], y [T, 2048] with gate[t*4 + row] and y[t*2048 + h]; scratch
+/// is internal Q4Ops memory of 128 * 8192 and 128 * 256 FP32. When final_readout
+/// is true, inject and gate are ignored (not validated or dispatched),
+/// matching [Q4Ops.read].
+pub fn Q4Ops.read_batch(
+    o: Q4Ops,
+    enc: metal.Encoder,
+    streams: metal.Buffer,
+    hc_norm: metal.Buffer,
+    down: metal.Buffer,
+    up: metal.Buffer,
+    inject: metal.Buffer,
+    gate: metal.Buffer,
+    y: metal.Buffer,
+    final_readout: bool,
+    t: u64,
+) needs { metal.MetalSys } fails { metal.Error } {
+    let count = q4_ops_batch_count(t, "read_batch")?
+    q4_ops_need(streams, count * Q4_WIDTH * 4u64, "read_batch streams")?
+    q4_ops_need(hc_norm, Q4_WIDTH * 2u64, "read_batch hc_norm")?
+    q4_ops_need(down, Q4_LOWRANK * Q4_WIDTH * 2u64, "read_batch down")?
+    q4_ops_need(up, Q4_WIDTH * Q4_LOWRANK * 2u64, "read_batch up")?
+    q4_ops_need(y, count * Q4_HIDDEN * 4u64, "read_batch y")?
+    if !final_readout {
+        q4_ops_need(inject, Q4_STREAMS * Q4_WIDTH * 2u64, "read_batch inject")?
+        q4_ops_need(gate, count * Q4_STREAMS * 4u64, "read_batch gate")?
+    }
+
+    enc.set_pipeline(o.hc_norm_batch_pipe)?
+    enc.set_buffer(0u64, streams, 0u64)?
+    enc.set_buffer(1u64, hc_norm, 0u64)?
+    enc.set_buffer(2u64, o.batch_normalized, 0u64)?
+    enc.dispatch(Q4_STREAMS, count, 1u64, 512u64, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+
+    enc.set_pipeline(o.hc_down_batch_pipe)?
+    enc.set_buffer(0u64, o.batch_normalized, 0u64)?
+    enc.set_buffer(1u64, down, 0u64)?
+    enc.set_buffer(2u64, o.batch_active, 0u64)?
+    enc.set_u32s(3u64, [count.to_u32()])?
+    enc.dispatch(Q4_LOWRANK / Q4_DOWN_ROWS, (count + Q4_BATCH_CHUNK - 1u64) / Q4_BATCH_CHUNK, 1u64, Q4_THREADS, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+
+    enc.set_pipeline(o.hc_up_mix_batch_pipe)?
+    enc.set_buffer(0u64, o.batch_active, 0u64)?
+    enc.set_buffer(1u64, up, 0u64)?
+    enc.set_buffer(2u64, o.batch_normalized, 0u64)?
+    enc.set_buffer(3u64, y, 0u64)?
+    enc.set_u32s(6u64, [count.to_u32()])?
+    let up_tiles = (count + Q4_UP_TILE - 1u64) / Q4_UP_TILE
+    if final_readout {
+        // Gate groups are never launched for the final readout; bind valid
+        // buffers so Metal validation is satisfied without touching inject/gate.
+        enc.set_buffer(4u64, up, 0u64)?
+        enc.set_buffer(5u64, y, 0u64)?
+        enc.dispatch(Q4_HIDDEN / 8u64, up_tiles, 1u64, Q4_THREADS, 1u64, 1u64)?
+    } else {
+        enc.set_buffer(4u64, inject, 0u64)?
+        enc.set_buffer(5u64, gate, 0u64)?
+        enc.dispatch(Q4_HIDDEN / 8u64 + Q4_STREAMS, up_tiles, 1u64, Q4_THREADS, 1u64, 1u64)?
+    }
+    enc.memory_barrier(.Buffers)?
+}
+
+/// Fused hyper-connection write + batch read for T tokens (1 <= T <= 128):
+/// updates streams[t*8192 + s*2048 + h] += y_in[t*2048 + h] * gate_in[t*4 + s]
+/// in place (exact fmul then fadd, contract off, bit-identical to [Q4Ops.write_batch])
+/// and immediately runs the same RMSNorm/down/up-mix chain as [Q4Ops.read_batch]
+/// on the updated streams. Saves one dispatch, one buffer barrier and the
+/// reload of the updated streams (2 MiB at T=64). Grids: write+norm
+/// (4, T) groups of 512 threads, down (32, ceil(T/8)), up/mix+gate
+/// (260, ceil(T/16)) or (256, ceil(T/16)) for final_readout.
+pub fn Q4Ops.read_batch_write(
+    o: Q4Ops,
+    enc: metal.Encoder,
+    streams: metal.Buffer,
+    gate_in: metal.Buffer,
+    y_in: metal.Buffer,
+    hc_norm: metal.Buffer,
+    down: metal.Buffer,
+    up: metal.Buffer,
+    inject: metal.Buffer,
+    gate: metal.Buffer,
+    y: metal.Buffer,
+    final_readout: bool,
+    t: u64,
+) needs { metal.MetalSys } fails { metal.Error } {
+    let count = q4_ops_batch_count(t, "read_batch_write")?
+    q4_ops_need(streams, count * Q4_WIDTH * 4u64, "read_batch_write streams")?
+    q4_ops_need(gate_in, count * Q4_STREAMS * 4u64, "read_batch_write gate_in")?
+    q4_ops_need(y_in, count * Q4_HIDDEN * 4u64, "read_batch_write y_in")?
+    q4_ops_need(hc_norm, Q4_WIDTH * 2u64, "read_batch_write hc_norm")?
+    q4_ops_need(down, Q4_LOWRANK * Q4_WIDTH * 2u64, "read_batch_write down")?
+    q4_ops_need(up, Q4_WIDTH * Q4_LOWRANK * 2u64, "read_batch_write up")?
+    q4_ops_need(y, count * Q4_HIDDEN * 4u64, "read_batch_write y")?
+    if !final_readout {
+        q4_ops_need(inject, Q4_STREAMS * Q4_WIDTH * 2u64, "read_batch_write inject")?
+        q4_ops_need(gate, count * Q4_STREAMS * 4u64, "read_batch_write gate")?
+    }
+
+    enc.set_pipeline(o.write_norm_batch_pipe)?
+    enc.set_buffer(0u64, streams, 0u64)?
+    enc.set_buffer(1u64, gate_in, 0u64)?
+    enc.set_buffer(2u64, y_in, 0u64)?
+    enc.set_buffer(3u64, hc_norm, 0u64)?
+    enc.set_buffer(4u64, o.batch_normalized, 0u64)?
+    enc.dispatch(Q4_STREAMS, count, 1u64, 512u64, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+
+    enc.set_pipeline(o.hc_down_batch_pipe)?
+    enc.set_buffer(0u64, o.batch_normalized, 0u64)?
+    enc.set_buffer(1u64, down, 0u64)?
+    enc.set_buffer(2u64, o.batch_active, 0u64)?
+    enc.set_u32s(3u64, [count.to_u32()])?
+    enc.dispatch(Q4_LOWRANK / Q4_DOWN_ROWS, (count + Q4_BATCH_CHUNK - 1u64) / Q4_BATCH_CHUNK, 1u64, Q4_THREADS, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+
+    enc.set_pipeline(o.hc_up_mix_batch_pipe)?
+    enc.set_buffer(0u64, o.batch_active, 0u64)?
+    enc.set_buffer(1u64, up, 0u64)?
+    enc.set_buffer(2u64, o.batch_normalized, 0u64)?
+    enc.set_buffer(3u64, y, 0u64)?
+    enc.set_u32s(6u64, [count.to_u32()])?
+    let up_tiles = (count + Q4_UP_TILE - 1u64) / Q4_UP_TILE
+    if final_readout {
+        enc.set_buffer(4u64, up, 0u64)?
+        enc.set_buffer(5u64, y, 0u64)?
+        enc.dispatch(Q4_HIDDEN / 8u64, up_tiles, 1u64, Q4_THREADS, 1u64, 1u64)?
+    } else {
+        enc.set_buffer(4u64, inject, 0u64)?
+        enc.set_buffer(5u64, gate, 0u64)?
+        enc.dispatch(Q4_HIDDEN / 8u64 + Q4_STREAMS, up_tiles, 1u64, Q4_THREADS, 1u64, 1u64)?
+    }
+    enc.memory_barrier(.Buffers)?
+}
+
+/// Batch hyper-connection write for T tokens (1 <= T <= 128): same expression
+/// and order as [Q4Ops.write], streams[t*8192 + s*2048 + h] +=
+/// y[t*2048 + h] * gate[t*4 + s] in place. One dispatch, grid (2, T) groups
+/// of 256 threads; each thread loads an aligned float4 of y once and updates
+/// the same four h values in all four streams.
+pub fn Q4Ops.write_batch(
+    o: Q4Ops,
+    enc: metal.Encoder,
+    streams: metal.Buffer,
+    gate: metal.Buffer,
+    y: metal.Buffer,
+    t: u64,
+) needs { metal.MetalSys } fails { metal.Error } {
+    let count = q4_ops_batch_count(t, "write_batch")?
+    q4_ops_need(streams, count * Q4_WIDTH * 4u64, "write_batch streams")?
+    q4_ops_need(gate, count * Q4_STREAMS * 4u64, "write_batch gate")?
+    q4_ops_need(y, count * Q4_HIDDEN * 4u64, "write_batch y")?
+    enc.set_pipeline(o.write_batch_pipe)?
+    enc.set_buffer(0u64, streams, 0u64)?
+    enc.set_buffer(1u64, gate, 0u64)?
+    enc.set_buffer(2u64, y, 0u64)?
+    enc.dispatch(2u64, count, 1u64, Q4_THREADS, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+}
+
+/// Batch dense FP16-weight projection for T tokens (1 <= T <= 128) and n rows
+/// in 1..=4294967295: x [T, 2048] FP32, weight raw F16 [n, 2048], y [T, n]
+/// FP32 with y[t*n + row]. Selects the same kernel family as [Q4Ops.dense]
+/// (rows < 64: 256-thread-per-row reduction tree, grid (n, ceil(T/8)); rows
+/// >= 64: one warp owns four rows, grid (ceil(n/32), ceil(T/8))). Each group
+/// reuses its F16 row weights over an 8-token chunk and each warp shares its
+/// loaded x values across four rows while reproducing each token's exact
+/// reduction order and expressions bit-for-bit.
+pub fn Q4Ops.dense_batch(
+    o: Q4Ops,
+    enc: metal.Encoder,
+    x: metal.Buffer,
+    weight: metal.Buffer,
+    y: metal.Buffer,
+    n: u64,
+    t: u64,
+) needs { metal.MetalSys } fails { metal.Error } {
+    let rows = q4_ops_count(n, "dense_batch")?
+    let count = q4_ops_batch_count(t, "dense_batch")?
+    q4_ops_need(x, count * Q4_HIDDEN * 4u64, "dense_batch x")?
+    q4_ops_need(weight, rows * Q4_HIDDEN * 2u64, "dense_batch weight")?
+    q4_ops_need(y, count * rows * 4u64, "dense_batch y")?
+    if rows < 64u64 {
+        enc.set_pipeline(o.dense_batch_pipe)?
+        enc.set_buffer(0u64, x, 0u64)?
+        enc.set_buffer(1u64, weight, 0u64)?
+        enc.set_buffer(2u64, y, 0u64)?
+        enc.set_u32s(3u64, [rows.to_u32()])?
+        enc.set_u32s(4u64, [count.to_u32()])?
+        enc.dispatch(rows, (count + Q4_BATCH_CHUNK - 1u64) / Q4_BATCH_CHUNK, 1u64, Q4_THREADS, 1u64, 1u64)?
+    } else {
+        enc.set_pipeline(o.dense_warp_batch_pipe)?
+        enc.set_buffer(0u64, x, 0u64)?
+        enc.set_buffer(1u64, weight, 0u64)?
+        enc.set_buffer(2u64, y, 0u64)?
+        enc.set_u32s(3u64, [rows.to_u32()])?
+        enc.set_u32s(4u64, [count.to_u32()])?
+        enc.dispatch((rows + 31u64) / 32u64, (count + Q4_BATCH_CHUNK - 1u64) / Q4_BATCH_CHUNK, 1u64, Q4_THREADS, 1u64, 1u64)?
+    }
+    enc.memory_barrier(.Buffers)?
+}
+
+/// Router-specialised dense projection [256, 2048] F16 plus shared-expert
+/// gate [1, 2048] F16 in one dispatch for T tokens (1 <= T <= 128):
+/// x [T, 2048] FP32, weight [256, 2048] raw F16, shared_weight [2048] raw F16,
+/// scores [T, 256] FP32 and shared_gate [T] FP32. Bit-identical per element
+/// to [Q4Ops.dense_batch] for the router (256 rows) and the shared gate
+/// (1 row): rows >= 64 use the four-rows-per-warp exact tree for scores;
+/// group.x == 0 also evaluates the single-row shared gate with the exact
+/// 256-thread q4_dense_batch tree for the same token chunk. Grid
+/// (8, ceil(T/8)) groups of 256 threads; one dispatch replaces two
+/// dense_batch dispatches + barriers.
+pub fn Q4Ops.dense_router_batch(
+    o: Q4Ops,
+    enc: metal.Encoder,
+    x: metal.Buffer,
+    weight: metal.Buffer,
+    shared_weight: metal.Buffer,
+    scores: metal.Buffer,
+    shared_gate: metal.Buffer,
+    t: u64,
+) needs { metal.MetalSys } fails { metal.Error } {
+    let count = q4_ops_batch_count(t, "dense_router_batch")?
+    q4_ops_need(x, count * Q4_HIDDEN * 4u64, "dense_router_batch x")?
+    q4_ops_need(weight, Q4_ROUTER_ROWS * Q4_HIDDEN * 2u64, "dense_router_batch weight")?
+    q4_ops_need(shared_weight, Q4_HIDDEN * 2u64, "dense_router_batch shared_weight")?
+    q4_ops_need(scores, count * Q4_ROUTER_ROWS * 4u64, "dense_router_batch scores")?
+    q4_ops_need(shared_gate, count * 4u64, "dense_router_batch shared_gate")?
+    enc.set_pipeline(o.dense_router_batch_pipe)?
+    enc.set_buffer(0u64, x, 0u64)?
+    enc.set_buffer(1u64, weight, 0u64)?
+    enc.set_buffer(2u64, shared_weight, 0u64)?
+    enc.set_buffer(3u64, scores, 0u64)?
+    enc.set_buffer(4u64, shared_gate, 0u64)?
+    enc.set_u32s(5u64, [count.to_u32()])?
+    enc.dispatch(Q4_ROUTER_ROWS / (8u64 * Q4_WARP_ROWS), (count + Q4_BATCH_CHUNK - 1u64) / Q4_BATCH_CHUNK, 1u64, Q4_THREADS, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+}
+
+/// Batch router selection for T tokens (1 <= T <= 128): same q4_route
+/// algorithm per token (precise softmax, monotone top-8 keys, slot 7 highest
+/// probability, normalization in slot order), offsets t*256 scores, t*8 ids,
+/// t*8 weights. One threadgroup of 256 threads per token, grid (T, 1).
+pub fn Q4Ops.route_batch(
+    o: Q4Ops,
+    enc: metal.Encoder,
+    scores: metal.Buffer,
+    ids: metal.Buffer,
+    weights: metal.Buffer,
+    t: u64,
+) needs { metal.MetalSys } fails { metal.Error } {
+    let count = q4_ops_batch_count(t, "route_batch")?
+    q4_ops_need(scores, count * Q4_EXPERTS * 4u64, "route_batch scores")?
+    q4_ops_need(ids, count * Q4_TOP * 4u64, "route_batch ids")?
+    q4_ops_need(weights, count * Q4_TOP * 4u64, "route_batch weights")?
+    enc.set_pipeline(o.route_batch_pipe)?
+    enc.set_buffer(0u64, scores, 0u64)?
+    enc.set_buffer(1u64, ids, 0u64)?
+    enc.set_buffer(2u64, weights, 0u64)?
+    enc.dispatch(count, 1u64, 1u64, Q4_THREADS, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+}
+
+/// Flat in-place SwiGLU over count FP32 elements (count positive multiple of
+/// 512 up to 4294967295): same expression as [Q4Ops.swiglu], g = (g *
+/// sigmoid(g)) * u, elementwise; each thread handles one aligned float4.
+pub fn Q4Ops.swiglu_flat(
+    o: Q4Ops,
+    enc: metal.Encoder,
+    gate: metal.Buffer,
+    up: metal.Buffer,
+    count: u64,
+) needs { metal.MetalSys } fails { metal.Error } {
+    if count == 0u64 || count > 4294967295u64 || count % 512u64 != 0u64 {
+        fail metal.Error { message: "lfm3: q4_ops swiglu_flat count must be a positive multiple of 512 up to 4294967295" }
+    }
+    q4_ops_need(gate, count * 4u64, "swiglu_flat gate")?
+    q4_ops_need(up, count * 4u64, "swiglu_flat up")?
+    enc.set_pipeline(o.swiglu_flat_pipe)?
+    enc.set_buffer(0u64, gate, 0u64)?
+    enc.set_buffer(1u64, up, 0u64)?
+    enc.set_u32s(2u64, [count.to_u32()])?
+    enc.dispatch((count + 1023u64) / 1024u64, 1u64, 1u64, Q4_THREADS, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+}
+
+/// Batch SwiGLU over T * 8 * 512 FP32 values (1 <= T <= 128), matching
+/// [Q4Ops.swiglu_group] repeated for each token; elementwise over the flat
+/// [T*8*512] gate/up buffers. One dispatch, T*4 groups of 256 threads (one
+/// float4 per thread).
+pub fn Q4Ops.swiglu_batch(
+    o: Q4Ops,
+    enc: metal.Encoder,
+    gate: metal.Buffer,
+    up: metal.Buffer,
+    t: u64,
+) needs { metal.MetalSys } fails { metal.Error } {
+    let count = q4_ops_batch_count(t, "swiglu_batch")?
+    let elems = count * 8u64 * Q4_INTERMEDIATE
+    q4_ops_need(gate, elems * 4u64, "swiglu_batch gate")?
+    q4_ops_need(up, elems * 4u64, "swiglu_batch up")?
+    enc.set_pipeline(o.swiglu_flat_pipe)?
+    enc.set_buffer(0u64, gate, 0u64)?
+    enc.set_buffer(1u64, up, 0u64)?
+    enc.set_u32s(2u64, [elems.to_u32()])?
+    enc.dispatch(elems / 1024u64, 1u64, 1u64, Q4_THREADS, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+}
+
+
+test "q4_ops batch128: MSL batch kernels stay token-dynamic and scratch doubles" {
+    assert Q4_BATCH_MAX == 128u64
+    assert Q4_UP_TILE == 64u64
+    assert Q4_BATCH_MAX * Q4_WIDTH * 4u64 == 4194304u64
+    assert Q4_BATCH_MAX * Q4_LOWRANK * 4u64 == 131072u64
+    // Batch kernels take T from grid.y (or token_count) with no 64-token clamp.
+    assert Q4_OPS_MSL.contains("kernel void q4_embed_batch(")
+    assert Q4_OPS_MSL.contains("const uint token = tokens[group.y];")
+    assert Q4_OPS_MSL.contains("const ulong token_base = ulong(group.y) * ulong(Q4_WIDTH);")
+    assert Q4_OPS_MSL.contains("constant uint& token_count [[buffer(3)]]")
+    assert Q4_OPS_MSL.contains("constant uint& token_count [[buffer(4)]]")
+    assert Q4_OPS_MSL.contains("constant uint& token_count [[buffer(5)]]")
+    assert Q4_OPS_MSL.contains("const uint base_t = group.y * Q4_UP_TILE;")
+    assert Q4_OPS_MSL.contains("const uint token = group.y;")
+    assert Q4_OPS_MSL.contains("uint2 group [[threadgroup_position_in_grid]],")
+    assert Q4_OPS_MSL.contains("const uint base_t = group.y * 8u;")
+    assert Q4_OPS_MSL.contains("const ulong token = ulong(group.x);")
+}

@@ -1,0 +1,269 @@
+/// Affine Q4 is confined to speculative proposals. Target projections,
+/// vocabulary scoring, and distributions are never read from this format.
+namespace lfm3
+
+priv const COMPACT_MSL: str = """
+#include <metal_stdlib>
+using namespace metal;
+// 64 input columns per group: eight packed words and one (scale, min) pair.
+kernel void compact_pack(device const ushort *w [[buffer(0)]],
+                         device uint *out [[buffer(1)]],
+                         constant uint2 &params [[buffer(2)]],
+                         uint gid [[thread_position_in_grid]],
+                         uint lane [[thread_index_in_simdgroup]]) {
+    uint g = gid / 32;
+    if (g >= params.x) return;
+    ushort2 bits = reinterpret_cast<device const ushort2 *>(w)[gid];
+    float2 x = params.y ? float2(as_type<half2>(bits)) : as_type<float2>(uint2(bits) << 16);
+    float lo = simd_min(min(x.x,x.y)), hi = simd_max(max(x.x,x.y));
+    float scale = (hi - lo) / 15.f;
+    uint2 q = uint2(clamp(rint((x - lo) / max(scale,1.e-20f)), 0.f, 15.f));
+    uint pair = (q.x | (q.y << 4)) << (8 * (lane & 3));
+    pair |= simd_shuffle_xor(pair,1);
+    pair |= simd_shuffle_xor(pair,2);
+    if ((lane & 3) == 0) out[gid / 4] = pair;
+    if (lane == 0) out[params.x * 8 + g] = as_type<uint>(half2(scale,lo));
+}
+
+template<uint B, uint C, bool EXACT>
+inline void compact_mul(device const float4 *x, device const uint *w, device float *y,
+                        constant uint4 &p, uint2 group, uint lane, uint sg) {
+    uint base_col = (group.x * 8 + sg) * C;
+    uint first = group.y * B;
+    uint words = p.x / 8;
+    device const half2 *meta = reinterpret_cast<device const half2 *>(w + p.y * words);
+    float sums[C][B] = {};
+    for (uint j = lane; j < words; j += 32) {
+        float4 xa[B];
+        float4 xb[B];
+        #pragma unroll
+        for (uint r = 0; r < B; ++r) {
+            uint row = EXACT ? (first + r) : min(first + r, p.z - 1);
+            uint idx = ((row + p.w) * words + j) * 2;
+            xa[r] = x[idx];
+            xb[r] = x[idx + 1];
+        }
+        #pragma unroll
+        for (uint c = 0; c < C; ++c) {
+            uint start = (base_col + c) * words;
+            uint v = w[start + j];
+            half2 ab = meta[(start + j) / 8];
+            uint4 shift = uint4(0,4,8,12);
+            float4 a = float4((uint4(v) >> shift) & 15u) * float(ab.x) + float(ab.y);
+            float4 b = float4((uint4(v >> 16) >> shift) & 15u) * float(ab.x) + float(ab.y);
+            #pragma unroll
+            for (uint r = 0; r < B; ++r) {
+                sums[c][r] += dot(a, xa[r]) + dot(b, xb[r]);
+            }
+        }
+    }
+    #pragma unroll
+    for (uint c = 0; c < C; ++c) {
+        uint col = base_col + c;
+        #pragma unroll
+        for (uint r = 0; r < B; ++r) {
+            float dotprod = simd_sum(sums[c][r]);
+            if (lane == 0 && first + r < p.z) y[(first + r) * p.y + col] = dotprod;
+        }
+    }
+}
+
+// Load one 32-word (256-column) slice of B input rows into the threadgroup
+// staging tile. q = r*64 + word_local*2 + halfpart, matching the two float4
+// vectors read per packed weight word.
+template<uint B>
+inline void compact_load_chunk(device const float4 *x, constant uint4 &p,
+                               threadgroup float4 *dst, uint chunk, uint words, uint tid) {
+    for (uint q = tid; q < B * 64u; q += 256u) {
+        uint r = q >> 6u;
+        uint rem = q & 63u;
+        uint wl = rem >> 1u;
+        uint hp = rem & 1u;
+        ulong row = ulong(r) + ulong(p.w);
+        ulong idx = (row * ulong(words) + ulong(chunk * 32u + wl)) * 2ul + ulong(hp);
+        dst[q] = x[idx];
+    }
+}
+
+// Staged variant for B <= 4: all eight SIMD groups share one double-buffered
+// 32-word x slice per chunk. Lane j visits chunks in the same ascending order
+// as compact_mul (j = lane, lane+32, ...), so every accumulator and final
+// simd_sum is bit-identical to the direct loop.
+template<uint B, uint C>
+inline void compact_mul_stage(device const float4 *x, device const uint *w, device float *y,
+                              constant uint4 &p, uint2 group, uint lane, uint sg,
+                              threadgroup float4 *stage) {
+    uint base_col = (group.x * 8 + sg) * C;
+    uint words = p.x / 8;
+    uint chunks = words >> 5;
+    uint tid = sg * 32u + lane;
+    device const half2 *meta = reinterpret_cast<device const half2 *>(w + p.y * words);
+    float sums[C][B] = {};
+    compact_load_chunk<B>(x, p, stage, 0u, words, tid);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint chunk = 0u; chunk < chunks; ++chunk) {
+        uint cur = chunk & 1u;
+        if (chunk + 1u < chunks) {
+            compact_load_chunk<B>(x, p, stage + ((chunk + 1u) & 1u) * (B * 64u),
+                                  chunk + 1u, words, tid);
+        }
+        uint j = chunk * 32u + lane;
+        threadgroup const float4 *sb = stage + cur * (B * 64u);
+        float4 xa[B];
+        float4 xb[B];
+        #pragma unroll
+        for (uint r = 0u; r < B; ++r) {
+            xa[r] = sb[r * 64u + lane * 2u];
+            xb[r] = sb[r * 64u + lane * 2u + 1u];
+        }
+        #pragma unroll
+        for (uint c = 0u; c < C; ++c) {
+            uint start = (base_col + c) * words;
+            uint v = w[start + j];
+            half2 ab = meta[(start + j) / 8u];
+            uint4 shift = uint4(0u,4u,8u,12u);
+            float4 a = float4((uint4(v) >> shift) & 15u) * float(ab.x) + float(ab.y);
+            float4 b = float4((uint4(v >> 16) >> shift) & 15u) * float(ab.x) + float(ab.y);
+            #pragma unroll
+            for (uint r = 0u; r < B; ++r) {
+                sums[c][r] += dot(a, xa[r]) + dot(b, xb[r]);
+            }
+        }
+        if (chunk + 1u < chunks) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+    #pragma unroll
+    for (uint c = 0u; c < C; ++c) {
+        uint col = base_col + c;
+        #pragma unroll
+        for (uint r = 0u; r < B; ++r) {
+            float dotprod = simd_sum(sums[c][r]);
+            if (lane == 0u && r < p.z) y[r * p.y + col] = dotprod;
+        }
+    }
+}
+
+kernel void compact_rows(device const float4 *x [[buffer(0)]],
+                         device const uint *w [[buffer(1)]],
+                         device float *y [[buffer(2)]],
+                         constant uint4 &p [[buffer(3)]],
+                         uint2 group [[threadgroup_position_in_grid]],
+                         uint lane [[thread_index_in_simdgroup]],
+                         uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float4 stage[512];
+    if (p.z <= 4u) {
+        const bool wide = p.y >= 2048u && (p.y & 31u) == 0u;
+        const bool c2 = (p.y & 15u) == 0u;
+        if (p.z == 1u) {
+            if (wide) compact_mul_stage<1,4>(x,w,y,p,group,lane,sg,stage);
+            else if (c2) compact_mul_stage<1,2>(x,w,y,p,group,lane,sg,stage);
+            else compact_mul<1,1,true>(x,w,y,p,group,lane,sg);
+        } else if (p.z == 2u) {
+            if (wide) compact_mul_stage<2,4>(x,w,y,p,group,lane,sg,stage);
+            else if (c2) compact_mul_stage<2,2>(x,w,y,p,group,lane,sg,stage);
+            else compact_mul<2,1,true>(x,w,y,p,group,lane,sg);
+        } else if (p.z == 3u) {
+            if (wide) compact_mul_stage<3,4>(x,w,y,p,group,lane,sg,stage);
+            else if (c2) compact_mul_stage<3,2>(x,w,y,p,group,lane,sg,stage);
+            else compact_mul<3,1,true>(x,w,y,p,group,lane,sg);
+        } else {
+            if (wide) compact_mul_stage<4,4>(x,w,y,p,group,lane,sg,stage);
+            else if (c2) compact_mul_stage<4,2>(x,w,y,p,group,lane,sg,stage);
+            else compact_mul<4,1,true>(x,w,y,p,group,lane,sg);
+        }
+    } else if (p.z == 5u) compact_mul<5,2,true>(x,w,y,p,group,lane,sg);
+    else if (p.z == 6u) compact_mul<6,2,true>(x,w,y,p,group,lane,sg);
+    else if (p.z == 7u) compact_mul<7,2,true>(x,w,y,p,group,lane,sg);
+    else if (p.z == 8u) compact_mul<8,2,true>(x,w,y,p,group,lane,sg);
+    else compact_mul<8,1,false>(x,w,y,p,group,lane,sg);
+}
+"""
+
+priv struct Compact {
+    pack: metal.Pipeline,
+    rows: metal.Pipeline,
+}
+
+priv fn new_compact(dev: metal.Device) -> Compact needs { metal.MetalSys } fails { metal.Error } {
+    let lib = dev.new_library(COMPACT_MSL)?
+    defer lib.close()
+    let f = lib.new_function("compact_pack")?
+    defer f.close()
+    let pack = dev.new_pipeline(f)?
+    errdefer pack.close()
+    let g = lib.new_function("compact_rows")?
+    defer g.close()
+    let rows = dev.new_pipeline(g)?
+    Compact { pack, rows }
+}
+
+priv fn compact_close(move c: Compact) needs { metal.MetalSys } {
+    c.pack.close()
+    c.rows.close()
+}
+
+priv fn compact_weight(c: Compact, dev: metal.Device, enc: metal.Encoder, w: metal.Buffer, fp16: bool)
+    -> metal.Buffer needs { metal.MetalSys } fails { metal.Error } {
+    let groups = w.length() / 128
+    let packed = dev.new_buffer(groups * 36)?
+    errdefer packed.close()
+    enc.set_pipeline(c.pack)?
+    enc.set_buffer(0, w, 0)?
+    enc.set_buffer(1, packed, 0)?
+    let params: [u32; 2] = [groups.to_u32(), if fp16 { 1u32 } else { 0u32 }]
+    enc.set_u32s(2, params)?
+    enc.dispatch((groups + 7) / 8, 1, 1, 256, 1, 1)?
+    packed
+}
+
+priv fn compact_project(c: Compact, enc: metal.Encoder, x: metal.Buffer, w: metal.Buffer,
+    y: metal.Buffer, cols: u64, out_rows: u64, batch: u64, skip: u64) needs { metal.MetalSys } fails { metal.Error } {
+    if batch == 0 || cols % 256 != 0 || out_rows % 8 != 0 || w.length() != cols * out_rows / 64 * 36
+        || x.length() < (batch + skip) * cols * 4 || y.length() < batch * out_rows * 4 {
+        fail metal.Error { message: "invalid draft packed projection $cols x $out_rows, batch $batch" }
+    }
+    // Exact row specializations avoid padded work; batches <= 4 use the
+    // staged compact_mul_stage kernel with four output columns per SIMD group
+    // and a shared x tile when the output is wide enough, keeping the same
+    // lane-wise accumulation order (bitwise identical).
+    let tile = if batch <= 8 { batch } else { 8u64 }
+    let groups = (batch + tile - 1) / tile
+    let ccols = if batch <= 4u64 && out_rows >= 2048u64 && out_rows % 32u64 == 0u64 {
+        4u64
+    } else if batch <= 8u64 && out_rows % 16u64 == 0u64 {
+        2u64
+    } else {
+        1u64
+    }
+    if out_rows % (8 * ccols) != 0 {
+        fail metal.Error { message: "invalid draft projection output tiling" }
+    }
+    enc.set_pipeline(c.rows)?
+    enc.set_buffer(0, x, 0)?
+    enc.set_buffer(1, w, 0)?
+    enc.set_buffer(2, y, 0)?
+    let params: [u32; 4] = [cols.to_u32(), out_rows.to_u32(), batch.to_u32(), skip.to_u32()]
+    enc.set_u32s(3, params)?
+    enc.dispatch(out_rows / (8 * ccols), groups, 1, 256, 1, 1)?
+    enc.memory_barrier(.Buffers)?
+}
+
+// Finish one matrix at a time, so that its BF16 staging buffer can be
+// released before the next tensor is read.
+priv fn pack_projection(dev: metal.Device, queue: metal.Queue, c: Compact, source: metal.Buffer, fp16: bool)
+    -> metal.Buffer needs { metal.MetalSys } fails { metal.Error } {
+    if source.length() == 0 || source.length() % 128 != 0 {
+        fail metal.Error { message: "unaligned DFlash2 projection" }
+    }
+    let cb = queue.new_command_buffer()?
+    defer cb.close()
+    let enc = cb.compute_encoder()?
+    defer enc.close()
+    let packed = compact_weight(c, dev, enc, source, fp16)?
+    errdefer packed.close()
+    enc.end()?
+    cb.commit()?
+    cb.wait()?
+    packed
+}

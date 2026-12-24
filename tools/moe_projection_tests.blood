@@ -1,0 +1,219 @@
+/// Opt-in GPU parity test for lfm3.MoeProjection against exl3.Kernels.project.
+/// Copy into the lfm3 package (like tools/position_tests.blood) and run on a
+/// real Metal device, for example: blood test lfm3 --release.
+///
+/// Every case uses the deterministic non-zero inputs produced by the fill
+/// kernel and compares the full FP32 output bit-for-bit, checking that both
+/// outputs are finite and that the output is not identically zero. Shape and
+/// K triples cover the Mul1 projections of Mistral Nano and Qwen4.
+namespace lfm3
+
+const MOE_TEST_FILL_MSL: str = """
+#include <metal_stdlib>
+using namespace metal;
+
+inline uint moe_test_hash(uint i) {
+    uint v = i * 0x9e3779b1u + 0x85ebca77u;
+    v ^= v >> 15u;
+    v *= 0x7feb352du;
+    v ^= v >> 13u;
+    return v;
+}
+
+// packed_words, rows, cols
+kernel void moe_test_fill(device uint* packed [[buffer(0)]],
+                          device ushort* suh [[buffer(1)]],
+                          device ushort* svh [[buffer(2)]],
+                          device float* x [[buffer(3)]],
+                          constant uint* shape [[buffer(4)]],
+                          uint gid [[thread_position_in_grid]]) {
+    uint packed_words = shape[0];
+    uint rows = shape[1];
+    uint cols = shape[2];
+    if (gid < packed_words) {
+        packed[gid] = moe_test_hash(gid + 0x1234567u) | 1u;
+    }
+    if (gid < rows) {
+        // Finite non-zero half in +/-[0.125, 0.25).
+        uint mant_s = (gid * 7u + 3u) & 0x3ffu;
+        uint sign_s = (gid & 1u) << 15u;
+        suh[gid] = ushort(sign_s | 0x3000u | mant_s);
+        // Finite non-zero float in +/-[1/4096, 1/512): small enough that
+        // the bounded FP16 Hadamard and QMV intermediates stay finite even
+        // at the largest tested row count.
+        float mag = 0.000244140625f + 0.000244140625f * float((gid * 5u + 1u) % 8u);
+        x[gid] = (gid & 1u) == 0u ? mag : -mag;
+    }
+    if (gid < cols) {
+        // Finite non-zero half in +/-[0.25, 0.5).
+        uint mant_v = (gid * 11u + 5u) & 0x3ffu;
+        uint sign_v = (gid & 2u) << 14u;
+        svh[gid] = ushort(sign_v | 0x3400u | mant_v);
+    }
+}
+"""
+
+priv fn moe_test_fill_pipeline(dev: metal.Device) -> metal.Pipeline needs { metal.MetalSys } fails { metal.Error } {
+    let opts = metal.CompileOptions.new()
+    defer opts.close()
+    opts.set_fast_math(false)
+    let lib = dev.new_library_with_options(MOE_TEST_FILL_MSL, opts)?
+    defer lib.close()
+    let f = lib.new_function("moe_test_fill")?
+    defer f.close()
+    dev.new_pipeline(f)?
+}
+
+priv fn moe_test_case(
+    dev: metal.Device,
+    q: metal.Queue,
+    kernels: exl3.Kernels,
+    moe: MoeProjection,
+    fill: metal.Pipeline,
+    rows: u64,
+    cols: u64,
+    rate2: u64,
+) needs { metal.MetalSys } fails { metal.Error } {
+    let m = exl3.Matrix.new(rows, cols, rate2, .Mul1)?
+    let packed_bytes = m.packed_bytes()
+    if packed_bytes % 4u64 != 0u64 {
+        fail metal.Error { message: "moe_test_case: packed bytes not u32 aligned" }
+    }
+    let packed_words = packed_bytes / 4u64
+    let packed = dev.new_buffer(packed_bytes)?
+    defer packed.close()
+    let suh = dev.new_buffer(rows * 2u64)?
+    defer suh.close()
+    let svh = dev.new_buffer(cols * 2u64)?
+    defer svh.close()
+    let x = dev.new_buffer(rows * 4u64)?
+    defer x.close()
+    let y_ref = dev.new_buffer(cols * 4u64)?
+    defer y_ref.close()
+    let y_new = dev.new_buffer(cols * 4u64)?
+    defer y_new.close()
+    let tmp_in_ref = dev.new_buffer(rows * 2u64)?
+    defer tmp_in_ref.close()
+    let tmp_out_ref = dev.new_buffer(cols * 2u64)?
+    defer tmp_out_ref.close()
+    let tmp_in_new = dev.new_buffer(rows * 2u64)?
+    defer tmp_in_new.close()
+    let tmp_out_new = dev.new_buffer(cols * 4u64)?
+    defer tmp_out_new.close()
+
+    let fill_count = if packed_words > rows {
+        if packed_words > cols { packed_words } else { cols }
+    } else if rows > cols { rows } else { cols }
+    let fill_cb = q.new_command_buffer()?
+    let fill_enc = fill_cb.compute_encoder()?
+    fill_enc.set_pipeline(fill)?
+    fill_enc.set_buffers(0u64, [packed.at(0u64), suh.at(0u64), svh.at(0u64), x.at(0u64)])?
+    let shape: [u32; 3] = [packed_words.to_u32(), rows.to_u32(), cols.to_u32()]
+    fill_enc.set_u32s(4u64, shape)?
+    fill_enc.dispatch((fill_count + 255u64) / 256u64, 1u64, 1u64, 256u64, 1u64, 1u64)?
+    fill_enc.end()?
+    fill_cb.commit()?
+    fill_cb.wait()?
+    fill_enc.close()
+    fill_cb.close()
+
+    let ref_cb = q.new_command_buffer()?
+    let ref_enc = ref_cb.compute_encoder()?
+    kernels.project(ref_enc, m, packed, suh, svh, x, y_ref, tmp_in_ref, tmp_out_ref)?
+    ref_enc.end()?
+    ref_cb.commit()?
+    ref_cb.wait()?
+    ref_enc.close()
+    ref_cb.close()
+
+    let new_cb = q.new_command_buffer()?
+    let new_enc = new_cb.compute_encoder()?
+    moe.project(new_enc, m, packed, suh, svh, x, y_new, tmp_in_new, tmp_out_new)?
+    new_enc.end()?
+    new_cb.commit()?
+    new_cb.wait()?
+    new_enc.close()
+    new_cb.close()
+
+    let any_nonzero = false
+    let off = 0u64
+    while off < cols {
+        let want: [f32; 128] = [0.0f32; 128]
+        let got: [f32; 128] = [0.0f32; 128]
+        y_ref.read_f32(off, mut want)?
+        y_new.read_f32(off, mut got)?
+        for i in 0..128u64 {
+            if !want[i].is_finite() || !got[i].is_finite() {
+                fail metal.Error { message: "MoeProjection non-finite output rows=$rows cols=$cols rate2=$rate2 col=${off + i}" }
+            }
+            if want[i].to_bits() != got[i].to_bits() {
+                fail metal.Error { message: "MoeProjection bitwise mismatch rows=$rows cols=$cols rate2=$rate2 col=${off + i}: ${want[i].to_bits()} != ${got[i].to_bits()}" }
+            }
+            if got[i].to_bits() != 0u32 {
+                any_nonzero = true
+            }
+        }
+        off += 128u64
+    }
+    if !any_nonzero {
+        fail metal.Error { message: "MoeProjection all-zero output rows=$rows cols=$cols rate2=$rate2" }
+    }
+}
+
+test "MoeProjection matches exl3.Kernels bitwise on Nano and Qwen4 Mul1 shapes" {
+    provide { metal.MetalSys } {
+        let dev = metal.Device.system_default()?
+        defer dev.close()
+        let q = dev.new_queue()?
+        defer q.close()
+        let kernels = exl3.Kernels.new(dev)?
+        defer kernels.close()
+        let moe = MoeProjection.new(dev)?
+        defer moe.close()
+        let fill = moe_test_fill_pipeline(dev)?
+        defer fill.close()
+
+        // (rows, cols, rate2): all distinct Mul1 projections of Mistral Nano
+        // and Qwen4, covering K=2, 3, 4, 5 and 6.
+        let shapes: [u64; 75] = [
+            // Mistral Nano attention: GDP and MQA (K=6).
+            3072, 3072, 12,
+            3072, 9216, 12,
+            3072, 4608, 12,
+            3072, 1536, 12,
+            1536, 3072, 12,
+            3072, 4096, 12,
+            3072, 256, 12,
+            4096, 3072, 12,
+            // Mistral Nano dense and shared projections (K=4).
+            3072, 12288, 8,
+            12288, 3072, 8,
+            3072, 4096, 8,
+            4096, 3072, 8,
+            // Mistral Nano routed-expert dense and slot projections (K=6, K=2).
+            3072, 768, 12,
+            768, 3072, 12,
+            768, 4096, 4,
+            4096, 768, 4,
+            // Mistral Nano lm_head (K=3).
+            3072, 262144, 6,
+            // Qwen4 GDN and QSA projections (K=5).
+            2048, 8192, 10,
+            2048, 4096, 10,
+            4096, 2048, 10,
+            // Qwen4 shared expert (K=5) and routed expert (K=2).
+            2048, 512, 10,
+            512, 2048, 10,
+            2048, 512, 4,
+            512, 2048, 4,
+            // Qwen4 lm_head (K=6).
+            2048, 248320, 12,
+        ]
+        for case in 0..25u64 {
+            let rows = shapes[case * 3u64]
+            let cols = shapes[case * 3u64 + 1u64]
+            let rate2 = shapes[case * 3u64 + 2u64]
+            moe_test_case(dev, q, kernels, moe, fill, rows, cols, rate2)?
+        }
+    }
+}

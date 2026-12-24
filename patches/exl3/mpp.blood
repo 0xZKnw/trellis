@@ -1,0 +1,835 @@
+namespace exl3
+
+/// MPP/TensorOps on-the-fly EXL3 MCG projection kernels.  One threadgroup
+/// owns one 32-column output block. SPLITS simdgroups divide the input-row
+/// tiles, each decodes its 16x32 weight tile into its own double-buffered
+/// threadgroup tile and runs matmul2d (half x half -> float) over 16 padded
+/// input rows; partial float accumulators are summed at the end.
+const MPP_MSL: str = """
+#include <metal_stdlib>
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+using namespace metal;
+using namespace mpp;
+
+struct MppShape {
+    uint rows, cols, rate2, batch;
+};
+
+inline half mpp_mcg(ushort s) {
+    uint v = uint(s) * 0xcbac1fedu;
+    half2 pair = as_type<half2>((v & 0x8fff8fffu) ^ 0x3b603b60u);
+    return pair.x + pair.y;
+}
+
+template<uint K, uint S>
+inline void qmm_mpp_body(device const uint* packed,
+                         device const half* x,
+                         device half* y,
+                         constant MppShape& m,
+                         threadgroup uint* shared,
+                         uint group,
+                         uint simd,
+                         uint lane) {
+    constexpr uint BM = 16;
+    constexpr uint BN = 32;
+    constexpr uint BK = 16;
+    constexpr uint PACKED_U32 = 8 * K;
+    constexpr uint WINDOWS = 64 * (BN / 16);
+    constexpr uint PER_LANE = WINDOWS / 32;
+
+    const uint col_block = group;
+    const uint tiles_n = m.cols >> 4;
+    const uint col_tile0 = col_block * 2;
+    const uint steps = (m.rows >> 4) / S;
+
+    constexpr auto desc = tensor_ops::matmul2d_descriptor(
+        BM, BN, BK, false, false, false,
+        tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    tensor_ops::matmul2d<desc, execution_simdgroup> op;
+    using left_type = tensor<device half, dextents<int, 2>, tensor_inline>;
+    using right_type = tensor<threadgroup half, dextents<int, 2>, tensor_inline>;
+    auto acc = op.get_destination_cooperative_tensor<left_type, right_type, float>();
+    for (ushort i = 0; i < acc.get_capacity(); ++i)
+        if (acc.is_valid_element(i)) acc[i] = 0.0f;
+
+    uint word0[PER_LANE], word1[PER_LANE], shifts[PER_LANE];
+    uint col_local[PER_LANE], slots[PER_LANE];
+    #pragma unroll
+    for (uint n = 0; n < PER_LANE; ++n) {
+        uint w = lane + n * 32;
+        uint ct = (w >> 6) % (BN / 16);
+        uint lane_w = (w >> 1) & 31u;
+        uint grp = w & 1u;
+        uint first = lane_w * 8u + grp * 4u;
+        int end = int(first + 4u) * int(K);
+        int last = (end - 1) >> 5;
+        word1[n] = uint(last);
+        word0[n] = uint((last + int(PACKED_U32) - 1) % int(PACKED_U32));
+        shifts[n] = uint((last + 1) * 32 - end);
+        col_local[n] = ct;
+        uint r = lane_w & 3u;
+        uint c = lane_w >> 2;
+        slots[n] = (2u * r) * BN + ct * 16u + c + grp * 8u;
+    }
+
+    threadgroup half* tile0 = reinterpret_cast<threadgroup half*>(shared) + simd * (2 * BK * BN);
+    for (uint step = 0; step < steps; ++step) {
+        uint k_tile = simd + step * S;
+        threadgroup half* tile = tile0 + (step & 1u) * (BK * BN);
+        #pragma unroll
+        for (uint n = 0; n < PER_LANE; ++n) {
+            uint base = (k_tile * tiles_n + col_tile0 + col_local[n]) * PACKED_U32;
+            device const uint* w = packed + base;
+            uint p0 = w[word0[n]];
+            uint p1 = w[word1[n]];
+            ulong merged = (ulong(p0) << 32) | ulong(p1);
+            uint sh = shifts[n];
+            uint bits = uint(merged >> sh);
+            uint cw3 = bits & 0xffffu;
+            uint cw2 = (bits >> K) & 0xffffu;
+            uint cw1 = (bits >> (2u * K)) & 0xffffu;
+            uint cw0;
+            if (K <= 5u) {
+                cw0 = (bits >> (3u * K)) & 0xffffu;
+            } else if (K == 6u || K == 8u) {
+                // K=8: every 4-symbol window ends on a 32-bit boundary
+                // (sh=0); its oldest 16-bit state spans merged bits 24..39,
+                // so two words suffice and no third word is read.
+                cw0 = uint(merged >> (sh + 3u * K)) & 0xffffu;
+            } else {
+                uint start = sh + 3u * K;
+                uint nbits = 64u - start;
+                if (nbits >= 16u) {
+                    cw0 = uint(merged >> start) & 0xffffu;
+                } else {
+                    uint p2 = w[(word0[n] + PACKED_U32 - 1u) % PACKED_U32];
+                    uint mask = (1u << (16u - nbits)) - 1u;
+                    cw0 = (uint(merged >> start) & ((1u << nbits) - 1u)) | ((p2 & mask) << nbits);
+                }
+            }
+            uint slot = slots[n];
+            tile[slot] = mpp_mcg(ushort(cw0));
+            tile[slot + BN] = mpp_mcg(ushort(cw1));
+            tile[slot + 8u * BN] = mpp_mcg(ushort(cw2));
+            tile[slot + 9u * BN] = mpp_mcg(ushort(cw3));
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        auto left = tensor(const_cast<device half*>(x) + k_tile * BK,
+                           dextents<int, 2>{int(BK), int(BM)},
+                           array<int, 2>{1, int(m.rows)});
+        auto right = tensor(tile, dextents<int, 2>{int(BN), int(BK)},
+                            array<int, 2>{1, int(BN)});
+        op.run(left, right, acc);
+    }
+
+    if (S == 1) {
+        for (ushort i = 0; i < acc.get_capacity(); ++i) {
+            if (!acc.is_valid_element(i)) continue;
+            auto ij = acc.get_multidimensional_index(i);
+            uint col = col_block * BN + uint(ij[0]);
+            uint row = uint(ij[1]);
+            if (row < m.batch)
+                y[row * m.cols + col] = half(acc[i]);
+        }
+        return;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup float* partials = reinterpret_cast<threadgroup float*>(shared);
+    for (ushort i = 0; i < acc.get_capacity(); ++i) {
+        if (!acc.is_valid_element(i)) continue;
+        auto ij = acc.get_multidimensional_index(i);
+        partials[simd * 512 + uint(ij[1]) * 32 + uint(ij[0])] = acc[i];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (simd == 0) {
+        for (ushort i = 0; i < acc.get_capacity(); ++i) {
+            if (!acc.is_valid_element(i)) continue;
+            auto ij = acc.get_multidimensional_index(i);
+            uint row = uint(ij[1]);
+            if (row >= m.batch) continue;
+            uint idx = row * 32 + uint(ij[0]);
+            float sum = 0.0f;
+            for (uint s = 0; s < S; ++s) sum += partials[s * 512 + idx];
+            y[row * m.cols + col_block * BN + uint(ij[0])] = half(sum);
+        }
+    }
+}
+
+kernel void qmm_mpp_k4_s1(device const uint* packed [[buffer(0)]],
+                             device const half* x [[buffer(1)]],
+                             device half* y [[buffer(2)]],
+                             constant MppShape& m [[buffer(3)]],
+                             uint group [[threadgroup_position_in_grid]],
+                             uint simd [[simdgroup_index_in_threadgroup]],
+                             uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup uint shared[1 * 512];
+    qmm_mpp_body<4, 1>(packed, x, y, m, shared, group, simd, lane);
+}
+kernel void qmm_mpp_k5_s1(device const uint* packed [[buffer(0)]],
+                             device const half* x [[buffer(1)]],
+                             device half* y [[buffer(2)]],
+                             constant MppShape& m [[buffer(3)]],
+                             uint group [[threadgroup_position_in_grid]],
+                             uint simd [[simdgroup_index_in_threadgroup]],
+                             uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup uint shared[1 * 512];
+    qmm_mpp_body<5, 1>(packed, x, y, m, shared, group, simd, lane);
+}
+kernel void qmm_mpp_k6_s1(device const uint* packed [[buffer(0)]],
+                             device const half* x [[buffer(1)]],
+                             device half* y [[buffer(2)]],
+                             constant MppShape& m [[buffer(3)]],
+                             uint group [[threadgroup_position_in_grid]],
+                             uint simd [[simdgroup_index_in_threadgroup]],
+                             uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup uint shared[1 * 512];
+    qmm_mpp_body<6, 1>(packed, x, y, m, shared, group, simd, lane);
+}
+kernel void qmm_mpp_k7_s1(device const uint* packed [[buffer(0)]],
+                             device const half* x [[buffer(1)]],
+                             device half* y [[buffer(2)]],
+                             constant MppShape& m [[buffer(3)]],
+                             uint group [[threadgroup_position_in_grid]],
+                             uint simd [[simdgroup_index_in_threadgroup]],
+                             uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup uint shared[1 * 512];
+    qmm_mpp_body<7, 1>(packed, x, y, m, shared, group, simd, lane);
+}
+kernel void qmm_mpp_k8_s1(device const uint* packed [[buffer(0)]],
+                             device const half* x [[buffer(1)]],
+                             device half* y [[buffer(2)]],
+                             constant MppShape& m [[buffer(3)]],
+                             uint group [[threadgroup_position_in_grid]],
+                             uint simd [[simdgroup_index_in_threadgroup]],
+                             uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup uint shared[1 * 512];
+    qmm_mpp_body<8, 1>(packed, x, y, m, shared, group, simd, lane);
+}
+kernel void qmm_mpp_k4_s2(device const uint* packed [[buffer(0)]],
+                             device const half* x [[buffer(1)]],
+                             device half* y [[buffer(2)]],
+                             constant MppShape& m [[buffer(3)]],
+                             uint group [[threadgroup_position_in_grid]],
+                             uint simd [[simdgroup_index_in_threadgroup]],
+                             uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup uint shared[2 * 512];
+    qmm_mpp_body<4, 2>(packed, x, y, m, shared, group, simd, lane);
+}
+kernel void qmm_mpp_k5_s2(device const uint* packed [[buffer(0)]],
+                             device const half* x [[buffer(1)]],
+                             device half* y [[buffer(2)]],
+                             constant MppShape& m [[buffer(3)]],
+                             uint group [[threadgroup_position_in_grid]],
+                             uint simd [[simdgroup_index_in_threadgroup]],
+                             uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup uint shared[2 * 512];
+    qmm_mpp_body<5, 2>(packed, x, y, m, shared, group, simd, lane);
+}
+kernel void qmm_mpp_k6_s2(device const uint* packed [[buffer(0)]],
+                             device const half* x [[buffer(1)]],
+                             device half* y [[buffer(2)]],
+                             constant MppShape& m [[buffer(3)]],
+                             uint group [[threadgroup_position_in_grid]],
+                             uint simd [[simdgroup_index_in_threadgroup]],
+                             uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup uint shared[2 * 512];
+    qmm_mpp_body<6, 2>(packed, x, y, m, shared, group, simd, lane);
+}
+kernel void qmm_mpp_k7_s2(device const uint* packed [[buffer(0)]],
+                             device const half* x [[buffer(1)]],
+                             device half* y [[buffer(2)]],
+                             constant MppShape& m [[buffer(3)]],
+                             uint group [[threadgroup_position_in_grid]],
+                             uint simd [[simdgroup_index_in_threadgroup]],
+                             uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup uint shared[2 * 512];
+    qmm_mpp_body<7, 2>(packed, x, y, m, shared, group, simd, lane);
+}
+kernel void qmm_mpp_k8_s2(device const uint* packed [[buffer(0)]],
+                             device const half* x [[buffer(1)]],
+                             device half* y [[buffer(2)]],
+                             constant MppShape& m [[buffer(3)]],
+                             uint group [[threadgroup_position_in_grid]],
+                             uint simd [[simdgroup_index_in_threadgroup]],
+                             uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup uint shared[2 * 512];
+    qmm_mpp_body<8, 2>(packed, x, y, m, shared, group, simd, lane);
+}
+kernel void qmm_mpp_k4_s4(device const uint* packed [[buffer(0)]],
+                             device const half* x [[buffer(1)]],
+                             device half* y [[buffer(2)]],
+                             constant MppShape& m [[buffer(3)]],
+                             uint group [[threadgroup_position_in_grid]],
+                             uint simd [[simdgroup_index_in_threadgroup]],
+                             uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup uint shared[4 * 512];
+    qmm_mpp_body<4, 4>(packed, x, y, m, shared, group, simd, lane);
+}
+kernel void qmm_mpp_k5_s4(device const uint* packed [[buffer(0)]],
+                             device const half* x [[buffer(1)]],
+                             device half* y [[buffer(2)]],
+                             constant MppShape& m [[buffer(3)]],
+                             uint group [[threadgroup_position_in_grid]],
+                             uint simd [[simdgroup_index_in_threadgroup]],
+                             uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup uint shared[4 * 512];
+    qmm_mpp_body<5, 4>(packed, x, y, m, shared, group, simd, lane);
+}
+kernel void qmm_mpp_k6_s4(device const uint* packed [[buffer(0)]],
+                             device const half* x [[buffer(1)]],
+                             device half* y [[buffer(2)]],
+                             constant MppShape& m [[buffer(3)]],
+                             uint group [[threadgroup_position_in_grid]],
+                             uint simd [[simdgroup_index_in_threadgroup]],
+                             uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup uint shared[4 * 512];
+    qmm_mpp_body<6, 4>(packed, x, y, m, shared, group, simd, lane);
+}
+kernel void qmm_mpp_k7_s4(device const uint* packed [[buffer(0)]],
+                             device const half* x [[buffer(1)]],
+                             device half* y [[buffer(2)]],
+                             constant MppShape& m [[buffer(3)]],
+                             uint group [[threadgroup_position_in_grid]],
+                             uint simd [[simdgroup_index_in_threadgroup]],
+                             uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup uint shared[4 * 512];
+    qmm_mpp_body<7, 4>(packed, x, y, m, shared, group, simd, lane);
+}
+kernel void qmm_mpp_k8_s4(device const uint* packed [[buffer(0)]],
+                             device const half* x [[buffer(1)]],
+                             device half* y [[buffer(2)]],
+                             constant MppShape& m [[buffer(3)]],
+                             uint group [[threadgroup_position_in_grid]],
+                             uint simd [[simdgroup_index_in_threadgroup]],
+                             uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup uint shared[4 * 512];
+    qmm_mpp_body<8, 4>(packed, x, y, m, shared, group, simd, lane);
+}
+kernel void qmm_mpp_k4_s8(device const uint* packed [[buffer(0)]],
+                             device const half* x [[buffer(1)]],
+                             device half* y [[buffer(2)]],
+                             constant MppShape& m [[buffer(3)]],
+                             uint group [[threadgroup_position_in_grid]],
+                             uint simd [[simdgroup_index_in_threadgroup]],
+                             uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup uint shared[8 * 512];
+    qmm_mpp_body<4, 8>(packed, x, y, m, shared, group, simd, lane);
+}
+kernel void qmm_mpp_k5_s8(device const uint* packed [[buffer(0)]],
+                             device const half* x [[buffer(1)]],
+                             device half* y [[buffer(2)]],
+                             constant MppShape& m [[buffer(3)]],
+                             uint group [[threadgroup_position_in_grid]],
+                             uint simd [[simdgroup_index_in_threadgroup]],
+                             uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup uint shared[8 * 512];
+    qmm_mpp_body<5, 8>(packed, x, y, m, shared, group, simd, lane);
+}
+kernel void qmm_mpp_k6_s8(device const uint* packed [[buffer(0)]],
+                             device const half* x [[buffer(1)]],
+                             device half* y [[buffer(2)]],
+                             constant MppShape& m [[buffer(3)]],
+                             uint group [[threadgroup_position_in_grid]],
+                             uint simd [[simdgroup_index_in_threadgroup]],
+                             uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup uint shared[8 * 512];
+    qmm_mpp_body<6, 8>(packed, x, y, m, shared, group, simd, lane);
+}
+kernel void qmm_mpp_k7_s8(device const uint* packed [[buffer(0)]],
+                             device const half* x [[buffer(1)]],
+                             device half* y [[buffer(2)]],
+                             constant MppShape& m [[buffer(3)]],
+                             uint group [[threadgroup_position_in_grid]],
+                             uint simd [[simdgroup_index_in_threadgroup]],
+                             uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup uint shared[8 * 512];
+    qmm_mpp_body<7, 8>(packed, x, y, m, shared, group, simd, lane);
+}
+kernel void qmm_mpp_k8_s8(device const uint* packed [[buffer(0)]],
+                             device const half* x [[buffer(1)]],
+                             device half* y [[buffer(2)]],
+                             constant MppShape& m [[buffer(3)]],
+                             uint group [[threadgroup_position_in_grid]],
+                             uint simd [[simdgroup_index_in_threadgroup]],
+                             uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup uint shared[8 * 512];
+    qmm_mpp_body<8, 8>(packed, x, y, m, shared, group, simd, lane);
+}
+
+/// Shared-tile block kernel for batches 17..128.  R SIMD groups each own one
+/// 32-row block (BM=32, BN=32, BK=16) and all R*32 threads decode one shared
+/// weight tile per K step.  S optional K splits run in separate SIMD-group
+/// subsets (R groups per split) and sum their partial accumulators through
+/// threadgroup memory.  This is the Rust SHARED=ROW_GROUP pattern: one
+/// decoded weight tile serves 32*R rows (64 or 128 rows for R=2/4).
+template<uint K, uint R, uint S>
+inline void qmm_mpp_block_body(device const uint* packed,
+                               device const half* x,
+                               device half* y,
+                               constant MppShape& m,
+                               threadgroup uint* shared,
+                               uint group,
+                               uint simd,
+                               uint lane) {
+    constexpr uint BM = 32;
+    constexpr uint BN = 32;
+    constexpr uint BK = 16;
+    constexpr uint PACKED_U32 = 8 * K;
+    constexpr uint WINDOWS = 64 * (BN / 16);
+    constexpr uint NTHREADS = R * 32;
+    constexpr uint PER_THREAD = WINDOWS / NTHREADS;
+
+    const uint col_block = group;
+    const uint tiles_n = m.cols >> 4;
+    const uint col_tile0 = col_block * 2;
+    const uint steps = (m.rows >> 4) / S;
+    const uint split = simd / R;
+    const uint r = simd % R;
+    const uint tid = r * 32 + lane;
+    const uint row_base = r * BM;
+
+    constexpr auto desc = tensor_ops::matmul2d_descriptor(
+        BM, BN, BK, false, false, false,
+        tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    tensor_ops::matmul2d<desc, execution_simdgroup> op;
+    using left_type = tensor<device half, dextents<int, 2>, tensor_inline>;
+    using right_type = tensor<threadgroup half, dextents<int, 2>, tensor_inline>;
+    auto acc = op.template get_destination_cooperative_tensor<left_type, right_type, float>();
+    for (ushort i = 0; i < acc.get_capacity(); ++i)
+        if (acc.is_valid_element(i)) acc[i] = 0.0f;
+
+    uint word0[PER_THREAD], word1[PER_THREAD], shifts[PER_THREAD];
+    uint col_local[PER_THREAD], slots[PER_THREAD];
+    #pragma unroll
+    for (uint n = 0; n < PER_THREAD; ++n) {
+        uint w = tid + n * NTHREADS;
+        uint ct = (w >> 6) % (BN / 16);
+        uint lane_w = (w >> 1) & 31u;
+        uint grp = w & 1u;
+        uint first = lane_w * 8u + grp * 4u;
+        int end = int(first + 4u) * int(K);
+        int last = (end - 1) >> 5;
+        word1[n] = uint(last);
+        word0[n] = uint((last + int(PACKED_U32) - 1) % int(PACKED_U32));
+        shifts[n] = uint((last + 1) * 32 - end);
+        col_local[n] = ct;
+        uint rr = lane_w & 3u;
+        uint c = lane_w >> 2;
+        slots[n] = (2u * rr) * BN + ct * 16u + c + grp * 8u;
+    }
+
+    threadgroup half* tiles = reinterpret_cast<threadgroup half*>(shared);
+    for (uint step = 0; step < steps; ++step) {
+        uint k_tile = split + step * S;
+        threadgroup half* tile = tiles + split * (2 * BK * BN) + (step & 1u) * (BK * BN);
+        #pragma unroll
+        for (uint n = 0; n < PER_THREAD; ++n) {
+            uint w = tid + n * NTHREADS;
+            uint base = (k_tile * tiles_n + col_tile0 + col_local[n]) * PACKED_U32;
+            device const uint* ww = packed + base;
+            uint p0 = ww[word0[n]];
+            uint p1 = ww[word1[n]];
+            ulong merged = (ulong(p0) << 32) | ulong(p1);
+            uint sh = shifts[n];
+            uint bits = uint(merged >> sh);
+            uint cw3 = bits & 0xffffu;
+            uint cw2 = (bits >> K) & 0xffffu;
+            uint cw1 = (bits >> (2u * K)) & 0xffffu;
+            uint cw0;
+            if (K <= 5u) {
+                cw0 = (bits >> (3u * K)) & 0xffffu;
+            } else if (K == 6u || K == 8u) {
+                // K=8: every 4-symbol window ends on a 32-bit boundary
+                // (sh=0); its oldest 16-bit state spans merged bits 24..39,
+                // so two words suffice and no third word is read.
+                cw0 = uint(merged >> (sh + 3u * K)) & 0xffffu;
+            } else {
+                uint start = sh + 3u * K;
+                uint nbits = 64u - start;
+                if (nbits >= 16u) {
+                    cw0 = uint(merged >> start) & 0xffffu;
+                } else {
+                    uint p2 = ww[(word0[n] + PACKED_U32 - 1u) % PACKED_U32];
+                    uint mask = (1u << (16u - nbits)) - 1u;
+                    cw0 = (uint(merged >> start) & ((1u << nbits) - 1u))
+                        | ((p2 & mask) << nbits);
+                }
+            }
+            uint slot = slots[n];
+            tile[slot] = mpp_mcg(ushort(cw0));
+            tile[slot + BN] = mpp_mcg(ushort(cw1));
+            tile[slot + 8u * BN] = mpp_mcg(ushort(cw2));
+            tile[slot + 9u * BN] = mpp_mcg(ushort(cw3));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        auto left = tensor(const_cast<device half*>(x) + row_base * m.rows + k_tile * BK,
+                           dextents<int, 2>{int(BK), int(BM)},
+                           array<int, 2>{1, int(m.rows)});
+        auto right = tensor(tile, dextents<int, 2>{int(BN), int(BK)},
+                            array<int, 2>{1, int(BN)});
+        op.run(left, right, acc);
+    }
+
+    if (S > 1u) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup float* partials = reinterpret_cast<threadgroup float*>(shared);
+        if (split + 1u < S) {
+            for (ushort i = 0; i < acc.get_capacity(); ++i) {
+                if (!acc.is_valid_element(i)) continue;
+                auto ij = acc.get_multidimensional_index(i);
+                uint idx = ((split * R + r) * BM + uint(ij[1])) * BN + uint(ij[0]);
+                partials[idx] = acc[i];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (split + 1u == S) {
+            for (ushort i = 0; i < acc.get_capacity(); ++i) {
+                if (!acc.is_valid_element(i)) continue;
+                auto ij = acc.get_multidimensional_index(i);
+                uint row = uint(ij[1]);
+                uint col = uint(ij[0]);
+                float sum = acc[i];
+                for (uint sp = 0; sp + 1u < S; ++sp) {
+                    uint idx = ((sp * R + r) * BM + row) * BN + col;
+                    sum += partials[idx];
+                }
+                uint out_row = row_base + row;
+                if (out_row < m.batch)
+                    y[out_row * m.cols + col_block * BN + col] = half(sum);
+            }
+        }
+        return;
+    }
+
+    for (ushort i = 0; i < acc.get_capacity(); ++i) {
+        if (!acc.is_valid_element(i)) continue;
+        auto ij = acc.get_multidimensional_index(i);
+        uint col = col_block * BN + uint(ij[0]);
+        uint row = row_base + uint(ij[1]);
+        if (row < m.batch)
+            y[row * m.cols + col] = half(acc[i]);
+    }
+}
+
+#define QMM_MPP_BLOCK_KERNEL(NAME, K, R, S, SW) kernel void NAME(device const uint* packed [[buffer(0)]], device const half* x [[buffer(1)]], device half* y [[buffer(2)]], constant MppShape& m [[buffer(3)]], uint group [[threadgroup_position_in_grid]], uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) { threadgroup uint shared[SW]; qmm_mpp_block_body<K, R, S>(packed, x, y, m, shared, group, simd, lane); }
+QMM_MPP_BLOCK_KERNEL(qmm_mpp_share_k4_r1s4, 4, 1, 4, 3072)
+QMM_MPP_BLOCK_KERNEL(qmm_mpp_share_k5_r1s4, 5, 1, 4, 3072)
+QMM_MPP_BLOCK_KERNEL(qmm_mpp_share_k6_r1s4, 6, 1, 4, 3072)
+QMM_MPP_BLOCK_KERNEL(qmm_mpp_share_k7_r1s4, 7, 1, 4, 3072)
+QMM_MPP_BLOCK_KERNEL(qmm_mpp_share_k8_r1s4, 8, 1, 4, 3072)
+QMM_MPP_BLOCK_KERNEL(qmm_mpp_share_k4_r1s8, 4, 1, 8, 7168)
+QMM_MPP_BLOCK_KERNEL(qmm_mpp_share_k5_r1s8, 5, 1, 8, 7168)
+QMM_MPP_BLOCK_KERNEL(qmm_mpp_share_k6_r1s8, 6, 1, 8, 7168)
+QMM_MPP_BLOCK_KERNEL(qmm_mpp_share_k7_r1s8, 7, 1, 8, 7168)
+QMM_MPP_BLOCK_KERNEL(qmm_mpp_share_k8_r1s8, 8, 1, 8, 7168)
+QMM_MPP_BLOCK_KERNEL(qmm_mpp_share_k4_r2s4, 4, 2, 4, 6144)
+QMM_MPP_BLOCK_KERNEL(qmm_mpp_share_k5_r2s4, 5, 2, 4, 6144)
+QMM_MPP_BLOCK_KERNEL(qmm_mpp_share_k6_r2s4, 6, 2, 4, 6144)
+QMM_MPP_BLOCK_KERNEL(qmm_mpp_share_k7_r2s4, 7, 2, 4, 6144)
+QMM_MPP_BLOCK_KERNEL(qmm_mpp_share_k8_r2s4, 8, 2, 4, 6144)
+QMM_MPP_BLOCK_KERNEL(qmm_mpp_share_k4_r4s1, 4, 4, 1, 512)
+QMM_MPP_BLOCK_KERNEL(qmm_mpp_share_k5_r4s1, 5, 4, 1, 512)
+QMM_MPP_BLOCK_KERNEL(qmm_mpp_share_k6_r4s1, 6, 4, 1, 512)
+QMM_MPP_BLOCK_KERNEL(qmm_mpp_share_k7_r4s1, 7, 4, 1, 512)
+QMM_MPP_BLOCK_KERNEL(qmm_mpp_share_k8_r4s1, 8, 4, 1, 512)
+QMM_MPP_BLOCK_KERNEL(qmm_mpp_share_k4_r4s2, 4, 4, 2, 4096)
+QMM_MPP_BLOCK_KERNEL(qmm_mpp_share_k5_r4s2, 5, 4, 2, 4096)
+QMM_MPP_BLOCK_KERNEL(qmm_mpp_share_k6_r4s2, 6, 4, 2, 4096)
+QMM_MPP_BLOCK_KERNEL(qmm_mpp_share_k7_r4s2, 7, 4, 2, 4096)
+QMM_MPP_BLOCK_KERNEL(qmm_mpp_share_k8_r4s2, 8, 4, 2, 4096)
+"""
+
+/// Optional TensorOps/MPP pipelines for EXL3 MCG projections. Create this
+/// separately from `Kernels.new` so the baseline EXL3 library keeps working
+/// on any Metal device; `Mpp.new` returns None when MPP/TensorOps is not
+/// available (for example non-M5 GPUs or older macOS versions).
+pub struct Mpp {
+    pipes: Vec<metal.Pipeline>,
+}
+
+/// Try to compile the MPP kernels and create the 45 pipelines. Returns None
+/// (without failing) if the device is not an M5 family GPU or if the Metal
+/// runtime cannot compile/load MetalPerformancePrimitives TensorOps.
+pub fn Mpp.new(dev: metal.Device) -> Option<Mpp> needs { metal.MetalSys } {
+    let name = dev.name()
+    if !(name == "Apple M5" || name.starts_with("Apple M5 ")) {
+        return Option<Mpp>.None
+    }
+    let attempt: Option<Mpp> = try {
+        let opts = metal.CompileOptions.new()
+        defer opts.close()
+        opts.set_fast_math(false)
+        opts.set_language_version(metal.LanguageVersion.V4_0)?
+        let lib = dev.new_library_with_options(MPP_MSL, opts)?
+        defer lib.close()
+        let pipes: Vec<metal.Pipeline> = Vec.with_capacity(45)
+        errdefer {
+            for p in move pipes { p.close() }
+        }
+        let names: [str; 45] = [
+            "qmm_mpp_k4_s1", "qmm_mpp_k5_s1", "qmm_mpp_k6_s1", "qmm_mpp_k7_s1", "qmm_mpp_k8_s1",
+            "qmm_mpp_k4_s2", "qmm_mpp_k5_s2", "qmm_mpp_k6_s2", "qmm_mpp_k7_s2", "qmm_mpp_k8_s2",
+            "qmm_mpp_k4_s4", "qmm_mpp_k5_s4", "qmm_mpp_k6_s4", "qmm_mpp_k7_s4", "qmm_mpp_k8_s4",
+            "qmm_mpp_k4_s8", "qmm_mpp_k5_s8", "qmm_mpp_k6_s8", "qmm_mpp_k7_s8", "qmm_mpp_k8_s8",
+            "qmm_mpp_share_k4_r1s4", "qmm_mpp_share_k5_r1s4", "qmm_mpp_share_k6_r1s4", "qmm_mpp_share_k7_r1s4", "qmm_mpp_share_k8_r1s4",
+            "qmm_mpp_share_k4_r1s8", "qmm_mpp_share_k5_r1s8", "qmm_mpp_share_k6_r1s8", "qmm_mpp_share_k7_r1s8", "qmm_mpp_share_k8_r1s8",
+            "qmm_mpp_share_k4_r2s4", "qmm_mpp_share_k5_r2s4", "qmm_mpp_share_k6_r2s4", "qmm_mpp_share_k7_r2s4", "qmm_mpp_share_k8_r2s4",
+            "qmm_mpp_share_k4_r4s1", "qmm_mpp_share_k5_r4s1", "qmm_mpp_share_k6_r4s1", "qmm_mpp_share_k7_r4s1", "qmm_mpp_share_k8_r4s1",
+            "qmm_mpp_share_k4_r4s2", "qmm_mpp_share_k5_r4s2", "qmm_mpp_share_k6_r4s2", "qmm_mpp_share_k7_r4s2", "qmm_mpp_share_k8_r4s2",
+        ]
+        for fname in names {
+            let f = lib.new_function(fname)?
+            defer f.close()
+            let p = dev.new_pipeline(f)?
+            if p.thread_execution_width() != 32 {
+                p.close()
+                // Keep the returned option shape: abandon creation.
+                fail metal.Error { message: "EXL3 MPP requires 32-lane SIMD" }
+            }
+            pipes.push(move p)
+        }
+        Option<Mpp>.Some(Mpp { pipes })
+    } catch {
+        metal.Error { message } => Option<Mpp>.None,
+    }
+    attempt
+}
+
+pub fn Mpp.close(move mpp: Mpp) needs { metal.MetalSys } {
+    for p in move mpp.pipes { p.close() }
+}
+
+/// Batched y = X W using the MPP TensorOps path with explicit depth splits.
+/// Requires MCG K=4..8, packed X with at least 16 rows of storage, batch in
+/// 1..=16, rows divisible by 16 * splits, cols divisible by 32, splits in
+/// {1, 2, 4, 8}, and distinct non-overlapping buffers.
+pub fn Mpp.qmm_splits(mpp: Mpp, enc: metal.Encoder, m: Matrix, packed: metal.Buffer,
+                      x: metal.Buffer, y: metal.Buffer, batch: u64, splits: u64)
+    needs { metal.MetalSys } fails { metal.Error } {
+    if batch == 0 || batch > 16 {
+        fail metal.Error { message: "EXL3 MPP qmm batch must be 1..16" }
+    }
+    if m.book != 1 || (m.rate2 != 8 && m.rate2 != 10 && m.rate2 != 12 && m.rate2 != 14 && m.rate2 != 16) {
+        fail metal.Error { message: "EXL3 MPP qmm requires MCG K=4..8" }
+    }
+    if splits != 1 && splits != 2 && splits != 4 && splits != 8 {
+        fail metal.Error { message: "EXL3 MPP qmm splits must be 1, 2, 4 or 8" }
+    }
+    if m.rows % (16 * splits) != 0 || m.cols % 32 != 0 {
+        fail metal.Error { message: "EXL3 MPP qmm requires 16*splits row and 32-column tiling" }
+    }
+    if packed.length() < m.packed_bytes() || x.length() < 16 * m.rows * 2 || y.length() < batch * m.cols * 2 {
+        fail metal.Error { message: "EXL3 MPP qmm buffer too small" }
+    }
+    let kidx: u64 = (m.rate2 - 8) / 2
+    let sidx: u64 = if splits == 1 { 0u64 } else if splits == 2 { 1u64 } else if splits == 4 { 2u64 } else { 3u64 }
+    let pip_idx: u64 = sidx * 5 + kidx
+    let shape: [u32; 4] = [m.rows.to_u32(), m.cols.to_u32(), m.rate2.to_u32(), batch.to_u32()]
+    enc.set_pipeline(mpp.pipes[pip_idx])?
+    enc.set_buffer(0, packed, 0)?
+    enc.set_buffer(1, x, 0)?
+    enc.set_buffer(2, y, 0)?
+    enc.set_u32s(3, shape)?
+    enc.dispatch(m.cols / 32, 1, 1, 32 * splits, 1, 1)?
+}
+
+/// Default split choice: as many splits as the row tiling allows
+/// (8 when rows % 128 == 0, else 4, 2 or 1).
+pub fn Mpp.qmm(mpp: Mpp, enc: metal.Encoder, m: Matrix, packed: metal.Buffer,
+               x: metal.Buffer, y: metal.Buffer, batch: u64)
+    needs { metal.MetalSys } fails { metal.Error } {
+    let splits: u64 = if m.rows % 128 == 0 { 8u64 } else if m.rows % 64 == 0 { 4u64 } else if m.rows % 32 == 0 { 2u64 } else { 1u64 }
+    mpp.qmm_splits(enc, m, packed, x, y, batch, splits)?
+}
+
+/// Batched EXL3 projection (block-128 Hadamard prologue/epilogue) whose inner
+/// qmm uses MPP. `kernels` supplies the existing Hadamard pipelines. `tmp_in`
+/// must be sized for 16 rows (MPP qmm pads the batch to 16); `tmp_out` is
+/// batch * cols elements. The output is slightly lossy because MPP and
+/// split-K use a different floating-point reduction order than `qmv`/`qmm`.
+pub fn Mpp.project_batch(mpp: Mpp, kernels: Kernels, enc: metal.Encoder, m: Matrix,
+                         packed: metal.Buffer, suh: metal.Buffer, svh: metal.Buffer,
+                         x: metal.Buffer, y: metal.Buffer, tmp_in: metal.Buffer,
+                         tmp_out: metal.Buffer, batch: u64, splits: u64)
+    needs { metal.MetalSys } fails { metal.Error } {
+    if m.rows % 128 != 0 || m.cols % 128 != 0 {
+        fail metal.Error { message: "EXL3 MPP project requires 128-aligned rows and cols" }
+    }
+    if batch == 0 || batch > 16 {
+        fail metal.Error { message: "EXL3 MPP project batch must be 1..16" }
+    }
+    if packed.length() < m.packed_bytes()
+        || suh.length() < m.rows * 2 || svh.length() < m.cols * 2
+        || x.length() < batch * m.rows * 4 || y.length() < batch * m.cols * 4
+        || tmp_in.length() < 16 * m.rows * 2 || tmp_out.length() < batch * m.cols * 2 {
+        fail metal.Error { message: "EXL3 MPP project buffer too small" }
+    }
+    let in_blocks = batch * (m.rows / 128)
+    let in_shape: [u32; 3] = [m.rows.to_u32(), (m.rows / 128).to_u32(), batch.to_u32()]
+    enc.set_pipeline(kernels.project_in_batch_pipe)?
+    enc.set_buffer(0, x, 0)?
+    enc.set_buffer(1, suh, 0)?
+    enc.set_buffer(2, tmp_in, 0)?
+    enc.set_u32s(3, in_shape)?
+    enc.dispatch((in_blocks + 3) / 4, 1, 1, 128, 1, 1)?
+    mpp.qmm_splits(enc, m, packed, tmp_in, tmp_out, batch, splits)?
+    let out_blocks = batch * (m.cols / 128)
+    let out_shape: [u32; 3] = [m.cols.to_u32(), (m.cols / 128).to_u32(), batch.to_u32()]
+    enc.set_pipeline(kernels.project_out_batch_pipe)?
+    enc.set_buffer(0, tmp_out, 0)?
+    enc.set_buffer(1, svh, 0)?
+    enc.set_buffer(2, y, 0)?
+    enc.set_u32s(3, out_shape)?
+    enc.dispatch((out_blocks + 3) / 4, 1, 1, 128, 1, 1)?
+}
+
+priv fn wide_splits_for(batch: u64, cols: u64) -> u64 {
+    if batch <= 32u64 {
+        if cols <= 512u64 { 8u64 } else { 4u64 }
+    } else if batch <= 64u64 {
+        4u64
+    } else {
+        if cols <= 512u64 { 2u64 } else { 1u64 }
+    }
+}
+
+priv fn wide_pipeline_index(batch: u64, splits: u64, kidx: u64) -> Option<u64> {
+    let base: Option<u64> = if batch <= 32u64 && splits == 4u64 { Option<u64>.Some(20u64) }
+        else if batch <= 32u64 && splits == 8u64 { Option<u64>.Some(25u64) }
+        else if batch > 32u64 && batch <= 64u64 && splits == 4u64 { Option<u64>.Some(30u64) }
+        else if batch > 64u64 && splits == 1u64 { Option<u64>.Some(35u64) }
+        else if batch > 64u64 && splits == 2u64 { Option<u64>.Some(40u64) }
+        else { Option<u64>.None }
+    match base {
+        .Some(b) => Option<u64>.Some(b + kidx),
+        .None => Option<u64>.None,
+    }
+}
+
+/// Wide-batch batched y = X W on the MPP TensorOps path with explicit splits.
+/// Supports MCG K=4..8, batches 1..=128, rows % 128 == 0 and cols % 32 == 0.
+/// Batches <= 16 delegate to `qmm_splits`.  For larger batches, one shared
+/// 16x32 weight tile is decoded once per threadgroup and reused by R=1/2/4
+/// 32-row MPP blocks covering 32/64/128 rows; splits 4/8 (batch 17..32),
+/// 4 (batch 33..64), 1/2 (batch 65..128) adapt K parallelism and sum partial
+/// accumulators through threadgroup memory. `x` must hold `pad` readable rows
+/// (32, 64 or 128); `y` holds `batch` rows.
+pub fn Mpp.qmm_wide_splits(mpp: Mpp, enc: metal.Encoder, m: Matrix, packed: metal.Buffer,
+                           x: metal.Buffer, y: metal.Buffer, batch: u64, splits: u64)
+    needs { metal.MetalSys } fails { metal.Error } {
+    if batch == 0u64 || batch > 128u64 {
+        fail metal.Error { message: "EXL3 MPP wide qmm batch must be 1..128" }
+    }
+    if batch <= 16u64 {
+        return mpp.qmm_splits(enc, m, packed, x, y, batch, splits)?
+    }
+    if m.book != 1 || (m.rate2 != 8 && m.rate2 != 10 && m.rate2 != 12 && m.rate2 != 14 && m.rate2 != 16) {
+        fail metal.Error { message: "EXL3 MPP qmm requires MCG K=4..8" }
+    }
+    if m.rows % 128u64 != 0 || m.cols % 32u64 != 0 {
+        fail metal.Error { message: "EXL3 MPP wide qmm requires 128-row and 32-column tiling" }
+    }
+    let kidx: u64 = (m.rate2 - 8) / 2
+    let pip_idx = match wide_pipeline_index(batch, splits, kidx) {
+        .Some(i) => i,
+        .None => fail metal.Error { message: "EXL3 MPP wide qmm unsupported splits $splits for batch $batch" },
+    }
+    let ridx: u64 = if batch <= 32u64 { 0u64 } else if batch <= 64u64 { 1u64 } else { 2u64 }
+    let groups: u64 = 1u64 << ridx
+    let pad: u64 = 32u64 * groups
+    if packed.length() < m.packed_bytes() || x.length() < pad * m.rows * 2 || y.length() < batch * m.cols * 2 {
+        fail metal.Error { message: "EXL3 MPP wide qmm buffer too small" }
+    }
+    let shape: [u32; 4] = [m.rows.to_u32(), m.cols.to_u32(), m.rate2.to_u32(), batch.to_u32()]
+    enc.set_pipeline(mpp.pipes[pip_idx])?
+    enc.set_buffer(0, packed, 0)?
+    enc.set_buffer(1, x, 0)?
+    enc.set_buffer(2, y, 0)?
+    enc.set_u32s(3, shape)?
+    enc.dispatch(m.cols / 32, 1, 1, 32 * groups * splits, 1, 1)?
+}
+
+/// Wide-batch batched y = X W with the default split heuristic for the M5
+/// LFM3 projection shapes (batch 17..32: 8 splits for cols <= 512 else 4;
+/// batch 33..64: 4 splits; batch 65..128: 2 splits for cols <= 512 else 1).
+pub fn Mpp.qmm_wide(mpp: Mpp, enc: metal.Encoder, m: Matrix, packed: metal.Buffer,
+                    x: metal.Buffer, y: metal.Buffer, batch: u64)
+    needs { metal.MetalSys } fails { metal.Error } {
+    if batch == 0u64 || batch > 128u64 {
+        fail metal.Error { message: "EXL3 MPP wide qmm batch must be 1..128" }
+    }
+    if batch <= 16u64 {
+        return mpp.qmm(enc, m, packed, x, y, batch)?
+    }
+    let splits = wide_splits_for(batch, m.cols)
+    mpp.qmm_wide_splits(enc, m, packed, x, y, batch, splits)?
+}
+
+/// Wide-batch EXL3 projection (block-128 Hadamard prologue/epilogue) with
+/// explicit inner qmm splits.  Rows and cols must be multiples of 128;
+/// batch is 1..=128.  For batches > 16, `x` and `tmp_in` must hold `pad`
+/// rows (32/64/128) because the shared-tile MPP blocks pad the batch to their
+/// M dimension; `y` and `tmp_out` hold `batch` rows.  Batches <= 16 delegate
+/// to `project_batch`.
+pub fn Mpp.project_batch_wide_splits(mpp: Mpp, kernels: Kernels, enc: metal.Encoder, m: Matrix,
+                                     packed: metal.Buffer, suh: metal.Buffer, svh: metal.Buffer,
+                                     x: metal.Buffer, y: metal.Buffer, tmp_in: metal.Buffer,
+                                     tmp_out: metal.Buffer, batch: u64, splits: u64)
+    needs { metal.MetalSys } fails { metal.Error } {
+    if m.rows % 128u64 != 0 || m.cols % 128u64 != 0 {
+        fail metal.Error { message: "EXL3 MPP project requires 128-aligned rows and cols" }
+    }
+    if batch == 0u64 || batch > 128u64 {
+        fail metal.Error { message: "EXL3 MPP wide project batch must be 1..128" }
+    }
+    if batch <= 16u64 {
+        return mpp.project_batch(kernels, enc, m, packed, suh, svh, x, y, tmp_in, tmp_out, batch, splits)?
+    }
+    let ridx: u64 = if batch <= 32u64 { 0u64 } else if batch <= 64u64 { 1u64 } else { 2u64 }
+    let pad: u64 = 32u64 << ridx
+    if packed.length() < m.packed_bytes()
+        || suh.length() < m.rows * 2 || svh.length() < m.cols * 2
+        || x.length() < pad * m.rows * 4 || y.length() < batch * m.cols * 4
+        || tmp_in.length() < pad * m.rows * 2 || tmp_out.length() < batch * m.cols * 2 {
+        fail metal.Error { message: "EXL3 MPP wide project buffer too small" }
+    }
+    let in_blocks = batch * (m.rows / 128)
+    let in_shape: [u32; 3] = [m.rows.to_u32(), (m.rows / 128).to_u32(), batch.to_u32()]
+    enc.set_pipeline(kernels.project_in_batch_pipe)?
+    enc.set_buffer(0, x, 0)?
+    enc.set_buffer(1, suh, 0)?
+    enc.set_buffer(2, tmp_in, 0)?
+    enc.set_u32s(3, in_shape)?
+    enc.dispatch((in_blocks + 3) / 4, 1, 1, 128, 1, 1)?
+    mpp.qmm_wide_splits(enc, m, packed, tmp_in, tmp_out, batch, splits)?
+    let out_blocks = batch * (m.cols / 128)
+    let out_shape: [u32; 3] = [m.cols.to_u32(), (m.cols / 128).to_u32(), batch.to_u32()]
+    enc.set_pipeline(kernels.project_out_batch_pipe)?
+    enc.set_buffer(0, tmp_out, 0)?
+    enc.set_buffer(1, svh, 0)?
+    enc.set_buffer(2, y, 0)?
+    enc.set_u32s(3, out_shape)?
+    enc.dispatch((out_blocks + 3) / 4, 1, 1, 128, 1, 1)?
+}
+
+/// Wide-batch EXL3 projection using the default split heuristic.  `batch`
+/// may be any value 1..=128; batches <= 16 delegate to `project_batch` with
+/// splits = 8.  Rows and cols must be multiples of 128.
+pub fn Mpp.project_batch_wide(mpp: Mpp, kernels: Kernels, enc: metal.Encoder, m: Matrix,
+                              packed: metal.Buffer, suh: metal.Buffer, svh: metal.Buffer,
+                              x: metal.Buffer, y: metal.Buffer, tmp_in: metal.Buffer,
+                              tmp_out: metal.Buffer, batch: u64)
+    needs { metal.MetalSys } fails { metal.Error } {
+    if m.rows % 128u64 != 0 || m.cols % 128u64 != 0 {
+        fail metal.Error { message: "EXL3 MPP project requires 128-aligned rows and cols" }
+    }
+    if batch == 0u64 || batch > 128u64 {
+        fail metal.Error { message: "EXL3 MPP wide project batch must be 1..128" }
+    }
+    if batch <= 16u64 {
+        return mpp.project_batch(kernels, enc, m, packed, suh, svh, x, y, tmp_in, tmp_out, batch, 8)?
+    }
+    let splits = wide_splits_for(batch, m.cols)
+    mpp.project_batch_wide_splits(kernels, enc, m, packed, suh, svh, x, y, tmp_in, tmp_out, batch, splits)?
+}

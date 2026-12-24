@@ -1,0 +1,218 @@
+namespace trellis
+
+/// One resident child, owned by the event loop. Model state stays out of
+/// the serializable workspace and view tree.
+fn unload(mut s: App, mut t: Transport) needs { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+    transport_close(mut t)
+    s.ready = false
+    s.context_limit = 0u64
+    s.model_context_limit = 0u64
+    s.context_used = 0u64
+    if s.busy { finish_turn(mut s, "") }
+}
+
+priv fn engine_error(mut s: App, mut t: Transport, reason: str) needs { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+    unload(mut s, mut t)
+    s.error = reason.clone()
+}
+
+/// Rough prompt token estimate for the plain-message request path; the Agent
+/// path estimates its rendered prompt verbatim with the same counter.
+priv fn plain_request_estimate(s: App) -> u64 {
+    if !has_task(s) || s.request_id.is_empty() { return 0u64 }
+    let t = s.active.to_u64()
+    let n = s.tasks[t].turns.len()
+    if n < 2u64 || s.tasks[t].turns[n - 2u64].role != "user" || s.tasks[t].turns[n - 1u64].role != "assistant" {
+        return 0u64
+    }
+    let total = if s.prefs.system_prompt.is_empty() { 0u64 } else { context_token_estimate(s.prefs.system_prompt.clone()) + 8u64 }
+    let count = n - 1u64
+    for i in 0..count {
+        let role = s.tasks[t].turns[i].role.clone()
+        let body = s.tasks[t].turns[i].content.clone()
+        if role == "user" || (role == "assistant" && !body.is_empty()) {
+            total = total + context_token_estimate(body) + 8u64
+        }
+    }
+    total + 16u64
+}
+
+priv fn submit_turn(mut s: App, mut t: Transport) needs { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+    if !s.busy || !s.ready || s.submitted || !s.pending_call.is_empty() { return }
+    let raw = if !s.project.is_empty() {
+        agent_request_prompt(s, s.transcript)
+    } else { "".clone() }
+    let line = request_line(s, raw)
+    if line.is_empty() || line.len() >= 8_000_000 {
+        finish_turn(mut s, tr(s, "La demande est vide ou trop longue.", "Request is empty or too long."))
+        return
+    }
+    let estimated = if !raw.is_empty() { context_token_estimate(raw.clone()) } else { plain_request_estimate(s) }
+    let budget = context_prompt_budget(s)
+    if estimated > budget {
+        let limit = negotiated_context_limit(s)
+        let detail = "${estimated} tokens estimés pour ${budget} disponibles (contexte moteur ${limit})"
+        let detail_en = "${estimated} estimated tokens for ${budget} available (engine context ${limit})"
+        finish_turn(mut s, tr(s,
+            "Demande trop longue pour le contexte du moteur : ${detail}. Réduisez la pièce jointe ou l’historique, ou augmentez le contexte si le modèle le permet.",
+            "Request too long for the engine context: ${detail_en}. Shorten the attachment or history, or raise the context if the model allows it."))
+        return
+    }
+    if !transport_send(mut t, line) {
+        let why = t.error.clone()
+        engine_error(mut s, mut t, why)
+        return
+    }
+    s.submitted = true
+    s.last_event = std.perf.now_ns()
+}
+
+fn dispatch_turn(mut s: App, mut t: Transport, retry: bool) needs { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+    if s.serving { server_conflict(mut s); return }
+    if !start_turn(mut s, retry) { return }
+    save_store(mut s)
+    if s.readonly {
+        let why = s.error.clone()
+        finish_turn(mut s, why)
+        return
+    }
+    if !t.running {
+        s.ready = false
+        let draft = if draft_enabled(s) { s.prefs.draft_model.clone() } else { "".clone() }
+        if !transport_open(mut t, s.engine_path, s.prefs.model, draft, effective_context(s)) {
+            let why = t.error.clone()
+            engine_error(mut s, mut t, why)
+            return
+        }
+        s.status = tr(s, "Chargement du modèle…", "Loading model…")
+    }
+    submit_turn(mut s, mut t)
+}
+
+fn stop_turn(mut s: App, mut t: Transport) needs { std.sys.Host } {
+    if !s.busy || s.stopping { return }
+    if !s.submitted {
+        finish_turn(mut s, "")
+        return
+    }
+    s.stopping = true
+    s.status = tr(s, "Arrêt…", "Stopping…")
+    s.last_event = std.perf.now_ns()
+    transport_cancel(mut t)
+}
+
+priv fn read_calls_only(body: str) -> bool {
+    let .Some(calls) = agent_parse_answer(body) else { return false }
+    for call in calls {
+        if call.name != "read" && call.name != "list" && call.name != "search" { return false }
+    }
+    true
+}
+
+priv fn handle_complete(mut s: App) {
+    let ix = s.active.to_u64()
+    let n = s.tasks[ix].turns.len()
+    let body = s.tasks[ix].turns[n - 1].content.clone()
+    if s.project.is_empty() || !agent_is_call(body) {
+        finish_turn(mut s, "")
+        return
+    }
+    if s.tool_round >= 8 || body.len() > AGENT_PROTO_ANSWER_MAX {
+        finish_turn(mut s, tr(s, "Limite d’appels d’outils atteinte.", "Tool call limit reached."))
+        return
+    }
+    let edit = agent_is_edit(body)
+    if edit && !s.propose_edits {
+        finish_turn(mut s, tr(s, "Modification refusée : l’agent est en lecture seule.", "Edit refused: the agent is read-only."))
+        return
+    }
+    if !edit && !read_calls_only(body) {
+        finish_turn(mut s, tr(s, "Opération non prise en charge. Proposez une modification à la fois.", "Unsupported operation. Propose only one change at a time."))
+        return
+    }
+    // Permission belongs to this exact operation, never to a restored task.
+    s.pending_call = body
+    s.page = "agent"
+    s.overlay = ""
+    s.inspector = false
+    s.status = tr(s, "Autorisation requise", "Permission required")
+    s.dirty = true
+}
+
+priv fn approval_visible(s: App) -> bool {
+    !s.pending_call.is_empty() && s.page == "agent" && s.overlay.is_empty()
+        && (!s.inspector || s.width >= 1280.0)
+}
+
+priv fn approval_valid(s: App) -> bool needs { std.sys.Fs } {
+    if !s.busy || s.submitted || s.readonly || s.pending_call.is_empty() || s.project.is_empty() || !has_task(s) { return false }
+    let ix = s.active.to_u64()
+    if s.tasks[ix].project != s.project || s.tasks[ix].turns.is_empty() { return false }
+    let n = s.tasks[ix].turns.len()
+    if s.tasks[ix].turns[n - 1].content != s.pending_call || s.tasks[ix].turns[n - 1].role != "assistant" { return false }
+    let resolved = try { std.path.resolve(s.project)? } catch { std.sys.IoError { .. } => return false }
+    s.projects.contains(s.project) && resolved == s.project && resolved != "/"
+}
+
+fn approve_call(mut s: App, mut t: Transport) needs { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+    if !s.busy || s.pending_call.is_empty() { return }
+    if !approval_valid(s) {
+        finish_turn(mut s, tr(s, "Sélectionnez à nouveau le dossier du projet.", "Select the project folder again."))
+        return
+    }
+    let ix = s.active.to_u64()
+    let n = s.tasks[ix].turns.len()
+    let transcript = if agent_is_edit(s.pending_call) {
+        let .Some(review) = s.edit_review else { return }
+        if !s.propose_edits || review.answer != s.pending_call || review.root != s.project { return }
+        agent_apply_review(s.transcript, review)
+    } else { agent_continue(s.transcript, s.pending_call, s.project) }
+    if transcript.is_empty() || transcript.len() > AGENT_PROTO_TRANSCRIPT_MAX {
+        finish_turn(mut s, tr(s, "Appel refusé ou résultat trop long.", "Call rejected or result too long."))
+        return
+    }
+    s.transcript = transcript
+    s.tool_round += 1
+    s.tasks[ix].turns[n - 1].reasoning.push("${s.pending_call}\n")
+    s.tasks[ix].turns[n - 1].content = ""
+    s.pending_call = ""
+    s.edit_review = .None
+    s.status = tr(s, "Analyse…", "Analyzing…")
+    next_request(mut s)
+    submit_turn(mut s, mut t)
+}
+
+fn pump_bridge(mut s: App, mut t: Transport) needs { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+    if !t.running { return }
+    // Bound a single UI turn even if the child has a large backlog.
+    for _ in 0..128 {
+        let .Some(line) = transport_poll(mut t) else { break }
+        let action = receive_line(mut s, line)
+        if action == "invalid" {
+            engine_error(mut s, mut t, tr(s, "Réponse du moteur invalide.", "Invalid engine response."))
+            return
+        }
+        if action == "stale" { continue }
+        s.last_event = std.perf.now_ns()
+        if action == "ready" { submit_turn(mut s, mut t) }
+        if action == "complete" { handle_complete(mut s) }
+        if !s.busy || !s.pending_call.is_empty() { break }
+    }
+    if !t.running || !t.error.is_empty() {
+        let why = if t.error.is_empty() { tr(s, "Le moteur s’est arrêté.", "The engine stopped.") } else { t.error.clone() }
+        engine_error(mut s, mut t, why)
+        return
+    }
+    if (!s.ready || s.submitted) && s.pending_call.is_empty() {
+        let timeout = if s.stopping {
+            15_000_000_000u64
+        } else if !s.ready {
+            bridge_load_timeout_ns(s)
+        } else {
+            BRIDGE_TURN_TIMEOUT_NS
+        }
+        if std.perf.now_ns() - s.last_event > timeout {
+            engine_error(mut s, mut t, tr(s, "Le moteur ne répond plus.", "The engine is not responding."))
+        }
+    }
+}

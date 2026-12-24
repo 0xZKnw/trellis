@@ -1,0 +1,132 @@
+"""Test the bundled HTTP service on loopback. --metal MODEL [DRAFT] opts into real inference."""
+
+import fcntl
+import json
+import os
+import secrets
+import select
+import socket
+import subprocess
+import sys
+import tempfile
+import unittest
+from http.client import HTTPConnection
+from pathlib import Path
+
+SERVER = Path(__file__).resolve().parents[1] / "desktop/dist/Trellis Blood.app/Contents/MacOS/trellis-server"
+LOCK = Path(__file__).resolve().parents[2] / "mix-stq1_0/build/lfm3-dflash2/gpu.lock"
+REAL = None
+
+FIXTURE = r'''
+import json
+import os
+import sys
+from pathlib import Path
+
+assert "TRELLIS_BLOOD_SERVER_TOKEN" not in os.environ
+assert os.getenv("TRELLIS_BLOOD_DFLASH2") == "/fixtures/draft"
+assert sys.argv[1:] == ["bridge", "/fixtures/local", "--context-length", "2048"]
+print('{"type":"loading"}', flush=True)
+print('{"type":"ready","bridge_protocol":1,"backend":"metal","mlx_enabled":false}', flush=True)
+for line in sys.stdin:
+    request = json.loads(line)
+    assert request["type"] == "generate"
+    assert request["messages"][-1] == {"role": "user", "content": "Bonjour !"}
+    rid = request["request_id"]
+    for word in ["Réponse", " locale"]:
+        print(json.dumps(dict(type="delta", request_id=rid, phase="answer", text=word)), flush=True)
+    print(json.dumps(dict(type="complete", request_id=rid, assistant_context="Réponse locale",
+                          stop_reason="stop", stats=dict(prompt_tokens=5, generated_tokens=2))), flush=True)
+Path(__file__).with_suffix(".done").touch()
+'''
+
+
+class LocalAPI(unittest.TestCase):
+    def request(self, route, body=None, *, auth=True):
+        conn = HTTPConnection("127.0.0.1", self.port, timeout=140 if REAL else 5)
+        try:
+            headers = {"Connection": "close", "Content-Type": "application/json"}
+            if auth:
+                headers["Authorization"] = f"Bearer {self.token}"
+            conn.request("GET" if body is None else "POST", "/v1/" + route,
+                         None if body is None else json.dumps(body), headers)
+            response = conn.getresponse()
+            payload = response.read().decode()
+            self.assertNotIn(self.token, payload)
+            self.assertEqual(response.status, 200 if auth else 401, payload)
+            return payload
+        finally:
+            conn.close()
+
+    def test_auth_generation_stream_and_shutdown(self):
+        if REAL:
+            lock = LOCK.open("a")
+            self.addCleanup(lock.close)
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        self.token = secrets.token_hex(32)
+        with tempfile.TemporaryDirectory() as temp:
+            if REAL:
+                child = SERVER.with_name("lfm3_blood")
+                model, draft = REAL
+                env = {k: os.environ[k] for k in ("PATH", "HOME", "TMPDIR", "USER") if k in os.environ}
+            else:
+                child = Path(temp) / "engine fixture.py"
+                child.write_text(f"#!{sys.executable}\n" + FIXTURE)
+                child.chmod(0o700)
+                model, draft = Path("/fixtures/local"), Path("/fixtures/draft")
+                env = {"PATH": os.defpath}
+            with socket.socket() as probe:
+                probe.bind(("127.0.0.1", 0))
+                self.port = probe.getsockname()[1]
+            args = [SERVER, "--engine", child, "--model", model,
+                    "--context-length", "2048", "--port", str(self.port)]
+            env["TRELLIS_BLOOD_SERVER_TOKEN"] = self.token
+            if draft is not None:
+                env["TRELLIS_BLOOD_DFLASH2"] = str(draft)
+            with subprocess.Popen(args, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+                try:
+                    self.assertTrue(select.select([proc.stdout], [], [], 65 if REAL else 5)[0], "no startup event")
+                    line = proc.stdout.readline()
+                    if not line:
+                        self.fail(f"startup failed: {proc.communicate(timeout=3)[1]!r}")
+                    self.assertEqual(line, b'{"type":"ready"}\n')
+                    self.request("models", auth=False)
+                    models = json.loads(self.request("models"))
+                    self.assertEqual([m["id"] for m in models["data"]], [model.name])
+                    prompt = "Quelle est la capitale du Portugal ?" if REAL else "Bonjour !"
+                    body = {"model": model.name, "messages": [{"role": "user", "content": prompt}],
+                            "temperature": 0.0, "max_tokens": 32}
+                    reply = json.loads(self.request("chat/completions", body))
+                    answer = reply["choices"][0]["message"]["content"]
+                    if REAL:
+                        self.assertIn("Lisbonne", answer)
+                        self.assertGreater(reply["usage"]["completion_tokens"], 0)
+                    else:
+                        self.assertEqual(answer, "Réponse locale")
+                        self.assertEqual(reply["usage"]["total_tokens"], 7)
+                    wire = self.request("chat/completions", {**body, "stream": True})
+                    events = [line[6:] for line in wire.splitlines() if line.startswith("data: ")]
+                    self.assertEqual(events.pop(), "[DONE]")
+                    words = [json.loads(e)["choices"][0]["delta"].get("content", "") for e in events]
+                    self.assertEqual("".join(words), answer)
+                finally:
+                    proc.terminate()
+                    try:
+                        _, errors = proc.communicate(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.communicate()
+                        raise
+                self.assertEqual(proc.returncode, 0, errors)
+                if not REAL:
+                    self.assertTrue(child.with_suffix(".done").exists(), "engine did not receive EOF")
+
+
+if __name__ == "__main__":
+    if sys.argv[1:2] == ["--metal"]:
+        if len(sys.argv) not in (3, 4):
+            sys.exit("usage: check_local_api.py --metal MODEL [DRAFT]")
+        REAL = (Path(sys.argv[2]).resolve(strict=True),
+                Path(sys.argv[3]).resolve(strict=True) if len(sys.argv) == 4 else None)
+        del sys.argv[1:]
+    unittest.main()

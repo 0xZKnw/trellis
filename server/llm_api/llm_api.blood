@@ -1,0 +1,1080 @@
+/// llm_api: a server-side OpenAI Chat Completions compatibility layer.
+///
+/// This package is transport-free. It parses untrusted request bodies with
+/// `std.json`, serializes completion and SSE payloads, lists models, and builds
+/// the OpenAI error envelope. It does not call a model, make outbound network
+/// requests, or implement an HTTP client or server; the example uses Blood's
+/// official `http` package for loopback transport.
+namespace llm_api
+
+/// Bounds applied to untrusted Chat Completions request bodies.
+pub struct Limits {
+    /// Maximum request body size in bytes. Larger bodies fail with HTTP 413.
+    pub max_body_bytes: u64 = 1_048_576
+    /// Maximum messages in one `messages` array.
+    pub max_messages: u64 = 128
+    /// Maximum text content parts in one message's array content.
+    pub max_content_parts: u64 = 32
+    /// Maximum UTF-8 bytes of flattened content in one message.
+    pub max_message_bytes: u64 = 65_536
+    /// Maximum UTF-8 bytes in a model id (also rejects whitespace and controls).
+    pub max_model_bytes: u64 = 256
+    /// Maximum stop sequences (string or array form).
+    pub max_stop_sequences: u64 = 4
+    /// Maximum UTF-8 bytes in each stop sequence.
+    pub max_stop_bytes: u64 = 256
+    /// Maximum accepted value for `max_tokens` and `max_completion_tokens`.
+    pub max_tokens_limit: u64 = 32_768
+    /// Maximum accepted value for `n`.
+    pub max_n: u64 = 4
+    /// Maximum UTF-8 bytes in the optional `user` string.
+    pub max_user_bytes: u64 = 256
+    /// Maximum JSON nesting depth passed to `std.json.Doc`.
+    pub max_json_depth: u64 = 16
+}
+
+/// Default limits: 1 MiB body, 128 messages, 32 parts, 32,768 tokens, n <= 4.
+pub fn Limits.default() -> Limits {
+    Limits {}
+}
+
+/// A Chat Completions message after validation. Array content made only of
+/// text parts is flattened in order into `content`.
+pub struct Message {
+    pub role: Role
+    pub content: str
+}
+
+/// Construct a validated message value for tests or local server code.
+pub fn Message.new(role: Role, move content: str) -> Message {
+    Message { role, content }
+}
+
+/// The roles accepted by the text-only Chat Completions surface.
+@derive(Eq, Copy)
+pub enum Role {
+    System
+    Developer
+    User
+    Assistant
+}
+
+/// Wire spelling of a role.
+pub fn Role.name(role: Role) -> str {
+    match role {
+        Role.System => "system",
+        Role.Developer => "developer",
+        Role.User => "user",
+        Role.Assistant => "assistant",
+    }
+}
+
+/// Parse an exact, lowercase role name.
+pub fn Role.parse(name: str) -> Option<Role> {
+    if name == "system" {
+        .Some(Role.System)
+    } else if name == "developer" {
+        .Some(Role.Developer)
+    } else if name == "user" {
+        .Some(Role.User)
+    } else if name == "assistant" {
+        .Some(Role.Assistant)
+    } else {
+        .None
+    }
+}
+
+/// Finish reasons this layer can emit in completions and stream chunks.
+@derive(Eq, Copy)
+pub enum FinishReason {
+    Stop
+    Length
+    ContentFilter
+}
+
+/// Wire spelling of a finish reason.
+pub fn FinishReason.name(reason: FinishReason) -> str {
+    match reason {
+        FinishReason.Stop => "stop",
+        FinishReason.Length => "length",
+        FinishReason.ContentFilter => "content_filter",
+    }
+}
+
+/// A parsed, validated Chat Completions request.
+///
+/// `max_tokens` is the resolved value of either `max_tokens` or
+/// `max_completion_tokens`; supplying both is rejected. `stop` is always a
+/// list, empty when the caller omitted it or sent `[]`. `include_usage` is the
+/// resolved value of `stream_options.include_usage`, false when omitted.
+pub struct ChatRequest {
+    pub model: str
+    pub messages: Vec<Message>
+    pub temperature: f64
+    pub top_p: f64
+    pub n: u64
+    pub stream: bool
+    pub include_usage: bool
+    pub max_tokens: Option<u64>
+    pub stop: Vec<str>
+    pub presence_penalty: f64
+    pub frequency_penalty: f64
+    pub seed: Option<i64>
+    pub user: Option<str>
+}
+
+/// The token cap the server should use: the request's explicit value or the
+/// server default when neither token field was supplied.
+pub fn ChatRequest.token_limit(req: ChatRequest, default: u64) -> u64 {
+    req.max_tokens ?? default
+}
+
+/// A failure with the HTTP status and fields of the OpenAI error envelope.
+///
+/// `kind` is serialized as the envelope's `type` field. `code` is a stable
+/// machine-readable string such as `invalid_json`, `unknown_parameter`,
+/// `invalid_value`, or `request_too_large`.
+pub struct Error {
+    pub message: str
+    pub status: u16 = 400
+    pub kind: str = "invalid_request_error"
+    pub code: str = "invalid_request"
+    pub param: Option<str> = .None
+}
+
+/// Error for a model id the server does not serve (HTTP 404).
+pub fn Error.model_not_found(model: str) -> Error {
+    let msg = "The model '"
+    msg.push(model)
+    msg.push("' does not exist")
+    Error {
+        message: msg,
+        status: 404,
+        kind: "invalid_request_error",
+        code: "model_not_found",
+        param: .Some("model"),
+    }
+}
+
+/// Error for an unknown route (HTTP 404).
+pub fn Error.not_found() -> Error {
+    Error {
+        message: "Unknown endpoint",
+        status: 404,
+        kind: "invalid_request_error",
+        code: "not_found",
+        param: .None,
+    }
+}
+
+/// Error for a known route called with the wrong method (HTTP 405).
+pub fn Error.method_not_allowed() -> Error {
+    Error {
+        message: "Method not allowed for this endpoint",
+        status: 405,
+        kind: "invalid_request_error",
+        code: "method_not_allowed",
+        param: .None,
+    }
+}
+
+/// Error for a request whose Content-Type is not JSON (HTTP 415).
+pub fn Error.unsupported_media_type() -> Error {
+    Error {
+        message: "Content-Type must be application/json",
+        status: 415,
+        kind: "invalid_request_error",
+        code: "unsupported_media_type",
+        param: .None,
+    }
+}
+
+/// Error for an internal server failure (HTTP 500).
+pub fn Error.internal(move message: str) -> Error {
+    Error {
+        message,
+        status: 500,
+        kind: "server_error",
+        code: "internal_error",
+        param: .None,
+    }
+}
+
+/// OpenAI-compatible error envelope:
+/// `{"error":{"message":...,"type":...,"param":...,"code":...}}`.
+pub fn Error.json(err: Error) -> str {
+    let out = "{\"error\":{\"message\":"
+    push_json_string(mut out, err.message)
+    out.push(",\"type\":")
+    push_json_string(mut out, err.kind)
+    out.push(",\"param\":")
+    match err.param.clone() {
+        .Some(p) => push_json_string(mut out, p),
+        .None => out.push("null"),
+    }
+    out.push(",\"code\":")
+    push_json_string(mut out, err.code)
+    out.push("}}")
+    out
+}
+
+/// One entry in a `/v1/models` listing.
+pub struct Model {
+    pub id: str
+    pub created: u64
+    pub owned_by: str
+}
+
+/// Construct a model entry.
+pub fn Model.new(move id: str, created: u64, move owned_by: str) -> Model {
+    Model { id, created, owned_by }
+}
+
+/// Serialize one model as `{"id":...,"object":"model","created":...,"owned_by":...}`.
+pub fn Model.json(model: Model) -> str {
+    let out = "{\"id\":"
+    push_json_string(mut out, model.id)
+    out.push(",\"object\":\"model\",\"created\":")
+    push_json_u64(mut out, model.created)
+    out.push(",\"owned_by\":")
+    push_json_string(mut out, model.owned_by)
+    out.push("}")
+    out
+}
+
+/// Serialize a models listing in input order:
+/// `{"object":"list","data":[...]}`.
+pub fn models_json(models: [Model]) -> str {
+    let out = "{\"object\":\"list\",\"data\":["
+    for i in 0..models.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        out.push(models[i].json())
+    }
+    out.push("]}")
+    out
+}
+
+/// Token accounting for a completion or a final stream usage chunk.
+@derive(Copy)
+pub struct Usage {
+    pub prompt_tokens: u64
+    pub completion_tokens: u64
+    pub total_tokens: u64
+}
+
+/// Construct usage with a saturating `prompt_tokens + completion_tokens` total.
+pub fn Usage.new(prompt_tokens: u64, completion_tokens: u64) -> Usage {
+    Usage {
+        prompt_tokens,
+        completion_tokens,
+        total_tokens: std.u64.saturating_add(prompt_tokens, completion_tokens),
+    }
+}
+
+/// One non-streaming completion choice. The response message role is always
+/// `assistant`.
+pub struct Choice {
+    pub index: u64
+    pub content: str
+    pub finish_reason: FinishReason
+}
+
+/// Construct a completion choice.
+pub fn Choice.new(index: u64, move content: str, finish_reason: FinishReason) -> Choice {
+    Choice { index, content, finish_reason }
+}
+
+/// A non-streaming `chat.completion` response.
+pub struct Completion {
+    pub id: str
+    pub created: u64
+    pub model: str
+    pub choices: Vec<Choice>
+    pub usage: Usage
+}
+
+/// Construct a completion response.
+pub fn Completion.new(
+    move id: str,
+    created: u64,
+    move model: str,
+    move choices: Vec<Choice>,
+    usage: Usage,
+) -> Completion {
+    Completion { id, created, model, choices, usage }
+}
+
+/// Serialize a non-streaming `chat.completion` object.
+pub fn Completion.json(completion: Completion) -> str {
+    let out = "{\"id\":"
+    push_json_string(mut out, completion.id)
+    out.push(",\"object\":\"chat.completion\",\"created\":")
+    push_json_u64(mut out, completion.created)
+    out.push(",\"model\":")
+    push_json_string(mut out, completion.model)
+    out.push(",\"choices\":[")
+    for i in 0..completion.choices.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        let choice = completion.choices.get_view(i) ?? {
+            continue
+        }
+        out.push("{\"index\":")
+        push_json_u64(mut out, choice.index)
+        out.push(",\"message\":{\"role\":\"assistant\",\"content\":")
+        push_json_string(mut out, choice.content)
+        out.push("},\"finish_reason\":")
+        push_json_string(mut out, choice.finish_reason.name())
+        out.push("}")
+    }
+    out.push("],\"usage\":")
+    push_usage(mut out, completion.usage)
+    out.push("}")
+    out
+}
+
+/// Serialize one `chat.completion.chunk` object.
+///
+/// `delta` contains `role` and/or `content` only when supplied; a chunk with a
+/// `finish_reason` normally has neither. `finish_reason` is `null` when absent.
+pub fn chunk_json(
+    id: str,
+    created: u64,
+    model: str,
+    index: u64,
+    role: Option<Role>,
+    content: Option<str>,
+    finish_reason: Option<FinishReason>,
+) -> str {
+    let out = "{\"id\":"
+    push_json_string(mut out, id)
+    out.push(",\"object\":\"chat.completion.chunk\",\"created\":")
+    push_json_u64(mut out, created)
+    out.push(",\"model\":")
+    push_json_string(mut out, model)
+    out.push(",\"choices\":[{\"index\":")
+    push_json_u64(mut out, index)
+    out.push(",\"delta\":{")
+    let wrote = false
+    if role is .Some(r) {
+        out.push("\"role\":")
+        push_json_string(mut out, r.name())
+        wrote = true
+    }
+    if content is .Some(text) {
+        if wrote {
+            out.push(",")
+        }
+        out.push("\"content\":")
+        push_json_string(mut out, text)
+    }
+    out.push("},\"finish_reason\":")
+    if finish_reason is .Some(reason) {
+        push_json_string(mut out, reason.name())
+    } else {
+        out.push("null")
+    }
+    out.push("}]}")
+    out
+}
+
+/// Serialize one stream chunk as an SSE `data:` frame ending in a blank line.
+pub fn chunk_sse(
+    id: str,
+    created: u64,
+    model: str,
+    index: u64,
+    role: Option<Role>,
+    content: Option<str>,
+    finish_reason: Option<FinishReason>,
+) -> str {
+    let out = "data: "
+    out.push(chunk_json(id, created, model, index, role, content, finish_reason))
+    out.push("\n\n")
+    out
+}
+
+/// Serialize the `stream_options.include_usage` final chunk with `choices: []`
+/// and `usage` populated.
+pub fn usage_chunk_json(id: str, created: u64, model: str, usage: Usage) -> str {
+    let out = "{\"id\":"
+    push_json_string(mut out, id)
+    out.push(",\"object\":\"chat.completion.chunk\",\"created\":")
+    push_json_u64(mut out, created)
+    out.push(",\"model\":")
+    push_json_string(mut out, model)
+    out.push(",\"choices\":[],\"usage\":")
+    push_usage(mut out, usage)
+    out.push("}")
+    out
+}
+
+/// Serialize the usage-only final chunk as an SSE frame.
+pub fn usage_chunk_sse(id: str, created: u64, model: str, usage: Usage) -> str {
+    let out = "data: "
+    out.push(usage_chunk_json(id, created, model, usage))
+    out.push("\n\n")
+    out
+}
+
+/// The SSE stream terminator: `data: [DONE]\n\n`.
+pub fn done_sse() -> str {
+    "data: [DONE]\n\n"
+}
+
+/// Parse a request body with default limits.
+pub fn parse_request(body: [u8]) -> ChatRequest fails { Error } {
+    parse_request_with_limits(body, Limits {})?
+}
+
+/// Parse a UTF-8 request body with default limits.
+pub fn parse_request_text(text: str) -> ChatRequest fails { Error } {
+    parse_request_text_with_limits(text, Limits {})?
+}
+
+/// Parse a UTF-8 request body with explicit limits.
+pub fn parse_request_text_with_limits(text: str, limits: Limits) -> ChatRequest fails { Error } {
+    parse_request_with_limits(std.bytes.of_str(text), limits)?
+}
+
+/// Parse an untrusted Chat Completions request body under `limits`.
+///
+/// The parser is strict: the body must be one RFC 8259 JSON object with valid
+/// UTF-8 and no lone UTF-16 surrogates; duplicate or unknown fields at every
+/// supported object level are rejected; wrong types and out-of-range values
+/// fail with an `Error` carrying an HTTP status and field path. Unsupported
+/// OpenAI features (tools, multimodal content parts, logprobs, and similar
+/// fields) are rejected as unknown parameters rather than silently ignored.
+pub fn parse_request_with_limits(body: [u8], limits: Limits) -> ChatRequest fails { Error } {
+    if body.len() > limits.max_body_bytes {
+        fail body_too_large(limits.max_body_bytes)
+    }
+    if body.len() == 0 {
+        fail invalid_json("Request body is empty; expected a JSON object")
+    }
+    let doc = try {
+        std.json.Doc.parse_bytes_with(
+            body,
+            std.json.ParseOptions {
+                max_depth: limits.max_json_depth,
+                surrogates: .Reject,
+            },
+        )?
+    } catch {
+        std.json.Bad { .. } => fail invalid_json("Request body is not valid JSON"),
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        fail invalid("invalid_request", .None, "Request body must be a JSON object")
+    }
+
+    let model = ""
+    let model_seen = false
+    let messages: Vec<Message> = []
+    let messages_seen = false
+    let temperature = 1.0
+    let top_p = 1.0
+    let n = 1
+    let stream = false
+    let include_usage = false
+    let stream_options_seen = false
+    let max_tokens: Option<u64> = .None
+    let max_tokens_seen = false
+    let max_completion_tokens_seen = false
+    let stop: Vec<str> = []
+    let stop_seen = false
+    let presence_penalty = 0.0
+    let frequency_penalty = 0.0
+    let seed: Option<i64> = .None
+    let seed_seen = false
+    let user: Option<str> = .None
+    let user_seen = false
+
+    let fields = root.fields()
+    loop {
+        let field = fields.next(root) ?? break
+        let key = field.key_str()
+        let value = field.value
+        if key == "model" {
+            if model_seen {
+                fail duplicate_parameter("model")
+            }
+            model_seen = true
+            model = parse_model(value, limits)?
+        } else if key == "messages" {
+            if messages_seen {
+                fail duplicate_parameter("messages")
+            }
+            messages_seen = true
+            messages = parse_messages(value, limits)?
+        } else if key == "temperature" {
+            let v = parse_number(value, "temperature")?
+            if v < 0.0 || v > 2.0 {
+                fail invalid_value("temperature", "must be between 0 and 2")
+            }
+            temperature = v
+        } else if key == "top_p" {
+            let v = parse_number(value, "top_p")?
+            if !(v > 0.0) || v > 1.0 {
+                fail invalid_value("top_p", "must be greater than 0 and at most 1")
+            }
+            top_p = v
+        } else if key == "n" {
+            n = parse_uint(value, "n", 1, limits.max_n)?
+        } else if key == "stream" {
+            stream = parse_bool(value, "stream")?
+        } else if key == "stream_options" {
+            if stream_options_seen {
+                fail duplicate_parameter("stream_options")
+            }
+            stream_options_seen = true
+            include_usage = parse_stream_options(value)?
+        } else if key == "max_tokens" {
+            if max_tokens_seen {
+                fail duplicate_parameter("max_tokens")
+            }
+            max_tokens_seen = true
+            max_tokens = .Some(parse_uint(value, "max_tokens", 1, limits.max_tokens_limit)?)
+        } else if key == "max_completion_tokens" {
+            if max_completion_tokens_seen {
+                fail duplicate_parameter("max_completion_tokens")
+            }
+            max_completion_tokens_seen = true
+            max_tokens = .Some(parse_uint(
+                value,
+                "max_completion_tokens",
+                1,
+                limits.max_tokens_limit,
+            )?)
+        } else if key == "stop" {
+            if stop_seen {
+                fail duplicate_parameter("stop")
+            }
+            stop_seen = true
+            stop = parse_stop(value, limits)?
+        } else if key == "presence_penalty" {
+            let v = parse_number(value, "presence_penalty")?
+            if v < -2.0 || v > 2.0 {
+                fail invalid_value("presence_penalty", "must be between -2 and 2")
+            }
+            presence_penalty = v
+        } else if key == "frequency_penalty" {
+            let v = parse_number(value, "frequency_penalty")?
+            if v < -2.0 || v > 2.0 {
+                fail invalid_value("frequency_penalty", "must be between -2 and 2")
+            }
+            frequency_penalty = v
+        } else if key == "seed" {
+            if seed_seen {
+                fail duplicate_parameter("seed")
+            }
+            seed_seen = true
+            seed = .Some(parse_seed(value)?)
+        } else if key == "user" {
+            if user_seen {
+                fail duplicate_parameter("user")
+            }
+            user_seen = true
+            user = .Some(parse_user(value, limits)?)
+        } else {
+            let k = safe_key(key)
+            fail unknown_parameter(k)
+        }
+    }
+
+    if !model_seen {
+        fail missing_parameter("model")
+    }
+    if !messages_seen {
+        fail missing_parameter("messages")
+    }
+    if max_tokens_seen && max_completion_tokens_seen {
+        fail invalid_value(
+            "max_completion_tokens",
+            "cannot be combined with max_tokens; supply only one token limit",
+        )
+    }
+    if stream_options_seen && !stream {
+        fail invalid_value("stream_options", "is only allowed when stream is true")
+    }
+
+    ChatRequest {
+        model,
+        messages,
+        temperature,
+        top_p,
+        n,
+        stream,
+        include_usage,
+        max_tokens,
+        stop,
+        presence_penalty,
+        frequency_penalty,
+        seed,
+        user,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Parsing helpers
+
+priv fn parse_messages(node: std.json.DocNode, limits: Limits) -> Vec<Message> fails { Error } {
+    if !node.is_array() {
+        fail invalid_type("messages", "must be an array")
+    }
+    let count = node.len()
+    if count == 0 {
+        fail invalid_value("messages", "must contain at least one message")
+    }
+    if count > limits.max_messages {
+        fail invalid_value("messages", "contains more messages than the configured limit")
+    }
+    let out: Vec<Message> = []
+    let elems = node.elems()
+    let index: u64 = 0
+    loop {
+        let item = elems.next(node) ?? break
+        let path = indexed_path("messages", index)
+        if !item.is_object() {
+            fail invalid_type(path, "must be an object")
+        }
+        let role: Option<Role> = .None
+        let role_seen = false
+        let content = ""
+        let content_seen = false
+        let fields = item.fields()
+        loop {
+            let field = fields.next(item) ?? break
+            let key = field.key_str()
+            let value = field.value
+            if key == "role" {
+                if role_seen {
+                    fail duplicate_parameter(at_field(path, "role"))
+                }
+                role_seen = true
+                let role_path = at_field(path, "role")
+                if !value.is_str() {
+                    fail invalid_type(role_path, "must be a string")
+                }
+                let raw = match value.as_str() {
+                    .Some(v) => v,
+                    .None => fail invalid_type(role_path, "must be a string"),
+                }
+                match Role.parse(raw) {
+                    .Some(r) => role = .Some(r),
+                    .None => fail invalid_value(
+                        role_path,
+                        "must be one of: system, developer, user, assistant",
+                    ),
+                }
+            } else if key == "content" {
+                if content_seen {
+                    fail duplicate_parameter(at_field(path, "content"))
+                }
+                content_seen = true
+                content = parse_content(value, at_field(path, "content"), limits)?
+            } else {
+                let bad = at_field(path, safe_key(key))
+                fail unknown_parameter(bad)
+            }
+        }
+        if !role_seen {
+            fail missing_parameter(at_field(path, "role"))
+        }
+        if !content_seen {
+            fail missing_parameter(at_field(path, "content"))
+        }
+        let role_value = match role {
+            .Some(r) => r,
+            .None => fail missing_parameter(at_field(path, "role")),
+        }
+        out.push(Message { role: role_value, content })
+        index += 1
+    }
+    out
+}
+
+priv fn parse_content(
+    node: std.json.DocNode,
+    path: str,
+    limits: Limits,
+) -> str fails { Error } {
+    if node.is_str() {
+        let text = match node.as_str() {
+            .Some(v) => v,
+            .None => fail invalid_type(path, "must be a string or an array of text parts"),
+        }
+        if text.len() == 0 {
+            fail invalid_value(path, "must not be empty")
+        }
+        if text.len() > limits.max_message_bytes {
+            fail invalid_value(path, "exceeds the configured message byte limit")
+        }
+        return text
+    }
+    if !node.is_array() {
+        fail invalid_type(path, "must be a string or an array of text parts")
+    }
+    let count = node.len()
+    if count == 0 {
+        fail invalid_value(path, "must not be empty")
+    }
+    if count > limits.max_content_parts {
+        fail invalid_value(path, "contains more content parts than the configured limit")
+    }
+    let out = ""
+    let total: u64 = 0
+    let elems = node.elems()
+    let index: u64 = 0
+    loop {
+        let part = elems.next(node) ?? break
+        let part_path = indexed_path(path, index)
+        if !part.is_object() {
+            fail invalid_type(part_path, "must be an object")
+        }
+        let type_seen = false
+        let text_seen = false
+        let part_type = ""
+        let part_text = ""
+        let fields = part.fields()
+        loop {
+            let field = fields.next(part) ?? break
+            let key = field.key_str()
+            let value = field.value
+            if key == "type" {
+                if type_seen {
+                    fail duplicate_parameter(at_field(part_path, "type"))
+                }
+                type_seen = true
+                let p = at_field(part_path, "type")
+                if !value.is_str() {
+                    fail invalid_type(p, "must be a string")
+                }
+                part_type = match value.as_str() {
+                    .Some(v) => v,
+                    .None => fail invalid_type(p, "must be a string"),
+                }
+            } else if key == "text" {
+                if text_seen {
+                    fail duplicate_parameter(at_field(part_path, "text"))
+                }
+                text_seen = true
+                let p = at_field(part_path, "text")
+                if !value.is_str() {
+                    fail invalid_type(p, "must be a string")
+                }
+                part_text = match value.as_str() {
+                    .Some(v) => v,
+                    .None => fail invalid_type(p, "must be a string"),
+                }
+            } else {
+                let bad = at_field(part_path, safe_key(key))
+                fail unknown_parameter(bad)
+            }
+        }
+        if !type_seen {
+            fail missing_parameter(at_field(part_path, "type"))
+        }
+        if !text_seen {
+            fail missing_parameter(at_field(part_path, "text"))
+        }
+        if part_type != "text" {
+            fail invalid_value(
+                at_field(part_path, "type"),
+                "only text content parts are supported (type must be \"text\")",
+            )
+        }
+        if part_text.len() == 0 {
+            fail invalid_value(at_field(part_path, "text"), "must not be empty")
+        }
+        total = std.u64.saturating_add(total, part_text.len())
+        if total > limits.max_message_bytes {
+            fail invalid_value(path, "exceeds the configured message byte limit")
+        }
+        out.push(part_text)
+        index += 1
+    }
+    out
+}
+
+priv fn parse_model(node: std.json.DocNode, limits: Limits) -> str fails { Error } {
+    if !node.is_str() {
+        fail invalid_type("model", "must be a string")
+    }
+    let s = match node.as_str() {
+        .Some(v) => v,
+        .None => fail invalid_type("model", "must be a string"),
+    }
+    if s.len() == 0 {
+        fail invalid_value("model", "must not be empty")
+    }
+    if s.len() > limits.max_model_bytes {
+        fail invalid_value("model", "exceeds the configured model length limit")
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b <= 0x20 || b == 0x7f {
+            fail invalid_value("model", "must not contain whitespace or control characters")
+        }
+    }
+    s
+}
+
+priv fn parse_stream_options(node: std.json.DocNode) -> bool fails { Error } {
+    if !node.is_object() {
+        fail invalid_type("stream_options", "must be an object")
+    }
+    let include_usage = false
+    let seen = false
+    let fields = node.fields()
+    loop {
+        let field = fields.next(node) ?? break
+        let key = field.key_str()
+        if key == "include_usage" {
+            if seen {
+                fail duplicate_parameter("stream_options.include_usage")
+            }
+            seen = true
+            include_usage = parse_bool(field.value, "stream_options.include_usage")?
+        } else {
+            let mut_path = "stream_options."
+            mut_path.push(safe_key(key))
+            fail unknown_parameter(mut_path)
+        }
+    }
+    include_usage
+}
+
+priv fn parse_stop(node: std.json.DocNode, limits: Limits) -> Vec<str> fails { Error } {
+    let out: Vec<str> = []
+    if node.is_str() {
+        let s = match node.as_str() {
+            .Some(v) => v,
+            .None => fail invalid_type("stop", "must be a string or an array of strings"),
+        }
+        if s.len() == 0 {
+            fail invalid_value("stop", "stop sequences must not be empty")
+        }
+        if s.len() > limits.max_stop_bytes {
+            fail invalid_value("stop", "exceeds the configured stop sequence byte limit")
+        }
+        out.push(s)
+        return out
+    }
+    if !node.is_array() {
+        fail invalid_type("stop", "must be a string or an array of strings")
+    }
+    let count = node.len()
+    if count > limits.max_stop_sequences {
+        fail invalid_value("stop", "contains more stop sequences than the configured limit")
+    }
+    let elems = node.elems()
+    let index: u64 = 0
+    loop {
+        let item = elems.next(node) ?? break
+        let path = indexed_path("stop", index)
+        if !item.is_str() {
+            fail invalid_type(path, "must be a string")
+        }
+        let s = match item.as_str() {
+            .Some(v) => v,
+            .None => fail invalid_type(path, "must be a string"),
+        }
+        if s.len() == 0 {
+            fail invalid_value(path, "stop sequences must not be empty")
+        }
+        if s.len() > limits.max_stop_bytes {
+            fail invalid_value(path, "exceeds the configured stop sequence byte limit")
+        }
+        out.push(s)
+        index += 1
+    }
+    out
+}
+
+priv fn parse_user(node: std.json.DocNode, limits: Limits) -> str fails { Error } {
+    if !node.is_str() {
+        fail invalid_type("user", "must be a string")
+    }
+    let s = match node.as_str() {
+        .Some(v) => v,
+        .None => fail invalid_type("user", "must be a string"),
+    }
+    if s.len() == 0 {
+        fail invalid_value("user", "must not be empty")
+    }
+    if s.len() > limits.max_user_bytes {
+        fail invalid_value("user", "exceeds the configured user length limit")
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 0x20 || b == 0x7f {
+            fail invalid_value("user", "must not contain control characters")
+        }
+    }
+    s
+}
+
+priv fn parse_seed(node: std.json.DocNode) -> i64 fails { Error } {
+    if !node.is_number() {
+        fail invalid_type("seed", "must be an integer")
+    }
+    match node.as_i64() {
+        .Some(v) => v,
+        .None => fail invalid_type("seed", "must be a signed 64-bit integer"),
+    }
+}
+
+priv fn parse_bool(node: std.json.DocNode, path: str) -> bool fails { Error } {
+    match node.as_bool() {
+        .Some(v) => v,
+        .None => fail invalid_type(path, "must be a boolean"),
+    }
+}
+
+priv fn parse_uint(
+    node: std.json.DocNode,
+    path: str,
+    min: u64,
+    max: u64,
+) -> u64 fails { Error } {
+    if !node.is_number() {
+        fail invalid_type(path, "must be an integer")
+    }
+    let value = match node.as_u64() {
+        .Some(v) => v,
+        .None => fail invalid_value(path, "must be a non-negative integer"),
+    }
+    if value < min || value > max {
+        let msg = path.clone()
+        msg.push(" must be between ")
+        std.text.push_u64(mut msg, min)
+        msg.push(" and ")
+        std.text.push_u64(mut msg, max)
+        fail invalid_value(path, msg)
+    }
+    value
+}
+
+priv fn parse_number(node: std.json.DocNode, path: str) -> f64 fails { Error } {
+    if !node.is_number() {
+        fail invalid_type(path, "must be a number")
+    }
+    let value = match node.as_f64() {
+        .Some(v) => v,
+        .None => fail invalid_value(path, "must be a finite number"),
+    }
+    if !std.f64.is_finite(value) {
+        fail invalid_value(path, "must be a finite number")
+    }
+    value
+}
+
+priv fn indexed_path(base: str, index: u64) -> str {
+    let out = base.clone()
+    out.push("[")
+    std.text.push_u64(mut out, index)
+    out.push("]")
+    out
+}
+
+priv fn at_field(base: str, field: str) -> str {
+    let out = base.clone()
+    out.push(".")
+    out.push(field)
+    out
+}
+
+priv fn safe_key(key: str) -> str {
+    if key.len() <= 64 {
+        key.clone()
+    } else {
+        "<key>"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Error helpers
+
+priv fn invalid(move code: str, move param: Option<str>, move message: str) -> Error {
+    Error {
+        message,
+        status: 400,
+        kind: "invalid_request_error",
+        code,
+        param,
+    }
+}
+
+priv fn invalid_json(move message: str) -> Error {
+    invalid("invalid_json", .None, message)
+}
+
+priv fn duplicate_parameter(path: str) -> Error {
+    let msg = "Duplicate parameter: "
+    msg.push(path)
+    invalid("duplicate_parameter", .Some(path.clone()), msg)
+}
+
+priv fn unknown_parameter(path: str) -> Error {
+    let msg = "Unknown parameter: "
+    msg.push(path)
+    invalid("unknown_parameter", .Some(path.clone()), msg)
+}
+
+priv fn missing_parameter(path: str) -> Error {
+    let msg = "Missing required parameter: "
+    msg.push(path)
+    invalid("missing_required_parameter", .Some(path.clone()), msg)
+}
+
+priv fn invalid_type(path: str, expected: str) -> Error {
+    let msg = path.clone()
+    msg.push(" ")
+    msg.push(expected)
+    invalid("invalid_type", .Some(path.clone()), msg)
+}
+
+priv fn invalid_value(path: str, reason: str) -> Error {
+    let msg = path.clone()
+    msg.push(" ")
+    msg.push(reason)
+    invalid("invalid_value", .Some(path.clone()), msg)
+}
+
+priv fn body_too_large(limit: u64) -> Error {
+    let msg = "Request body exceeds the limit of "
+    std.text.push_u64(mut msg, limit)
+    msg.push(" bytes")
+    Error {
+        message: msg,
+        status: 413,
+        kind: "invalid_request_error",
+        code: "request_too_large",
+        param: .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// JSON output helpers. Output goes through std.json for string escaping.
+
+priv fn push_json_string(mut out: str, s: str) {
+    out.push(std.json.encode(s.clone()))
+}
+
+priv fn push_json_u64(mut out: str, n: u64) {
+    out.push(std.json.encode(n))
+}
+
+priv fn push_usage(mut out: str, usage: Usage) {
+    out.push("{\"prompt_tokens\":")
+    push_json_u64(mut out, usage.prompt_tokens)
+    out.push(",\"completion_tokens\":")
+    push_json_u64(mut out, usage.completion_tokens)
+    out.push(",\"total_tokens\":")
+    push_json_u64(mut out, usage.total_tokens)
+    out.push("}")
+}

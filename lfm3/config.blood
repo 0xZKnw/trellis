@@ -1,0 +1,164 @@
+/// LFM3 checkpoint validation. In addition to tensor shapes, check
+/// semantics that are invisible in Safetensors (e.g. layer order and RoPE).
+namespace lfm3
+
+priv fn config_is_number(config: std.json.Value, field: str, expected: f64) -> bool {
+    match config.get_view(field) {
+        .Some(value) => match value.as_f64() {
+            .Some(number) => number == expected,
+            .None => false,
+        },
+        .None => false,
+    }
+}
+
+priv fn config_is_text(config: std.json.Value, field: str, expected: str) -> bool {
+    match config.get_view(field) {
+        .Some(value) => match value.as_str() {
+            .Some(text) => text == expected,
+            .None => false,
+        },
+        .None => false,
+    }
+}
+
+/// Quantization family actually advertised by a parsed config.json. Both
+/// installed LFM3 EXL3 checkpoints use MCG with an FP16 output head: 5 bpw v2
+/// mixes K=4..7 rates (bits 5.0), while 8 bpw is K=8 (rate2=16) throughout.
+pub fn quant_bits_from_config(cfg: std.json.Value) -> Option<f64> {
+    match cfg.get_view("quantization_config") {
+        .Some(q) => {
+            if !config_is_text(q, "quant_method", "exl3")
+                || !config_is_text(q, "codebook", "mcg")
+                || !config_is_number(q, "head_bits", 16.0) {
+                return Option<f64>.None
+            }
+            match q.get_view("bits") {
+                .Some(value) => match value.as_f64() {
+                    .Some(bits) => if bits == 5.0 || bits == 8.0 {
+                        Option<f64>.Some(bits)
+                    } else {
+                        Option<f64>.None
+                    },
+                    .None => Option<f64>.None,
+                },
+                .None => Option<f64>.None,
+            }
+        }
+        .None => Option<f64>.None,
+    }
+}
+
+/// Report the checkpoint's stored EXL3 width from config.json for listings.
+/// Returns None when the config is missing, unreadable or not a supported
+/// MCG EXL3 family, so callers never substitute another checkpoint's bits.
+pub fn quantization_bits(model_dir: str) -> Option<f64> needs { std.sys.Fs } {
+    let path = std.path.join(model_dir, "config.json")
+    let parsed: Option<std.json.Value> = try {
+        let bytes = std.sys.Fs.read_regular_bounded(path, 1048576)?
+        let cfg = std.json.decode_value_bytes(bytes.view_of(), 32)?
+        Option<std.json.Value>.Some(cfg)
+    } catch {
+        std.sys.IoError { .. } => Option<std.json.Value>.None,
+        std.json.Bad { .. } => Option<std.json.Value>.None,
+    }
+    match parsed {
+        .Some(cfg) => quant_bits_from_config(cfg),
+        .None => Option<f64>.None,
+    }
+}
+
+priv fn check_quant_config(cfg: std.json.Value) fails { metal.Error } {
+    if cfg.get_view("quantization_config") is .None {
+        return
+    }
+    match quant_bits_from_config(cfg) {
+        .Some(_) => {}
+        .None => fail metal.Error {
+            message: "unsupported quantization_config: expected EXL3 MCG with head_bits=16 and bits=5.0 or 8.0",
+        },
+    }
+}
+
+priv fn config_number(config: std.json.Value, field: str, expected: f64) fails { metal.Error } {
+    if config.get_view(field) is .Some(value) && value.as_f64() is .Some(number) && number == expected {
+        return
+    }
+    fail metal.Error { message: "unsupported or missing config.json field: $field" }
+}
+
+priv fn config_text(config: std.json.Value, field: str, expected: str) fails { metal.Error } {
+    if config.get_view(field) is .Some(value) && value.as_str() is .Some(text) && text == expected {
+        return
+    }
+    fail metal.Error { message: "expected config.json $field=$expected" }
+}
+
+priv fn check_positions(cfg: std.json.Value, capacity: u64) fails { metal.Error } {
+    if cfg.get_view("max_position_embeddings") is .Some(field) {
+        if field.as_i64() is .Some(n) && n > 0 && n.to_u64() >= capacity { return }
+        fail metal.Error { message: "invalid max_position_embeddings or context larger than checkpoint limit" }
+    }
+}
+
+priv fn validate_config(cfg: std.json.Value, capacity: u64) fails { metal.Error } {
+    config_text(cfg, "model_type", "lfm3")?
+    check_positions(cfg, capacity)?
+    config_number(cfg, "hidden_size", HIDDEN.to_f64())?
+    config_number(cfg, "intermediate_size", FF_DIM.to_f64())?
+    config_number(cfg, "num_hidden_layers", LAYERS.to_f64())?
+    config_number(cfg, "num_attention_heads", WT_GATE_ROWS.to_f64())?
+    config_number(cfg, "num_key_value_heads", (KV_DIM / WT_ATTN_HEAD_DIM).to_f64())?
+    config_number(cfg, "head_dim", WT_ATTN_HEAD_DIM.to_f64())?
+    config_number(cfg, "conv_L_cache", WT_CONV_WIDTH.to_f64())?
+    config_number(cfg, "vocab_size", MODEL_VOCAB_SIZE.to_f64())?
+    config_number(cfg, "eos_token_id", CLI_EOS_ID.to_f64())?
+    config_number(cfg, "norm_eps", 0.00001)?
+    config_number(cfg, "sliding_window", 256.0)?
+    let .Some(layers) = cfg.get_view("layer_types") else { fail metal.Error { message: "missing layer_types" } }
+    if !layers.is_array() || layers.len() != LAYERS { fail metal.Error { message: "invalid layer_types" } }
+    for i in 0..LAYERS {
+        let expected = if is_conv_layer(i) { "conv" } else if i % 4 == 0 { "sliding_attention" } else { "full_attention" }
+        if layers.at_view(i) is .Some(v) && v.as_str() is .Some(kind) && kind == expected { continue }
+        fail metal.Error { message: "unsupported layer type at index $i" }
+    }
+    let .Some(rope) = cfg.get_view("rope_parameters") else { fail metal.Error { message: "missing rope_parameters" } }
+    let .Some(full) = rope.get_view("full_attention") else { fail metal.Error { message: "missing full_attention parameters" } }
+    let .Some(window) = rope.get_view("sliding_attention") else { fail metal.Error { message: "missing sliding_attention parameters" } }
+    config_text(full, "rope_type", "default")?
+    config_text(window, "rope_type", "default")?
+    config_number(full, "partial_rotary_factor", 0.5)?
+    config_number(full, "rope_theta", 1000000.0)?
+    config_number(window, "rope_theta", 10000.0)?
+    check_quant_config(cfg)?
+}
+
+priv fn check_config(model_path: str, capacity: u64) needs { std.sys.Fs } fails { metal.Error } {
+    let dir = std.path.parent(model_path) ?? "."
+    let path = std.path.join(dir, "config.json")
+    let cfg = try {
+        // Keep support for direct tensor-only fixtures and raw token evaluation.
+        if !std.sys.Fs.exists(path)? { return }
+        let bytes = std.sys.Fs.read_regular_bounded(path, 1048576)?
+        std.json.decode_value_bytes(bytes.view_of(), 32)?
+    } catch {
+        std.sys.IoError { .. } => fail metal.Error { message: "cannot read config.json (1 MiB maximum)" },
+        std.json.Bad { .. } => fail metal.Error { message: "invalid config.json" },
+    }
+    validate_config(cfg, capacity)?
+}
+
+fn read_checkpoint_config(dir: str) -> std.json.Value needs { std.sys.Fs } fails { metal.Error } {
+    let path = std.path.join(dir, "config.json")
+    let bytes = try {
+        std.sys.Fs.read_regular_bounded(path, 1048576)?
+    } catch {
+        std.sys.IoError { .. } => fail metal.Error { message: "cannot read LFM3 DFlash2 config.json (1 MiB maximum)" },
+    }
+    let config = try {
+        std.json.decode_value_bytes(bytes.view_of(), 32)?
+    } catch {
+        std.json.Bad { .. } => fail metal.Error { message: "invalid LFM3 DFlash2 config.json" },
+    }
+    config
+}

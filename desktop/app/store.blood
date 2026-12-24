@@ -1,0 +1,643 @@
+/// Native desktop store: conversations, drafts, projects and preferences.
+///
+/// The store is a single JSON document at `s.store_path`:
+///   format "trellis-store", version 1, prefs, tasks, active, draft, project, projects, home_draft.
+///
+/// `load_store` never writes. A missing file leaves the in-memory state untouched. An unreadable,
+/// corrupt or future-version file leaves it untouched too, and marks the app read-only so the file
+/// can be preserved. A Rune `WorkspaceSnapshot` (v1 or v2) found at `store_path` is imported
+/// read-only: its conversations, drafts, projects and snapshot preferences are mapped into `App`,
+/// and `readonly` is set so `save_store` refuses to replace the Rune file.
+///
+/// `save_store` writes atomically through `std.sys.Fs.write_atomic`, keeps the previous native
+/// file as `<store_path>.backup`, and refuses to overwrite any existing file that is not a valid
+/// native v1 store (corrupt, future version, Rune snapshot, non-regular entry).
+namespace trellis
+
+const STORE_FORMAT: str = "trellis-store"
+const STORE_VERSION: u64 = 1u64
+const SNAPSHOT_MAX_VERSION: u64 = 2u64
+const MAX_STORE_BYTES: u64 = 268_435_456u64
+
+// Numeric preference bounds mirrored from settings.blood (`set_pref`).
+const PREF_TEMPERATURE_MIN: f64 = 0.0
+const PREF_TEMPERATURE_MAX: f64 = 2.0
+const PREF_TOP_K_MAX: u64 = 128_000u64
+const PREF_TOP_P_MAX: f64 = 1.0
+const PREF_REPETITION_MIN: f64 = 1.0
+const PREF_REPETITION_MAX: f64 = 2.0
+const PREF_PRESENCE_MIN: f64 = -2.0
+const PREF_PRESENCE_MAX: f64 = 2.0
+const PREF_MAX_TOKENS_MIN: u64 = 1u64
+const PREF_MAX_TOKENS_MAX: u64 = 131_072u64
+const PREF_CONTEXT_MIN: u64 = 2048u64
+const PREF_CONTEXT_MAX: u64 = 262_144u64
+
+@derive(std.Json)
+struct StoreFile {
+    format: str = ""
+    version: u64 = 0u64
+    prefs: Prefs = Prefs {}
+    tasks: Vec<Task> = []
+    active: i64 = -1i64
+    draft: str = ""
+    project: str = ""
+    projects: Vec<str> = []
+    home_draft: str = ""
+}
+
+@derive(std.Json)
+struct SnapMessage {
+    role: str = ""
+    content: str = ""
+    thinking: str = ""
+    stats: Option<std.json.Value> = .None
+}
+
+@derive(std.Json)
+struct SnapConversation {
+    id: str = ""
+    title: str = ""
+    messages: Vec<SnapMessage> = []
+    isPinned: Option<bool> = .None
+    projectID: Option<str> = .None
+}
+
+@derive(std.Json)
+struct SnapDraft {
+    conversationID: str = ""
+    text: str = ""
+}
+
+@derive(std.Json)
+struct SnapProject {
+    id: str = ""
+    name: str = ""
+}
+
+@derive(std.Json)
+struct Snapshot {
+    version: u64 = 0u64
+    selectedConversationID: Option<str> = .None
+    selectedModelName: Option<str> = .None
+    conversations: Vec<SnapConversation> = []
+    temperature: Option<f64> = .None
+    topK: Option<i64> = .None
+    repetitionPenalty: Option<f64> = .None
+    systemPrompt: Option<str> = .None
+    drafts: Option<Vec<SnapDraft>> = .None
+    trellisHomeDraft: Option<SnapDraft> = .None
+    projects: Option<Vec<SnapProject>> = .None
+}
+
+@derive(Copy, Eq)
+enum StoreKind { Corrupt, Native, Snapshot, Future }
+
+fn look_valid(look: str) -> bool {
+    look == "estampe" || look == "graphite" || look == "aurora" || look == "minimal"
+}
+
+fn prefs_valid(p: Prefs) -> bool {
+    look_valid(p.look)
+        && std.f64.is_finite(p.temperature)
+        && p.temperature >= PREF_TEMPERATURE_MIN
+        && p.temperature <= PREF_TEMPERATURE_MAX
+        && p.top_k <= PREF_TOP_K_MAX
+        && std.f64.is_finite(p.top_p)
+        && p.top_p > 0.0
+        && p.top_p <= PREF_TOP_P_MAX
+        && std.f64.is_finite(p.repetition)
+        && p.repetition >= PREF_REPETITION_MIN
+        && p.repetition <= PREF_REPETITION_MAX
+        && std.f64.is_finite(p.presence)
+        && p.presence >= PREF_PRESENCE_MIN
+        && p.presence <= PREF_PRESENCE_MAX
+        && p.max_tokens >= PREF_MAX_TOKENS_MIN
+        && p.max_tokens <= PREF_MAX_TOKENS_MAX
+        && p.context >= PREF_CONTEXT_MIN
+        && p.context <= PREF_CONTEXT_MAX
+}
+
+fn clamp_f64(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+fn active_index(active: i64, count: u64) -> i64 {
+    if active < 0i64 { return -1i64 }
+    if active.to_u64() < count { active } else { -1i64 }
+}
+
+fn has_field(text: str, key: str) -> bool {
+    let r: bool = try {
+        let c = std.json.Cursor.new(text)
+        c.get_field(key)?.is_some()
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    r
+}
+
+fn field_str(text: str, key: str) -> Option<str> {
+    let r: Option<str> = try {
+        let c = std.json.Cursor.new(text)
+        let found = c.get_field(key)?
+        let value: Option<str> = .None
+        if found is .Some(f) { value = .Some(f.as_str()?) }
+        value
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    r
+}
+
+fn field_u64(text: str, key: str) -> Option<u64> {
+    let r: Option<u64> = try {
+        let c = std.json.Cursor.new(text)
+        let found = c.get_field(key)?
+        let value: Option<u64> = .None
+        if found is .Some(f) { value = .Some(f.as_u64()?) }
+        value
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    r
+}
+
+/// Recognises the native store and Rune snapshots without trusting the rest of the document.
+fn classify(text: str) -> StoreKind {
+    let format_present = has_field(text, "format")
+    let format = field_str(text, "format")
+    let version = field_u64(text, "version")
+    if format is .Some(name) {
+        if name != STORE_FORMAT { return .Corrupt }
+        let .Some(v) = version else { return .Corrupt }
+        if v == STORE_VERSION { return .Native }
+        if v > STORE_VERSION { return .Future }
+        return .Corrupt
+    }
+    if format_present { return .Corrupt }
+    let .Some(v) = version else { return .Corrupt }
+    if !has_field(text, "conversations") { return .Corrupt }
+    if v >= 1u64 && v <= SNAPSHOT_MAX_VERSION { return .Snapshot }
+    if v > SNAPSHOT_MAX_VERSION { return .Future }
+    .Corrupt
+}
+
+fn has_key(keys: Vec<str>, want: str) -> bool {
+    for k in keys {
+        if k == want { return true }
+    }
+    false
+}
+
+/// Version 1 has exactly these nine top-level members; unknown members reject the file so it is
+/// preserved on disk rather than silently dropped on a later save.
+fn canonical_shape(text: str) -> bool {
+    let keys: Vec<str> = []
+    let c = std.json.Cursor.new(text)
+    let done = false
+    while !done {
+        let next = c.next_field() catch { std.json.Bad { .. } => .None }
+        if next is .None {
+            done = true
+        } else {
+            let .Some(f) = next else { break }
+            let k = std.json.key_str(f.key_raw) catch { std.json.Bad { .. } => return false }
+            keys.push(k)
+        }
+    }
+    if keys.len() != 9u64 { return false }
+    has_key(keys, "format") && has_key(keys, "version") && has_key(keys, "prefs")
+        && has_key(keys, "tasks") && has_key(keys, "active") && has_key(keys, "draft")
+        && has_key(keys, "project") && has_key(keys, "projects") && has_key(keys, "home_draft")
+}
+
+fn parse_native(text: str) -> Option<StoreFile> {
+    if classify(text) != .Native { return .None }
+    if !canonical_shape(text) { return .None }
+    let decoded: Option<StoreFile> = try {
+        .Some(std.json.decode<StoreFile>(text)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(file) = decoded else { return .None }
+    if file.format != STORE_FORMAT || file.version != STORE_VERSION { return .None }
+    if !prefs_valid(file.prefs) { return .None }
+    .Some(file)
+}
+
+fn parse_snapshot(text: str) -> Option<Snapshot> {
+    if classify(text) != .Snapshot { return .None }
+    let decoded: Option<Snapshot> = try {
+        .Some(std.json.decode<Snapshot>(text)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(snap) = decoded else { return .None }
+    if snap.version < 1u64 || snap.version > SNAPSHOT_MAX_VERSION { return .None }
+    if snap.temperature is .Some(v) {
+        if !std.f64.is_finite(v) { return .None }
+    }
+    if snap.repetitionPenalty is .Some(v) {
+        if !std.f64.is_finite(v) { return .None }
+    }
+    .Some(snap)
+}
+
+fn parent_dir(path: str) -> str {
+    let at = std.text.rfind(path, "/") ?? std.u64.MAX
+    if at == std.u64.MAX || at == 0u64 { return "" }
+    path[0..at].clone()
+}
+
+fn read_text_bounded(path: str) -> Option<str> needs { std.sys.Fs } {
+    let r: Option<str> = try {
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, MAX_STORE_BYTES)?
+        .Some(bytes.to_str()?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => .None,
+        std.Malformed { at: _ } => .None,
+    }
+    r
+}
+
+fn encode_store(s: App, limit: u64) -> Option<str> {
+    let w = std.json.Writer.with_capacity(512u64)
+    w.begin_object()
+    w.field_str("format", STORE_FORMAT)
+    w.field_u64("version", STORE_VERSION)
+    w.field("prefs", s.prefs)
+    w.field("tasks", s.tasks)
+    w.field_i64("active", active_index(s.active, s.tasks.len()))
+    w.field_str("draft", s.draft)
+    w.field_str("project", s.project)
+    w.field("projects", s.projects)
+    w.field_str("home_draft", s.home_draft)
+    w.end_object()
+    let compact = w.finish()
+    if compact.len() > limit { return .None }
+    let pretty = std.json.format_pretty(compact) catch { std.json.Bad { .. } => compact.clone() }
+    pretty.push("\n")
+    if pretty.len() > limit { return .None }
+    .Some(pretty)
+}
+
+fn mapped_project(projects: Vec<SnapProject>, id: str) -> str {
+    if id.len() > 0u64 {
+        for i in 0..projects.len() {
+            if projects[i].id == id {
+                if projects[i].name.trim().len() > 0u64 { return projects[i].name.clone() }
+                return projects[i].id.clone()
+            }
+        }
+    }
+    id.clone()
+}
+
+fn draft_for(drafts: Vec<SnapDraft>, conversation: str) -> str {
+    for i in 0..drafts.len() {
+        if std.text.eq_ignore_ascii_case(drafts[i].conversationID, conversation) {
+            return drafts[i].text.clone()
+        }
+    }
+    ""
+}
+
+fn apply_snapshot(mut s: App, snap: Snapshot) {
+    let Snapshot {
+        version: _,
+        selectedConversationID,
+        selectedModelName,
+        conversations,
+        temperature,
+        topK,
+        repetitionPenalty,
+        systemPrompt,
+        drafts,
+        trellisHomeDraft,
+        projects,
+    } = snap
+    let draft_list = drafts ?? []
+    let project_list = projects ?? []
+    let selected = selectedConversationID ?? ""
+
+    let project_labels: Vec<str> = []
+    for i in 0..project_list.len() {
+        let name = project_list[i].name.clone()
+        let id = project_list[i].id.clone()
+        if name.trim().len() > 0u64 {
+            project_labels.push(name)
+        } else if id.len() > 0u64 {
+            project_labels.push(id)
+        }
+    }
+
+    let prefs = Prefs {}
+    if temperature is .Some(v) {
+        prefs.temperature = clamp_f64(v, PREF_TEMPERATURE_MIN, PREF_TEMPERATURE_MAX)
+    }
+    if topK is .Some(k) {
+        if k >= 0i64 {
+            let n = k.to_u64()
+            prefs.top_k = if n > PREF_TOP_K_MAX { PREF_TOP_K_MAX } else { n }
+        }
+    }
+    if repetitionPenalty is .Some(v) {
+        prefs.repetition = clamp_f64(v, PREF_REPETITION_MIN, PREF_REPETITION_MAX)
+    }
+    if systemPrompt is .Some(v) { prefs.system_prompt = v.clone() }
+    if selectedModelName is .Some(v) {
+        if v.len() > 0u64 { prefs.model = v.clone() }
+    }
+
+    let tasks: Vec<Task> = []
+    let selected_ix: i64 = -1i64
+    let active_project = ""
+    let active_draft = ""
+    let ix: u64 = 0u64
+    for c in conversations {
+        let cid = c.id.clone()
+        let chosen = selected_ix < 0i64 && selected.len() > 0u64
+            && std.text.eq_ignore_ascii_case(cid, selected)
+        let project_id = ""
+        if c.projectID is .Some(v) { project_id = v.clone() }
+        let project = mapped_project(project_list, project_id)
+        let turns: Vec<Turn> = []
+        for m in c.messages {
+            let stats = ""
+            if m.stats is .Some(v) { stats = std.json.Value.encode(v) }
+            turns.push(Turn {
+                role: m.role.clone(),
+                content: m.content.clone(),
+                stats,
+                metrics: "",
+                reasoning: m.thinking.clone(),
+            })
+        }
+        let task_draft = draft_for(draft_list, cid)
+        if chosen {
+            selected_ix = ix.to_i64()
+            active_project = project.clone()
+            active_draft = task_draft.clone()
+        }
+        tasks.push(Task {
+            id: cid,
+            title: c.title.clone(),
+            pinned: c.isPinned ?? false,
+            draft: task_draft,
+            project,
+            turns,
+        })
+        ix += 1u64
+    }
+
+    let home_text = ""
+    if trellisHomeDraft is .Some(h) { home_text = h.text.clone() }
+
+    s.prefs = prefs
+    s.tasks = tasks
+    s.active = selected_ix
+    s.draft = active_draft
+    s.project = active_project
+    s.projects = project_labels
+    s.home_draft = home_text
+}
+
+fn clear_store_error(mut s: App) {
+    if s.error.starts_with("Stockage") { s.error = "" }
+}
+
+fn load_error(mut s: App, message: str) {
+    s.error = message.clone()
+    s.readonly = true
+    s.dirty = false
+}
+
+fn save_error(mut s: App, message: str) {
+    s.error = message.clone()
+    s.dirty = true
+    s.readonly = true
+}
+
+/// Reads the native store at `s.store_path`, or imports a Rune `WorkspaceSnapshot` read-only.
+/// Never writes to disk and never touches any other path than `s.store_path`.
+pub fn load_store(mut s: App) needs { std.sys.Fs } {
+    let path = s.store_path.clone()
+    if path.len() == 0u64 {
+        s.error = "Stockage : chemin de fichier manquant."
+        return
+    }
+    let present: Option<bool> = try {
+        .Some(std.sys.Fs.exists(path)?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => .None,
+    }
+    let .Some(exists) = present else {
+        load_error(mut s, "Stockage : verification impossible (${path}).")
+        return
+    }
+    if !exists {
+        s.readonly = false
+        s.dirty = false
+        clear_store_error(mut s)
+        return
+    }
+    let stat: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.lstat(path)?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => .None,
+    }
+    let .Some(st) = stat else {
+        load_error(mut s, "Stockage : lecture impossible (${path}).")
+        return
+    }
+    if st.kind != std.sys.FileKind.File {
+        load_error(mut s, "Stockage : entree non reguliere refusee (${path}).")
+        return
+    }
+    let text_opt = read_text_bounded(path)
+    let .Some(text) = text_opt else {
+        load_error(mut s, "Stockage : fichier illisible, trop volumineux ou non UTF-8 (${path}).")
+        return
+    }
+    let kind = classify(text)
+    if kind == .Native {
+        let parsed = parse_native(text)
+        let .Some(file) = parsed else {
+            load_error(mut s, "Stockage : fichier corrompu ou invalide (${path}).")
+            return
+        }
+        let StoreFile {
+            format: _,
+            version: _,
+            prefs,
+            tasks,
+            active,
+            draft,
+            project,
+            projects,
+            home_draft,
+        } = file
+        let count = tasks.len()
+        s.prefs = prefs
+        s.tasks = tasks
+        s.active = active_index(active, count)
+        s.draft = draft
+        s.project = project
+        s.projects = projects
+        s.home_draft = home_draft
+        s.readonly = false
+        s.dirty = false
+        clear_store_error(mut s)
+        return
+    }
+    if kind == .Snapshot {
+        let parsed = parse_snapshot(text)
+        let .Some(snap) = parsed else {
+            load_error(mut s, "Stockage : instantane Rune invalide (${path}).")
+            return
+        }
+        apply_snapshot(mut s, snap)
+        s.readonly = true
+        s.dirty = false
+        clear_store_error(mut s)
+        return
+    }
+    if kind == .Future {
+        let version = field_u64(text, "version") ?? 0u64
+        load_error(mut s, "Stockage : version future non prise en charge (version ${version}) dans ${path}.")
+        return
+    }
+    load_error(mut s, "Stockage : fichier corrompu ou invalide (${path}).")
+}
+
+/// Saves `App`'s persisted fields to `s.store_path`. The previous native file, when present, is
+/// first kept atomically as `<store_path>.backup`. Existing corrupt, future-version, Rune or
+/// non-regular files are never overwritten. The encoded document is bounded by `MAX_STORE_BYTES`
+/// and checked to decode as a valid native store before anything (including the backup) is written.
+pub fn save_store(mut s: App) needs { std.sys.Fs } {
+    save_store_limited(mut s, MAX_STORE_BYTES)
+}
+
+fn save_store_limited(mut s: App, limit: u64) needs { std.sys.Fs } {
+    let path = s.store_path.clone()
+    if path.len() == 0u64 {
+        save_error(mut s, "Stockage : chemin de fichier manquant.")
+        return
+    }
+    if s.readonly {
+        save_error(mut s, "Stockage : lecture seule, enregistrement refuse (${path}).")
+        return
+    }
+    if !prefs_valid(s.prefs) {
+        save_error(mut s, "Stockage : preferences invalides.")
+        return
+    }
+    let active = active_index(s.active, s.tasks.len())
+    if active != s.active { s.active = active }
+    let encoded = encode_store(s, limit)
+    let .Some(text) = encoded else {
+        save_error(mut s, "Stockage : contenu trop volumineux (limite ${limit} octets), fichier inchange (${path}).")
+        return
+    }
+    if parse_native(text) is .None {
+        save_error(mut s, "Stockage : contenu genere non relisible, ecriture refusee (${path}).")
+        return
+    }
+
+    let present: Option<bool> = try {
+        .Some(std.sys.Fs.exists(path)?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => .None,
+    }
+    let .Some(exists) = present else {
+        save_error(mut s, "Stockage : verification impossible (${path}).")
+        return
+    }
+    if exists {
+        let stat: Option<std.sys.Stat> = try {
+            .Some(std.sys.Fs.lstat(path)?)
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => .None,
+        }
+        let .Some(st) = stat else {
+            save_error(mut s, "Stockage : lecture impossible (${path}).")
+            return
+        }
+        if st.kind != std.sys.FileKind.File {
+            save_error(mut s, "Stockage : entree non reguliere, ecrasement refuse (${path}).")
+            return
+        }
+        let current_opt = read_text_bounded(path)
+        let .Some(current) = current_opt else {
+            save_error(mut s, "Stockage : fichier existant illisible, ecrasement refuse (${path}).")
+            return
+        }
+        let kind = classify(current)
+        if kind == .Corrupt || (kind == .Native && parse_native(current) is .None) {
+            save_error(mut s, "Stockage : fichier corrompu ou invalide, ecrasement refuse (${path}).")
+            return
+        }
+        if kind == .Future {
+            let version = field_u64(current, "version") ?? 0u64
+            save_error(mut s, "Stockage : version future (version ${version}), ecrasement refuse (${path}).")
+            return
+        }
+        if kind == .Snapshot {
+            save_error(mut s, "Stockage : instantane Rune en lecture seule, ecrasement refuse (${path}).")
+            return
+        }
+        if current == text {
+            s.dirty = false
+            clear_store_error(mut s)
+            return
+        }
+        let backup = "${path}.backup"
+        let backup_ok = try {
+            std.sys.Fs.write_atomic(backup, std.bytes.of_str(current))?
+            true
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => false,
+        }
+        if !backup_ok {
+            save_error(mut s, "Stockage : sauvegarde de secours impossible, fichier inchange (${path}).")
+            return
+        }
+        let write_ok = try {
+            std.sys.Fs.write_atomic(path, std.bytes.of_str(text))?
+            true
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => false,
+        }
+        if !write_ok {
+            save_error(mut s, "Stockage : ecriture atomique impossible (${path}).")
+            return
+        }
+    } else {
+        let parent = parent_dir(path)
+        if parent.len() > 0u64 {
+            let dir_ok = try {
+                std.sys.Fs.make_dir_all(parent)?
+                true
+            } catch {
+                std.sys.IoError { kind: _, path: _ } => false,
+            }
+            if !dir_ok {
+                save_error(mut s, "Stockage : dossier impossible a creer (${path}).")
+                return
+            }
+        }
+        let write_ok = try {
+            std.sys.Fs.write_atomic(path, std.bytes.of_str(text))?
+            true
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => false,
+        }
+        if !write_ok {
+            save_error(mut s, "Stockage : ecriture atomique impossible (${path}).")
+            return
+        }
+    }
+    s.dirty = false
+    clear_store_error(mut s)
+}

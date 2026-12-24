@@ -1,0 +1,233 @@
+/// Native workspace import/export.
+///
+/// `import_workspace` reads a native store or a Rune `WorkspaceSnapshot` through `load_store`
+/// into a scratch `App`, then merges only conversations whose id is not already present in the
+/// destination (ASCII case-insensitive, like the conversation ids in Rune snapshots). Imported
+/// tasks keep their conversations, drafts and turns but have `project` cleared to `""`, even
+/// when that folder is already listed locally, so importing never activates an old folder. The
+/// destination preferences, project folders, active task, drafts and home draft are never
+/// changed, and the source file is only ever read. Validation and merging happen in memory;
+/// the merged workspace is saved once through `save_store`, and a failed save rolls the merge
+/// back. Invalid, missing, unreadable or aliased sources are refused without touching anything.
+///
+/// `export_workspace` writes the current workspace to a brand-new file with exclusive creation
+/// (`OpenHow.CreateNew`). Existing files, directories, symlinks or reserved paths (the active
+/// workspace or its `.backup`) are refused; the workspace and its backup are never written.
+namespace trellis
+
+fn migration_resolve(path: str) -> Option<str> needs { std.sys.Fs } {
+    let resolved: Option<str> = try { .Some(std.sys.Fs.resolve(path)?) } catch {
+        std.sys.IoError { kind: _, path: _ } => .None,
+    }
+    resolved
+}
+
+/// True when two paths designate the same location once symlinks and `.`/`..` are folded.
+/// Missing trailing components are folded by `std.sys.Fs.resolve` too.
+fn migration_same_path(a: str, b: str) -> bool needs { std.sys.Fs } {
+    if a.is_empty() || b.is_empty() { return false }
+    if a == b { return true }
+    let ra = migration_resolve(a)
+    let rb = migration_resolve(b)
+    if ra is .Some(x) && rb is .Some(y) { return x == y }
+    false
+}
+
+/// True when two existing regular entries are hard links to the same file.
+fn migration_same_file(a: str, b: str) -> bool needs { std.sys.Fs } {
+    if a.is_empty() || b.is_empty() { return false }
+    let sa: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(a)?) } catch {
+        std.sys.IoError { kind: _, path: _ } => .None,
+    }
+    let sb: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(b)?) } catch {
+        std.sys.IoError { kind: _, path: _ } => .None,
+    }
+    if sa is .Some(x) && sb is .Some(y) {
+        if x.kind == std.sys.FileKind.File && y.kind == std.sys.FileKind.File {
+            return x.dev == y.dev && x.inode == y.inode
+        }
+    }
+    false
+}
+
+fn migration_clear_error(mut s: App) {
+    if s.error.starts_with("Import") || s.error.starts_with("Export") { s.error = "" }
+}
+
+/// Imports conversations from `src` into `s` without duplicating an id already present.
+///
+/// The source may be a native Trellis store or a Rune `WorkspaceSnapshot` (v1/v2); both are
+/// parsed by `load_store`. Only `s.tasks` (and `s.dirty` until the save succeeds) can change.
+/// `s.prefs`, `s.projects`, `s.project`, `s.active`, `s.draft` and `s.home_draft` stay as they
+/// are, and the source file is never written.
+pub fn import_workspace(mut s: App, src: str) needs { std.sys.Fs } {
+    if src.is_empty() {
+        s.error = "Import : chemin source manquant."
+        return
+    }
+    if s.readonly {
+        s.error = "Import : espace de travail en lecture seule (${s.store_path})."
+        return
+    }
+    let has_store = s.store_path.len() > 0u64
+    let backup = if has_store { "${s.store_path}.backup" } else { "".clone() }
+    if migration_same_path(src, s.store_path) || (has_store && migration_same_path(src, backup))
+        || migration_same_file(src, s.store_path) || (has_store && migration_same_file(src, backup)) {
+        s.error = "Import : la source ne peut pas etre le fichier de travail ni sa sauvegarde (${src})."
+        return
+    }
+
+    let present: Option<bool> = try { .Some(std.sys.Fs.exists(src)?) } catch {
+        std.sys.IoError { kind: _, path: _ } => .None,
+    }
+    if present is .None {
+        s.error = "Import : verification impossible (${src})."
+        return
+    }
+    if present is .Some(false) {
+        s.error = "Import : fichier source introuvable (${src})."
+        return
+    }
+
+    let staged = App { store_path: src.clone() }
+    load_store(mut staged)
+    if !staged.error.is_empty() {
+        s.error = "Import : ${staged.error}"
+        return
+    }
+    // `load_store` treats a file that vanished between the check and the read as absent.
+    let still_present: Option<bool> = try { .Some(std.sys.Fs.exists(src)?) } catch {
+        std.sys.IoError { kind: _, path: _ } => .None,
+    }
+    if still_present != .Some(true) {
+        s.error = "Import : fichier source introuvable (${src})."
+        return
+    }
+
+    // Merge in memory first: only conversations whose id is absent are appended.
+    let before_len = s.tasks.len()
+    for task in staged.tasks {
+        let duplicate = false
+        for existing in s.tasks {
+            if std.text.eq_ignore_ascii_case(existing.id, task.id) {
+                duplicate = true
+                break
+            }
+        }
+        if !duplicate {
+            // Old folders must not be activated implicitly, even when locally authorized.
+            let imported = task.clone()
+            imported.project = ""
+            s.tasks.push(imported)
+        }
+    }
+    if s.tasks.len() == before_len {
+        migration_clear_error(mut s)
+        return
+    }
+
+    let was_dirty = s.dirty
+    s.dirty = true
+    migration_clear_error(mut s)
+    if !has_store {
+        // No destination yet: the merged state stays in memory for the caller to save.
+        return
+    }
+    save_store(mut s)
+    if s.readonly {
+        // The destination refused the write: undo the in-memory merge and keep the error.
+        while s.tasks.len() > before_len {
+            let _ = s.tasks.pop() catch { std.NotFound { .. } => break }
+        }
+        s.dirty = was_dirty
+    }
+}
+
+/// Exports `s` to `dst`, which must not exist yet.
+///
+/// The file is created with `OpenHow.CreateNew` (exclusive), so an existing file, directory,
+/// symlink (including a dangling one) or reserved workspace/backup path is never overwritten.
+/// The active workspace file and its `.backup` are not touched, and `s`'s persisted fields are
+/// left unchanged. The produced file is the same canonical native v1 encoding used by
+/// `save_store` and can be read back with `load_store`.
+pub fn export_workspace(mut s: App, dst: str) needs { std.sys.Fs } {
+    if dst.is_empty() {
+        s.error = "Export : chemin de destination manquant."
+        return
+    }
+    if !prefs_valid(s.prefs) {
+        s.error = "Export : preferences invalides."
+        return
+    }
+    let has_store = s.store_path.len() > 0u64
+    let backup = if has_store { "${s.store_path}.backup" } else { "".clone() }
+    if has_store && (migration_same_path(dst, s.store_path) || migration_same_path(dst, backup)
+        || migration_same_file(dst, s.store_path) || migration_same_file(dst, backup)) {
+        s.error = "Export : la destination ne peut pas etre le fichier de travail ni sa sauvegarde (${dst})."
+        return
+    }
+
+    // lstat, not exists: a dangling symlink must also count as occupied.
+    let occupied: Option<bool> = try {
+        let _ = std.sys.Fs.lstat(dst)?
+        .Some(true)
+    } catch {
+        std.sys.IoError { kind, path: _ } if kind == std.sys.IoKind.NotFound => .Some(false),
+        std.sys.IoError { kind: _, path: _ } => .None,
+    }
+    if occupied is .None {
+        s.error = "Export : verification impossible (${dst})."
+        return
+    }
+    if occupied is .Some(true) {
+        s.error = "Export : destination deja existante, aucun ecrasement (${dst})."
+        return
+    }
+
+    let encoded = encode_store(s, MAX_STORE_BYTES)
+    let .Some(text) = encoded else {
+        s.error = "Export : contenu trop volumineux, fichier non cree (${dst})."
+        return
+    }
+    if parse_native(text) is .None {
+        s.error = "Export : contenu genere non relisible, fichier non cree (${dst})."
+        return
+    }
+    let data = std.bytes.of_str(text)
+    let fd = try {
+        std.sys.Fs.open(dst, std.sys.OpenHow.CreateNew)?
+    } catch {
+        std.sys.IoError { kind, path: _ } => {
+            if kind == std.sys.IoKind.Exists {
+                s.error = "Export : destination deja existante, aucun ecrasement (${dst})."
+            } else {
+                s.error = "Export : creation impossible (${dst})."
+            }
+            return
+        },
+    }
+    let wrote = try {
+        std.sys.Fs.write_all(fd, data.view_of())?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+    if !wrote {
+        std.sys.Fs.close_quiet(move fd)
+        let _ = try { std.sys.Fs.remove(dst)?; true } catch { std.sys.IoError { .. } => false }
+        s.error = "Export : ecriture impossible (${dst})."
+        return
+    }
+    let closed = try {
+        std.sys.Fs.close(move fd)?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+    if !closed {
+        let _ = try { std.sys.Fs.remove(dst)?; true } catch { std.sys.IoError { .. } => false }
+        s.error = "Export : fermeture impossible (${dst})."
+        return
+    }
+    migration_clear_error(mut s)
+}

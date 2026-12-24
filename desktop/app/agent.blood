@@ -1,0 +1,1643 @@
+/// Agent Trellis — LFM3 rendered prompt, tool-call detection and the read-only
+/// native tools (`read`, `list`, `search`) confined to the chosen project folder.
+///
+/// Conventions
+/// - `agent_prompt(s, transcript)` is sent as `rendered_prompt`. It renders the
+///   LFM3 chat template in no-thinking mode (as the trellis-blood LFM3 runner):
+///   `<|startoftext|><|im_start|>system\n…<|im_end|>\n` then the task turns, the
+///   tool transcript, then `<|im_start|>assistant\n` + think open/close. The
+///   system message holds `prefs.system_prompt`, the agent instructions and the
+///   `<tools>` JSON lines (LFM3 `tool_to_json` shape: name, description,
+///   parameters). The trailing assistant turn of the task (the in-progress
+///   placeholder) is never part of the prompt.
+/// - `transcript` is a compact JSON array of `{"role":"assistant"|"tool",
+///   "content":…}` messages produced by `agent_continue`; empty at the start of
+///   a turn. `agent_prompt` validates it and silently ignores an invalid one.
+/// - An answer is a tool call when it follows the LFM3/Qwen4 XML form that the
+///   LFM3 template writes: optional prose, then one or more
+///   `<tool_call>\n<function=NAME>\n<parameter=KEY>\nVALUE\n</parameter>…\n</function>\n</tool_call>`
+///   blocks with only whitespace after the last one. A `<tool_call>` quoted in
+///   an odd number of backticks or `~~~`, or not followed by `<function=`, is a
+///   literal example and never a call. Values are trimmed.
+/// - `agent_continue` executes only `read`, `list` and `search` below `root`
+///   (absolute existing non-symlink folder, not `/`). Paths are relative; `.`
+///   and empty components are skipped; `..`, control bytes, absolute paths and
+///   every symlink below `root` are rejected. No command is run and nothing is
+///   written. One invalid call or I/O failure rejects the whole answer (empty
+///   result), so the transcript never records a partial batch.
+namespace trellis
+
+const AGENT_PROTO_ANSWER_MAX: u64 = 65536u64
+const AGENT_PROTO_TRANSCRIPT_MAX: u64 = 1048576u64
+const AGENT_PROTO_MESSAGES_MAX: u64 = 4096u64
+const AGENT_PROTO_CALLS_MAX: u64 = 8u64
+const AGENT_PROTO_PATH_MAX: u64 = 4096u64
+const AGENT_PROTO_COMPONENT_MAX: u64 = 255u64
+const AGENT_PROTO_TOOL_NAME_MAX: u64 = 64u64
+
+const AGENT_PROTO_READ_BYTES_MAX: u64 = 1048576u64
+const AGENT_PROTO_READ_LINES_DEFAULT: u64 = 200u64
+const AGENT_PROTO_READ_LINES_MAX: u64 = 2000u64
+const AGENT_PROTO_READ_LINE_WIDTH: u64 = 300u64
+const AGENT_PROTO_READ_OUT_MAX: u64 = 16384u64
+
+const AGENT_PROTO_LIST_ENTRIES_MAX: u64 = 500u64
+const AGENT_PROTO_LIST_OUT_MAX: u64 = 8192u64
+
+const AGENT_PROTO_SEARCH_FILES_MAX: u64 = 2000u64
+const AGENT_PROTO_SEARCH_DEPTH_MAX: u64 = 16u64
+const AGENT_PROTO_SEARCH_MATCHES_MAX: u64 = 60u64
+const AGENT_PROTO_SEARCH_FILE_BYTES: u64 = 262144u64
+const AGENT_PROTO_SEARCH_SCAN_MAX: u64 = 8388608u64
+const AGENT_PROTO_SEARCH_LINE_WIDTH: u64 = 200u64
+const AGENT_PROTO_SEARCH_QUERY_MAX: u64 = 256u64
+const AGENT_PROTO_SEARCH_OUT_MAX: u64 = 16384u64
+
+const AGENT_PROTO_THINK_OPEN: str = "<think>"
+const AGENT_PROTO_THINK_CLOSE: str = "</think>"
+
+/// Model-facing (English, stable whatever the UI language).
+const AGENT_PROTO_INSTRUCTIONS: str = "You are a local coding agent. Use the read, list and search tools to explore the project folder; paths are relative to it. The tools are read-only: never claim to have written, edited or run anything. If a tool is refused or fails, or information is missing, say so honestly. Never repeat an identical call: after an error, change the approach. When you have enough information, stop calling tools and answer."
+
+/// `<tools>` block as the LFM3 chat template writes it (one JSON object per tool).
+const AGENT_PROTO_TOOLS_DECL: str = r#"<tools>
+{"name": "read", "description": "Read a text file as numbered lines (`N| text`), 200 lines per call by default; `offset` continues a long file.", "parameters": {"type": "object", "properties": {"path": {"type": "string", "description": "File path relative to the project folder"}, "offset": {"type": "integer", "description": "First line, from 1"}, "limit": {"type": "integer", "description": "Number of lines to return, 1 to 2000"}}, "required": ["path"]}}
+{"name": "list", "description": "List a folder in the project: entries sorted by name, folders end with `/`. The project folder when `path` is omitted.", "parameters": {"type": "object", "properties": {"path": {"type": "string", "description": "Folder path relative to the project"}}, "required": []}}
+{"name": "search", "description": "Search file contents for a literal text (case-sensitive). Returns `path:line: text`, at most 60 matches.", "parameters": {"type": "object", "properties": {"query": {"type": "string", "description": "Literal text to find on one line"}, "path": {"type": "string", "description": "File or folder relative to the project (default: the project)"}}, "required": ["query"]}}
+</tools>"#
+
+/// Model-facing instructions when write/edit proposals are offered (applied
+/// only after an explicit two-step UI approval; `agent_continue` still refuses
+/// them).
+const AGENT_PROTO_EDIT_INSTRUCTIONS: str = "You are a local coding agent. Use the read, list and search tools to explore the project folder; paths are relative to it. You may propose at most one file change per answer: either write (create a NEW file with the whole content; it never replaces an existing file) or edit (replace one exact occurrence of old_string in an existing UTF-8 text file with new_string). A proposal is limited to 8192 bytes and its resulting file must stay within 8192 bytes. Paths must be relative, must not contain '..' or any hidden component starting with '.', and must stay inside the project folder. A change is only a proposal: it is saved only after the user explicitly approves it in two steps; never claim a change is saved until a tool response says so. No command is ever run. If a tool is refused or fails, or information is missing, say so honestly. Never repeat an identical call: after an error, change the approach. When you have enough information, stop calling tools and answer."
+
+const AGENT_PROTO_EDIT_TOOLS_DECL: str = r#"<tools>
+{"name": "read", "description": "Read a text file as numbered lines (`N| text`), 200 lines per call by default; `offset` continues a long file.", "parameters": {"type": "object", "properties": {"path": {"type": "string", "description": "File path relative to the project folder"}, "offset": {"type": "integer", "description": "First line, from 1"}, "limit": {"type": "integer", "description": "Number of lines to return, 1 to 2000"}}, "required": ["path"]}}
+{"name": "list", "description": "List a folder in the project: entries sorted by name, folders end with `/`. The project folder when `path` is omitted.", "parameters": {"type": "object", "properties": {"path": {"type": "string", "description": "Folder path relative to the project"}}, "required": []}}
+{"name": "search", "description": "Search file contents for a literal text (case-sensitive). Returns `path:line: text`, at most 60 matches.", "parameters": {"type": "object", "properties": {"query": {"type": "string", "description": "Literal text to find on one line"}, "path": {"type": "string", "description": "File or folder relative to the project (default: the project)"}}, "required": ["query"]}}
+{"name": "write", "description": "Propose creating a NEW file with the whole content (never replaces an existing file; at most 8192 bytes; at most one change per answer; saved only after explicit user approval).", "parameters": {"type": "object", "properties": {"path": {"type": "string", "description": "New file path relative to the project folder, without hidden components"}, "content": {"type": "string", "description": "Whole new content, at most 8192 bytes"}}, "required": ["path", "content"]}}
+{"name": "edit", "description": "Propose replacing one exact occurrence of old_string in an existing UTF-8 text file of at most 8192 bytes (result at most 8192 bytes; at most one change per answer; saved only after explicit user approval).", "parameters": {"type": "object", "properties": {"path": {"type": "string", "description": "Existing file path relative to the project folder, without hidden components"}, "old_string": {"type": "string", "description": "Exact text to replace, found exactly once"}, "new_string": {"type": "string", "description": "Replacement text (empty deletes); result at most 8192 bytes"}}, "required": ["path", "old_string", "new_string"]}}
+</tools>"#
+
+/// One proposal is a single operation, bounded to 8192 bytes.
+const AGENT_REVIEW_OP_MAX: u64 = 8192u64
+
+/// Conservative per-message template/JSON overhead used by the prompt budget.
+const AGENT_FIT_MSG_OVERHEAD: u64 = 16u64
+
+priv struct AgentProtoCall {
+    name: str,
+    args: Vec<(str, str)>,
+}
+
+priv struct AgentProtoMsg {
+    role: str,
+    content: str,
+}
+
+priv struct AgentProtoEntry {
+    name: str,
+    dir: bool,
+}
+
+priv struct AgentProtoHead {
+    text: str,
+    cut: bool,
+}
+
+priv struct AgentProtoPath {
+    abs: str,
+    rel: str,
+}
+
+@derive(Copy)
+priv enum AgentProtoWant { Any, File, Dir }
+
+priv struct AgentProtoSearch {
+    query: str,
+    out: str,
+    files: u64,
+    scanned: u64,
+    matches: u64,
+    full: bool,
+}
+
+// ---------------------------------------------------------------- parsing ---
+
+priv fn agent_find(s: str, needle: str, from: u64) -> Option<u64> {
+    if needle.is_empty() || from > s.len() { return .None }
+    std.text.find_sub_in(s, from, s.len(), needle)
+}
+
+priv fn agent_strip_prefix_opt(s: str, prefix: str) -> Option<str> {
+    try { .Some(std.text.strip_prefix(s, prefix)?) } catch { NotFound { .. } => .None }
+}
+
+priv fn agent_skip_ws(s: str, from: u64) -> u64 {
+    let at = from
+    while at < s.len() {
+        let b = s.byte(at)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 11u8 || b == 12u8 {
+            at += 1u64
+        } else { break }
+    }
+    at
+}
+
+priv fn agent_tool_name_byte(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8) ||
+        b == 95u8 || b == 45u8 || b == 46u8 || b == 58u8
+}
+
+priv fn agent_valid_tool_name(name: str) -> bool {
+    if name.is_empty() || name.len() > AGENT_PROTO_TOOL_NAME_MAX { return false }
+    for i in 0..name.len() {
+        if !agent_tool_name_byte(name.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn agent_valid_param_name(name: str) -> bool {
+    if name.is_empty() || name.len() > AGENT_PROTO_TOOL_NAME_MAX { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8) ||
+            b == 95u8 || b == 45u8 || b == 46u8
+        if !ok { return false }
+    }
+    true
+}
+
+/// LFM3 permits prose before a call, but not a call quoted as an example:
+/// text after `<tool_call>` that is not `<function=`, or an odd number of
+/// backticks / `~~~` in the prefix, marks the whole first marker as literal.
+priv fn agent_literal_example(prefix: str, body: str) -> bool {
+    if prefix.trim().is_empty() { return false }
+    if !body.trim_start().starts_with("<function=") { return true }
+    if (std.text.count(prefix, "`") % 2u64) == 1u64 { return true }
+    if (std.text.count(prefix, "~~~") % 2u64) == 1u64 { return true }
+    false
+}
+
+priv fn agent_parse_block(body: str) -> Option<AgentProtoCall> {
+    let trimmed = std.text.trim(body)
+    let .Some(rest) = agent_strip_prefix_opt(trimmed, "<function=") else { return .None }
+    let .Some(gt) = agent_find(rest, ">", 0u64) else { return .None }
+    let name = std.text.trim(rest[0..gt])
+    if !agent_valid_tool_name(name) { return .None }
+    let after = rest[gt + 1u64 ..]
+    let inner = try { std.text.strip_suffix(after, "</function>")? } catch { NotFound { .. } => return .None }
+    let args: Vec<(str, str)> = []
+    let seen = Map.new<str, bool>()
+    let remaining = std.text.trim(inner)
+    while !remaining.is_empty() {
+        let .Some(param) = agent_strip_prefix_opt(remaining, "<parameter=") else { return .None }
+        let .Some(gt2) = agent_find(param, ">", 0u64) else { return .None }
+        let key = std.text.trim(param[0..gt2])
+        if !agent_valid_param_name(key) { return .None }
+        if seen.contains(key) { return .None }
+        let val_rest = param[gt2 + 1u64 ..]
+        let .Some(end) = agent_find(val_rest, "</parameter>", 0u64) else { return .None }
+        let value = std.text.trim(val_rest[0..end])
+        seen.insert(key.clone(), true)
+        args.push((key.clone(), value))
+        remaining = std.text.trim(val_rest[end + 12u64 ..])
+    }
+    .Some(AgentProtoCall { name: name.clone(), args })
+}
+
+priv fn agent_json_object_end(s: str, start: u64) -> Option<u64> {
+    if start >= s.len() || s.byte(start) != 123u8 { return .None }
+    let depth = 0u64
+    let in_str = false
+    let escaped = false
+    let i = start
+    while i < s.len() {
+        let b = s.byte(i)
+        if in_str {
+            if escaped { escaped = false }
+            else if b == 92u8 { escaped = true }
+            else if b == 34u8 { in_str = false }
+        } else if b == 34u8 {
+            in_str = true
+        } else if b == 123u8 {
+            depth += 1u64
+        } else if b == 125u8 {
+            if depth == 0u64 { return .None }
+            depth -= 1u64
+            if depth == 0u64 { return .Some(i + 1u64) }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn agent_json_scalar_text(v: std.json.Value) -> Option<str> {
+    match v {
+        .Str { value } => .Some(value.clone()),
+        .Number { value } => .Some(value.text.clone()),
+        .Bool { value } => if value { .Some("true".clone()) } else { .Some("false".clone()) },
+        .Null => .Some("".clone()),
+        _ => .None,
+    }
+}
+
+priv fn agent_parse_nano_args(raw: str) -> Option<Vec<(str, str)>> {
+    let parsed = try { std.json.Value.parse(raw)? } catch { std.json.Bad { .. } => return .None }
+    match parsed {
+        .Object { keys, values } => {
+            if keys.len() > 64u64 { return .None }
+            let args: Vec<(str, str)> = []
+            let seen = Map.new<str, bool>()
+            for i in 0..keys.len() {
+                let key = keys[i].clone()
+                if !agent_valid_param_name(key) || seen.contains(key) { return .None }
+                let .Some(text) = agent_json_scalar_text(values[i]) else { return .None }
+                seen.insert(key.clone(), true)
+                args.push((key, text))
+            }
+            .Some(args)
+        }
+        _ => .None,
+    }
+}
+
+/// Nano calls: [TOOL_CALLS]NAME[ARGS]{json} blocks, only whitespace after the last.
+priv fn agent_parse_nano_answer(answer: str, start: u64) -> Option<Vec<AgentProtoCall>> {
+    let prefix = answer[0..start]
+    if (std.text.count(prefix, "`") % 2u64) == 1u64 { return .None }
+    if (std.text.count(prefix, "~~~") % 2u64) == 1u64 { return .None }
+    let calls: Vec<AgentProtoCall> = []
+    let ix = start
+    loop {
+        ix = agent_skip_ws(answer, ix)
+        if ix >= answer.len() { break }
+        if calls.len() >= AGENT_PROTO_CALLS_MAX { return .None }
+        if ix + 12u64 > answer.len() || !std.text.matches_at(answer, ix, "[TOOL_CALLS]") { return .None }
+        let .Some(args_at) = agent_find(answer, "[ARGS]", ix + 12u64) else { return .None }
+        let name = std.text.trim(answer[ix + 12u64 .. args_at])
+        if !agent_valid_tool_name(name) { return .None }
+        let json_start = args_at + 6u64
+        let .Some(json_end) = agent_json_object_end(answer, json_start) else { return .None }
+        let .Some(args) = agent_parse_nano_args(answer[json_start..json_end]) else { return .None }
+        calls.push(AgentProtoCall { name: name.clone(), args })
+        ix = json_end
+    }
+    if calls.is_empty() { return .None }
+    .Some(calls)
+}
+
+/// Calls of one Agent answer, from its first tool_call XML marker (LFM3, Qwen4,
+/// Cyber-Frost) or [TOOL_CALLS] marker (Nano) on; None when the answer is not a
+/// valid call sequence (malformed, trailing text, quoted).
+priv fn agent_parse_answer(answer: str) -> Option<Vec<AgentProtoCall>> {
+    if answer.is_empty() || answer.len() > AGENT_PROTO_ANSWER_MAX { return .None }
+    if agent_find(answer, "[TOOL_CALLS]", 0u64) is .Some(nano_start) {
+        return agent_parse_nano_answer(answer, nano_start)
+    }
+    let .Some(start) = agent_find(answer, "<tool_call>", 0u64) else { return .None }
+    let prefix = answer[0..start]
+    let after = answer[start + 11u64 ..]
+    if agent_literal_example(prefix, after) { return .None }
+    let calls: Vec<AgentProtoCall> = []
+    let ix = start
+    loop {
+        ix = agent_skip_ws(answer, ix)
+        if ix >= answer.len() { break }
+        if ix + 11u64 > answer.len() || !std.text.matches_at(answer, ix, "<tool_call>") { return .None }
+        let body_start = ix + 11u64
+        let .Some(close) = agent_find(answer, "</tool_call>", body_start) else { return .None }
+        if calls.len() >= AGENT_PROTO_CALLS_MAX { return .None }
+        let .Some(call) = agent_parse_block(answer[body_start..close]) else { return .None }
+        calls.push(call)
+        ix = close + 12u64
+    }
+    if calls.is_empty() { return .None }
+    .Some(calls)
+}
+
+/// True when `answer` holds a complete, well-formed LFM3 tool-call sequence
+/// (any tool name; `agent_continue` enforces the read-only allowlist).
+pub fn agent_is_call(answer: str) -> bool {
+    agent_parse_answer(answer).is_some()
+}
+
+// -------------------------------------------------------------- transcript ---
+
+// `transcript` is a JSON array of `{"role":"assistant"|"tool","content":str}`.
+// Valid shape: first message assistant, never two assistant messages in a row,
+// last message tool (assistant, tool+, assistant, tool+, ...).
+
+priv fn agent_transcript_decode(text: str) -> Option<Vec<AgentProtoMsg>> {
+    let msgs: Vec<AgentProtoMsg> = []
+    if text.is_empty() { return .Some(msgs) }
+    if text.len() > AGENT_PROTO_TRANSCRIPT_MAX { return .None }
+    let parsed = try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => return .None }
+    if !parsed.is_array() { return .None }
+    let n = parsed.len()
+    if n > AGENT_PROTO_MESSAGES_MAX { return .None }
+    let total = 0u64
+    let prev = ""
+    for i in 0..n {
+        let .Some(item) = parsed.at_view(i) else { return .None }
+        if !item.is_object() { return .None }
+        let .Some(role_v) = item.get_view("role") else { return .None }
+        let .Some(content_v) = item.get_view("content") else { return .None }
+        let .Some(role) = role_v.as_str() else { return .None }
+        let .Some(content) = content_v.as_str() else { return .None }
+        if i == 0u64 {
+            if role != "assistant" { return .None }
+        } else {
+            if role == "assistant" && prev != "tool" { return .None }
+        }
+        prev = role.clone()
+        total += content.len()
+        if total > AGENT_PROTO_TRANSCRIPT_MAX { return .None }
+        msgs.push(AgentProtoMsg { role: role.clone(), content: content.clone() })
+    }
+    if n > 0u64 && prev != "tool" { return .None }
+    .Some(msgs)
+}
+
+priv fn agent_transcript_encode(msgs: Vec<AgentProtoMsg>) -> str {
+    let items = std.buf.new<std.json.Value>()
+    for i in 0..msgs.len() {
+        let o = std.json.object()
+        o.push("role", std.json.Value.Str { value: msgs[i].role.clone() })
+        o.push("content", std.json.Value.Str { value: msgs[i].content.clone() })
+        items.push(o.finish())
+    }
+    std.json.encode<std.json.Value>(std.json.Value.List { items })
+}
+
+// ------------------------------------------------------------ prompt render ---
+
+/// Text after the last `</think` (LFM3 template, thinking dropped), trimmed.
+priv fn agent_without_thinking(content: str) -> str {
+    let at: Option<u64> = try { .Some(std.text.rfind(content, AGENT_PROTO_THINK_CLOSE)?) } catch { NotFound { .. } => .None }
+    if at is .Some(ix) {
+        return std.text.trim(content[ix + 8u64 ..])
+    }
+    content.clone()
+}
+
+priv fn agent_byte_weight(b: u8) -> u64 {
+    if b < 128u8 { 1u64 } else { 2u64 }
+}
+
+/// Largest prefix whose conservative token estimate fits `max_tokens`.
+priv fn agent_fit_prefix_bytes(text: str, max_tokens: u64) -> u64 {
+    let limit = max_tokens * 3u64
+    let n = text.len()
+    let weight = 0u64
+    let i = 0u64
+    while i < n {
+        let w = agent_byte_weight(text.byte(i))
+        if weight + w > limit { break }
+        weight += w
+        i += 1u64
+    }
+    let cut = i
+    while cut > 0u64 && cut < n && (text.byte(cut) & 192u8) == 128u8 { cut -= 1u64 }
+    cut
+}
+
+/// Start of the longest suffix whose conservative estimate fits `max_tokens`.
+priv fn agent_fit_suffix_start(text: str, max_tokens: u64) -> u64 {
+    let limit = max_tokens * 3u64
+    let n = text.len()
+    let weight = 0u64
+    let i = n
+    while i > 0u64 {
+        let w = agent_byte_weight(text.byte(i - 1u64))
+        if weight + w > limit { break }
+        weight += w
+        i -= 1u64
+    }
+    let start = i
+    while start < n && (text.byte(start) & 192u8) == 128u8 { start += 1u64 }
+    start
+}
+
+/// Shorten a tool result to a token budget, keeping its start and end (the end
+/// carries a command's verdict or errors) on UTF-8 boundaries. Never depends on
+/// a fixed byte cap: callers pass a share of the engine's negotiated context.
+pub fn agent_fit_tool_result(content: str, max_tokens: u64) -> str {
+    if max_tokens == 0u64 { return "".clone() }
+    if context_token_estimate(content) <= max_tokens { return content.clone() }
+    let marker = "\n[... tool output shortened to fit the context window ...]\n"
+    let marker_tokens = context_token_estimate(marker.clone())
+    if max_tokens <= marker_tokens + 2u64 {
+        let cut = agent_fit_prefix_bytes(content, max_tokens)
+        return content[0..cut].clone()
+    }
+    let avail = max_tokens - marker_tokens
+    let head_budget = avail / 3u64
+    let tail_budget = avail - head_budget
+    let head_cut = agent_fit_prefix_bytes(content, head_budget)
+    let tail_start = agent_fit_suffix_start(content, tail_budget)
+    if head_cut == 0u64 || tail_start <= head_cut {
+        let cut = agent_fit_prefix_bytes(content, max_tokens)
+        return content[0..cut].clone()
+    }
+    let out = content[0..head_cut].clone()
+    out.push(marker.clone())
+    out.push(content[tail_start..content.len()].clone())
+    if context_token_estimate(out) > max_tokens {
+        let cut = agent_fit_prefix_bytes(content, max_tokens)
+        return content[0..cut].clone()
+    }
+    out
+}
+
+/// Fit a valid transcript into a token budget: drop the oldest exchanges when
+/// necessary, then shorten tool outputs (newest first) with the same dynamic
+/// budget. Invalid transcripts are ignored by the renderers and returned as-is.
+priv fn agent_fit_transcript(transcript: str, max_tokens: u64) -> str {
+    if transcript.is_empty() { return "".clone() }
+    if max_tokens == 0u64 { return "".clone() }
+    let .Some(msgs) = agent_transcript_decode(transcript) else { return transcript.clone() }
+    let n = msgs.len()
+    if n == 0u64 { return "[]".clone() }
+    let total = 0u64
+    for i in 0..n {
+        total += context_token_estimate(msgs[i].content.clone()) + AGENT_FIT_MSG_OVERHEAD
+    }
+    if total <= max_tokens { return transcript.clone() }
+    let start = 0u64
+    for i in 0..n {
+        if msgs[i].role == "assistant" { start = i }
+    }
+    let kept_cost = 0u64
+    for i in start..n {
+        kept_cost += context_token_estimate(msgs[i].content.clone()) + AGENT_FIT_MSG_OVERHEAD
+    }
+    while start > 0u64 {
+        let prev = start
+        let found = false
+        let j = start
+        while j > 0u64 {
+            j -= 1u64
+            if msgs[j].role == "assistant" {
+                prev = j
+                found = true
+                break
+            }
+        }
+        if !found { break }
+        let add = 0u64
+        for i in prev..start {
+            add += context_token_estimate(msgs[i].content.clone()) + AGENT_FIT_MSG_OVERHEAD
+        }
+        if kept_cost + add <= max_tokens {
+            start = prev
+            kept_cost += add
+        } else { break }
+    }
+    let kept: Vec<AgentProtoMsg> = Vec.new()
+    for i in start..n {
+        kept.push(AgentProtoMsg { role: msgs[i].role.clone(), content: msgs[i].content.clone() })
+    }
+    let m = kept.len()
+    let overhead = m * AGENT_FIT_MSG_OVERHEAD
+    let content_budget = if max_tokens > overhead { max_tokens - overhead } else { 0u64 }
+    let asst_cost = 0u64
+    for i in 0..m {
+        if kept[i].role == "assistant" { asst_cost += context_token_estimate(kept[i].content.clone()) }
+    }
+    let tool_avail = if content_budget > asst_cost { content_budget - asst_cost } else { 0u64 }
+    let tool_used = 0u64
+    for i in 0..m {
+        if kept[i].role == "tool" { tool_used += context_token_estimate(kept[i].content.clone()) }
+    }
+    if tool_used > tool_avail {
+        let remaining = tool_avail
+        let idx = m
+        while idx > 0u64 {
+            idx -= 1u64
+            if kept[idx].role != "tool" { continue }
+            let count_tools = 0u64
+            for j in 0..idx + 1u64 {
+                if kept[j].role == "tool" { count_tools += 1u64 }
+            }
+            let share = if count_tools > 0u64 { remaining / count_tools } else { 0u64 }
+            let fitted = agent_fit_tool_result(kept[idx].content.clone(), share)
+            kept[idx].content = fitted
+            let cost = context_token_estimate(kept[idx].content.clone())
+            if remaining > cost { remaining -= cost } else { remaining = 0u64 }
+        }
+    }
+    let out = agent_transcript_encode(kept)
+    if context_token_estimate(out.clone()) > max_tokens && m > 1u64 {
+        // Assistant calls themselves can be huge; keep the newest exchange and clip its call.
+        let last_start = 0u64
+        for i in 0..m {
+            if kept[i].role == "assistant" { last_start = i }
+        }
+        let narrow: Vec<AgentProtoMsg> = Vec.new()
+        for i in last_start..m {
+            narrow.push(AgentProtoMsg { role: kept[i].role.clone(), content: kept[i].content.clone() })
+        }
+        let nm = narrow.len()
+        let nover = nm * AGENT_FIT_MSG_OVERHEAD
+        let nother = 0u64
+        for i in 0..nm {
+            if narrow[i].role != "assistant" { nother += context_token_estimate(narrow[i].content.clone()) }
+        }
+        if nover + nother < max_tokens {
+            let avail = max_tokens - nover - nother
+            for i in 0..nm {
+                if narrow[i].role == "assistant" {
+                    let cut = agent_fit_prefix_bytes(narrow[i].content.clone(), avail)
+                    narrow[i].content = narrow[i].content[0..cut].clone()
+                }
+            }
+        }
+        return agent_transcript_encode(narrow)
+    }
+    out
+}
+
+priv fn agent_render_assistant(content: str, keep_thinking: bool) -> str {
+    let out = "<|im_start|>assistant\n"
+    let has_close = std.text.contains(content, AGENT_PROTO_THINK_CLOSE)
+    if keep_thinking {
+        // Present turn: the template adds the think pair when content lacks it.
+        if !has_close {
+            out.push(AGENT_PROTO_THINK_OPEN)
+            out.push(AGENT_PROTO_THINK_CLOSE)
+        }
+        out.push(content)
+    } else {
+        // Older turn: thinking is dropped, then the empty think pair is written.
+        out.push(AGENT_PROTO_THINK_OPEN)
+        out.push(AGENT_PROTO_THINK_CLOSE)
+        out.push(agent_without_thinking(content))
+    }
+    out.push("<|im_end|>\n")
+    out
+}
+
+priv fn agent_render_tool(content: str) -> str {
+    let out = "<|im_start|>tool\n<tool_response>\n"
+    out.push(content)
+    out.push("\n</tool_response><|im_end|>\n")
+    out
+}
+
+priv fn agent_render_turn(role: str, content: str, keep_thinking: bool) -> str {
+    if role == "user" {
+        let out = "<|im_start|>user\n"
+        out.push(content)
+        out.push("<|im_end|>\n")
+        return out
+    }
+    if role == "assistant" { return agent_render_assistant(content, keep_thinking) }
+    if role == "tool" { return agent_render_tool(content) }
+    ""
+}
+
+/// Rendered LFM3 prompt (`rendered_prompt`) for the next request: system
+/// prompt + agent instructions + `<tools>`, completed task turns, the tool
+/// transcript, then the assistant generation header (no-thinking). Read-only
+/// tools only. The prompt is fitted to the engine-negotiated context budget:
+/// oldest history is dropped first, then old tool outputs are shortened.
+pub fn agent_prompt(s: App, transcript: str) -> str {
+    agent_build_prompt(s, transcript, false, false)
+}
+
+/// Same rendering with the `write` and `edit` proposal tools also declared;
+/// they are applied only by `agent_approve_edit` after an explicit UI approval,
+/// never by `agent_continue`.
+pub fn agent_edit_prompt(s: App, transcript: str) -> str {
+    agent_build_prompt(s, transcript, true, false)
+}
+
+/// The rendered prompt for the next request, with or without edit proposals,
+/// in the selected model family's own tool-call dialect, fitted to the
+/// negotiated context budget (prompt + history + tools + answer reserve).
+pub fn agent_request_prompt(s: App, transcript: str) -> str {
+    agent_build_prompt(s, transcript, s.propose_edits, true)
+}
+
+priv fn agent_task_count(s: App) -> u64 {
+    if !has_task(s) { return 0u64 }
+    let t = s.active.to_u64()
+    let count = s.tasks[t].turns.len()
+    if count > 0u64 && s.tasks[t].turns[count - 1u64].role == "assistant" { count - 1u64 } else { count }
+}
+
+priv fn agent_last_user_turn(s: App, count: u64) -> u64 {
+    if count == 0u64 || !has_task(s) { return count }
+    let t = s.active.to_u64()
+    let found = count
+    for i in 0..count {
+        if s.tasks[t].turns[i].role == "user" { found = i }
+    }
+    found
+}
+
+priv fn agent_user_turns(s: App, count: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    if count == 0u64 || !has_task(s) { return out }
+    let t = s.active.to_u64()
+    for i in 0..count {
+        if s.tasks[t].turns[i].role == "user" { out.push(i) }
+    }
+    out
+}
+
+priv fn agent_render_chosen(s: App, transcript: str, editing: bool, turn_start: u64, family_mode: bool) -> str {
+    if family_mode && s.model_family == MODEL_FAMILY_QWEN4 { return agent_render_qwen4(s, transcript, editing, turn_start) }
+    if family_mode && s.model_family == MODEL_FAMILY_NANO { return agent_render_nano(s, transcript, editing, turn_start) }
+    agent_render_prompt(s, transcript, editing, turn_start)
+}
+
+/// Build the family prompt inside `context_prompt_budget(s)`: reserve the
+/// answer, keep the newest user turn and the current tool transcript (with
+/// dynamically shortened tool outputs), then include as much recent history
+/// as fits. The newest user message is never truncated; the driver rejects a
+/// request that still exceeds the budget with a readable error.
+priv fn agent_build_prompt(s: App, transcript: str, editing: bool, family_mode: bool) -> str {
+    let budget = context_prompt_budget(s)
+    let count = agent_task_count(s)
+    let full = agent_render_chosen(s, transcript.clone(), editing, 0u64, family_mode)
+    if budget == 0u64 || context_token_estimate(full.clone()) <= budget { return full }
+    let base = agent_render_chosen(s, "", editing, count, family_mode)
+    let base_tokens = context_token_estimate(base.clone())
+    if base_tokens >= budget { return full }
+    let last_user = agent_last_user_turn(s, count)
+    let with_last = agent_render_chosen(s, "", editing, last_user, family_mode)
+    let last_tokens = context_token_estimate(with_last.clone())
+    let latest_cost = if last_tokens > base_tokens { last_tokens - base_tokens } else { 0u64 }
+    let remaining = budget - base_tokens
+    let tool_budget = if remaining > latest_cost { remaining - latest_cost } else { 0u64 }
+    let tool_cap = budget / 2u64
+    if tool_cap < 256u64 { tool_cap = 256u64 }
+    if tool_budget > tool_cap { tool_budget = tool_cap }
+    let fitted = agent_fit_transcript(transcript.clone(), tool_budget)
+    let tail = agent_render_chosen(s, fitted.clone(), editing, last_user, family_mode)
+    let tail_tokens = context_token_estimate(tail.clone())
+    let guard = 0u64
+    while tail_tokens > budget && guard < 4u64 && !fitted.is_empty() {
+        guard += 1u64
+        let over = tail_tokens - budget
+        if tool_budget <= over + 4u64 { tool_budget = 0u64 } else { tool_budget -= over + 4u64 }
+        fitted = if tool_budget == 0u64 { "".clone() } else { agent_fit_transcript(transcript.clone(), tool_budget) }
+        tail = agent_render_chosen(s, fitted.clone(), editing, last_user, family_mode)
+        tail_tokens = context_token_estimate(tail.clone())
+    }
+    let turn_start = last_user
+    let users = agent_user_turns(s, count)
+    let un = users.len()
+    if un > 0u64 {
+        let lo = 0u64
+        let hi = un - 1u64
+        let best = un - 1u64
+        let found = false
+        while lo <= hi {
+            let mid = lo + (hi - lo) / 2u64
+            let trial = agent_render_chosen(s, fitted.clone(), editing, users[mid], family_mode)
+            if context_token_estimate(trial) <= budget {
+                best = mid
+                found = true
+                if mid == 0u64 { break }
+                hi = mid - 1u64
+            } else {
+                lo = mid + 1u64
+            }
+        }
+        if found { turn_start = users[best] } else { turn_start = users[un - 1u64] }
+    }
+    agent_render_chosen(s, fitted, editing, turn_start, family_mode)
+}
+
+/// Wrap each LFM3 tool object line as an OpenAI-style function tool, as the
+/// Qwen4 and Nano chat templates write them.
+priv fn agent_wrapped_tools(decl: str) -> str {
+    let out = ""
+    let first = true
+    for line in decl.split("\n") {
+        let t = line.trim()
+        if t.starts_with("{") {
+            if !first { out.push("\n") }
+            first = false
+            out.push("{\"type\":\"function\",\"function\":")
+            out.push(t)
+            out.push("}")
+        }
+    }
+    out
+}
+
+priv fn agent_qwen4_system(s: App, editing: bool) -> str {
+    let out = "<|im_start|>system\nReasoning effort is set to off.\n\n"
+    let base = s.prefs.system_prompt.trim()
+    if !base.is_empty() {
+        out.push(base)
+        out.push("\n\n")
+    }
+    let decl = if editing { AGENT_PROTO_EDIT_TOOLS_DECL } else { AGENT_PROTO_TOOLS_DECL }
+    if editing { out.push(AGENT_PROTO_EDIT_INSTRUCTIONS) } else { out.push(AGENT_PROTO_INSTRUCTIONS) }
+    out.push("\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n")
+    out.push(agent_wrapped_tools(decl))
+    out.push("\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>")
+    out.push("<|im_end|>\n")
+    out
+}
+
+/// Qwen4 / Cyber-Frost rendered prompt: the q4_text.blood chat template in
+/// reasoning-off mode, with the Agent instructions and tools in the system turn.
+priv fn agent_render_qwen4(s: App, transcript: str, editing: bool, turn_start: u64) -> str {
+    let out = agent_qwen4_system(s, editing)
+    if has_task(s) {
+        let t = s.active.to_u64()
+        let count = s.tasks[t].turns.len()
+        if count > 0u64 && s.tasks[t].turns[count - 1u64].role == "assistant" { count -= 1u64 }
+        let start = if turn_start < count { turn_start } else { count }
+        for i in start..count {
+            let role = s.tasks[t].turns[i].role.clone()
+            let content = s.tasks[t].turns[i].content.clone()
+            if role == "user" {
+                out.push("<|im_start|>user\n")
+                out.push(content)
+                out.push("<|im_end|>\n")
+            } else if role == "assistant" && !content.is_empty() {
+                out.push("<|im_start|>assistant\n thinking</think>")
+                out.push(agent_without_thinking(content))
+                out.push("<|im_end|>\n")
+            }
+        }
+    }
+    if agent_transcript_decode(transcript) is .Some(msgs) {
+        for i in 0..msgs.len() {
+            if msgs[i].role == "assistant" {
+                out.push("<|im_start|>assistant\n thinking</think>")
+                out.push(msgs[i].content.clone())
+                out.push("<|im_end|>\n")
+            } else {
+                out.push("<|im_start|>tool\n")
+                out.push(msgs[i].content.clone())
+                out.push("\n<|im_end|>\n")
+            }
+        }
+    }
+    out.push("<|im_start|>assistant\n thinking</think>")
+    out
+}
+
+/// Mistral 5 Nano rendered prompt: the nano_text.blood Tekken chat template
+/// without thinking, with the standard [AVAILABLE_TOOLS]/[TOOL_CALLS] dialect.
+priv fn agent_render_nano(s: App, transcript: str, editing: bool, turn_start: u64) -> str {
+    let out = "<s>"
+    let base = s.prefs.system_prompt.trim()
+    let decl = if editing { AGENT_PROTO_EDIT_TOOLS_DECL } else { AGENT_PROTO_TOOLS_DECL }
+    out.push("[SYSTEM_PROMPT]")
+    if !base.is_empty() {
+        out.push(base)
+        out.push("\n\n")
+    }
+    if editing { out.push(AGENT_PROTO_EDIT_INSTRUCTIONS) } else { out.push(AGENT_PROTO_INSTRUCTIONS) }
+    out.push("[/SYSTEM_PROMPT]")
+    let seen_user = false
+    if has_task(s) {
+        let t = s.active.to_u64()
+        let count = s.tasks[t].turns.len()
+        if count > 0u64 && s.tasks[t].turns[count - 1u64].role == "assistant" { count -= 1u64 }
+        let start = if turn_start < count { turn_start } else { count }
+        for i in start..count {
+            let role = s.tasks[t].turns[i].role.clone()
+            let content = s.tasks[t].turns[i].content.clone()
+            if role == "user" {
+                if !seen_user {
+                    seen_user = true
+                    out.push("[AVAILABLE_TOOLS]")
+                    out.push(agent_wrapped_tools(decl))
+                    out.push("[/AVAILABLE_TOOLS]")
+                    out.push("[MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS]")
+                }
+                out.push("[INST]")
+                out.push(content)
+                out.push("[/INST]")
+            } else if role == "assistant" && !content.is_empty() {
+                out.push(agent_without_thinking(content))
+                out.push("</s>")
+            }
+        }
+    }
+    if agent_transcript_decode(transcript) is .Some(msgs) {
+        for i in 0..msgs.len() {
+            if msgs[i].role == "assistant" {
+                out.push(msgs[i].content.clone())
+                out.push("</s>")
+            } else {
+                out.push("[TOOL_RESULTS]")
+                out.push(msgs[i].content.clone())
+                out.push("[/TOOL_RESULTS]")
+            }
+        }
+    }
+    out.push("[THINK][/THINK]")
+    out
+}
+
+priv fn agent_render_prompt(s: App, transcript: str, editing: bool, turn_start: u64) -> str {
+    let out = "<|startoftext|>"
+    out.push("<|im_start|>system\n")
+    let base = s.prefs.system_prompt.trim()
+    if !base.is_empty() {
+        out.push(base)
+        out.push("\n\n")
+    }
+    if editing {
+        out.push(AGENT_PROTO_EDIT_INSTRUCTIONS)
+        out.push("\n\n")
+        out.push(AGENT_PROTO_EDIT_TOOLS_DECL)
+    } else {
+        out.push(AGENT_PROTO_INSTRUCTIONS)
+        out.push("\n\n")
+        out.push(AGENT_PROTO_TOOLS_DECL)
+    }
+    out.push("<|im_end|>\n")
+
+    if has_task(s) {
+        let t = s.active.to_u64()
+        let count = s.tasks[t].turns.len()
+        if count > 0u64 && s.tasks[t].turns[count - 1u64].role == "assistant" { count -= 1u64 }
+        let last_user = -1i64
+        for i in 0..count {
+            if s.tasks[t].turns[i].role == "user" { last_user = i.to_i64() }
+        }
+        let start = if turn_start < count { turn_start } else { count }
+        for i in start..count {
+            let role = s.tasks[t].turns[i].role.clone()
+            let content = s.tasks[t].turns[i].content.clone()
+            out.push(agent_render_turn(role, content, i.to_i64() > last_user))
+        }
+    }
+    if agent_transcript_decode(transcript) is .Some(msgs) {
+        for i in 0..msgs.len() {
+            if msgs[i].role == "assistant" {
+                out.push(agent_render_assistant(msgs[i].content.clone(), true))
+            } else {
+                out.push(agent_render_tool(msgs[i].content.clone()))
+            }
+        }
+    }
+    out.push("<|im_start|>assistant\n")
+    out.push(AGENT_PROTO_THINK_OPEN)
+    out.push(AGENT_PROTO_THINK_CLOSE)
+    out
+}
+
+// ------------------------------------------------------------------ tools ---
+
+priv fn agent_arg(args: Vec<(str, str)>, key: str) -> Option<str> {
+    for i in 0..args.len() {
+        if args[i].0 == key { return .Some(args[i].1.clone()) }
+    }
+    .None
+}
+
+/// Every argument must be one of `a`, `b`, `c` ("" means none).
+priv fn agent_args_ok(args: Vec<(str, str)>, a: str, b: str, c: str) -> bool {
+    for i in 0..args.len() {
+        let k = args[i].0
+        if k != a && k != b && k != c { return false }
+    }
+    true
+}
+
+/// Decimal digits only, no sign, fits in u64.
+priv fn agent_parse_count(raw: str) -> Option<u64> {
+    if raw.is_empty() || raw.len() > 20u64 { return .None }
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b < 48u8 || b > 57u8 { return .None }
+    }
+    let n = try { std.num.parse_u64(raw)? } catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    .Some(n)
+}
+
+/// The explicitly chosen root: absolute, cleanable of trailing slashes, not
+/// `/`, existing directory, not a symlink.
+priv fn agent_clean_root(root: str) -> Option<str> needs { std.sys.Fs } {
+    if root.is_empty() || root.len() > AGENT_PROTO_PATH_MAX { return .None }
+    if root.byte(0u64) != 47u8 { return .None }
+    for i in 0..root.len() {
+        let b = root.byte(i)
+        if b < 32u8 || b == 127u8 { return .None }
+    }
+    let end = root.len()
+    while end > 1u64 && root.byte(end - 1u64) == 47u8 { end -= 1u64 }
+    let clean = root[0..end].clone()
+    if clean == "/" { return .None }
+    let st = try { std.sys.Fs.lstat(clean)? } catch { std.sys.IoError { .. } => return .None }
+    if !(st.kind is .Dir) { return .None }
+    .Some(clean)
+}
+
+/// Resolve a tool relative path below `root`, checking every component with
+/// lstat: symlinks and special files are never traversed or accepted.
+priv fn agent_resolve(root: str, rel: str, want: AgentProtoWant) -> Option<AgentProtoPath> needs { std.sys.Fs } {
+    if rel.len() > AGENT_PROTO_PATH_MAX { return .None }
+    if rel.len() > 0u64 && rel.byte(0u64) == 47u8 { return .None }
+    for i in 0..rel.len() {
+        let b = rel.byte(i)
+        if b < 32u8 || b == 127u8 { return .None }
+    }
+    let parts: Vec<str> = []
+    let at = 0u64
+    while at < rel.len() {
+        let end = std.text.find_byte_in(rel, at, rel.len(), 47u8)
+        let comp = rel[at..end]
+        if comp.len() > 0u64 && comp != "." {
+            if comp == ".." { return .None }
+            if comp.len() > AGENT_PROTO_COMPONENT_MAX { return .None }
+            parts.push(comp.clone())
+        }
+        if end >= rel.len() { break }
+        at = end + 1u64
+    }
+    if parts.is_empty() {
+        if want is .File { return .None }
+        return .Some(AgentProtoPath { abs: root.clone(), rel: "" })
+    }
+    let abs = root.clone()
+    let clean_rel = ""
+    for i in 0..parts.len() {
+        abs.push("/")
+        abs.push(parts[i].clone())
+        let st = try { std.sys.Fs.lstat(abs)? } catch { std.sys.IoError { .. } => return .None }
+        if st.kind is .Symlink || st.kind is .Other { return .None }
+        if i + 1u64 < parts.len() {
+            if !(st.kind is .Dir) { return .None }
+        } else {
+            if want is .File && !(st.kind is .File) { return .None }
+            if want is .Dir && !(st.kind is .Dir) { return .None }
+        }
+        if !clean_rel.is_empty() { clean_rel.push("/") }
+        clean_rel.push(parts[i].clone())
+    }
+    .Some(AgentProtoPath { abs, rel: clean_rel })
+}
+
+/// Filesystem name safe to join below a checked directory (never a path).
+priv fn agent_safe_name(name: str) -> bool {
+    if name.is_empty() || name.len() > AGENT_PROTO_COMPONENT_MAX { return false }
+    if name == "." || name == ".." { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b == 47u8 || b < 32u8 || b == 127u8 { return false }
+    }
+    true
+}
+
+/// Cut position <= `want` never inside a UTF-8 code point (scans bytes).
+priv fn agent_utf8_cut(bytes: [u8], want: u64) -> u64 {
+    let n = bytes.len()
+    let i = if want < n { want } else { n }
+    if i >= n { return n }
+    let cut = i
+    while cut > 0u64 && (bytes[cut] & 192u8) == 128u8 { cut -= 1u64 }
+    cut
+}
+
+/// Read at most `max_bytes` from a regular file, without following a symlink
+/// (O_NOFOLLOW + fstat type check). `cut` is true when bytes remain beyond.
+priv fn agent_read_head(abs: str, max_bytes: u64) -> Option<AgentProtoHead> needs { std.sys.Fs } {
+    let fd = try { std.sys.Fs.open(abs, .ReadNonBlockNoFollow)? } catch { std.sys.IoError { .. } => return .None }
+    defer std.sys.close_quiet(fd)
+    let st = try { std.sys.Fs.stat_fd(fd)? } catch { std.sys.IoError { .. } => return .None }
+    if !(st.kind is .File) { return .None }
+    let out = std.bytes.Bytes.new()
+    let window = max_bytes + 4u64
+    while out.len() < window {
+        let got = try { std.sys.Fs.read_some(fd, mut out)? } catch { std.sys.IoError { .. } => return .None }
+        if got == 0u64 { break }
+    }
+    let view = out.view_of()
+    let cut = out.len() > max_bytes
+    let want = if cut { max_bytes } else { out.len() }
+    let end = agent_utf8_cut(view, want)
+    let text = try { std.text.from_utf8_slice(view[0..end])? } catch { std.Malformed { .. } => return .None }
+    .Some(AgentProtoHead { text, cut })
+}
+
+/// Keep only complete lines when the read window was cut; the flag tells that
+/// more content follows.
+priv fn agent_complete_lines(text: str, cut: bool) -> (str, bool) {
+    if !cut { return (text.clone(), false) }
+    let at: Option<u64> = try { .Some(std.text.rfind(text, "\n")?) } catch { NotFound { .. } => .None }
+    if at is .Some(ix) {
+        return (text[0..ix + 1u64].clone(), true)
+    }
+    ("", true)
+}
+
+/// Clip a line for display on a UTF-8 boundary, adding `…` when shortened.
+priv fn agent_clip(s: str, width: u64) -> str {
+    if s.len() <= width { return s.clone() }
+    let end = s.floor_char_boundary(width)
+    let out = s[0..end].clone()
+    out.push("…")
+    out
+}
+
+priv fn agent_line(raw: str) -> str {
+    if raw.ends_with("\r") { return raw[0..raw.len() - 1u64].clone() }
+    raw.clone()
+}
+
+priv fn agent_format_read(body: str, beyond: bool, offset: u64, limit: u64) -> str {
+    let out = ""
+    let len = body.len()
+    let pos = 0u64
+    let line_no = 0u64
+    let emitted = 0u64
+    let last = 0u64
+    let stopped = false
+    while pos < len {
+        let nl = std.text.find_byte_in(body, pos, len, 10u8)
+        line_no += 1u64
+        if line_no >= offset {
+            if !stopped && emitted < limit {
+                let raw_line = body[pos..nl].clone()
+                let clean_line = agent_line(raw_line)
+                let shown = agent_clip(clean_line, AGENT_PROTO_READ_LINE_WIDTH)
+                let entry = "${line_no}| ${shown}"
+                if emitted > 0u64 && out.len() + entry.len() + 1u64 > AGENT_PROTO_READ_OUT_MAX {
+                    stopped = true
+                } else {
+                    if emitted > 0u64 { out.push("\n") }
+                    out.push(entry)
+                    emitted += 1u64
+                    last = line_no
+                }
+            } else {
+                stopped = true
+            }
+        }
+        if nl >= len { break }
+        pos = nl + 1u64
+    }
+    if emitted == 0u64 {
+        if line_no == 0u64 {
+            if beyond { return "(no complete line in the first ${AGENT_PROTO_READ_BYTES_MAX} bytes)" }
+            return "(empty file)"
+        }
+        return "(no lines at offset ${offset})"
+    }
+    if last < line_no || beyond {
+        out.push("\n[... truncated; continue with offset ${last + 1u64}]")
+    }
+    out
+}
+
+priv fn agent_tool_read(root: str, args: Vec<(str, str)>) -> Option<str> needs { std.sys.Fs } {
+    if !agent_args_ok(args, "path", "offset", "limit") { return .None }
+    let .Some(rel) = agent_arg(args, "path") else { return .None }
+    if rel.is_empty() { return .None }
+    let offset = 1u64
+    let off_arg = agent_arg(args, "offset")
+    if off_arg is .Some(raw) {
+        let .Some(n) = agent_parse_count(raw) else { return .None }
+        if n == 0u64 { return .None }
+        offset = n
+    }
+    let limit = AGENT_PROTO_READ_LINES_DEFAULT
+    let lim_arg = agent_arg(args, "limit")
+    if lim_arg is .Some(raw) {
+        let .Some(n) = agent_parse_count(raw) else { return .None }
+        if n == 0u64 || n > AGENT_PROTO_READ_LINES_MAX { return .None }
+        limit = n
+    }
+    let .Some(p) = agent_resolve(root, rel, .File) else { return .None }
+    let .Some(head) = agent_read_head(p.abs, AGENT_PROTO_READ_BYTES_MAX) else { return .None }
+    let (body, beyond) = agent_complete_lines(head.text, head.cut)
+    .Some(agent_format_read(body, beyond, offset, limit))
+}
+
+priv fn agent_tool_list(root: str, args: Vec<(str, str)>) -> Option<str> needs { std.sys.Fs } {
+    if !agent_args_ok(args, "path", "", "") { return .None }
+    let rel = ""
+    let path_arg = agent_arg(args, "path")
+    if path_arg is .Some(raw) { rel = raw }
+    let .Some(p) = agent_resolve(root, rel, .Dir) else { return .None }
+    let entries = try { std.sys.Fs.list(p.abs)? } catch { std.sys.IoError { .. } => return .None }
+    let items: Vec<AgentProtoEntry> = []
+    for i in 0..entries.len() {
+        let name = entries[i].name.clone()
+        if !agent_safe_name(name) { continue }
+        let child = p.abs.clone()
+        child.push("/")
+        child.push(name)
+        let st = try { std.sys.Fs.lstat(child)? } catch { std.sys.IoError { .. } => continue }
+        if st.kind is .File {
+            items.push(AgentProtoEntry { name, dir: false })
+        } else if st.kind is .Dir {
+            items.push(AgentProtoEntry { name, dir: true })
+        }
+    }
+    items.sort_by(|a: AgentProtoEntry, b: AgentProtoEntry| -> std.Ordering { std.text.cmp(a.name, b.name) })
+    if items.is_empty() { return .Some("(empty directory)") }
+    let out = ""
+    let shown = 0u64
+    for i in 0..items.len() {
+        if shown >= AGENT_PROTO_LIST_ENTRIES_MAX { break }
+        let line = if items[i].dir { "${items[i].name}/" } else { items[i].name.clone() }
+        if shown > 0u64 && out.len() + line.len() + 1u64 > AGENT_PROTO_LIST_OUT_MAX { break }
+        if shown > 0u64 { out.push("\n") }
+        out.push(line)
+        shown += 1u64
+    }
+    if shown < items.len() {
+        out.push("\n[... ${items.len() - shown} more entries]")
+    }
+    .Some(out)
+}
+
+priv fn agent_search_file(mut st: AgentProtoSearch, abs: str, rel: str) needs { std.sys.Fs } {
+    if st.full || st.files >= AGENT_PROTO_SEARCH_FILES_MAX || st.scanned >= AGENT_PROTO_SEARCH_SCAN_MAX { return }
+    st.files += 1u64
+    let .Some(head) = agent_read_head(abs, AGENT_PROTO_SEARCH_FILE_BYTES) else { return }
+    let (body, _beyond) = agent_complete_lines(head.text, head.cut)
+    st.scanned += body.len()
+    let len = body.len()
+    let pos = 0u64
+    let line_no = 0u64
+    while pos < len {
+        let nl = std.text.find_byte_in(body, pos, len, 10u8)
+        line_no += 1u64
+        let raw_line = body[pos..nl].clone()
+        let clean = agent_line(raw_line)
+        if std.text.contains(clean, st.query) {
+            if st.matches >= AGENT_PROTO_SEARCH_MATCHES_MAX || st.out.len() >= AGENT_PROTO_SEARCH_OUT_MAX {
+                st.full = true
+                return
+            }
+            let entry = "${rel}:${line_no}: ${agent_clip(clean, AGENT_PROTO_SEARCH_LINE_WIDTH)}"
+            if st.matches > 0u64 { st.out.push("\n") }
+            st.out.push(entry)
+            st.matches += 1u64
+        }
+        if nl >= len { break }
+        pos = nl + 1u64
+    }
+    if st.scanned >= AGENT_PROTO_SEARCH_SCAN_MAX { st.full = true }
+}
+
+/// Depth-first in sorted name order; hidden names are skipped in the walk.
+priv fn agent_search_dir(mut st: AgentProtoSearch, abs: str, rel: str, depth: u64) needs { std.sys.Fs } {
+    if st.full || st.files >= AGENT_PROTO_SEARCH_FILES_MAX || st.scanned >= AGENT_PROTO_SEARCH_SCAN_MAX { return }
+    let entries = try { std.sys.Fs.list(abs)? } catch { std.sys.IoError { .. } => return }
+    let items: Vec<AgentProtoEntry> = []
+    for i in 0..entries.len() {
+        let name = entries[i].name.clone()
+        if !agent_safe_name(name) || name.starts_with(".") { continue }
+        let child = abs.clone()
+        child.push("/")
+        child.push(name)
+        let info = try { std.sys.Fs.lstat(child)? } catch { std.sys.IoError { .. } => continue }
+        if info.kind is .File {
+            items.push(AgentProtoEntry { name, dir: false })
+        } else if info.kind is .Dir {
+            items.push(AgentProtoEntry { name, dir: true })
+        }
+    }
+    items.sort_by(|a: AgentProtoEntry, b: AgentProtoEntry| -> std.Ordering { std.text.cmp(a.name, b.name) })
+    for i in 0..items.len() {
+        if st.full || st.files >= AGENT_PROTO_SEARCH_FILES_MAX || st.scanned >= AGENT_PROTO_SEARCH_SCAN_MAX { break }
+        let child_abs = abs.clone()
+        child_abs.push("/")
+        child_abs.push(items[i].name.clone())
+        let child_rel = if rel.is_empty() { items[i].name.clone() } else { "${rel}/${items[i].name}" }
+        if items[i].dir {
+            if depth < AGENT_PROTO_SEARCH_DEPTH_MAX {
+                agent_search_dir(mut st, child_abs, child_rel, depth + 1u64)
+            }
+        } else {
+            agent_search_file(mut st, child_abs, child_rel)
+        }
+    }
+    if st.scanned >= AGENT_PROTO_SEARCH_SCAN_MAX || st.files >= AGENT_PROTO_SEARCH_FILES_MAX { st.full = true }
+}
+
+priv fn agent_tool_search(root: str, args: Vec<(str, str)>) -> Option<str> needs { std.sys.Fs } {
+    if !agent_args_ok(args, "query", "path", "") { return .None }
+    let .Some(query) = agent_arg(args, "query") else { return .None }
+    if query.is_empty() || query.len() > AGENT_PROTO_SEARCH_QUERY_MAX { return .None }
+    for i in 0..query.len() {
+        let b = query.byte(i)
+        if b < 32u8 || b == 127u8 { return .None }
+    }
+    let rel = ""
+    let path_arg = agent_arg(args, "path")
+    if path_arg is .Some(raw) { rel = raw }
+    let .Some(p) = agent_resolve(root, rel, .Any) else { return .None }
+    let st = AgentProtoSearch { query, out: "", files: 0u64, scanned: 0u64, matches: 0u64, full: false }
+    if p.rel.is_empty() {
+        agent_search_dir(mut st, p.abs, "", 0u64)
+    } else {
+        let info = try { std.sys.Fs.lstat(p.abs)? } catch { std.sys.IoError { .. } => return .None }
+        if info.kind is .Dir {
+            agent_search_dir(mut st, p.abs, p.rel, 0u64)
+        } else {
+            agent_search_file(mut st, p.abs, p.rel)
+        }
+    }
+    if st.matches == 0u64 {
+        if st.full { return .Some("(no matches in the searched part; search limit reached)") }
+        return .Some("(no matches)")
+    }
+    if st.full { st.out.push("\n[... search truncated]") }
+    .Some(st.out)
+}
+
+priv fn agent_run_call(call: AgentProtoCall, root: str) -> Option<str> needs { std.sys.Fs } {
+    if call.name == "read" { return agent_tool_read(root, call.args) }
+    if call.name == "list" { return agent_tool_list(root, call.args) }
+    if call.name == "search" { return agent_tool_search(root, call.args) }
+    .None
+}
+
+/// Execute the read-only tool calls of `answer` below `root` and return the new
+/// transcript (assistant call + tool returns) for the next prompt. Returns ""
+/// on any error, unsupported tool (including write/edit), unsafe path, or when
+/// the transcript would exceed its bound; nothing is written or run.
+pub fn agent_continue(transcript: str, answer: str, root: str) -> str needs { std.sys.Fs } {
+    let .Some(calls) = agent_parse_answer(answer) else { return "" }
+    let .Some(clean_root) = agent_clean_root(root) else { return "" }
+    let .Some(msgs) = agent_transcript_decode(transcript) else { return "" }
+    let results: Vec<str> = []
+    for i in 0..calls.len() {
+        let .Some(result) = agent_run_call(calls[i], clean_root) else { return "" }
+        results.push(result)
+    }
+    msgs.push(AgentProtoMsg { role: "assistant", content: answer.clone() })
+    for i in 0..results.len() {
+        msgs.push(AgentProtoMsg { role: "tool", content: results[i].clone() })
+    }
+    if msgs.len() > AGENT_PROTO_MESSAGES_MAX { return "" }
+    let out = agent_transcript_encode(msgs)
+    if out.len() > AGENT_PROTO_TRANSCRIPT_MAX { return "" }
+    out
+}
+
+// ---------------------------------------------------------- edit review ---
+//
+// Opt-in editing with explicit consent in two steps. `write` and `edit` are
+// proposals only; `agent_continue` always refuses them. A proposal is exactly
+// one operation (one `write` or one `edit`, at most 8192 bytes):
+// - `write` creates a NEW plain file only (the target must not exist; creation
+//   uses OpenHow.CreateNew exclusively, never a replacement);
+// - `edit` replaces one exact occurrence in an existing regular UTF-8 text
+//   file of at most 8192 bytes (result at most 8192 bytes), with no symlink in
+//   any path component and no hidden component (name starting with '.').
+// `agent_review(answer, root)` validates everything without writing and
+// returns an `AgentReview` carrying the full, escaped, never-truncated preview
+// plus a snapshot of the initial content. The UI shows that preview. Only an
+// explicit user click calls `agent_apply_review(transcript, review)`, which
+// revalidates the proposal against the current disk, refuses if the initial
+// content changed (or the target now exists), prevalidates the transcript size
+// before writing anything, then writes and returns the next transcript.
+// Denying or failing writes nothing.
+
+pub struct AgentReview {
+    answer: str,
+    root: str,
+    preview: str,
+    kind: str,
+    rel: str,
+    abs: str,
+    before: str,
+    after: str,
+    note: str,
+}
+
+/// Normalise a proposal path: relative, no control byte, no `..`, no hidden
+/// component (a name starting with '.' other than the `.` navigation token).
+priv fn agent_review_rel(rel: str) -> Option<str> {
+    if rel.is_empty() || rel.len() > AGENT_PROTO_PATH_MAX { return .None }
+    if rel.byte(0u64) == 47u8 { return .None }
+    for i in 0..rel.len() {
+        let b = rel.byte(i)
+        if b < 32u8 || b == 127u8 { return .None }
+    }
+    let out = ""
+    let at = 0u64
+    while at < rel.len() {
+        let end = std.text.find_byte_in(rel, at, rel.len(), 47u8)
+        let comp = rel[at..end]
+        if !comp.is_empty() && comp != "." {
+            if comp == ".." { return .None }
+            if comp.len() > AGENT_PROTO_COMPONENT_MAX { return .None }
+            if comp.byte(0u64) == 46u8 { return .None }
+            if !out.is_empty() { out.push("/") }
+            out.push(comp.clone())
+        }
+        if end >= rel.len() { break }
+        at = end + 1u64
+    }
+    if out.is_empty() { return .None }
+    .Some(out)
+}
+
+/// Escape every control byte and backslash so the complete change can be shown
+/// on unambiguous lines with no hidden layout (non-ASCII UTF-8 is preserved).
+priv fn agent_review_escape(s: str) -> str {
+    let out = ""
+    let n = s.len()
+    let i = 0u64
+    while i < n {
+        let b = s.byte(i)
+        if b == 92u8 {
+            out.push("\\\\")
+            i += 1u64
+        } else if b == 10u8 {
+            out.push("\\n")
+            i += 1u64
+        } else if b == 13u8 {
+            out.push("\\r")
+            i += 1u64
+        } else if b == 9u8 {
+            out.push("\\t")
+            i += 1u64
+        } else if b < 32u8 || b == 127u8 {
+            out.push("\\x")
+            let hi = (b >> 4).to_u64()
+            let lo = (b & 15u8).to_u64()
+            if hi < 10u64 { out.push_scalar((48u64 + hi).to_u32()) } else { out.push_scalar((87u64 + hi).to_u32()) }
+            if lo < 10u64 { out.push_scalar((48u64 + lo).to_u32()) } else { out.push_scalar((87u64 + lo).to_u32()) }
+            i += 1u64
+        } else if b < 128u8 {
+            out.push(s[i..i + 1u64].clone())
+            i += 1u64
+        } else {
+            let step = if (b & 224u8) == 192u8 { 2u64 } else if (b & 240u8) == 224u8 { 3u64 } else { 4u64 }
+            let end = i + step
+            if end > n { end = n }
+            if !std.text.is_char_boundary(s, end) { end = n }
+            out.push(s[i..end].clone())
+            i = end
+        }
+    }
+    out
+}
+
+/// One escaped change line (`- text` / `+ text`); empty text stays a bare sign.
+priv fn agent_review_mark(sign: str, text: str) -> str {
+    let out = sign.clone()
+    if !text.is_empty() {
+        out.push(" ")
+        out.push(agent_review_escape(text))
+    }
+    out
+}
+
+/// Resolve a target that `write` may create: same component rules as
+/// `agent_resolve`, every parent must exist as a plain directory and an
+/// existing target must be a plain regular file (never dir, symlink, other).
+priv fn agent_resolve_new(root: str, rel: str) -> Option<AgentProtoPath> needs { std.sys.Fs } {
+    if rel.len() > AGENT_PROTO_PATH_MAX { return .None }
+    if rel.len() > 0u64 && rel.byte(0u64) == 47u8 { return .None }
+    for i in 0..rel.len() {
+        let b = rel.byte(i)
+        if b < 32u8 || b == 127u8 { return .None }
+    }
+    let parts: Vec<str> = []
+    let at = 0u64
+    while at < rel.len() {
+        let end = std.text.find_byte_in(rel, at, rel.len(), 47u8)
+        let comp = rel[at..end]
+        if comp.len() > 0u64 && comp != "." {
+            if comp == ".." { return .None }
+            if comp.len() > AGENT_PROTO_COMPONENT_MAX { return .None }
+            parts.push(comp.clone())
+        }
+        if end >= rel.len() { break }
+        at = end + 1u64
+    }
+    if parts.is_empty() { return .None }
+    let abs = root.clone()
+    let clean_rel = ""
+    for i in 0..parts.len() {
+        abs.push("/")
+        abs.push(parts[i].clone())
+        if !clean_rel.is_empty() { clean_rel.push("/") }
+        clean_rel.push(parts[i].clone())
+        if i + 1u64 < parts.len() {
+            let st = try { std.sys.Fs.lstat(abs)? } catch { std.sys.IoError { .. } => return .None }
+            if !(st.kind is .Dir) { return .None }
+        } else {
+            if !agent_safe_name(parts[i]) { return .None }
+            let existing: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(abs)?) } catch { std.sys.IoError { .. } => .None }
+            if existing is .Some(st) {
+                if !(st.kind is .File) { return .None }
+            }
+        }
+    }
+    .Some(AgentProtoPath { abs, rel: clean_rel })
+}
+
+/// Target of a `write` proposal: every parent must be a plain directory and
+/// the final name must be absent (lstat NotFound, so a dangling symlink is
+/// refused too). Hidden and escaping components are already rejected.
+priv fn agent_review_new_target(root: str, rel: str) -> Option<AgentProtoPath> needs { std.sys.Fs } {
+    let .Some(p) = agent_resolve_new(root, rel) else { return .None }
+    let occupied: Option<bool> = try {
+        let _ = std.sys.Fs.lstat(p.abs.clone())?
+        .Some(true)
+    } catch {
+        std.sys.IoError { kind, path: _ } if kind == std.sys.IoKind.NotFound => .Some(false),
+        std.sys.IoError { kind: _, path: _ } => .None,
+    }
+    let .Some(present) = occupied else { return .None }
+    if present { return .None }
+    .Some(p)
+}
+
+priv fn agent_remove_quiet(path: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// Validate one proposal against the current disk without writing anything and
+/// build its full review (escaped preview + snapshot for revalidation).
+priv fn agent_review_build(answer: str, root: str) -> Option<AgentReview> needs { std.sys.Fs } {
+    if answer.is_empty() || answer.len() > AGENT_PROTO_ANSWER_MAX { return .None }
+    let .Some(clean_root) = agent_clean_root(root) else { return .None }
+    let .Some(calls) = agent_parse_answer(answer) else { return .None }
+    if calls.len() != 1u64 { return .None }
+    let call = calls[0]
+    if call.name == "write" {
+        if !agent_args_ok(call.args, "path", "content", "") { return .None }
+        let .Some(rel_raw) = agent_arg(call.args, "path") else { return .None }
+        let .Some(content) = agent_arg(call.args, "content") else { return .None }
+        if content.len() > AGENT_REVIEW_OP_MAX { return .None }
+        let .Some(rel) = agent_review_rel(rel_raw) else { return .None }
+        let .Some(p) = agent_review_new_target(clean_root, rel) else { return .None }
+        let preview = "write ${p.rel} (${content.len()} bytes)\n${agent_review_mark("+", content.clone())}"
+        let note = "Created ${p.rel} (${content.len()} bytes)"
+        return .Some(AgentReview {
+            answer: answer.clone(),
+            root: clean_root.clone(),
+            preview,
+            kind: "write",
+            rel: p.rel.clone(),
+            abs: p.abs.clone(),
+            before: "",
+            after: content,
+            note,
+        })
+    }
+    if call.name == "edit" {
+        if !agent_args_ok(call.args, "path", "old_string", "new_string") { return .None }
+        let .Some(rel_raw) = agent_arg(call.args, "path") else { return .None }
+        let .Some(old) = agent_arg(call.args, "old_string") else { return .None }
+        let .Some(new) = agent_arg(call.args, "new_string") else { return .None }
+        if old.is_empty() { return .None }
+        if old.len() > AGENT_REVIEW_OP_MAX || new.len() > AGENT_REVIEW_OP_MAX { return .None }
+        let .Some(rel) = agent_review_rel(rel_raw) else { return .None }
+        let .Some(p) = agent_resolve(clean_root, rel, .File) else { return .None }
+        let .Some(head) = agent_read_head(p.abs, AGENT_REVIEW_OP_MAX) else { return .None }
+        if head.cut { return .None }
+        let before = head.text.clone()
+        let .Some(first) = agent_find(before, old, 0u64) else { return .None }
+        if agent_find(before, old, first + 1u64) is .Some(_) { return .None }
+        let after = before[0..first].clone()
+        after.push(new.clone())
+        after.push(before[first + old.len() ..].clone())
+        if after.len() > AGENT_REVIEW_OP_MAX { return .None }
+        let preview = "edit ${p.rel} (${before.len()} -> ${after.len()} bytes)\n${agent_review_mark("-", old.clone())}\n${agent_review_mark("+", new.clone())}"
+        let note = "Edited ${p.rel} (${after.len()} bytes)"
+        return .Some(AgentReview {
+            answer: answer.clone(),
+            root: clean_root.clone(),
+            preview,
+            kind: "edit",
+            rel: p.rel.clone(),
+            abs: p.abs.clone(),
+            before,
+            after,
+            note,
+        })
+    }
+    .None
+}
+
+/// Step 1 of the explicit edit approval: inspect one `write`/`edit` proposal
+/// without touching the disk. Returns the review to display in full, or None
+/// when the answer is not exactly one valid, safe, in-bounds operation.
+pub fn agent_review(answer: str, root: str) -> Option<AgentReview> needs { std.sys.Fs } {
+    agent_review_build(answer, root)
+}
+
+/// Step 2, called only from the explicit user approval action: revalidate the
+/// proposal against the current disk (refuse if the target appeared or the
+/// file content is no longer the reviewed one), prevalidate the next transcript
+/// size (nothing is written when it would exceed its bounds), then write.
+/// `write` uses OpenHow.CreateNew only (never replaces); `edit` atomically
+/// replaces the verified regular file. Returns the next transcript or "".
+pub fn agent_apply_review(transcript: str, review: AgentReview) -> str needs { std.sys.Fs } {
+    let .Some(clean_root) = agent_clean_root(review.root.clone()) else { return "" }
+    if clean_root != review.root { return "" }
+    let .Some(msgs) = agent_transcript_decode(transcript) else { return "" }
+    let .Some(fresh) = agent_review_build(review.answer.clone(), clean_root.clone()) else { return "" }
+    if fresh.root != review.root || fresh.kind != review.kind || fresh.rel != review.rel ||
+        fresh.abs != review.abs || fresh.before != review.before || fresh.after != review.after ||
+        fresh.preview != review.preview || fresh.note != review.note {
+        return ""
+    }
+    // Prevalidate the whole next transcript before any write.
+    msgs.push(AgentProtoMsg { role: "assistant", content: fresh.answer.clone() })
+    msgs.push(AgentProtoMsg { role: "tool", content: fresh.note.clone() })
+    if msgs.len() > AGENT_PROTO_MESSAGES_MAX { return "" }
+    let out = agent_transcript_encode(msgs)
+    if out.len() > AGENT_PROTO_TRANSCRIPT_MAX { return "" }
+    if fresh.kind == "write" {
+        let data = std.bytes.of_str(fresh.after.clone())
+        let fd = try {
+            std.sys.Fs.open_mode_os(std.path.OsPath.from_str(fresh.abs.clone()), std.sys.OpenHow.CreateNew, 0o600u32)?
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => return "",
+        }
+        let regular = try {
+            let st = std.sys.Fs.stat_fd(fd)?
+            st.kind is .File
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => false,
+        }
+        if !regular {
+            std.sys.Fs.close_quiet(move fd)
+            agent_remove_quiet(fresh.abs.clone())
+            return ""
+        }
+        let wrote = try {
+            std.sys.Fs.write_all(fd, data.view_of())?
+            true
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => false,
+        }
+        if !wrote {
+            std.sys.Fs.close_quiet(move fd)
+            agent_remove_quiet(fresh.abs.clone())
+            return ""
+        }
+        let closed = try {
+            std.sys.Fs.close(move fd)?
+            true
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => false,
+        }
+        if !closed {
+            agent_remove_quiet(fresh.abs.clone())
+            return ""
+        }
+        return out
+    }
+    // edit: fresh already re-read and verified the current regular file,
+    // bounded text and exact initial content. Keep its Unix rwx bits (mode &
+    // 0o777) on the atomic replacement; no setuid/sticky bit is carried over.
+    let st = try {
+        std.sys.Fs.lstat(fresh.abs.clone())?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => return "",
+    }
+    if !(st.kind is .File) { return "" }
+    let mode = st.mode.to_u32() & 511u32
+    let data = std.bytes.of_str(fresh.after.clone())
+    let af = try {
+        std.sys.AtomicFile.create(fresh.abs.clone(), mode)?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => return "",
+    }
+    let wrote = try {
+        af.write_all(data.view_of())?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+    if !wrote {
+        af.abort()
+        return ""
+    }
+    let committed = try {
+        af.commit()?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+    if !committed { return "" }
+    out
+}
+
+/// True when the answer is a single well-formed `write` or `edit` proposal
+/// (routing hint for the UI; `agent_review` does the full validation).
+pub fn agent_is_edit(answer: str) -> bool {
+    let .Some(calls) = agent_parse_answer(answer) else { return false }
+    if calls.len() != 1u64 { return false }
+    calls[0].name == "write" || calls[0].name == "edit"
+}

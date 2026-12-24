@@ -1,0 +1,529 @@
+/// Isolated CPU handler tests with an in-memory Engine double and parsed HTTP
+/// bytes. No socket, child process, model loader, GPU or window is touched.
+namespace trellis_server
+
+pub struct MockEngine {
+    pub lines: Vec<str>,
+    pub sent: Vec<str>,
+    pub pos: u64,
+    /// 0: exhausted script is a poll timeout; 1: EOF; 2: I/O failure.
+    pub ending: u8,
+}
+
+impl Engine for MockEngine {
+    fn submit(mut e: Self, line: str) -> bool {
+        e.sent.push(line.clone())
+        true
+    }
+
+    fn next_event(mut e: Self, timeout_ms: u64) -> EnginePoll {
+        let _ = timeout_ms
+        if e.pos < e.lines.len() {
+            let i = e.pos
+            e.pos += 1u64
+            return EnginePoll.Event { line: e.lines[i].clone() }
+        }
+        if e.ending == 1u8 { return EnginePoll.Eof }
+        if e.ending == 2u8 { return EnginePoll.Failed }
+        EnginePoll.Timeout
+    }
+}
+
+priv const TEST_CREATED: u64 = 1_700_000_000u64
+priv const TEST_TOKEN: str = "test-token"
+priv const TEST_MODEL: str = "local/trellis"
+
+priv fn svg(value: str) -> std.json.Value {
+    std.json.Value.Str { value: value.clone() }
+}
+
+priv fn usage_line(rid: str, used: u64, limit: u64) -> str {
+    let o = std.json.object()
+    o.push("type", svg("context_usage"))
+    o.push("request_id", svg(rid))
+    o.push("used_tokens", std.json.Value.from_u64(used))
+    o.push("context_limit", std.json.Value.from_u64(limit))
+    std.json.encode<std.json.Value>(o.finish())
+}
+
+priv fn delta_line(rid: str, text: str) -> str {
+    let o = std.json.object()
+    o.push("type", svg("delta"))
+    o.push("request_id", svg(rid))
+    o.push("phase", svg("answer"))
+    o.push("text", svg(text))
+    std.json.encode<std.json.Value>(o.finish())
+}
+
+priv fn complete_line(rid: str, prompt: u64, generated: u64, reason: str, answer: str) -> str {
+    let stats = std.json.object()
+    stats.push("prompt_tokens", std.json.Value.from_u64(prompt))
+    stats.push("generated_tokens", std.json.Value.from_u64(generated))
+    stats.push("cached_prompt_tokens", std.json.Value.from_u64(0u64))
+    let o = std.json.object()
+    o.push("type", svg("complete"))
+    o.push("request_id", svg(rid))
+    o.push("stats", stats.finish())
+    o.push("stop_reason", svg(reason))
+    o.push("assistant_context", svg(answer))
+    std.json.encode<std.json.Value>(o.finish())
+}
+
+priv fn error_line(rid: str, message: str) -> str {
+    let o = std.json.object()
+    o.push("type", svg("error"))
+    o.push("request_id", svg(rid))
+    o.push("message", svg(message))
+    std.json.encode<std.json.Value>(o.finish())
+}
+
+priv fn new_api(move lines: Vec<str>, cfg: Config) -> Api<MockEngine> {
+    let engine = MockEngine { lines: move lines, sent: Vec.new<str>(), pos: 0u64, ending: 0u8 }
+    Api.new(move engine, TEST_TOKEN, TEST_MODEL, TEST_CREATED, cfg)
+}
+
+priv fn new_api_ending(move lines: Vec<str>, cfg: Config, ending: u8) -> Api<MockEngine> {
+    let engine = MockEngine { lines: move lines, sent: Vec.new<str>(), pos: 0u64, ending }
+    Api.new(move engine, TEST_TOKEN, TEST_MODEL, TEST_CREATED, cfg)
+}
+
+priv fn conn_one() -> http.ConnId {
+    http.ConnId { slot: 1u32, gen: 1u32 }
+}
+
+priv fn request_text(method: str, path: str, auth: Option<str>, body: str) -> str {
+    let out = "$method $path HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n"
+    match auth {
+        .Some(value) => {
+            out.push("Authorization: ")
+            out.push(value)
+            out.push("\r\n")
+        },
+        .None => {}
+    }
+    out.push("Content-Type: application/json\r\nContent-Length: ")
+    out.push_u64(body.len())
+    out.push("\r\n\r\n")
+    out.push(body)
+    out
+}
+
+priv fn dispatch_handler<H: http.StreamHandler + ?Discard>(
+    mut h: H,
+    conn: http.ConnId,
+    req: http.WireRequest,
+    rx: [u8],
+    date: [u8],
+    close: bool,
+    mut tx: std.bytes.Bytes,
+) -> http.StreamAction {
+    h.handle(conn, req, rx, date, close, mut tx)
+}
+
+pub struct CallResult {
+    pub raw: str,
+    pub action: http.StreamAction,
+}
+
+priv fn call_api(
+    mut api: Api<MockEngine>,
+    method: str,
+    path: str,
+    auth: Option<str>,
+    body: str,
+    conn: http.ConnId,
+) -> CallResult fails { std.Malformed } {
+    let raw_request = request_text(method, path, auth, body)
+    let rx = std.bytes.of_str(raw_request)
+    let scan = 0u64
+    let parsed = http.next_request_with_limits(rx.view_of(), mut scan, http.ConnLimits { max_body: 1_048_576u64 })
+    let req = match parsed {
+        http.Parsed.Whole { req } => req,
+        _ => fail std.Malformed { at: 0 },
+    }
+    let date: [u8] = b"Date: Thu, 01 Jan 1970 00:00:00 GMT\r\n"
+    let tx = std.bytes.Bytes.new()
+    let action = dispatch_handler(mut api, conn, req, rx.view_of(), date, true, mut tx)
+    let raw_response = std.bytes.Bytes.to_str(tx)?
+    CallResult { raw: raw_response, action }
+}
+
+priv fn post_chat(mut api: Api<MockEngine>, body: str) -> CallResult fails { std.Malformed } {
+    let conn = conn_one()
+    call_api(mut api, "POST", "/v1/chat/completions", Option.Some("Bearer test-token"), body, conn)?
+}
+
+priv fn status_of(raw: str) -> u64 {
+    let digits = raw[9..12]
+    std.num.parse_u64(digits) ?? 0u64
+}
+
+priv fn body_of(raw: str) -> str fails { std.NotFound } {
+    let at = raw.find("\r\n\r\n")?
+    raw[at + 4u64..raw.len()].clone()
+}
+
+priv fn json_body(raw: str) -> std.json.Value fails { std.NotFound, std.json.Bad } {
+    let body = body_of(raw)?
+    std.json.decode_value_bytes(std.bytes.of_str(body), 32)?
+}
+
+priv fn text_field(value: std.json.Value, key: str) -> str {
+    if value.get_view(key) is .Some(field) && field.as_str() is .Some(text) { return text.clone() }
+    ""
+}
+
+priv fn u64_field(value: std.json.Value, key: str) -> u64 {
+    if value.get_view(key) is .Some(field) && field.as_u64() is .Some(n) { return n }
+    0u64
+}
+
+priv fn object_field(value: std.json.Value, key: str) -> std.json.Value {
+    if value.get_view(key) is .Some(field) { return field.to_owned() }
+    std.json.Value.Null
+}
+
+priv fn array_at(value: std.json.Value, index: u64) -> std.json.Value {
+    if value.at_view(index) is .Some(item) { return item.to_owned() }
+    std.json.Value.Null
+}
+
+priv fn array_field(value: std.json.Value, key: str) -> std.json.Value {
+    object_field(value, key)
+}
+
+priv fn error_code(doc: std.json.Value) -> str {
+    text_field(object_field(doc, "error"), "code")
+}
+
+priv fn error_param(doc: std.json.Value) -> str {
+    text_field(object_field(doc, "error"), "param")
+}
+
+priv fn first_choice(doc: std.json.Value) -> std.json.Value {
+    let choices = array_field(doc, "choices")
+    if choices.at_view(0u64) is .Some(choice) { return choice.to_owned() }
+    std.json.Value.Null
+}
+
+priv fn completion_text(doc: std.json.Value) -> str {
+    let choice = first_choice(doc)
+    text_field(object_field(choice, "message"), "content")
+}
+
+priv fn completion_finish(doc: std.json.Value) -> str {
+    let choice = first_choice(doc)
+    text_field(choice, "finish_reason")
+}
+
+test "HTTP facade requires bearer auth for every route and advertises models" {
+    let lines: Vec<str> = []
+    let api = new_api(move lines, Config {})
+    let conn = conn_one()
+
+    let missing = call_api(mut api, "GET", "/v1/models", Option.None, "", conn)?
+    assert status_of(missing.raw) == 401u64
+    assert missing.raw.contains("WWW-Authenticate: Bearer\r\n")
+    assert missing.raw.contains("Content-Type: application/json\r\n")
+    let missing_doc = json_body(missing.raw)?
+    assert error_code(missing_doc) == "invalid_api_key"
+    assert api.engine.sent.len() == 0u64
+
+    let wrong = call_api(mut api, "GET", "/v1/models", Option.Some("Bearer wrong"), "", conn)?
+    assert status_of(wrong.raw) == 401u64
+    assert api.engine.sent.len() == 0u64
+
+    let ok = call_api(mut api, "GET", "/v1/models", Option.Some("Bearer test-token"), "", conn)?
+    assert status_of(ok.raw) == 200u64
+    let doc = json_body(ok.raw)?
+    assert text_field(doc, "object") == "list"
+    let data = array_field(doc, "data")
+    assert data.len() == 1u64
+    let model = array_at(data, 0u64)
+    assert text_field(model, "id") == TEST_MODEL
+    assert text_field(model, "object") == "model"
+    assert text_field(model, "owned_by") == "trellis-blood"
+    assert u64_field(model, "created") == TEST_CREATED
+
+    let lower = call_api(mut api, "GET", "/v1/models", Option.Some("bearer test-token"), "", conn)?
+    assert status_of(lower.raw) == 200u64
+
+    let unknown = call_api(mut api, "GET", "/unknown", Option.Some("Bearer test-token"), "", conn)?
+    assert status_of(unknown.raw) == 404u64 && error_code(json_body(unknown.raw)?) == "not_found"
+
+    let post_models = call_api(mut api, "POST", "/v1/models", Option.Some("Bearer test-token"), "{}", conn)?
+    assert status_of(post_models.raw) == 405u64 && error_code(json_body(post_models.raw)?) == "method_not_allowed"
+
+    let get_chat = call_api(mut api, "GET", "/v1/chat/completions", Option.Some("Bearer test-token"), "", conn)?
+    assert status_of(get_chat.raw) == 405u64
+}
+
+test "non-streaming chat maps a real bridge turn to an OpenAI completion" {
+    let lines: Vec<str> = []
+    lines.push(usage_line("trellis-1", 3u64, 2048u64))
+    lines.push(delta_line("trellis-1", "Hi"))
+    lines.push(delta_line("trellis-1", "!"))
+    lines.push(complete_line("trellis-1", 4u64, 2u64, "stop", "Hi!"))
+    let api = new_api(move lines, Config {})
+    let body = r#"{"model":"local/trellis","messages":[{"role":"user","content":"hi"}],"max_tokens":16}"#
+    let res = post_chat(mut api, body)?
+    assert status_of(res.raw) == 200u64
+    assert res.raw.contains("Content-Type: application/json\r\n")
+    let doc = json_body(res.raw)?
+    assert text_field(doc, "object") == "chat.completion"
+    assert text_field(doc, "id") == "chatcmpl-1"
+    assert text_field(doc, "model") == TEST_MODEL
+    assert u64_field(doc, "created") == TEST_CREATED
+    assert completion_text(doc) == "Hi!"
+    assert completion_finish(doc) == "stop"
+    let usage = object_field(doc, "usage")
+    assert u64_field(usage, "prompt_tokens") == 4u64
+    assert u64_field(usage, "completion_tokens") == 2u64
+    assert u64_field(usage, "total_tokens") == 6u64
+
+    assert api.engine.sent.len() == 1u64
+    let sent = std.json.decode_value_bytes(std.bytes.of_str(api.engine.sent[0]), 32)?
+    assert text_field(sent, "type") == "generate"
+    assert text_field(sent, "request_id") == "trellis-1"
+    assert u64_field(sent, "max_tokens") == 16u64
+    let messages = array_field(sent, "messages")
+    let message = array_at(messages, 0u64)
+    assert text_field(message, "role") == "user" && text_field(message, "content") == "hi"
+    assert !Api.active(api)
+}
+
+test "non-streaming chat preserves the length finish reason" {
+    let lines: Vec<str> = []
+    lines.push(delta_line("trellis-1", "abc"))
+    lines.push(complete_line("trellis-1", 2u64, 3u64, "length", "abc"))
+    let api = new_api(move lines, Config {})
+    let res = post_chat(mut api, r#"{"model":"local/trellis","messages":[{"role":"user","content":"hi"}],"max_tokens":3}"#)?
+    assert status_of(res.raw) == 200u64
+    let doc = json_body(res.raw)?
+    assert completion_text(doc) == "abc" && completion_finish(doc) == "length"
+    assert u64_field(object_field(doc, "usage"), "total_tokens") == 5u64
+}
+
+test "non-streaming validation failures return OpenAI errors without touching the engine" {
+    let cfg = Config {}
+    let cases: Vec<str> = []
+    cases.push(r#"{"model":"local/other","messages":[{"role":"user","content":"hi"}]}"#)
+    cases.push(r#"{"model":"local/trellis","messages":[{"role":"user","content":"hi"}],"n":2}"#)
+    cases.push(r#"{"model":"local/trellis","messages":[{"role":"user","content":"hi"}],"frequency_penalty":0.5}"#)
+    cases.push(r#"{"model":"local/trellis","messages":[{"role":"user","content":"hi"}],"seed":-1}"#)
+    cases.push(r#"{"model":"local/trellis","messages":[{"role":"developer","content":"x"},{"role":"user","content":"hi"}]}"#)
+    cases.push(r#"{"model":"local/trellis","messages":[{"role":"user","content":"hi"},{"role":"system","content":"x"},{"role":"user","content":"hi"}]}"#)
+    cases.push(r#"{"model":"local/trellis","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"x"}]}"#)
+    cases.push(r#"{"model":"local/trellis","messages":[{"role":"user","content":"hi"}],"tools":[]}"#)
+    cases.push("not json")
+    let expected_status: [u64; 9] = [404u64, 400u64, 400u64, 400u64, 400u64, 400u64, 400u64, 400u64, 400u64]
+    let expected_code: [str; 9] = [
+        "model_not_found", "invalid_value", "invalid_value", "invalid_value", "invalid_value",
+        "invalid_value", "invalid_value", "unknown_parameter", "invalid_json",
+    ]
+    let expected_param: [str; 9] = ["model", "n", "frequency_penalty", "seed", "messages[0].role", "messages[1].role", "messages", "tools", ""]
+    for i in 0..cases.len() {
+        let lines: Vec<str> = []
+        let api = new_api(move lines, cfg)
+        let res = post_chat(mut api, cases[i])?
+        let doc = json_body(res.raw)?
+        assert status_of(res.raw) == expected_status[i]
+        assert error_code(doc) == expected_code[i]
+        assert error_param(doc) == expected_param[i]
+        assert api.engine.sent.len() == 0u64
+    }
+}
+
+test "configured body and token limits return 413 and 400 before engine submission" {
+    let cfg = Config { max_body_bytes: 64u64, max_tokens_cap: 8u64 }
+    let api = new_api(Vec.new<str>(), cfg)
+    let large_body = r#"{"model":"local/trellis","messages":[{"role":"user","content":"this request is deliberately longer than sixty-four bytes"}]}"#
+    let too_large = post_chat(mut api, large_body)?
+    assert status_of(too_large.raw) == 413u64
+    assert error_code(json_body(too_large.raw)?) == "request_too_large"
+    assert api.engine.sent.len() == 0u64
+
+    let small_cfg = Config { max_tokens_cap: 8u64 }
+    let limited = new_api(Vec.new<str>(), small_cfg)
+    let over = post_chat(mut limited, r#"{"model":"local/trellis","messages":[{"role":"user","content":"hi"}],"max_tokens":9}"#)?
+    assert status_of(over.raw) == 400u64
+    let doc = json_body(over.raw)?
+    assert error_code(doc) == "invalid_value" && error_param(doc) == "max_tokens"
+    assert api.engine.sent.len() == 0u64
+}
+
+test "streaming chat emits OpenAI SSE chunks in order including usage and DONE" {
+    let lines: Vec<str> = []
+    lines.push(usage_line("trellis-1", 3u64, 2048u64))
+    lines.push(delta_line("trellis-1", "Hel"))
+    lines.push(delta_line("trellis-1", "lo\n"))
+    lines.push(complete_line("trellis-1", 5u64, 2u64, "stop", "Hello\n"))
+    let api = new_api(move lines, Config {})
+    let conn = conn_one()
+    let body = r#"{"model":"local/trellis","messages":[{"role":"user","content":"hi"}],"stream":true,"stream_options":{"include_usage":true},"max_tokens":16}"#
+    let res = post_chat(mut api, body)?
+    assert status_of(res.raw) == 200u64
+    assert res.raw.contains("Content-Type: text/event-stream\r\n")
+    assert res.raw.contains("Cache-Control: no-cache\r\n")
+    assert res.raw.contains("Connection: close\r\n")
+    assert !res.raw.contains("Content-Length:")
+    match res.action {
+        http.StreamAction.StartSse { config } => {
+            assert config.max_queue_bytes == 262_144u64
+        },
+        _ => assert false,
+    }
+
+    api.pump()
+    assert !Api.active(api)
+    let frames: Vec<StreamFrame> = Api.take_frames(mut api)
+    assert frames.len() == 6u64
+    let actual = ""
+    for i in 0..frames.len() {
+        assert frames[i].conn_id == conn
+        assert frames[i].close_after == (i == 5u64)
+        actual.push(frames[i].bytes)
+    }
+    let expected = llm_api.chunk_sse("chatcmpl-1", TEST_CREATED, TEST_MODEL, 0u64, Option.Some(llm_api.Role.Assistant), Option.None, Option.None)
+    expected.push(llm_api.chunk_sse("chatcmpl-1", TEST_CREATED, TEST_MODEL, 0u64, Option.None, Option.Some("Hel"), Option.None))
+    expected.push(llm_api.chunk_sse("chatcmpl-1", TEST_CREATED, TEST_MODEL, 0u64, Option.None, Option.Some("lo\n"), Option.None))
+    expected.push(llm_api.chunk_sse("chatcmpl-1", TEST_CREATED, TEST_MODEL, 0u64, Option.None, Option.None, Option.Some(llm_api.FinishReason.Stop)))
+    expected.push(llm_api.usage_chunk_sse("chatcmpl-1", TEST_CREATED, TEST_MODEL, llm_api.Usage.new(5u64, 2u64)))
+    expected.push(llm_api.done_sse())
+    assert actual == expected
+    let second = llm_api.chunk_sse("chatcmpl-1", TEST_CREATED, TEST_MODEL, 0u64, Option.None, Option.Some("lo\n"), Option.None)
+    assert second.find("\n\n")? == second.len() - 2u64
+    assert frames[2].bytes == second
+}
+
+test "streaming without usage omits usage chunk and preserves finish length" {
+    let lines: Vec<str> = []
+    lines.push(delta_line("trellis-1", "a\nb"))
+    lines.push(complete_line("trellis-1", 2u64, 4u64, "length", "a\nb"))
+    let api = new_api(move lines, Config {})
+    let body = r#"{"model":"local/trellis","messages":[{"role":"user","content":"hi"}],"stream":true,"max_tokens":4}"#
+    let res = post_chat(mut api, body)?
+    assert status_of(res.raw) == 200u64
+    api.pump()
+    assert !Api.active(api)
+    let frames = Api.take_frames(mut api)
+    assert frames.len() == 4u64
+    let actual = ""
+    for i in 0..frames.len() { actual.push(frames[i].bytes) }
+    let expected = llm_api.chunk_sse("chatcmpl-1", TEST_CREATED, TEST_MODEL, 0u64, Option.Some(llm_api.Role.Assistant), Option.None, Option.None)
+    expected.push(llm_api.chunk_sse("chatcmpl-1", TEST_CREATED, TEST_MODEL, 0u64, Option.None, Option.Some("a\nb"), Option.None))
+    expected.push(llm_api.chunk_sse("chatcmpl-1", TEST_CREATED, TEST_MODEL, 0u64, Option.None, Option.None, Option.Some(llm_api.FinishReason.Length)))
+    expected.push(llm_api.done_sse())
+    assert actual == expected
+}
+
+test "one in-flight turn returns 429, client disconnect drains the bridge, then work resumes" {
+    let lines: Vec<str> = []
+    lines.push(delta_line("trellis-1", "one"))
+    lines.push(complete_line("trellis-1", 3u64, 1u64, "stop", "one"))
+    let api = new_api(move lines, Config {})
+    let conn = conn_one()
+    let req_body = r#"{"model":"local/trellis","messages":[{"role":"user","content":"hi"}],"stream":true}"#
+    let res = post_chat(mut api, req_body)?
+    assert status_of(res.raw) == 200u64
+    let busy = post_chat(mut api, r#"{"model":"local/trellis","messages":[{"role":"user","content":"second"}]}"#)?
+    assert status_of(busy.raw) == 429u64
+    assert error_code(json_body(busy.raw)?) == "server_busy"
+    assert api.engine.sent.len() == 1u64
+
+    // Client goes away: queued frames are discarded, bridge continues to be drained.
+    api.on_stream_close(conn, http.StreamCloseReason.PeerClosed)
+    assert Api.active(api)
+    api.pump()
+    assert !Api.active(api)
+    let drained = Api.take_frames(mut api)
+    assert drained.len() == 0u64
+
+    // The drained engine is free and can serve the next turn.
+    api.engine.lines.push(delta_line("trellis-2", "two"))
+    api.engine.lines.push(complete_line("trellis-2", 2u64, 1u64, "stop", "two"))
+    let next = post_chat(mut api, r#"{"model":"local/trellis","messages":[{"role":"user","content":"again"}]}"#)?
+    assert status_of(next.raw) == 200u64
+    assert completion_text(json_body(next.raw)?) == "two"
+    assert text_field(json_body(next.raw)?, "id") == "chatcmpl-2"
+    assert api.engine.sent.len() == 2u64
+}
+
+test "bridge error events return 502 but leave the engine usable" {
+    let lines: Vec<str> = []
+    lines.push(error_line("trellis-1", "first failed"))
+    lines.push(delta_line("trellis-2", "ok"))
+    lines.push(complete_line("trellis-2", 1u64, 1u64, "stop", "ok"))
+    let api = new_api(move lines, Config {})
+    let first = post_chat(mut api, r#"{"model":"local/trellis","messages":[{"role":"user","content":"one"}]}"#)?
+    assert status_of(first.raw) == 502u64
+    let first_doc = json_body(first.raw)?
+    assert error_code(first_doc) == "engine_error"
+    assert text_field(object_field(first_doc, "error"), "message").contains("first failed")
+    assert !Api.active(api)
+
+    let second = post_chat(mut api, r#"{"model":"local/trellis","messages":[{"role":"user","content":"two"}]}"#)?
+    assert status_of(second.raw) == 200u64
+    assert completion_text(json_body(second.raw)?) == "ok"
+    assert api.engine.sent.len() == 2u64
+}
+
+test "mid-stream protocol error emits an SSE error envelope and DONE then blocks the engine" {
+    let lines: Vec<str> = []
+    lines.push(delta_line("trellis-1", "par"))
+    lines.push(complete_line("trellis-1", 2u64, 1u64, "stop", "different"))
+    let api = new_api(move lines, Config {})
+    let req_body = r#"{"model":"local/trellis","messages":[{"role":"user","content":"hi"}],"stream":true}"#
+    let res = post_chat(mut api, req_body)?
+    assert status_of(res.raw) == 200u64
+    api.pump()
+    assert !Api.active(api)
+    let frames = Api.take_frames(mut api)
+    assert frames.len() == 3u64
+    let protocol = protocol_error("complete text does not match streamed deltas")
+    assert frames[2].bytes == sse_error_tail(protocol)
+    assert frames[2].close_after
+
+    let blocked = post_chat(mut api, r#"{"model":"local/trellis","messages":[{"role":"user","content":"again"}]}"#)?
+    assert status_of(blocked.raw) == 503u64
+    assert error_code(json_body(blocked.raw)?) == "engine_unavailable"
+    assert api.engine.sent.len() == 1u64
+}
+
+test "stream timeout emits 504 error frame and DONE, and non-stream timeout returns 504 JSON" {
+    let cfg = Config { turn_timeout_ms: 0u64 }
+    let lines: Vec<str> = []
+    lines.push(delta_line("trellis-1", "never"))
+    let api = new_api(move lines, cfg)
+    let req_body = r#"{"model":"local/trellis","messages":[{"role":"user","content":"hi"}],"stream":true}"#
+    let res = post_chat(mut api, req_body)?
+    assert status_of(res.raw) == 200u64
+    api.pump()
+    assert !Api.active(api)
+    let frames = Api.take_frames(mut api)
+    assert frames.len() == 2u64
+    assert frames[0].bytes == llm_api.chunk_sse("chatcmpl-1", TEST_CREATED, TEST_MODEL, 0u64, Option.Some(llm_api.Role.Assistant), Option.None, Option.None)
+    assert frames[1].bytes == sse_error_tail(engine_timeout_error())
+    assert frames[1].close_after
+    let blocked = post_chat(mut api, r#"{"model":"local/trellis","messages":[{"role":"user","content":"again"}]}"#)?
+    assert status_of(blocked.raw) == 503u64
+
+    let sync_api = new_api(Vec.new<str>(), cfg)
+    let timed = post_chat(mut sync_api, r#"{"model":"local/trellis","messages":[{"role":"user","content":"hi"}]}"#)?
+    assert status_of(timed.raw) == 504u64
+    assert error_code(json_body(timed.raw)?) == "engine_timeout"
+    assert api.engine.sent.len() == 1u64
+}
+
+test "engine EOF during a synchronous turn returns 502 and poisons further turns" {
+    let api = new_api_ending(Vec.new<str>(), Config { turn_timeout_ms: 1_000u64 }, 1u8)
+    let res = post_chat(mut api, r#"{"model":"local/trellis","messages":[{"role":"user","content":"hi"}]}"#)?
+    assert status_of(res.raw) == 502u64
+    assert error_code(json_body(res.raw)?) == "engine_error"
+    assert api.engine.sent.len() == 1u64
+
+    let blocked = post_chat(mut api, r#"{"model":"local/trellis","messages":[{"role":"user","content":"again"}]}"#)?
+    assert status_of(blocked.raw) == 503u64
+    assert error_code(json_body(blocked.raw)?) == "engine_unavailable"
+    assert api.engine.sent.len() == 1u64
+}

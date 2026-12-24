@@ -1,0 +1,279 @@
+/// Deterministic greedy argmax over FP32 logits on Apple Metal.
+///
+/// A `Greedy` owns two ping-pong partial buffers sized for its `capacity` and
+/// one 16-byte result buffer. Each encode dispatches a hierarchical reduction
+/// onto the caller's compute encoder without allocating Metal resources.
+namespace sampling_metal
+
+const TILE: u64 = 4096
+const THREADS: u64 = 256
+const PARTIAL_BYTES: u64 = 16
+const RESULT_BYTES: u64 = 16
+const MAX_COUNT: u64 = 4294967295
+
+const SAMPLING_MSL: str = """
+#include <metal_stdlib>
+using namespace metal;
+
+struct ArgmaxPartial {
+    float value;
+    uint index;
+    uint bad;
+    uint pad;
+};
+
+struct ArgmaxStage {
+    uint count;
+};
+
+constant uint ARGMAX_TILE = 4096u;
+
+inline ArgmaxPartial argmax_empty() {
+    ArgmaxPartial p;
+    p.value = as_type<float>(0xff800000u);
+    p.index = 0xffffffffu;
+    p.bad = 0u;
+    p.pad = 0u;
+    return p;
+}
+
+// Any NaN or infinity, including a finite-looking payload hidden by a
+// noncanonical bit pattern, invalidates the whole row.
+inline ArgmaxPartial argmax_consider(ArgmaxPartial p, float v, uint index) {
+    if ((as_type<uint>(v) & 0x7f800000u) == 0x7f800000u) {
+        p.bad = 1u;
+        return p;
+    }
+    if (p.index == 0xffffffffu || v > p.value || (v == p.value && index < p.index)) {
+        p.value = v;
+        p.index = index;
+    }
+    return p;
+}
+
+inline ArgmaxPartial argmax_combine(ArgmaxPartial a, ArgmaxPartial b) {
+    ArgmaxPartial r;
+    r.bad = a.bad | b.bad;
+    r.pad = 0u;
+    if (a.index == 0xffffffffu) {
+        r.value = b.value;
+        r.index = b.index;
+    } else if (b.index == 0xffffffffu) {
+        r.value = a.value;
+        r.index = a.index;
+    } else if (a.value > b.value || (a.value == b.value && a.index < b.index)) {
+        r.value = a.value;
+        r.index = a.index;
+    } else {
+        r.value = b.value;
+        r.index = b.index;
+    }
+    return r;
+}
+
+inline ArgmaxPartial argmax_group_reduce(ArgmaxPartial p, threadgroup ArgmaxPartial* sh, uint tid) {
+    sh[tid] = p;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            sh[tid] = argmax_combine(sh[tid], sh[tid + stride]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    return sh[0];
+}
+
+kernel void argmax_logits(device const float* logits [[buffer(0)]],
+                          device ArgmaxPartial* out [[buffer(1)]],
+                          constant ArgmaxStage& stage [[buffer(2)]],
+                          uint group [[threadgroup_position_in_grid]],
+                          uint tid [[thread_index_in_threadgroup]]) {
+    uint start = group * ARGMAX_TILE;
+    uint remaining = stage.count - start;
+    uint len = min(ARGMAX_TILE, remaining);
+    ArgmaxPartial p = argmax_empty();
+    // Increment the tile-local offset so the last stride cannot wrap at UINT_MAX.
+    for (uint offset = tid; offset < len; offset += 256u) {
+        uint i = start + offset;
+        p = argmax_consider(p, logits[i], i);
+    }
+    threadgroup ArgmaxPartial sh[256];
+    p = argmax_group_reduce(p, sh, tid);
+    if (tid == 0u) {
+        out[group] = p;
+    }
+}
+
+kernel void argmax_reduce(device const ArgmaxPartial* src [[buffer(0)]],
+                          device ArgmaxPartial* out [[buffer(1)]],
+                          constant ArgmaxStage& stage [[buffer(2)]],
+                          uint group [[threadgroup_position_in_grid]],
+                          uint tid [[thread_index_in_threadgroup]]) {
+    uint start = group * ARGMAX_TILE;
+    uint remaining = stage.count - start;
+    uint end = start + min(ARGMAX_TILE, remaining);
+    ArgmaxPartial p = argmax_empty();
+    for (uint i = start + tid; i < end; i += 256u) {
+        ArgmaxPartial c = src[i];
+        p.bad |= c.bad;
+        if (c.index != 0xffffffffu &&
+            (p.index == 0xffffffffu || c.value > p.value ||
+             (c.value == p.value && c.index < p.index))) {
+            p.value = c.value;
+            p.index = c.index;
+        }
+    }
+    threadgroup ArgmaxPartial sh[256];
+    p = argmax_group_reduce(p, sh, tid);
+    if (tid == 0u) {
+        out[group] = p;
+    }
+}
+"""
+
+/// Reusable greedy sampler bound to one device. Allocate one per capacity and
+/// reuse it across rows and command buffers after waiting for prior work.
+pub struct Greedy {
+    capacity: u64,
+    scratch_a: metal.Buffer,
+    scratch_b: metal.Buffer,
+    result: metal.Buffer,
+    logits_pipe: metal.Pipeline,
+    reduce_pipe: metal.Pipeline,
+}
+
+/// Compiles the reduction pipelines and allocates all scratch and readback
+/// buffers. `capacity` is the largest logit count accepted by `encode`, from
+/// 1 through 4294967295.
+pub fn Greedy.new(dev: metal.Device, capacity: u64) -> Greedy needs { metal.MetalSys } fails { metal.Error } {
+    if capacity == 0 || capacity > MAX_COUNT {
+        fail metal.Error { message: "sampling_metal capacity must be between 1 and 4294967295" }
+    }
+    let groups: u64 = (capacity + TILE - 1) / TILE
+    let scratch_bytes: u64 = groups * PARTIAL_BYTES
+
+    let opts = metal.CompileOptions.new()
+    defer opts.close()
+    opts.set_fast_math(false)
+    let lib = dev.new_library_with_options(SAMPLING_MSL, opts)?
+    defer lib.close()
+    let logits_fn = lib.new_function("argmax_logits")?
+    defer logits_fn.close()
+    let logits_pipe = dev.new_pipeline(logits_fn)?
+    errdefer logits_pipe.close()
+    let reduce_fn = lib.new_function("argmax_reduce")?
+    defer reduce_fn.close()
+    let reduce_pipe = dev.new_pipeline(reduce_fn)?
+    errdefer reduce_pipe.close()
+    if logits_pipe.max_threads() < THREADS || reduce_pipe.max_threads() < THREADS {
+        fail metal.Error { message: "sampling_metal requires 256 threads per threadgroup" }
+    }
+
+    let scratch_a = dev.new_buffer(scratch_bytes)?
+    errdefer scratch_a.close()
+    let scratch_b = dev.new_buffer(scratch_bytes)?
+    errdefer scratch_b.close()
+    let result = dev.new_buffer(RESULT_BYTES)?
+    errdefer result.close()
+    // Mark "not encoded yet" as invalid so read() before a completed encode fails.
+    let empty: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]
+    result.write(0, empty)?
+
+    Greedy {
+        capacity,
+        scratch_a,
+        scratch_b,
+        result,
+        logits_pipe,
+        reduce_pipe,
+    }
+}
+
+/// Append the hierarchical argmax dispatches for `count` FP32 logits to `enc`.
+/// The caller ends the encoder, commits its command buffer, waits, then calls
+/// `read`. No Metal resources are allocated here; buffers and the command
+/// encoder belong to the caller. `logits` must contain at least `count * 4`
+/// bytes, and `1 <= count <= capacity`.
+pub fn Greedy.encode(g: Greedy, enc: metal.Encoder, logits: metal.Buffer, count: u64)
+    needs { metal.MetalSys } fails { metal.Error } {
+    g.encode_row(enc, logits, count, 0)?
+}
+
+/// Select a row of contiguous FP32 logits, returning a row-relative token ID.
+pub fn Greedy.encode_row(g: Greedy, enc: metal.Encoder, logits: metal.Buffer, count: u64, row: u64)
+    needs { metal.MetalSys } fails { metal.Error } {
+    if count == 0 || count > g.capacity {
+        fail metal.Error { message: "sampling_metal count must be between 1 and capacity" }
+    }
+    if row >= logits.length() / (count * 4) {
+        fail metal.Error { message: "sampling_metal logits buffer too small" }
+    }
+
+    let groups: u64 = (count + TILE - 1) / TILE
+    let shape: [u32; 1] = [count.to_u32()]
+    if groups == 1 {
+        enc.set_pipeline(g.logits_pipe)?
+        enc.set_buffer(0, logits, row * count * 4)?
+        enc.set_buffer(1, g.result, 0)?
+        enc.set_u32s(2, shape)?
+        enc.dispatch(1, 1, 1, THREADS, 1, 1)?
+    } else {
+        enc.set_pipeline(g.logits_pipe)?
+        enc.set_buffer(0, logits, row * count * 4)?
+        enc.set_buffer(1, g.scratch_a, 0)?
+        enc.set_u32s(2, shape)?
+        enc.dispatch(groups, 1, 1, THREADS, 1, 1)?
+
+        let src = g.scratch_a
+        let dst = g.scratch_b
+        let cur = groups
+        while cur > 1 {
+            enc.memory_barrier(.Buffers)?
+            let next: u64 = (cur + TILE - 1) / TILE
+            let stage: [u32; 1] = [cur.to_u32()]
+            enc.set_pipeline(g.reduce_pipe)?
+            enc.set_buffer(0, src, 0)?
+            enc.set_u32s(2, stage)?
+            if next == 1 {
+                enc.set_buffer(1, g.result, 0)?
+                enc.dispatch(1, 1, 1, THREADS, 1, 1)?
+                cur = 0
+            } else {
+                enc.set_buffer(1, dst, 0)?
+                enc.dispatch(next, 1, 1, THREADS, 1, 1)?
+                let tmp = src
+                src = dst
+                dst = tmp
+                cur = next
+            }
+        }
+    }
+}
+
+priv fn u32_at(bytes: [u8], offset: u64) -> u32 {
+    bytes[offset].to_u32()
+        | (bytes[offset + 1].to_u32() << 8)
+        | (bytes[offset + 2].to_u32() << 16)
+        | (bytes[offset + 3].to_u32() << 24)
+}
+
+/// Read the winning index produced by the last completed encode. Fails with a
+/// Metal error if the last encode saw any NaN or infinity, and fails if no
+/// encode has completed since `new`.
+pub fn Greedy.read(g: Greedy) -> u32 needs { metal.MetalSys } fails { metal.Error } {
+    let raw: [u8; 16] = [0; 16]
+    g.result.read(0, mut raw)?
+    if u32_at(raw, 8) != 0 {
+        fail metal.Error { message: "sampling_metal logits contain NaN or infinity" }
+    }
+    u32_at(raw, 4)
+}
+
+/// Release the pipelines, scratch buffers and result buffer.
+pub fn Greedy.close(move g: Greedy) needs { metal.MetalSys } {
+    g.result.close()
+    g.scratch_b.close()
+    g.scratch_a.close()
+    g.reduce_pipe.close()
+    g.logits_pipe.close()
+}

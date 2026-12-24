@@ -169,6 +169,7 @@ priv fn render_turn(request: std.json.Value) -> str fails { CliError } {
 priv struct TurnOptions {
     sampling_options: sampling.Options,
     presence: f32,
+    frequency: f32 = 0.0f32,
     seed: u64,
     limit: u64,
 }
@@ -180,10 +181,12 @@ priv fn turn_options(req: std.json.Value, available: u64) -> TurnOptions fails {
     let min_p = req_number(req, "min_p", 0.0)?
     let penalty = req_number(req, "repetition_penalty", 1.0)?
     let presence = req_number(req, "presence_penalty", 0.0)?
+    let frequency = req_number(req, "frequency_penalty", 0.0)?
     let max_tokens = req_integer(req, "max_tokens", -1)?
     let seed = req_u64(req, "seed", 0)?
     if temp < 0.0 || temp > 100.0 || top_k < 0 || top_k > 128000 || top_p <= 0.0 || top_p > 1.0
-        || min_p < 0.0 || min_p > 1.0 || penalty <= 0.0 || penalty > 100.0 || presence < -2.0 || presence > 2.0
+        || min_p < 0.0 || min_p > 1.0 || penalty <= 0.0 || penalty > 100.0
+        || presence < -2.0 || presence > 2.0 || frequency < -2.0 || frequency > 2.0
         || max_tokens < -1 || (temp > 0.0 && temp.to_f32() == 0.0f32)
         || top_p.to_f32() == 0.0f32 || penalty.to_f32() == 0.0f32 {
         fail CliError { message: "invalid generation options" }
@@ -193,7 +196,7 @@ priv fn turn_options(req: std.json.Value, available: u64) -> TurnOptions fails {
         temperature: temp.to_f32(), top_k: top_k.to_u32(), top_p: top_p.to_f32(),
         min_p: min_p.to_f32(), repetition_penalty: penalty.to_f32(),
     }
-    TurnOptions { sampling_options, presence: presence.to_f32(), seed, limit }
+    TurnOptions { sampling_options, presence: presence.to_f32(), frequency: frequency.to_f32(), seed, limit }
 }
 
 priv fn turn_stops(request: std.json.Value) -> generation.StopStream fails { CliError } {
@@ -221,6 +224,9 @@ priv fn turn_stops(request: std.json.Value) -> generation.StopStream fails { Cli
 
 priv fn sampling_mode(settings: TurnOptions) -> Output {
     let opts = settings.sampling_options
+    if settings.frequency != 0.0f32 {
+        return Output.Logits
+    }
     if opts.temperature == 0.0f32 && opts.repetition_penalty == 1.0f32 && settings.presence == 0.0f32 {
         return Output.Greedy
     }
@@ -274,22 +280,58 @@ priv fn ranked_decision(ids: [u32], scores: [f32], options: sampling.Options, mu
 // Full-vocabulary logits sampling shared by the target-only and DFlash2 paths:
 // apply presence once per distinct recent id, then sample with the same
 // temperature/top-k/top-p/min-p/repetition options and one RNG draw.
+/// Apply OpenAI-compatible presence (once per distinct token) and frequency
+/// (per occurrence) penalties over the supplied token slice.
+priv fn apply_freq_presence(mut logits: Vec<f32>, tokens: [u32], presence: f32, frequency: f32) fails { sampling.Error } {
+    if presence == 0.0f32 && frequency == 0.0f32 { return }
+    let counts = std.Map.new<u32, u64>()
+    for t in tokens {
+        let id = t.to_u64()
+        if id >= logits.len() {
+            fail sampling.Error { message: "recent token index is out of range" }
+        }
+        let prev = try { counts.get(t)? } catch { std.NotFound { .. } => 0u64 }
+        counts.insert(t, prev + 1u64)
+    }
+    for t in tokens {
+        let c = try { counts.get(t)? } catch { std.NotFound { .. } => 0u64 }
+        if c == 0u64 { continue }
+        logits[t.to_u64()] -= presence + frequency * c.to_f32()
+        counts.insert(t, 0u64)
+    }
+}
+
 priv fn sample_logits_full(mut logits: Vec<f32>, options: sampling.Options, recent: [u32], presence: f32, mut rng: sampling.Rng)
     -> u32 fails { sampling.Error } {
-    if presence != 0.0f32 {
-        for i in 0..recent.len() {
-            let id = recent[i].to_u64()
-            if id >= logits.len() {
-                fail sampling.Error { message: "recent token index is out of range" }
-            }
-            let seen = false
-            for j in 0..i {
-                if recent[j] == recent[i] { seen = true }
-            }
-            if !seen {
-                logits[id] -= presence
+    sample_logits_full_freq(mut logits, options, recent, recent, presence, 0.0f32, mut rng)?
+}
+
+priv fn sample_logits_full_freq(
+    mut logits: Vec<f32>,
+    options: sampling.Options,
+    recent: [u32],
+    full_history: [u32],
+    presence: f32,
+    frequency: f32,
+    mut rng: sampling.Rng,
+) -> u32 fails { sampling.Error } {
+    if frequency != 0.0f32 {
+        apply_freq_presence(mut logits, full_history, presence, frequency)?
+    } else if presence != 0.0f32 {
+        apply_freq_presence(mut logits, recent, presence, 0.0f32)?
+    }
+    if options.temperature == 0.0f32 {
+        let rep = options.repetition_penalty.to_f64()
+        if rep != 1.0 {
+            let seen = std.Set.new<u32>()
+            for t in recent {
+                if seen.insert(t) {
+                    let s = logits[t.to_u64()].to_f64()
+                    logits[t.to_u64()] = (if s > 0.0 { s / rep } else if s < 0.0 { s * rep } else { 0.0 }).to_f32()
+                }
             }
         }
+        return sampling.greedy(logits.view_of())?
     }
     sampling.sample_filtered_with_rng(logits.view_of(), options, recent, [], mut rng)?
 }
@@ -305,7 +347,7 @@ priv fn choose_token(model: Model, mut logits: Vec<f32>, mode: Output, settings:
     let count = model.history.len()
     let start = if count > 20 { count - 20 } else { 0u64 }
     let recent = model.history[start..count]
-    sample_logits_full(mut logits, opts, recent, settings.presence, mut rng)?
+    sample_logits_full_freq(mut logits, opts, recent, model.history.view_of(), settings.presence, settings.frequency, mut rng)?
 }
 
 priv fn turn_event(kind: str, rid: str) -> std.json.ObjectBuilder {
@@ -346,7 +388,7 @@ priv fn bridge_generate(mut model: Model, tokenizer: tokenizers.Tokenizer, reque
         if on && !enabled { fail CliError { message: "start the bridge with --dflash2 DIR first" } }
         enabled = on
     }
-    let drafting = enabled && ids.len() < DRAFT_CONTEXT && settings.limit > 2
+    let drafting = enabled && settings.frequency == 0.0f32 && ids.len() < DRAFT_CONTEXT && settings.limit > 2
     if drafting && !model.drafting { model.valid = false }
     model.drafting = drafting
     model.counters = DraftCounters {}
@@ -378,6 +420,7 @@ priv fn bridge_generate(mut model: Model, tokenizer: tokenizers.Tokenizer, reque
     let cursor: u64 = 0
     let block_rng_start = sampling.Rng.seeded(0)
     let block_rng_active = false
+    let emitted = Vec.new<u32>()
     while !budget.done() {
         if bridge_cancelled(watcher)? {
             budget.cancel()
@@ -392,6 +435,7 @@ priv fn bridge_generate(mut model: Model, tokenizer: tokenizers.Tokenizer, reque
         } else {
             choose_token(model, mut logits, mode, settings, mut rng)?
         }
+        emitted.push(id)
         last = std.perf.now_ns()
         if budget.count() == 0 { first = last }
         let more = accept_token(mut budget, id)?
@@ -461,6 +505,7 @@ priv fn bridge_generate(mut model: Model, tokenizer: tokenizers.Tokenizer, reque
     stats.push("dflash_accepted", std.json.Value.from_u64(model.counters.accepted))
     let complete = turn_event("complete", rid)
     complete.push("stats", stats.finish())
+    complete.push("token_hash", js_text(bridge_token_hash(emitted.view_of())))
     if stops.matched() is .Some(seq) { complete.push("stop_sequence", js_text(seq)) }
     complete.push("stop_reason", js_text(if stops.stopped() { "stop" } else { budget.reason() }))
     complete.push("assistant_context", js_text(answer))

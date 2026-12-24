@@ -75,6 +75,11 @@ fixture exercises the SAM neck, all 24 CLIP layers on five positions, and
 the projector. The tests compare numerical summaries with independent
 NumPy references. Neither probe produces an SVG.
 
+For the full CLIP sequence, set `TB_SVG_FULL_CLIP_CHECKPOINT` to the same
+directory with `--test`. This CPU check runs all 24 layers on 1,025 positions
+and verifies the 1,057 × 1,280 output, including row delimiters. Its SAM
+features are synthetic. Allow several minutes for this test.
+
 ```sh
 python3 tools/build_lfm3.py --output ./lfm3_blood
 ./lfm3_blood "$MODEL_DIR" --prompt "Quelle est la capitale de la France ?" --generate 32

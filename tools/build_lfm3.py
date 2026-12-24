@@ -231,6 +231,11 @@ def main(argv: list[str] | None = None) -> int:
             if args.test
             else [str(blood), "build", "lfm3.main", "--release", "-o", str(output)]
         )
+        if args.test and os.environ.get("TB_SVG_FULL_CLIP_CHECKPOINT"):
+            command.append(
+                "--timeout=lfm3.svg checkpoint full CLIP and projector "
+                "from synthetic SAM features=1800"
+            )
         print("+ " + " ".join(command), flush=True)
         try:
             result = subprocess.run(command, cwd=str(stage_dir), check=False)

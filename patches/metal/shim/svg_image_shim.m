@@ -1,0 +1,171 @@
+// Minimal macOS ImageIO + CoreGraphics RGB8 decoder for Unlimited-SVG.
+// Handles PNG, JPEG, WebP, HEIC, TIFF, GIF and BMP with EXIF orientation and
+// composites transparency onto opaque white (matching unlimited_svg_vision.rs).
+#import <CoreGraphics/CoreGraphics.h>
+#import <Foundation/Foundation.h>
+#import <ImageIO/ImageIO.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct {
+    uint32_t width;
+    uint32_t height;
+    uint64_t byte_len;
+    uint8_t *rgb;
+} BmDecodedImage;
+
+static uint8_t bm_blend_white(uint8_t premul_c, uint8_t a) {
+    // CGContext drawn over solid white with PremultipliedLast already holds
+    // round(c_straight * a/255 + 255 * (1 - a/255)), so read RGB directly.
+    (void)a;
+    return premul_c;
+}
+
+static CGAffineTransform bm_exif_transform(int orientation, size_t w, size_t h, size_t *out_w, size_t *out_h) {
+    *out_w = w;
+    *out_h = h;
+    CGAffineTransform t = CGAffineTransformIdentity;
+    switch (orientation) {
+        case 2: // Flip horizontal
+            t = CGAffineTransformMake(-1, 0, 0, 1, (CGFloat)w, 0);
+            break;
+        case 3: // Rotate 180
+            t = CGAffineTransformMake(-1, 0, 0, -1, (CGFloat)w, (CGFloat)h);
+            break;
+        case 4: // Flip vertical
+            t = CGAffineTransformMake(1, 0, 0, -1, 0, (CGFloat)h);
+            break;
+        case 5: // Transpose (swap x, y)
+            *out_w = h; *out_h = w;
+            t = CGAffineTransformMake(0, -1, -1, 0, (CGFloat)h, (CGFloat)w);
+            break;
+        case 6: // Rotate 90 CW (display upright)
+            *out_w = h; *out_h = w;
+            t = CGAffineTransformMake(0, -1, 1, 0, 0, (CGFloat)w);
+            break;
+        case 7: // Transverse
+            *out_w = h; *out_h = w;
+            t = CGAffineTransformMake(0, 1, 1, 0, 0, 0);
+            break;
+        case 8: // Rotate 270 CW
+            *out_w = h; *out_h = w;
+            t = CGAffineTransformMake(0, 1, -1, 0, (CGFloat)h, 0);
+            break;
+        default:
+            break;
+    }
+    return t;
+}
+
+int32_t bm_image_decode_open(const uint8_t *path_ptr, size_t path_len,
+                             uint64_t *out_handle, uint64_t *out_w, uint64_t *out_h) {
+    if (!path_ptr || path_len == 0 || !out_handle || !out_w || !out_h) {
+        return -1;
+    }
+    *out_handle = 0;
+    *out_w = 0;
+    *out_h = 0;
+    @autoreleasepool {
+        NSString *path = [[NSString alloc] initWithBytes:path_ptr length:path_len encoding:NSUTF8StringEncoding];
+        if (!path) return -1;
+        NSURL *url = [NSURL fileURLWithPath:path];
+        if (!url) return -1;
+        CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef)url, NULL);
+        if (!src) return -1;
+        if (CGImageSourceGetCount(src) == 0) {
+            CFRelease(src);
+            return -1;
+        }
+        int orientation = 1;
+        CFDictionaryRef props = CGImageSourceCopyPropertiesAtIndex(src, 0, NULL);
+        if (props) {
+            CFNumberRef ori = (CFNumberRef)CFDictionaryGetValue(props, kCGImagePropertyOrientation);
+            if (ori) CFNumberGetValue(ori, kCFNumberIntType, &orientation);
+            CFRelease(props);
+        }
+        CGImageRef img = CGImageSourceCreateImageAtIndex(src, 0, NULL);
+        CFRelease(src);
+        if (!img) return -1;
+        size_t iw = CGImageGetWidth(img);
+        size_t ih = CGImageGetHeight(img);
+        if (iw == 0 || ih == 0 || iw > 16384 || ih > 16384 || (uint64_t)iw * (uint64_t)ih > 16777216ULL) {
+            CGImageRelease(img);
+            return -2;
+        }
+        size_t ow = iw, oh = ih;
+        CGAffineTransform xform = bm_exif_transform(orientation, iw, ih, &ow, &oh);
+        size_t rgba_bytes = ow * oh * 4;
+        uint8_t *rgba = (uint8_t *)malloc(rgba_bytes);
+        if (!rgba) {
+            CGImageRelease(img);
+            return -3;
+        }
+        memset(rgba, 255, rgba_bytes);
+        CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+        if (!cs) {
+            free(rgba);
+            CGImageRelease(img);
+            return -3;
+        }
+        CGContextRef ctx = CGBitmapContextCreate(
+            rgba, ow, oh, 8, ow * 4, cs,
+            kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+        CGColorSpaceRelease(cs);
+        if (!ctx) {
+            free(rgba);
+            CGImageRelease(img);
+            return -3;
+        }
+        CGContextSetRGBFillColor(ctx, 1.0, 1.0, 1.0, 1.0);
+        CGContextFillRect(ctx, CGRectMake(0, 0, (CGFloat)ow, (CGFloat)oh));
+        CGContextConcatCTM(ctx, xform);
+        CGContextDrawImage(ctx, CGRectMake(0, 0, (CGFloat)iw, (CGFloat)ih), img);
+        CGContextRelease(ctx);
+        CGImageRelease(img);
+
+        uint64_t rgb_len = (uint64_t)ow * (uint64_t)oh * 3ULL;
+        uint8_t *rgb = (uint8_t *)malloc((size_t)rgb_len);
+        if (!rgb) {
+            free(rgba);
+            return -3;
+        }
+        size_t pixels = ow * oh;
+        for (size_t i = 0; i < pixels; ++i) {
+            uint8_t a = rgba[i * 4 + 3];
+            rgb[i * 3 + 0] = bm_blend_white(rgba[i * 4 + 0], a);
+            rgb[i * 3 + 1] = bm_blend_white(rgba[i * 4 + 1], a);
+            rgb[i * 3 + 2] = bm_blend_white(rgba[i * 4 + 2], a);
+        }
+        free(rgba);
+
+        BmDecodedImage *box = (BmDecodedImage *)malloc(sizeof(BmDecodedImage));
+        if (!box) {
+            free(rgb);
+            return -3;
+        }
+        box->width = (uint32_t)ow;
+        box->height = (uint32_t)oh;
+        box->byte_len = rgb_len;
+        box->rgb = rgb;
+        *out_handle = (uint64_t)(uintptr_t)box;
+        *out_w = (uint64_t)ow;
+        *out_h = (uint64_t)oh;
+        return 0;
+    }
+}
+
+int32_t bm_image_read_rgb(uint64_t handle, uint8_t *dst, size_t len) {
+    if (handle == 0 || !dst) return -1;
+    BmDecodedImage *box = (BmDecodedImage *)(uintptr_t)handle;
+    if ((uint64_t)len != box->byte_len) return -1;
+    memcpy(dst, box->rgb, len);
+    return 0;
+}
+
+void bm_image_close(uint64_t handle) {
+    if (handle == 0) return;
+    BmDecodedImage *box = (BmDecodedImage *)(uintptr_t)handle;
+    if (box->rgb) free(box->rgb);
+    free(box);
+}

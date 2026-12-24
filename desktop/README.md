@@ -227,6 +227,10 @@ Open **Images** from the More menu or with Command-Shift-G. The app looks
 for local packages in the existing Trellis ImageModels directory. The History
 tab reads PNG records from Generated Images and exports to new PNG files.
 Opening the library does not migrate, delete or rewrite the original files.
-Reference and SVG source checks validate file type and size. Image generation
-and SVG rendering are unavailable. The engine command
-`svg-info MODEL_DIR` checks checkpoint headers without running inference.
+Reference and SVG source checks validate file type and size. On the **Image
+to SVG** tab, selecting an installed `Unlimited-SVG-EXL3-8bpw` checkpoint and
+a validated source image launches `lfm3_blood svg` through the shared local
+transport with live token progress, `SIGUSR1` cancellation, code toggle and
+atomic SVG export. **Generate an image** (Qwen-Image-2.1 diffusion) remains
+unavailable without Python/MLX. The engine command `svg-info MODEL_DIR` checks
+checkpoint headers without running inference.

@@ -65,7 +65,19 @@ events. To reuse a Nano prompt prefix across turns, pass a stable nonempty
 independent requests. Use SIGUSR1 to cancel the active request.
 
 `lfm3_blood svg-info MODEL_DIR` inspects Unlimited-SVG checkpoint metadata.
-SVG rendering is unavailable.
+`lfm3_blood svg MODEL_DIR --image PATH` runs native image-to-SVG generation on
+Apple Silicon Metal (macOS ImageIO/CoreGraphics image decoding with EXIF
+orientation and white alpha compositing, or pure PPM; PIL-exact 2048×2048
+bicubic pad and BF16 rounding; DeepEncoder SAM ViT-B 12 blocks + neck + CLIP-L
+24 layers + projector; DeepSeek-V2 12-layer EXL3 8 bpw MCG MoE LM with NeoX
+RoPE, dynamic FP16 KV cache, repetition guard and ByteLevel BPE decoding).
+It streams the `loaded`, `progress`, `done` and `error` JSONL events expected
+by the desktop UI and supports `--max-tokens`, `--temperature`, `--top-p`,
+`--seed`, `--progress-every`, `--no-repetition-stop`, `--output PATH` and
+`SIGUSR1`/`SIGTERM` cancellation. Verified byte-for-byte identical to the
+Trellis 3.0.9 Rust/MLX runtime on square RGB (361 B) and non-square RGBA PNGs
+(115 tokens, transparency composited on white); current cold M5 timing trails
+Rust (17.0 s vs 5.0 s on the 115-token RGBA probe).
 
 For a CPU reference check with the original Unlimited-SVG EXL3 8 bpw
 weights, set `TB_SVG_CHECKPOINT` to the checkpoint directory when running

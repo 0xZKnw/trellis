@@ -1,0 +1,212 @@
+/// Metal CLIP transformer and image projector. The caller owns the SAM
+/// rows, the shared device and the open checkpoint. This implementation
+/// streams one layer, reusing device storage after its command completes.
+namespace lfm3
+
+const SVG_MSL_CLIP: str = """
+#include <metal_stdlib>
+using namespace metal;
+
+// 16x16 output tile; W is [out,in]. Mode 1 accumulates a residual,
+// mode 2 applies quick GELU. All input and output widths are multiples of 16.
+kernel void svg_dense(device const float *x [[buffer(0)]],
+                      device const float *w [[buffer(1)]],
+                      device const float *b [[buffer(2)]],
+                      device float *y [[buffer(3)]],
+                      constant uint4 &cfg [[buffer(4)]],
+                      uint2 t [[thread_position_in_threadgroup]],
+                      uint2 g [[threadgroup_position_in_grid]]) {
+    threadgroup float a[16][16];
+    threadgroup float wt[16][17];
+    uint r = g.y*16+t.y, c = g.x*16+t.x;
+    float sum = 0.0f;
+    for(uint k=0;k<cfg.y;k+=16) {
+        a[t.y][t.x] = r < cfg.x ? x[r*cfg.y+k+t.x] : 0.0f;
+        wt[t.y][t.x] = w[(g.x*16+t.y)*cfg.y+k+t.x];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for(uint i=0;i<16;++i) sum = fma(a[t.y][i],wt[t.x][i],sum);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if(r>=cfg.x) return;
+    uint at = r*cfg.z+c;
+    sum += b[c];
+    if(cfg.w==1) sum += y[at];
+    if(cfg.w==2) sum *= 1.0f/(1.0f+exp(-1.702f*sum));
+    y[at] = sum;
+}
+
+// Each SIMD group owns a query and one 64-channel head. The packed
+// projections are token-major [Q K V]. No materialized score matrix.
+kernel void svg_clip_attend(device const float2 *qkv [[buffer(0)]],
+                            device float2 *out [[buffer(1)]],
+                            constant uint &n [[buffer(2)]],
+                            uint job [[threadgroup_position_in_grid]],
+                            uint lane [[thread_index_in_simdgroup]]) {
+    uint r=job/16, h=job%16;
+    uint col=h*32+lane;
+    float2 q=qkv[r*1536+col];
+    float hi=-INFINITY, den=0.0f;
+    float2 acc=float2(0.0f);
+    for(uint i=0;i<n;++i) {
+        float s=simd_sum(dot(q,qkv[i*1536+512+col]))*0.125f;
+        float next=max(s,hi);
+        float old=exp(hi-next), p=exp(s-next);
+        acc = acc*old + p*qkv[i*1536+1024+col];
+        den = den*old+p;
+        hi = next;
+    }
+    out[r*512+col]=acc/den;
+}
+"""
+
+struct SvgClipGpu {
+    queue: metal.Queue,
+    dense: metal.Pipeline,
+    norm: metal.Pipeline,
+    attention: metal.Pipeline,
+    state: metal.Buffer,
+    scratch: metal.Buffer,
+    wide: metal.Buffer,
+    weight: metal.Buffer,
+    bias: metal.Buffer,
+    count: u64,
+}
+
+fn SvgClipGpu.new(d: metal.Device, count: u64) -> SvgClipGpu needs { metal.MetalSys } fails { metal.Error } {
+    if count < 2 || count > 1025 { fail metal.Error { message: "Invalid CLIP token count" } }
+    let opts = metal.CompileOptions.new()
+    defer opts.close()
+    opts.set_fast_math(false)
+    let lib = d.new_library_with_options(SVG_MSL_CLIP, opts)?
+    defer lib.close()
+    let ln = d.new_library_with_options(SVG_MSL_NORM, opts)?
+    defer ln.close()
+    let queue = d.new_queue()?
+    errdefer queue.close()
+    let dense = q4_ops_pipeline(d, lib, "svg_dense", 256)?
+    errdefer dense.close()
+    let norm = q4_ops_pipeline(d, ln, "svg_layernorm_f32", 32)?
+    errdefer norm.close()
+    let attention = q4_ops_pipeline(d, lib, "svg_clip_attend", 32)?
+    errdefer attention.close()
+    let state = d.new_buffer(count * 1280 * 4)?
+    errdefer state.close()
+    let scratch = d.new_buffer(count * 2048 * 4)?
+    errdefer scratch.close()
+    let wide = d.new_buffer(count * 4096 * 4)?
+    errdefer wide.close()
+    let weight = d.new_buffer(4096 * 1024 * 4)?
+    errdefer weight.close()
+    let bias = d.new_buffer(4096 * 4)?
+    SvgClipGpu { queue, dense, norm, attention, state, scratch, wide, weight, bias, count }
+}
+
+fn SvgClipGpu.close(move g: SvgClipGpu) needs { metal.MetalSys } {
+    g.weight.close()
+    g.bias.close()
+    g.wide.close()
+    g.scratch.close()
+    g.state.close()
+    g.attention.close()
+    g.norm.close()
+    g.dense.close()
+    g.queue.close()
+}
+
+priv fn svg_clip_commit(e: metal.Encoder, cb: metal.CommandBuffer) needs { metal.MetalSys } fails { metal.Error } {
+    e.end()?
+    cb.commit()?
+    cb.wait()?
+}
+
+priv fn SvgClipGpu.normalize(g: SvgClipGpu, w: [f32], b: [f32]) needs { metal.MetalSys } fails { metal.Error } {
+    g.weight.write_f32(0, w)?
+    g.bias.write_f32(0, b)?
+    let cb = g.queue.new_command_buffer()?
+    defer cb.close()
+    let e = cb.compute_encoder()?
+    defer e.close()
+    e.set_pipeline(g.norm)?
+    e.set_buffer(0, g.state, 0)?
+    e.set_buffer(1, g.weight, 0)?
+    e.set_buffer(2, g.bias, 0)?
+    e.set_buffer(3, g.scratch, 0)?
+    e.set_u32s(4, [g.count.to_u32()])?
+    e.set_u32s(5, [1024u32])?
+    e.set_u32s(6, [SVG_CLIP_EPS.to_bits()])?
+    e.dispatch((g.count+31)/32,1,1,32,1,1)?
+    svg_clip_commit(e,cb)?
+}
+
+priv fn SvgClipGpu.linear(g: SvgClipGpu, x: metal.Buffer, y: metal.Buffer, w: [f32], b: [f32],
+                          n: u64, input: u64, output: u64, mode: u32) needs { metal.MetalSys } fails { metal.Error } {
+    if n == 0 || n > g.count || input % 16 != 0 || output % 16 != 0 ||
+        w.len() != input * output || b.len() != output || x.length() < n * input * 4 || y.length() < n * output * 4 {
+        fail metal.Error { message: "Invalid SVG linear projection" }
+    }
+    g.weight.write_f32(0, w)?
+    g.bias.write_f32(0, b)?
+    let cb = g.queue.new_command_buffer()?
+    defer cb.close()
+    let e = cb.compute_encoder()?
+    defer e.close()
+    e.set_pipeline(g.dense)?
+    e.set_buffer(0, x, 0)?
+    e.set_buffer(1, g.weight, 0)?
+    e.set_buffer(2, g.bias, 0)?
+    e.set_buffer(3, y, 0)?
+    e.set_u32s(4, [n.to_u32(),input.to_u32(),output.to_u32(),mode])?
+    e.dispatch(output/16,(n+15)/16,1,16,16,1)?
+    svg_clip_commit(e,cb)?
+}
+
+priv fn SvgClipGpu.attend(g: SvgClipGpu) needs { metal.MetalSys } fails { metal.Error } {
+    let cb = g.queue.new_command_buffer()?
+    defer cb.close()
+    let e = cb.compute_encoder()?
+    defer e.close()
+    e.set_pipeline(g.attention)?
+    e.set_buffer(0, g.wide, 0)?
+    e.set_buffer(1, g.scratch, 0)?
+    e.set_u32s(2, [g.count.to_u32()])?
+    e.dispatch(g.count*16,1,1,32,1,1)?
+    svg_clip_commit(e,cb)?
+}
+
+fn SvgClipGpu.layer(g: SvgClipGpu, l: SvgRefClipLayer) needs { metal.MetalSys } fails { metal.Error } {
+    if l.channels != 1024 || l.heads != 16 { fail metal.Error { message: "Unsupported CLIP geometry" } }
+    g.normalize(l.norm1_w.view_of(), l.norm1_b.view_of())?
+    g.linear(g.scratch, g.wide, l.qkv_w.view_of(), l.qkv_b.view_of(), g.count, 1024, 3072, 0)?
+    g.attend()?
+    g.linear(g.scratch, g.state, l.out_w.view_of(), l.out_b.view_of(), g.count, 1024, 1024, 1)?
+    g.normalize(l.norm2_w.view_of(), l.norm2_b.view_of())?
+    g.linear(g.scratch, g.wide, l.fc1_w.view_of(), l.fc1_b.view_of(), g.count, 1024, 4096, 2)?
+    g.linear(g.wide, g.state, l.fc2_w.view_of(), l.fc2_b.view_of(), g.count, 4096, 1024, 1)?
+}
+
+fn SvgClipGpu.read_state(g: SvgClipGpu, count: u64) -> Vec<f32> needs { metal.MetalSys } fails { metal.Error } {
+    let out = Vec.filled<f32>(count,0.0f32)
+    let dst = out.slice_mut(0,count)
+    g.state.read_f32(0,mut dst)?
+    out
+}
+
+fn SvgClipGpu.features(g: SvgClipGpu, mut s: NanoShards, sam: [f32], grid: u64) -> Vec<f32>
+    needs { std.sys.Fs, std.os.Libc, metal.MetalSys } fails { metal.Error } {
+    if grid == 0 || grid > SVG_FEATURE_GRID || grid*grid+1 != g.count {
+        fail metal.Error { message: "CLIP input grid does not match device storage" }
+    }
+    let input = s.svg_clip_input(sam,grid)?
+    g.state.write_f32(0,input.view_of())?
+    for i in 0..SVG_CLIP_LAYERS { g.layer(s.svg_clip_layer(i)?)? }
+    let clip = g.read_state(g.count*1024)?
+    let joined = svg_join_features(sam,clip.view_of(),1024)?
+    g.scratch.write_f32(0,joined.view_of())?
+    let w = s.svg_weight("model.projector.layers.weight",[1280,2048])?
+    let b = s.svg_weight("model.projector.layers.bias",[1280])?
+    g.linear(g.scratch,g.state,w.view_of(),b.view_of(),grid*grid,2048,1280,0)?
+    let projected = g.read_state(grid*grid*1280)?
+    let newline = s.svg_weight("model.image_newline",[1280])?
+    let separator = s.svg_weight("model.view_seperator",[1280])?
+    svg_assemble_vision_rows(projected.view_of(),1280,newline.view_of(),separator.view_of(),grid)
+}

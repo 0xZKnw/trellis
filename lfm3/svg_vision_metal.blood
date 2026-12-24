@@ -190,6 +190,177 @@ kernel void svg_sam_rel_attn_d64(device const float2 *q [[buffer(0)]],
     }
 }
 
+// FlashAttention-style tiled mixed-precision SIMD-group SAM relative-position attention for
+// global 128x128 blocks (tokens=16384, dim=64). Stores Q/K/V/P tiles in half for tensor-core
+// throughput with FP32 accumulators and FP32 online softmax.
+// Threadgroup memory: Ks 4KB + Vs 4KB + Ss 4KB + Ps 2KB + Os 8KB + bw 4KB = 26KB (< 32KB).
+kernel void svg_sam_rel_attn_d64_global128(device const float *q [[buffer(0)]],
+                                           device const float *k [[buffer(1)]],
+                                           device const float *v [[buffer(2)]],
+                                           device const float *rh_t [[buffer(3)]],
+                                           device const float *rw_t [[buffer(4)]],
+                                           device float *out [[buffer(5)]],
+                                           constant uint &batch [[buffer(6)]],
+                                           constant uint &heads [[buffer(7)]],
+                                           constant uint &h [[buffer(8)]],
+                                           constant uint &w [[buffer(9)]],
+                                           constant float &scale [[buffer(10)]],
+                                           uint tg [[threadgroup_position_in_grid]],
+                                           uint tid [[thread_index_in_threadgroup]],
+                                           uint sg [[simdgroup_index_in_threadgroup]],
+                                           uint lane [[thread_index_in_simdgroup]]) {
+    if (h != 128u || w != 128u) return;
+    const uint tokens = 16384u;
+    const uint q_tiles = tokens / 32u; // 512
+    uint th = tg / q_tiles;
+    if (th >= batch * heads) return;
+    uint qblk = tg % q_tiles;
+    uint q0 = qblk * 32u;
+    uint qy = q0 >> 7u;
+    uint qx0 = q0 & 127u;
+    uint base = th * tokens * 64u;
+    const float log2e = 1.4426950408889634f;
+    const float s_log2 = scale * log2e;
+
+    threadgroup half Ks[32][64];
+    threadgroup half Vs[32][64];
+    threadgroup float Ss[4][8][32];
+    threadgroup half Ps[4][8][32];
+    threadgroup float Os[4][8][64];
+    threadgroup float bw[32][32];
+
+    // Load Q[32][64] into Ks temporarily, then into 8 simdgroup_half8x8 registers per sg.
+    device const float4 *q4 = (device const float4 *)(q + base + q0 * 64u);
+    for (uint idx = tid; idx < 512u; idx += 128u) {
+        uint r = idx >> 4u;
+        uint c4 = idx & 15u;
+        float4 val = q4[idx];
+        Ks[r][c4 * 4u + 0u] = half(val.x);
+        Ks[r][c4 * 4u + 1u] = half(val.y);
+        Ks[r][c4 * 4u + 2u] = half(val.z);
+        Ks[r][c4 * 4u + 3u] = half(val.w);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    simdgroup_half8x8 qm[8];
+    for (uint kc = 0u; kc < 8u; ++kc) {
+        simdgroup_load(qm[kc], &Ks[sg * 8u][kc * 8u], 64);
+    }
+    uint d0 = lane * 2u;
+    uint d1 = d0 + 1u;
+    float2 qv[8];
+    for (uint r = 0u; r < 8u; ++r) {
+        uint qr = sg * 8u + r;
+        qv[r] = float2(float(Ks[qr][d0]), float(Ks[qr][d1]));
+        Os[sg][r][lane] = 0.0f;
+        Os[sg][r][lane + 32u] = 0.0f;
+    }
+    float row_m[8];
+    float row_l[8];
+    for (uint r = 0u; r < 8u; ++r) {
+        row_m[r] = -INFINITY;
+        row_l[r] = 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint kx0 = 0u; kx0 < 128u; kx0 += 32u) {
+        for (uint kx_loc = 0u; kx_loc < 32u; ++kx_loc) {
+            uint kx = kx0 + kx_loc;
+            for (uint r = 0u; r < 8u; ++r) {
+                uint qx = qx0 + sg * 8u + r;
+                float w0 = rw_t[(qx * 64u + d0) * 128u + kx];
+                float w1 = rw_t[(qx * 64u + d1) * 128u + kx];
+                float s = simd_sum(qv[r].x * w0 + qv[r].y * w1);
+                if (lane == 0u) bw[sg * 8u + r][kx_loc] = s * log2e;
+            }
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint ky = 0u; ky < 128u; ++ky) {
+            uint k_start = base + (ky * 128u + kx0) * 64u;
+            device const float4 *k4 = (device const float4 *)(k + k_start);
+            device const float4 *v4 = (device const float4 *)(v + k_start);
+            for (uint idx = tid; idx < 512u; idx += 128u) {
+                uint r = idx >> 4u;
+                uint c4 = idx & 15u;
+                float4 kv = k4[idx];
+                float4 vv = v4[idx];
+                Ks[r][c4 * 4u + 0u] = half(kv.x);
+                Ks[r][c4 * 4u + 1u] = half(kv.y);
+                Ks[r][c4 * 4u + 2u] = half(kv.z);
+                Ks[r][c4 * 4u + 3u] = half(kv.w);
+                Vs[r][c4 * 4u + 0u] = half(vv.x);
+                Vs[r][c4 * 4u + 1u] = half(vv.y);
+                Vs[r][c4 * 4u + 2u] = half(vv.z);
+                Vs[r][c4 * 4u + 3u] = half(vv.w);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            simdgroup_float8x8 s0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            simdgroup_float8x8 s1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            simdgroup_float8x8 s2 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            simdgroup_float8x8 s3 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            for (uint kc = 0u; kc < 8u; ++kc) {
+                simdgroup_half8x8 kb0, kb1, kb2, kb3;
+                simdgroup_load(kb0, &Ks[0][kc * 8u], 64, ulong2(0, 0), true);
+                simdgroup_load(kb1, &Ks[8][kc * 8u], 64, ulong2(0, 0), true);
+                simdgroup_load(kb2, &Ks[16][kc * 8u], 64, ulong2(0, 0), true);
+                simdgroup_load(kb3, &Ks[24][kc * 8u], 64, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(s0, qm[kc], kb0, s0);
+                simdgroup_multiply_accumulate(s1, qm[kc], kb1, s1);
+                simdgroup_multiply_accumulate(s2, qm[kc], kb2, s2);
+                simdgroup_multiply_accumulate(s3, qm[kc], kb3, s3);
+            }
+            simdgroup_store(s0, &Ss[sg][0][0], 32);
+            simdgroup_store(s1, &Ss[sg][0][8], 32);
+            simdgroup_store(s2, &Ss[sg][0][16], 32);
+            simdgroup_store(s3, &Ss[sg][0][24], 32);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+
+            float r0 = rh_t[(qy * 64u + d0) * 128u + ky] * log2e;
+            float r1 = rh_t[(qy * 64u + d1) * 128u + ky] * log2e;
+            for (uint r = 0u; r < 8u; ++r) {
+                float bhy = simd_sum(qv[r].x * r0 + qv[r].y * r1);
+                float score = Ss[sg][r][lane] * s_log2 + bhy + bw[sg * 8u + r][lane];
+                float next_m = max(row_m[r], simd_max(score));
+                float corr = (row_m[r] == -INFINITY) ? 0.0f : exp2(row_m[r] - next_m);
+                float p = exp2(score - next_m);
+                Ps[sg][r][lane] = half(p);
+                row_l[r] = row_l[r] * corr + simd_sum(p);
+                row_m[r] = next_m;
+                Os[sg][r][lane] *= corr;
+                Os[sg][r][lane + 32u] *= corr;
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+
+            simdgroup_half8x8 pm[4];
+            simdgroup_load(pm[0], &Ps[sg][0][0], 32);
+            simdgroup_load(pm[1], &Ps[sg][0][8], 32);
+            simdgroup_load(pm[2], &Ps[sg][0][16], 32);
+            simdgroup_load(pm[3], &Ps[sg][0][24], 32);
+            for (uint nc = 0u; nc < 8u; ++nc) {
+                simdgroup_float8x8 om;
+                simdgroup_load(om, &Os[sg][0][nc * 8u], 64);
+                for (uint kc = 0u; kc < 4u; ++kc) {
+                    simdgroup_half8x8 vm;
+                    simdgroup_load(vm, &Vs[kc * 8u][nc * 8u], 64);
+                    simdgroup_multiply_accumulate(om, pm[kc], vm, om);
+                }
+                simdgroup_store(om, &Os[sg][0][nc * 8u], 64);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    device float *op = out + base + q0 * 64u;
+    for (uint r = 0u; r < 8u; ++r) {
+        float inv_l = 1.0f / row_l[r];
+        uint qr = sg * 8u + r;
+        op[qr * 64u + lane] = Os[sg][r][lane] * inv_l;
+        op[qr * 64u + lane + 32u] = Os[sg][r][lane + 32u] * inv_l;
+    }
+}
+
 // Fast 3x3 conv2d (pad=1, stride=1 or 2) with threadgroup tile caching? Actually keep direct
 // NHWC float4-friendly loop over cin (multiple of 256) for simplicity and precision.
 kernel void svg_conv3x3_f32(device const float *x [[buffer(0)]],
@@ -295,6 +466,7 @@ pub struct SvgVisionGpu {
     add_inplace: metal.Pipeline,
     norm: metal.Pipeline,
     sam_rel_d64: metal.Pipeline,
+    sam_rel_d64_g128: metal.Pipeline,
     pack_qkv: metal.Pipeline,
     merge_heads: metal.Pipeline,
     part_win: metal.Pipeline,
@@ -360,6 +532,8 @@ pub fn SvgVisionGpu.new(d: metal.Device) -> SvgVisionGpu needs { metal.MetalSys 
     errdefer norm.close()
     let sam_rel_d64 = q4_ops_pipeline(d, lfast, "svg_sam_rel_attn_d64", 128)?
     errdefer sam_rel_d64.close()
+    let sam_rel_d64_g128 = q4_ops_pipeline(d, lfast, "svg_sam_rel_attn_d64_global128", 128)?
+    errdefer sam_rel_d64_g128.close()
     let pack_qkv = q4_ops_pipeline(d, lsam, "svg_sam_pack_qkv", 256)?
     errdefer pack_qkv.close()
     let merge_heads = q4_ops_pipeline(d, lsam, "svg_sam_merge_heads", 256)?
@@ -439,7 +613,7 @@ pub fn SvgVisionGpu.new(d: metal.Device) -> SvgVisionGpu needs { metal.MetalSys 
     zero_bias.write_f32(0, zeros.view_of())?
 
     SvgVisionGpu {
-        queue, gemm, patchify, add_inplace, norm, sam_rel_d64,
+        queue, gemm, patchify, add_inplace, norm, sam_rel_d64, sam_rel_d64_g128,
         pack_qkv, merge_heads, part_win, unpart_add, conv3x3,
         clip_attend, assemble, resize_h, resize_v, pad_comp, norm_bf16,
         pixel, state, normed, work, qkv, q, k, v, att, proj, wide,
@@ -482,6 +656,7 @@ pub fn SvgVisionGpu.close(move g: SvgVisionGpu) needs { metal.MetalSys } {
     g.part_win.close()
     g.merge_heads.close()
     g.pack_qkv.close()
+    g.sam_rel_d64_g128.close()
     g.sam_rel_d64.close()
     g.norm.close()
     g.add_inplace.close()
@@ -683,9 +858,13 @@ priv fn SvgVisionGpu.sam_block(g: SvgVisionGpu, b: SvgRefSamBlock) needs { metal
         g.run_gemm(g.work, g.qkv, b.qkv_w.view_of(), b.qkv_b.view_of(), work_tokens, c, 3u64 * c, 0u32)?
     }
 
-    // Pack QKV [work_tokens, 3*c] -> q, k, v [batch, heads, tile*tile, dim].
+    // Pack QKV, run relative-position attention and merge heads in one command buffer.
     let total_c = work_tokens * c
+    g.rh.write_f32(0, b.rh_t.view_of())?
+    g.rw.write_f32(0, b.rw_t.view_of())?
     {
+        let total_q = batch * heads * tile * tile
+        let scale = std.f32.pow(dim.to_f32(), -0.5f32)
         let cb = g.queue.new_command_buffer()?
         defer cb.close()
         let e = cb.compute_encoder()?
@@ -701,41 +880,39 @@ priv fn SvgVisionGpu.sam_block(g: SvgVisionGpu, b: SvgRefSamBlock) needs { metal
         e.set_u32s(7, [c.to_u32()])?
         e.set_u32s(8, [batch.to_u32()])?
         e.dispatch((total_c + 255u64) / 256u64, 1, 1, 256, 1, 1)?
-        svg_vis_commit(e, cb)?
-    }
+        e.memory_barrier(.Buffers)?
 
-    // Relative-position attention (SIMD-group d=64 fast path).
-    g.rh.write_f32(0, b.rh_t.view_of())?
-    g.rw.write_f32(0, b.rw_t.view_of())?
-    {
-        let total_q = batch * heads * tile * tile
-        let scale = std.f32.pow(dim.to_f32(), -0.5f32)
-        let cb = g.queue.new_command_buffer()?
-        defer cb.close()
-        let e = cb.compute_encoder()?
-        defer e.close()
-        e.set_pipeline(g.sam_rel_d64)?
-        e.set_buffer(0, g.q, 0)?
-        e.set_buffer(1, g.k, 0)?
-        e.set_buffer(2, g.v, 0)?
-        e.set_buffer(3, g.rh, 0)?
-        e.set_buffer(4, g.rw, 0)?
-        e.set_buffer(5, g.att, 0)?
-        e.set_u32s(6, [batch.to_u32()])?
-        e.set_u32s(7, [heads.to_u32()])?
-        e.set_u32s(8, [tile.to_u32()])?
-        e.set_u32s(9, [tile.to_u32()])?
-        e.set_u32s(10, [scale.to_bits()])?
-        e.dispatch((total_q + 3u64) / 4u64, 1, 1, 128, 1, 1)?
-        svg_vis_commit(e, cb)?
-    }
+        if is_global {
+            e.set_pipeline(g.sam_rel_d64_g128)?
+            e.set_buffer(0, g.q, 0)?
+            e.set_buffer(1, g.k, 0)?
+            e.set_buffer(2, g.v, 0)?
+            e.set_buffer(3, g.rh, 0)?
+            e.set_buffer(4, g.rw, 0)?
+            e.set_buffer(5, g.att, 0)?
+            e.set_u32s(6, [batch.to_u32()])?
+            e.set_u32s(7, [heads.to_u32()])?
+            e.set_u32s(8, [tile.to_u32()])?
+            e.set_u32s(9, [tile.to_u32()])?
+            e.set_u32s(10, [scale.to_bits()])?
+            e.dispatch(batch * heads * ((tile * tile) / 32u64), 1, 1, 128, 1, 1)?
+        } else {
+            e.set_pipeline(g.sam_rel_d64)?
+            e.set_buffer(0, g.q, 0)?
+            e.set_buffer(1, g.k, 0)?
+            e.set_buffer(2, g.v, 0)?
+            e.set_buffer(3, g.rh, 0)?
+            e.set_buffer(4, g.rw, 0)?
+            e.set_buffer(5, g.att, 0)?
+            e.set_u32s(6, [batch.to_u32()])?
+            e.set_u32s(7, [heads.to_u32()])?
+            e.set_u32s(8, [tile.to_u32()])?
+            e.set_u32s(9, [tile.to_u32()])?
+            e.set_u32s(10, [scale.to_bits()])?
+            e.dispatch((total_q + 3u64) / 4u64, 1, 1, 128, 1, 1)?
+        }
+        e.memory_barrier(.Buffers)?
 
-    // Merge heads -> g.proj [work_tokens, c].
-    {
-        let cb = g.queue.new_command_buffer()?
-        defer cb.close()
-        let e = cb.compute_encoder()?
-        defer e.close()
         e.set_pipeline(g.merge_heads)?
         e.set_buffer(0, g.att, 0)?
         e.set_buffer(1, g.proj, 0)?
@@ -822,7 +999,9 @@ priv fn SvgVisionGpu.clip_layer(g: SvgVisionGpu, l: SvgRefClipLayer, count: u64)
 /// Encode the normalized 2048x2048x3 image currently in g.pixel through SAM + neck + CLIP + projector.
 /// Returns 1057 x 1280 FP32 vision features matching Unlimited-SVG's DeepEncoder.
 pub fn SvgVisionGpu.encode_current_pixel(g: SvgVisionGpu, mut s: NanoShards) -> Vec<f32>
-    needs { std.sys.Fs, std.os.Libc, metal.MetalSys } fails { metal.Error } {
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, metal.MetalSys } fails { metal.Error } {
+    let prof = (std.sys.Env.var("TB_SVG_PROFILE") ?? "") == "1"
+    let t_start = std.perf.now_ns()
     let grid = SVG_GRID // 128
     let grid_tokens = grid * grid // 16384
     let c = SVG_SAM_WIDTH // 768
@@ -863,11 +1042,19 @@ pub fn SvgVisionGpu.encode_current_pixel(g: SvgVisionGpu, mut s: NanoShards) -> 
         svg_vis_commit(e, cb)?
     }
 
+    let t_patch = std.perf.now_ns()
+    let sam_win_ns = 0u64
+    let sam_glob_ns = 0u64
     // 3. All 12 SAM ViT-B blocks.
     for i in 0..SVG_SAM_LAYERS {
+        let tb = std.perf.now_ns()
         let blk = s.svg_sam_block(i)?
+        let is_g = blk.window == 0u64
         g.sam_block(blk)?
+        let dt = std.perf.now_ns() - tb
+        if is_g { sam_glob_ns += dt } else { sam_win_ns += dt }
     }
+    let t_sam = std.perf.now_ns()
 
     // 4. SAM neck -> [32, 32, 1024] in g.q (reused; size 19600*768 >= 1024*1024).
     let n0w = svg_ohwi(s.svg_weight("model.sam_model.neck.0.weight", [256, c, 1, 1])?.view_of(), 256, c, 1)
@@ -891,6 +1078,7 @@ pub fn SvgVisionGpu.encode_current_pixel(g: SvgVisionGpu, mut s: NanoShards) -> 
     let sam_out = Vec.filled<f32>(fcount * SVG_CLIP_WIDTH, 0.0f32)
     let sam_dst = sam_out.slice_mut(0, sam_out.len())
     g.q.read_f32(0, mut sam_dst)?
+    let t_neck = std.perf.now_ns()
 
     // 5. CLIP-L embeddings + 24 layers.
     let clip_in = s.svg_clip_input(sam_out.view_of(), fgrid)?
@@ -903,6 +1091,7 @@ pub fn SvgVisionGpu.encode_current_pixel(g: SvgVisionGpu, mut s: NanoShards) -> 
     let clip_out = Vec.filled<f32>(clip_count * SVG_CLIP_WIDTH, 0.0f32)
     let clip_dst = clip_out.slice_mut(0, clip_out.len())
     g.clip_state.read_f32(0, mut clip_dst)?
+    let t_clip = std.perf.now_ns()
 
     // 6. Join CLIP (drop CLS) + SAM -> projector [1024, 2048 -> 1280] -> row assembly [1057, 1280].
     let joined = svg_join_features(sam_out.view_of(), clip_out.view_of(), SVG_CLIP_WIDTH)?
@@ -933,11 +1122,20 @@ pub fn SvgVisionGpu.encode_current_pixel(g: SvgVisionGpu, mut s: NanoShards) -> 
     let out = Vec.filled<f32>(SVG_IMAGE_ROWS * 1280u64, 0.0f32)
     let out_dst = out.slice_mut(0, out.len())
     g.features_buf.read_f32(0, mut out_dst)?
+    if prof {
+        let pm = (t_patch - t_start) / 1_000_000u64
+        let wm = sam_win_ns / 1_000_000u64
+        let gm = sam_glob_ns / 1_000_000u64
+        let nm = (t_neck - t_sam) / 1_000_000u64
+        let cm = (t_clip - t_neck) / 1_000_000u64
+        let jm = (std.perf.now_ns() - t_clip) / 1_000_000u64
+        std.sys.Stdio.eprintln("SVG_VISION_PROF patch=${pm}ms sam_win=${wm}ms sam_glob=${gm}ms neck=${nm}ms clip=${cm}ms proj=${jm}ms")
+    }
     out
 }
 
 pub fn SvgVisionGpu.encode_rgb(g: SvgVisionGpu, d: metal.Device, mut s: NanoShards, rgb: [u8], width: u64, height: u64) -> Vec<f32>
-    needs { std.sys.Fs, std.os.Libc, metal.MetalSys } fails { metal.Error } {
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, metal.MetalSys } fails { metal.Error } {
     g.preprocess_rgb(d, rgb, width, height)?
     g.encode_current_pixel(mut s)?
 }

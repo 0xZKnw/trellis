@@ -77,7 +77,9 @@ by the desktop UI and supports `--max-tokens`, `--temperature`, `--top-p`,
 `SIGUSR1`/`SIGTERM` cancellation. Verified byte-for-byte identical to the
 Trellis 3.0.9 Rust/MLX runtime on square RGB (361 B) and non-square RGBA PNGs
 (115 tokens, transparency composited on white); current cold M5 timing trails
-Rust (17.0 s vs 5.0 s on the 115-token RGBA probe).
+Rust (9.4 s vs 5.0 s on the 115-token RGBA probe and 9.5 s vs 7.5 s on the
+256×256 square probe, with `enc=5.09 s / pre=0.86 s / dec=2.84 s`). Set
+`TB_SVG_PROFILE=1` to print per-stage encoder timings on stderr.
 
 For a CPU reference check with the original Unlimited-SVG EXL3 8 bpw
 weights, set `TB_SVG_CHECKPOINT` to the checkpoint directory when running

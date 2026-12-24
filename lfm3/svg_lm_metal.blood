@@ -5,7 +5,7 @@
 /// norms, FP16 lm_head. Matches release-309 native/src/unlimited_svg.rs.
 namespace lfm3
 
-const SVG_LM_PREFILL_CHUNK: u64 = 64u64
+const SVG_LM_PREFILL_CHUNK: u64 = 128u64
 const SVG_LM_MAX_EXPERTS: u64 = 1024u64
 const SVG_LM_MAX_TOPK: u64 = 16u64
 const SVG_LM_MCG_MAGIC: u32 = 0xcbac1fed
@@ -667,9 +667,9 @@ pub fn SvgLmGpu.load(d: metal.Device, model_dir: str, kv_capacity: u64)
     errdefer idx_buf.close()
     let score_buf = d.new_buffer(chunk * cfg.num_experts_per_tok * 4u64)?
     errdefer score_buf.close()
-    let row_ids_buf = d.new_buffer(chunk * 4u64)?
+    let row_ids_buf = d.new_buffer(chunk * cfg.num_experts_per_tok * 4u64)?
     errdefer row_ids_buf.close()
-    let row_wts_buf = d.new_buffer(chunk * 4u64)?
+    let row_wts_buf = d.new_buffer(chunk * cfg.num_experts_per_tok * 4u64)?
     errdefer row_wts_buf.close()
     let logits_buf = d.new_buffer(cfg.vocab_size * 4u64)?
     errdefer logits_buf.close()
@@ -888,67 +888,75 @@ priv fn SvgLmGpu.run_chunk(mut m: SvgLmGpu, tokens: [u32], img_first: u64, img_r
             let sel_ids = Vec.with_capacity<u32>(nsel)
             for _ in 0..nsel { sel_ids.push(id_reader.u32_le() ?? 0u32) }
 
-            // Dispatch each active expert on the batch of rows that routed to it.
-            // (For single-token decode this executes exactly topk = 6 experts.)
-            let row_ids = Vec.with_capacity<u32>(rows)
-            let row_wts = Vec.with_capacity<f32>(rows)
+            // Pack all active experts' row assignments once, then execute every
+            // active expert + shared experts + residual in a single command buffer.
+            let all_ids = std.bytes.Bytes.with_capacity(nsel * 4u64)
+            let all_wts = Vec.with_capacity<f32>(nsel)
+            let ex_off = Vec.with_capacity<u64>(n_experts)
+            let ex_cnt = Vec.with_capacity<u64>(n_experts)
+            let cursor = 0u64
             for ex_i in 0..n_experts {
-                row_ids.clear()
-                row_wts.clear()
+                let start = cursor
                 let eid = ex_i.to_u32()
                 for r in 0..rows {
                     for s_i in 0..topk {
                         let at = r * topk + s_i
                         if sel_ids[at] == eid {
-                            row_ids.push(r.to_u32())
-                            row_wts.push(sc_vals[at])
+                            all_ids.push_u32_le(r.to_u32())
+                            all_wts.push(sc_vals[at])
+                            cursor += 1u64
                         }
                     }
                 }
-                let cnt = row_ids.len()
-                if cnt == 0u64 { continue }
-                let idb = std.bytes.Bytes.with_capacity(cnt * 4u64)
-                for rid in row_ids { idb.push_u32_le(rid) }
-                m.row_ids_buf.write(0, idb.view_of())?
-                m.row_wts_buf.write_f32(0, row_wts.view_of())?
-
-                let cb = m.queue.new_command_buffer()?
-                defer cb.close()
-                let e = cb.compute_encoder()?
-                defer e.close()
-                let total = cnt * h
-                e.set_pipeline(m.p_gather)?
-                e.set_buffer(0, m.norm_buf, 0)?
-                e.set_buffer(1, m.row_ids_buf, 0)?
-                e.set_buffer(2, m.moe_in, 0)?
-                e.set_u32s(3, [cnt.to_u32()])?
-                e.set_u32s(4, [h.to_u32()])?
-                e.dispatch((total + 255u64) / 256u64, 1, 1, 256, 1, 1)?
-                m.encode_mlp(e, l.experts[ex_i], m.moe_in, m.moe_out, cnt)?
-                e.set_pipeline(m.p_scatter_add)?
-                e.set_buffer(0, m.moe_out, 0)?
-                e.set_buffer(1, m.row_ids_buf, 0)?
-                e.set_buffer(2, m.row_wts_buf, 0)?
-                e.set_buffer(3, m.moe_acc, 0)?
-                e.set_u32s(4, [cnt.to_u32()])?
-                e.set_u32s(5, [h.to_u32()])?
-                e.dispatch((total + 255u64) / 256u64, 1, 1, 256, 1, 1)?
-                svg_lm_commit(e, cb)?
+                ex_off.push(start)
+                ex_cnt.push(cursor - start)
+            }
+            if cursor > 0u64 {
+                m.row_ids_buf.write(0, all_ids.view_of())?
+                m.row_wts_buf.write_f32(0, all_wts.view_of())?
             }
 
-            // Shared experts + routed sum + residual.
             let .Some(sh) = l.shared else { fail metal.Error { message: "missing shared experts" } }
             let cb = m.queue.new_command_buffer()?
             defer cb.close()
             let e = cb.compute_encoder()?
             defer e.close()
+            for ex_i in 0..n_experts {
+                let cnt = ex_cnt[ex_i]
+                if cnt == 0u64 { continue }
+                let byte_off = ex_off[ex_i] * 4u64
+                let total = cnt * h
+                e.set_pipeline(m.p_gather)?
+                e.set_buffer(0, m.norm_buf, 0)?
+                e.set_buffer(1, m.row_ids_buf, byte_off)?
+                e.set_buffer(2, m.moe_in, 0)?
+                e.set_u32s(3, [cnt.to_u32()])?
+                e.set_u32s(4, [h.to_u32()])?
+                e.dispatch((total + 255u64) / 256u64, 1, 1, 256, 1, 1)?
+                e.memory_barrier(.Buffers)?
+                m.encode_mlp(e, l.experts[ex_i], m.moe_in, m.moe_out, cnt)?
+                e.memory_barrier(.Buffers)?
+                e.set_pipeline(m.p_scatter_add)?
+                e.set_buffer(0, m.moe_out, 0)?
+                e.set_buffer(1, m.row_ids_buf, byte_off)?
+                e.set_buffer(2, m.row_wts_buf, byte_off)?
+                e.set_buffer(3, m.moe_acc, 0)?
+                e.set_u32s(4, [cnt.to_u32()])?
+                e.set_u32s(5, [h.to_u32()])?
+                e.dispatch((total + 255u64) / 256u64, 1, 1, 256, 1, 1)?
+                e.memory_barrier(.Buffers)?
+            }
+
+            // Shared experts + routed sum + residual.
             m.encode_mlp(e, sh, m.norm_buf, m.ffn_out, rows)?
+            e.memory_barrier(.Buffers)?
             let total = rows * h
             e.set_pipeline(m.p_add)?
             e.set_buffer(0, m.moe_acc, 0)?
             e.set_buffer(1, m.ffn_out, 0)?
             e.set_u32s(2, [total.to_u32()])?
             e.dispatch((total + 255u64) / 256u64, 1, 1, 256, 1, 1)?
+            e.memory_barrier(.Buffers)?
             e.set_pipeline(m.p_add)?
             e.set_buffer(0, m.hidden_buf, 0)?
             e.set_buffer(1, m.moe_acc, 0)?

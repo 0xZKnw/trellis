@@ -46,6 +46,11 @@ positions, Qwen loads the routed experts for some layers on demand. To cap
 Qwen independently, set `TB_QWEN_LONG_CONTEXT` to 0, 1, 2, 3 or 4 for
 2,048, 8,192, 32,768, 131,072 or 262,144 tokens respectively.
 
+For a long CLI run, use `--prefill --prefill-progress` to print the number
+of completed prompt tokens, the total and elapsed nanoseconds on stderr.
+The first and last chunks are reported, with intermediate updates at least
+1,024 tokens apart. The generated text and token IDs stay on stdout.
+
 Set `prefill_progress: true` in a bridge request to receive generation status
 events. To reuse a Nano prompt prefix across turns, pass a stable nonempty
 `conversation_id` and `reuse_prompt_cache: true`. Omit these fields for

@@ -16,17 +16,20 @@ test:
 test-frozen:
 	$(BLOOD) test --frozen
 
-verify-vendor:
-	@test -f "$(UPSTREAM_LLM_API)/llm_api.blood" || { echo "missing upstream: $(UPSTREAM_LLM_API)" >&2; exit 1; }
-	cmp -s llm_api/llm_api.blood "$(UPSTREAM_LLM_API)/llm_api.blood"
-	cmp -s llm_api/llm_api_tests.blood "$(UPSTREAM_LLM_API)/llm_api_tests.blood"
-	cmp -s llm_api/package.blood "$(UPSTREAM_LLM_API)/package.blood"
-
-sync-vendor:
-	@test -f "$(UPSTREAM_LLM_API)/llm_api.blood" || { echo "missing upstream: $(UPSTREAM_LLM_API)" >&2; exit 1; }
-	cp "$(UPSTREAM_LLM_API)/llm_api.blood" llm_api/llm_api.blood
-	cp "$(UPSTREAM_LLM_API)/llm_api_tests.blood" llm_api/llm_api_tests.blood
-	cp "$(UPSTREAM_LLM_API)/package.blood" llm_api/package.blood
+# The upstream parser is pinned: llm_api-local.patch extends its request
+# fields for the three text APIs. Stage and verify before replacing anything.
+verify-vendor sync-vendor:
+	@set -eu; tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
+	mkdir "$$tmp/llm_api"; \
+	for file in llm_api.blood llm_api_tests.blood package.blood; do \
+		cp "$(UPSTREAM_LLM_API)/$$file" "$$tmp/llm_api/$$file"; \
+	done; \
+	(cd "$$tmp" && shasum -a 256 -c -) < llm_api-upstream.sha256; \
+	patch -s -d "$$tmp" -p1 < llm_api-local.patch; \
+	for file in llm_api.blood llm_api_tests.blood package.blood; do \
+		if [ "$@" = sync-vendor ]; then cp "$$tmp/llm_api/$$file" "llm_api/$$file"; \
+		else cmp "$$tmp/llm_api/$$file" "llm_api/$$file"; fi; \
+	done
 
 build:
 	mkdir -p "$(dir $(BIN))"

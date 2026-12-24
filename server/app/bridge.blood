@@ -1,4 +1,4 @@
-/// Resident JSONL child bridge (`lfm3_blood bridge`) and the small Engine interface
+/// Resident JSONL child bridge (lfm3_blood bridge) and the small Engine interface
 /// used by the HTTP layer. The production implementation owns a real child process;
 /// tests substitute a deterministic in-memory Engine without spawning or loading a model.
 namespace trellis_server
@@ -17,11 +17,13 @@ pub trait Engine {
     fn submit(mut e: Self, line: str) -> bool
     /// Return one complete response line, or report timeout/EOF/I/O failure.
     fn next_event(mut e: Self, timeout_ms: u64) -> EnginePoll
+    /// Raw JSON line of the bridge ready event (used by /v1/capabilities); "{}" when absent.
+    fn ready_info(e: Self) -> str
 }
 
 /// Startup failure with a short, secret-free explanation.
 pub struct BridgeStartError {
-    pub message: str,
+    pub message: str
 }
 
 priv enum LineResult {
@@ -54,6 +56,7 @@ pub struct ChildEngine {
     priv rx: std.bytes.Bytes
     priv dead: bool
     priv max_line: u64
+    priv ready: str
 }
 
 impl Engine for ChildEngine {
@@ -100,22 +103,28 @@ impl Engine for ChildEngine {
             if n == 0u64 { return EnginePoll.Eof }
         }
     }
+
+    fn ready_info(e: Self) -> str {
+        e.ready.clone()
+    }
 }
 
 priv fn abort_engine(move e: ChildEngine) needs { std.sys.Process } {
-    let ChildEngine { child, rx: _rx, dead: _dead, max_line: _max_line } = move e
+    let ChildEngine { child, rx: _rx, dead: _dead, max_line: _max_line,
+        ready: _ready } = move e
     child.abort()
 }
 
 /// How long orderly shutdown waits after closing the bridge's stdin before aborting it.
 pub const SHUTDOWN_GRACE_MS: u64 = 1000
 
-/// The child bridge stays in its own process group (`SpawnOptions.piped()` sets
-/// `own_group = true`), separate from the HTTP server's group. On orderly server
+/// The child bridge stays in its own process group (SpawnOptions.piped() sets
+/// own_group = true), separate from the HTTP server's group. On orderly server
 /// shutdown close its stdin to request EOF, wait briefly for the bridge to finish,
 /// then abort (which also reaps) if it is still running.
 pub fn ChildEngine.shutdown(move e: ChildEngine) needs { std.sys.Process } {
-    let ChildEngine { child, rx: _rx, dead: _dead, max_line: _max_line } = move e
+    let ChildEngine { child, rx: _rx, dead: _dead, max_line: _max_line,
+        ready: _ready } = move e
     child.close_stdin()
     let grace_ns: u64 = SHUTDOWN_GRACE_MS * 1_000_000u64
     let exited: bool = try {
@@ -130,8 +139,16 @@ pub fn ChildEngine.shutdown(move e: ChildEngine) needs { std.sys.Process } {
     }
 }
 
-/// Spawn `ENGINE bridge MODEL --context-length N` and wait, bounded, for the
-/// bridge protocol 1 `ready` event. `loading` is the only other accepted startup event.
+/// Send SIGUSR1 to the resident bridge so it cancels the active turn.
+pub fn ChildEngine.cancel(e: ChildEngine) needs { std.sys.ProcSys } {
+    if e.dead { return }
+    let pid: u32 = e.child.pid()
+    if pid == 0u32 { return }
+    let _ = try { std.sys.ProcSys.send_signal(pid.to_i32(), std.os.SIGUSR1)?; 0i32 } catch { std.os.Errno { .. } => 0i32 }
+}
+
+/// Spawn ENGINE bridge MODEL --context-length N and wait, bounded, for the
+/// bridge protocol 1 ready event. loading is the only other accepted startup event.
 pub fn start_child(engine: str, model: str, context_length: u64) -> ChildEngine needs { std.sys.Process, std.sys.Env } fails { BridgeStartError } {
     let cmd = std.sys.command(engine)
     // The local HTTP credential belongs to this process alone. Retain the
@@ -139,31 +156,32 @@ pub fn start_child(engine: str, model: str, context_length: u64) -> ChildEngine 
     let envp: Vec<str> = []
     let names: Vec<str> = ["HOME", "PATH", "USER", "TMPDIR", "LANG", "LC_ALL", "TRELLIS_BLOOD_DFLASH2"]
     for name in names {
-        if std.sys.Env.var(name) is .Some(value) { envp.push("${name}=${value}") }
+        if std.sys.Env.var(name) is .Some(value) { envp.push("$name=$value") }
     }
     cmd.env = .Some(envp)
     let args: Vec<str> = bridge_args(model, context_length)
     for i in 0..args.len() {
         std.sys.arg(mut cmd, args[i])
     }
-    let child = try {
+    let spawned = try {
         std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
     } catch {
         std.sys.IoError { .. } => fail BridgeStartError { message: "cannot start the engine process '$engine'" },
     }
     let ce = ChildEngine {
-        child,
+        child: spawned,
         rx: std.bytes.Bytes.new(),
         dead: false,
         max_line: MAX_BRIDGE_LINE_BYTES,
+        ready: "{}",
     }
     let attempts: u64 = 0u64
     while attempts < 240u64 {
         attempts += 1u64
         match ce.next_event(250u64) {
             EnginePoll.Event { line } => {
-                let event = try {
-                    parse_event(line)?
+                let parsed = try {
+                    parse_event(line.clone())?
                 } catch {
                     ProtocolError { message } => {
                         let why = message
@@ -171,14 +189,17 @@ pub fn start_child(engine: str, model: str, context_length: u64) -> ChildEngine 
                         fail BridgeStartError { message: "invalid engine startup event: $why" }
                     },
                 }
-                match event {
-                    BridgeEvent.Ready { .. } => return ce,
+                match parsed {
+                    BridgeEvent.Ready { .. } => {
+                        ce.ready = line
+                        return ce
+                    }
                     BridgeEvent.Loading => {}
                     BridgeEvent.Error { message, .. } => {
                         let safe = sanitize_message(message, 256u64)
                         abort_engine(move ce)
                         fail BridgeStartError { message: "engine failed while loading the model: $safe" }
-                    },
+                    }
                     _ => {
                         abort_engine(move ce)
                         fail BridgeStartError { message: "engine sent an unexpected startup event" }

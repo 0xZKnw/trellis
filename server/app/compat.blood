@@ -1,0 +1,938 @@
+/// Wire compatibility helpers for the local HTTP server: Anthropic Messages and
+/// Ollama request/response translation plus the shared JSON/SSE encoders.
+/// Pure data transformations (no I/O, no capabilities).
+namespace trellis_server
+
+@derive(Eq, Copy)
+pub enum WireFormat {
+    OpenAi
+    Anthropic
+    OllamaChat
+    OllamaGenerate
+}
+
+pub fn wire_format_for_path(path: str) -> WireFormat {
+    if path == "/v1/messages" { WireFormat.Anthropic }
+    else if path == "/api/chat" { WireFormat.OllamaChat }
+    else if path == "/api/generate" { WireFormat.OllamaGenerate }
+    else { WireFormat.OpenAi }
+}
+
+pub fn wire_content_type(w: WireFormat) -> str {
+    match w {
+        WireFormat.OpenAi => "text/event-stream",
+        WireFormat.Anthropic => "text/event-stream",
+        WireFormat.OllamaChat => "application/x-ndjson",
+        WireFormat.OllamaGenerate => "application/x-ndjson",
+    }
+}
+
+priv fn jstr(s: str) -> str {
+    std.json.encode(s.clone())
+}
+
+priv fn jval(value: std.json.Value) -> str {
+    std.json.encode<std.json.Value>(value)
+}
+
+priv fn bad_request(move code: str, move param: Option<str>, move message: str) -> llm_api.Error {
+    llm_api.Error {
+        message,
+        status: 400u16,
+        kind: "invalid_request_error",
+        code,
+        param,
+    }
+}
+
+priv fn unsupported(param: str, move message: str) -> llm_api.Error {
+    bad_request("unsupported_feature", Option.Some(param.clone()), message)
+}
+
+priv fn not_object() -> llm_api.Error {
+    bad_request("invalid_json", Option.None, "Request body must be a JSON object")
+}
+
+priv fn invalid_json_body() -> llm_api.Error {
+    bad_request("invalid_json", Option.None, "Request body is not valid JSON")
+}
+
+pub fn json_error(status: u16, move code: str, move message: str, move param: Option<str>) -> str {
+    let err = llm_api.Error { message, status, kind: "invalid_request_error", code, param }
+    err.json()
+}
+
+/// Anthropic error envelope: {"type":"error","error":{"type":kind,"message":...}}.
+pub fn anthropic_error_json(status: u16, message: str) -> str {
+    let kind = if status == 401u16 {
+        "authentication_error"
+    } else if status == 403u16 {
+        "permission_error"
+    } else if status == 404u16 {
+        "not_found_error"
+    } else if status == 413u16 {
+        "request_too_large"
+    } else if status == 429u16 {
+        "rate_limit_error"
+    } else if status == 503u16 {
+        "overloaded_error"
+    } else if status >= 400u16 && status < 500u16 {
+        "invalid_request_error"
+    } else {
+        "api_error"
+    }
+    let out = "{\"type\":\"error\",\"error\":{\"type\":"
+    out.push(jstr(kind))
+    out.push(",\"message\":")
+    out.push(jstr(message))
+    out.push("}}")
+    out
+}
+
+/// Ollama error envelope.
+pub fn ollama_error_json(message: str) -> str {
+    let out = "{\"error\":"
+    out.push(jstr(message))
+    out.push("}")
+    out
+}
+
+priv fn parse_object(bytes: [u8], limits: llm_api.Limits) -> std.json.Value fails { llm_api.Error } {
+    if bytes.len() > limits.max_body_bytes {
+        let msg = "Request body exceeds the limit of "
+        std.text.push_u64(mut msg, limits.max_body_bytes)
+        msg.push(" bytes")
+        fail bad_request("request_too_large", Option.None, msg)
+    }
+    if bytes.len() == 0 {
+        fail invalid_json_body()
+    }
+    let value = try {
+        std.json.decode_value_bytes(bytes, limits.max_json_depth)?
+    } catch {
+        std.json.Bad { .. } => fail invalid_json_body(),
+    }
+    if !value.is_object() {
+        fail not_object()
+    }
+    value
+}
+
+priv fn object_keys(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    match v {
+        .Object { keys, values: _ } => {
+            for i in 0..keys.len() { out.push(keys[i].clone()) }
+        }
+        _ => {}
+    }
+    out
+}
+
+priv fn contains(list: [str], key: str) -> bool {
+    for i in 0..list.len() {
+        if list[i] == key { return true }
+    }
+    false
+}
+
+priv fn push_extra(mut out: str, key: str, value: std.json.Value) {
+    out.push(",")
+    out.push(jstr(key))
+    out.push(":")
+    out.push(jval(value))
+}
+
+priv struct ChatMsg {
+    role: str
+    content: str
+}
+
+priv fn push_msg(mut messages: Vec<ChatMsg>, role: str, content: str) {
+    messages.push(ChatMsg { role: role.clone(), content: content.clone() })
+}
+
+priv fn msg_array_json(messages: [ChatMsg]) -> str {
+    let out = "["
+    for i in 0..messages.len() {
+        if i > 0u64 { out.push(",") }
+        out.push("{\"role\":")
+        out.push(jstr(messages[i].role))
+        out.push(",\"content\":")
+        out.push(jstr(messages[i].content))
+        out.push("}")
+    }
+    out.push("]")
+    out
+}
+
+priv fn text_of_blocks(value: std.json.Value, path: str, join_sep: str) -> str fails { llm_api.Error } {
+    if value.is_str() {
+        if value.as_str() is .Some(text) { return text.clone() }
+        fail bad_request("invalid_type", Option.Some(path.clone()), "must be a string")
+    }
+    if !value.is_array() {
+        fail bad_request("invalid_type", Option.Some(path.clone()), "must be a string or an array of text blocks")
+    }
+    let out = ""
+    let first = true
+    for i in 0..value.len() {
+        let .Some(block) = value.at_view(i) else {
+            fail bad_request("invalid_value", Option.Some(path.clone()), "invalid content block")
+        }
+        if !block.is_object() {
+            fail bad_request("invalid_type", Option.Some(path.clone()), "content block must be an object")
+        }
+        let kind = ""
+        let text = ""
+        let has_text = false
+        if block.get_view("type") is .Some(t) {
+            if t.as_str() is .Some(s) { kind = s.clone() }
+        }
+        if block.get_view("text") is .Some(t) {
+            if t.as_str() is .Some(s) { text = s.clone(); has_text = true }
+        }
+        if kind == "image" || kind == "image_url" {
+            fail unsupported(path, "images are not supported by this text-only engine")
+        }
+        if kind == "thinking" || kind == "redacted_thinking" {
+            fail unsupported(path, "thinking blocks are not supported by this text-only engine")
+        }
+        if kind == "tool_use" || kind == "tool_result" {
+            fail unsupported(path, "tool calling is unavailable on this text-only engine")
+        }
+        if kind == "document" {
+            fail unsupported(path, "documents are not supported by this text-only engine")
+        }
+        if kind != "text" {
+            fail bad_request("invalid_value", Option.Some(path.clone()), "unsupported content block")
+        }
+        if !has_text {
+            fail bad_request("invalid_value", Option.Some(path.clone()), "text block without text")
+        }
+        if !first { out.push(join_sep) }
+        out.push(text)
+        first = false
+    }
+    out
+}
+
+/// Translate an Anthropic Messages request body into a Chat Completions JSON body.
+pub fn anthropic_to_chat(bytes: [u8], model: str, limits: llm_api.Limits) -> str fails { llm_api.Error } {
+    let root = parse_object(bytes, limits)?
+    let known: [str; 17] = [
+        "model", "messages", "system", "max_tokens", "stop_sequences", "stream",
+        "temperature", "top_p", "top_k", "tools", "tool_choice", "thinking",
+        "metadata", "service_tier", "context_management", "output_config", "max_completion_tokens",
+    ]
+    let keys = object_keys(root)
+    for i in 0..keys.len() {
+        if !contains(known, keys[i]) {
+            let msg = keys[i].clone()
+            msg.push(" is not supported by MLXL3")
+            fail unsupported("request", msg)
+        }
+    }
+    if root.get_view("model") is .Some(v) && !v.is_null() && !v.is_str() {
+        fail bad_request("invalid_type", Option.Some("model"), "model must be a string")
+    }
+    let messages: Vec<ChatMsg> = []
+    let has_system = false
+    if root.get_view("system") is .Some(sys) && !sys.is_null() {
+        let text = text_of_blocks(sys, "system", "\n\n")?
+        if text.len() > 0u64 {
+            push_msg(mut messages, "system", text)
+            has_system = true
+        }
+    }
+    let .Some(raw_messages) = root.get_view("messages") else {
+        fail bad_request("missing_required_parameter", Option.Some("messages"), "messages is required")
+    }
+    if !raw_messages.is_array() {
+        fail bad_request("invalid_type", Option.Some("messages"), "messages must be an array")
+    }
+    for i in 0..raw_messages.len() {
+        let .Some(m) = raw_messages.at_view(i) else {
+            fail bad_request("invalid_value", Option.Some("messages"), "invalid message")
+        }
+        if !m.is_object() {
+            fail bad_request("invalid_type", Option.Some("messages"), "message must be an object")
+        }
+        let role = match m.get_view("role") {
+            .Some(v) => match v.as_str() {
+                .Some(s) => s.clone(),
+                .None => fail bad_request("invalid_type", Option.Some("messages"), "message role must be a string"),
+            },
+            .None => fail bad_request("missing_required_parameter", Option.Some("messages"), "message role is missing"),
+        }
+        let .Some(content) = m.get_view("content") else {
+            fail bad_request("missing_required_parameter", Option.Some("messages"), "message content is missing")
+        }
+        let path = "messages[$i].content"
+        if role == "user" {
+            let text = text_of_blocks(content, path, "\n")?
+            push_msg(mut messages, "user", text)
+        } else if role == "assistant" {
+            let text = text_of_blocks(content, path, "")?
+            push_msg(mut messages, "assistant", text)
+        } else if role == "system" {
+            let text = text_of_blocks(content, path, "\n\n")?
+            if text.len() > 0u64 {
+                if has_system && messages.len() > 0u64 && messages[0u64].role == "system" {
+                    messages[0u64].content.push("\n\n")
+                    messages[0u64].content.push(text)
+                } else if messages.len() > 0u64 && messages[messages.len() - 1u64].role == "user" {
+                    messages[messages.len() - 1u64].content.push("\n\n")
+                    messages[messages.len() - 1u64].content.push(text)
+                } else {
+                    push_msg(mut messages, "user", text)
+                }
+            }
+        } else {
+            fail bad_request("invalid_value", Option.Some("messages"), "message role must be user, assistant or system")
+        }
+    }
+    let body = "{\"model\":"
+    body.push(jstr(model))
+    body.push(",\"messages\":")
+    body.push(msg_array_json(messages.view_of()))
+    let copied: [str; 6] = ["max_tokens", "max_completion_tokens", "temperature", "top_p", "top_k", "stream"]
+    for i in 0..copied.len() {
+        if root.get_view(copied[i]) is .Some(v) && !v.is_null() {
+            push_extra(mut body, copied[i], v.clone())
+        }
+    }
+    if root.get_view("stop_sequences") is .Some(v) && !v.is_null() {
+        if !v.is_array() {
+            fail bad_request("invalid_type", Option.Some("stop_sequences"), "stop_sequences must be an array of strings")
+        }
+        push_extra(mut body, "stop", v.clone())
+    }
+    if root.get_view("tools") is .Some(v) && !v.is_null() {
+        if !v.is_array() {
+            fail bad_request("invalid_type", Option.Some("tools"), "tools must be an array")
+        }
+        if v.len() != 0u64 {
+            fail unsupported("tools", "tool calling is unavailable on this text-only engine")
+        }
+    }
+    if root.get_view("tool_choice") is .Some(v) && !v.is_null() {
+        fail unsupported("tool_choice", "tool calling is unavailable on this text-only engine")
+    }
+    if root.get_view("thinking") is .Some(v) && !v.is_null() {
+        if v.is_object() {
+            if v.get_view("type") is .Some(t) && t.as_str() is .Some(kind) && kind == "disabled" {
+                // disabled thinking is a no-op on the text-only Blood engine
+            } else {
+                fail unsupported("thinking", "thinking mode is not supported by this text-only engine")
+            }
+        } else {
+            fail bad_request("invalid_type", Option.Some("thinking"), "thinking must be an object")
+        }
+    }
+    if root.get_view("output_config") is .Some(v) && !v.is_null() {
+        fail unsupported("output_config", "output_config is not supported by this text-only engine")
+    }
+    body.push("}")
+    body
+}
+
+/// One Ollama request translated into a Chat Completions JSON body.
+pub struct OllamaChatBody {
+    pub body: str
+    pub stream: bool
+}
+
+priv fn options_json(options: std.json.Value, mut out: str) fails { llm_api.Error } {
+    if options.is_null() { return }
+    if !options.is_object() {
+        fail bad_request("invalid_type", Option.Some("options"), "options must be an object")
+    }
+    let ignored: [str; 17] = [
+        "num_ctx", "num_batch", "num_gpu", "main_gpu", "num_thread", "num_keep", "use_mmap",
+        "use_mlock", "numa", "low_vram", "vocab_only", "f16_kv", "logits_all", "repeat_last_n",
+        "penalize_newline", "mirostat_tau", "mirostat_eta",
+    ]
+    let neutral: [str; 3] = ["typical_p", "tfs_z", "mirostat"]
+    let neutral_value: [f64; 3] = [1.0, 1.0, 0.0]
+    let keys = object_keys(options)
+    for i in 0..keys.len() {
+        let key = keys[i].clone()
+        let .Some(value) = options.get_view(key) else { continue }
+        if value.is_null() { continue }
+        if contains(ignored, key) { continue }
+        let mut_is_neutral = false
+        for j in 0..neutral.len() {
+            if neutral[j] == key {
+                if value.as_f64() != Option.Some(neutral_value[j]) {
+                    let msg = "options."
+                    msg.push(key)
+                    msg.push(" is not supported by MLXL3")
+                    fail unsupported("options", msg)
+                }
+                mut_is_neutral = true
+            }
+        }
+        if mut_is_neutral { continue }
+        if key == "repeat_penalty" || key == "stop" || key == "temperature" || key == "top_k"
+            || key == "top_p" || key == "min_p" || key == "presence_penalty"
+            || key == "frequency_penalty" || key == "seed" {
+            let mapped = if key == "repeat_penalty" { "repetition_penalty" } else { key }
+            push_extra(mut out, mapped, value.clone())
+        } else if key == "num_predict" {
+            match value.as_i64() {
+                .Some(n) if n == -1i64 || n == -2i64 => {}
+                .Some(n) if n > 0i64 => push_extra(mut out, "max_tokens", value.clone()),
+                _ => fail bad_request("invalid_value", Option.Some("options.num_predict"), "options.num_predict must be positive, -1 or -2"),
+            }
+        } else {
+            let msg = "options."
+            msg.push(key)
+            msg.push(" is not supported by MLXL3")
+            fail unsupported("options", msg)
+        }
+    }
+}
+
+priv fn apply_ollama_common(root: std.json.Value, mut out: str) -> bool fails { llm_api.Error } {
+    let stream = true
+    if root.get_view("stream") is .Some(v) && !v.is_null() {
+        match v.as_bool() {
+            .Some(flag) => stream = flag,
+            .None => fail bad_request("invalid_type", Option.Some("stream"), "stream must be a boolean"),
+        }
+    }
+    if stream { out.push(",\"stream\":true") } else { out.push(",\"stream\":false") }
+    if root.get_view("format") is .Some(v) && !v.is_null() {
+        if v.is_str() {
+            match v.as_str() {
+                .Some(fmt) => {
+                    if fmt.len() == 0u64 {
+                        // default text
+                    } else if fmt == "json" {
+                        fail unsupported("format", "structured output is not supported by this text-only engine")
+                    } else {
+                        fail bad_request("invalid_value", Option.Some("format"), "format must be \"json\" or a JSON schema")
+                    }
+                }
+                .None => fail bad_request("invalid_type", Option.Some("format"), "format must be \"json\" or a JSON schema"),
+            }
+        } else if v.is_object() {
+            fail unsupported("format", "structured output is not supported by this text-only engine")
+        } else {
+            fail bad_request("invalid_type", Option.Some("format"), "format must be \"json\" or a JSON schema")
+        }
+    }
+    if root.get_view("think") is .Some(v) && !v.is_null() {
+        if v.is_str() {
+            fail unsupported("think", "thinking levels are not supported by this text-only engine")
+        }
+        if v.as_bool() is .Some(true) { fail unsupported("think", "thinking is unavailable") }
+        if v.as_bool() is .None {
+            fail bad_request("invalid_type", Option.Some("think"), "think must be a boolean")
+        }
+    }
+    if root.get_view("options") is .Some(v) {
+        options_json(v.clone(), mut out)?
+    }
+    stream
+}
+
+/// Translate /api/chat JSON into a Chat Completions body.
+pub fn ollama_chat_to_chat(bytes: [u8], model: str, limits: llm_api.Limits) -> OllamaChatBody fails { llm_api.Error } {
+    let root = parse_object(bytes, limits)?
+    let known: [str; 8] = ["model", "messages", "tools", "format", "options", "stream", "think", "keep_alive"]
+    let keys = object_keys(root)
+    for i in 0..keys.len() {
+        if !contains(known, keys[i]) {
+            let msg = keys[i].clone()
+            msg.push(" is not supported by MLXL3")
+            fail unsupported("request", msg)
+        }
+    }
+    let .Some(raw_messages) = root.get_view("messages") else {
+        fail bad_request("missing_required_parameter", Option.Some("messages"), "messages is required")
+    }
+    if !raw_messages.is_array() {
+        fail bad_request("invalid_type", Option.Some("messages"), "messages must be an array")
+    }
+    let messages: Vec<ChatMsg> = []
+    for i in 0..raw_messages.len() {
+        let .Some(m) = raw_messages.at_view(i) else {
+            fail bad_request("invalid_value", Option.Some("messages"), "invalid message")
+        }
+        if !m.is_object() {
+            fail bad_request("invalid_type", Option.Some("messages"), "message must be an object")
+        }
+        let .Some(role_v) = m.get_view("role") else {
+            fail bad_request("missing_required_parameter", Option.Some("messages"), "message role is missing")
+        }
+        let .Some(role) = role_v.as_str() else {
+            fail bad_request("invalid_type", Option.Some("messages"), "message role must be a string")
+        }
+        if role != "system" && role != "user" && role != "assistant" && role != "tool" {
+            fail bad_request("invalid_value", Option.Some("messages"), "unsupported message role")
+        }
+        if role == "tool" {
+            fail unsupported("messages", "tool calling is unavailable on this text-only engine")
+        }
+        if role == "assistant" {
+            if m.get_view("tool_calls") is .Some(calls) && !calls.is_null() {
+                if !calls.is_array() || calls.len() != 0u64 {
+                    fail unsupported("messages", "tool calling is unavailable on this text-only engine")
+                }
+            }
+            if m.get_view("thinking") is .Some(t) && t.as_str() is .Some(s) && s.len() > 0u64 {
+                fail unsupported("messages", "thinking content is not supported by this text-only engine")
+            }
+        }
+        if m.get_view("images") is .Some(images) && !images.is_null() {
+            if !images.is_array() || images.len() != 0u64 {
+                fail unsupported("messages", "images are not supported by this text-only engine")
+            }
+        }
+        let content = ""
+        if m.get_view("content") is .Some(c) && !c.is_null() {
+            match c.as_str() {
+                .Some(text) => content = text.clone(),
+                .None => fail bad_request("invalid_type", Option.Some("messages"), "message content must be a string"),
+            }
+        }
+        push_msg(mut messages, role.clone(), content)
+    }
+    let out = "{\"model\":"
+    out.push(jstr(model))
+    out.push(",\"messages\":")
+    out.push(msg_array_json(messages.view_of()))
+    if root.get_view("tools") is .Some(tools) && !tools.is_null() {
+        if !tools.is_array() {
+            fail bad_request("invalid_type", Option.Some("tools"), "tools must be an array")
+        }
+        if tools.len() != 0u64 {
+            fail unsupported("tools", "tool calling is unavailable on this text-only engine")
+        }
+    }
+    let stream = apply_ollama_common(root, mut out)?
+    out.push("}")
+    OllamaChatBody { body: out, stream }
+}
+
+/// Translate /api/generate JSON into a Chat Completions body. None is the empty-prompt
+/// load request Ollama clients send (the model is already loaded).
+pub fn ollama_generate_to_chat(bytes: [u8], model: str, limits: llm_api.Limits) -> Option<OllamaChatBody> fails { llm_api.Error } {
+    let root = parse_object(bytes, limits)?
+    let known: [str; 12] = ["model", "prompt", "suffix", "system", "images", "format", "options", "stream", "think", "keep_alive", "raw", "context"]
+    let keys = object_keys(root)
+    for i in 0..keys.len() {
+        if !contains(known, keys[i]) {
+            let msg = keys[i].clone()
+            msg.push(" is not supported by MLXL3")
+            fail unsupported("request", msg)
+        }
+    }
+    if root.get_view("raw") is .Some(v) && v.as_bool() == Option.Some(true) {
+        fail unsupported("raw", "raw prompts are not supported by MLXL3")
+    }
+    if root.get_view("suffix") is .Some(v) && !v.is_null() && !(v.is_str() && v.as_str() is .Some(s) && s.len() == 0u64) {
+        fail unsupported("suffix", "suffix is not supported by MLXL3")
+    }
+    if root.get_view("context") is .Some(v) && !v.is_null() {
+        if !v.is_array() || v.len() != 0u64 {
+            fail unsupported("context", "context is not supported by MLXL3; use /api/chat")
+        }
+    }
+    let prompt = ""
+    if root.get_view("prompt") is .Some(v) && !v.is_null() {
+        match v.as_str() {
+            .Some(text) => prompt = text.clone(),
+            .None => fail bad_request("invalid_type", Option.Some("prompt"), "prompt must be a string"),
+        }
+    }
+    if root.get_view("images") is .Some(v) && !v.is_null() {
+        if !v.is_array() {
+            fail bad_request("invalid_type", Option.Some("images"), "images must be an array")
+        }
+        if v.len() != 0u64 {
+            fail unsupported("images", "images are not supported by this text-only engine")
+        }
+    }
+    if prompt.len() == 0u64 {
+        return Option.None
+    }
+    let messages: Vec<ChatMsg> = []
+    if root.get_view("system") is .Some(v) && !v.is_null() {
+        match v.as_str() {
+            .Some(sys) => if sys.len() > 0u64 { push_msg(mut messages, "system", sys.clone()) },
+            .None => fail bad_request("invalid_type", Option.Some("system"), "system must be a string"),
+        }
+    }
+    push_msg(mut messages, "user", prompt)
+    let out = "{\"model\":"
+    out.push(jstr(model))
+    out.push(",\"messages\":")
+    out.push(msg_array_json(messages.view_of()))
+    let stream = apply_ollama_common(root, mut out)?
+    out.push("}")
+    Option.Some(OllamaChatBody { body: out, stream })
+}
+
+pub fn timestamp_rfc3339(created: u64) -> str {
+    let ts = std.time.Timestamp { ns: created.to_i64() * 1_000_000_000i64 }
+    std.time.format_rfc3339(ts)
+}
+
+/// Start-of-stream frame for the requested wire format.
+pub fn stream_start(w: WireFormat, id: str, created: u64, model: str) -> str {
+    match w {
+        WireFormat.OpenAi => llm_api.chunk_sse(id.clone(), created, model.clone(), 0u64, Option.Some(llm_api.Role.Assistant), Option.None, Option.None),
+        WireFormat.Anthropic => {
+            let out = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":"
+            out.push(jstr(id))
+            out.push(",\"type\":\"message\",\"role\":\"assistant\",\"model\":")
+            out.push(jstr(model))
+            out.push(",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":0,\"output_tokens\":0}}}\n\n")
+            out.push("event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n")
+            out
+        }
+        WireFormat.OllamaChat | WireFormat.OllamaGenerate => "",
+    }
+}
+
+pub fn stream_delta(w: WireFormat, id: str, created: u64, model: str, text: str) -> str {
+    match w {
+        WireFormat.OpenAi => llm_api.chunk_sse(id.clone(), created, model.clone(), 0u64, Option.None, Option.Some(text.clone()), Option.None),
+        WireFormat.Anthropic => {
+            let out = "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":"
+            out.push(jstr(text))
+            out.push("}}\n\n")
+            out
+        }
+        WireFormat.OllamaChat => {
+            let out = "{\"model\":"
+            out.push(jstr(model))
+            out.push(",\"created_at\":")
+            out.push(jstr(timestamp_rfc3339(created)))
+            out.push(",\"message\":{\"role\":\"assistant\",\"content\":")
+            out.push(jstr(text))
+            out.push("},\"done\":false}\n")
+            out
+        }
+        WireFormat.OllamaGenerate => {
+            let out = "{\"model\":"
+            out.push(jstr(model))
+            out.push(",\"created_at\":")
+            out.push(jstr(timestamp_rfc3339(created)))
+            out.push(",\"response\":")
+            out.push(jstr(text))
+            out.push(",\"done\":false}\n")
+            out
+        }
+    }
+}
+
+/// Ollama durations are nanoseconds. No model is loaded during a request.
+priv fn ollama_stats(mut out: str, prompt: u64, generated: u64, times: EvalTimes, elapsed: u64) {
+    out.push(",\"total_duration\":")
+    std.text.push_u64(mut out, elapsed)
+    out.push(",\"load_duration\":0,\"prompt_eval_count\":")
+    std.text.push_u64(mut out, prompt)
+    if times.prefill is .Some(ns) {
+        out.push(",\"prompt_eval_duration\":")
+        std.text.push_u64(mut out, ns)
+    }
+    out.push(",\"eval_count\":")
+    std.text.push_u64(mut out, generated)
+    if times.decode is .Some(ns) {
+        out.push(",\"eval_duration\":")
+        std.text.push_u64(mut out, ns)
+    }
+}
+
+/// Final frames for a successful turn.
+pub fn stream_finish(
+    w: WireFormat,
+    id: str,
+    created: u64,
+    model: str,
+    prompt_tokens: u64,
+    generated_tokens: u64,
+    include_usage: bool,
+    reason: llm_api.FinishReason,
+    stop_sequence: Option<str>,
+    times: EvalTimes,
+    elapsed: u64,
+) -> str {
+    let out = ""
+    match w {
+        WireFormat.OpenAi => {
+            out.push(llm_api.chunk_sse(id.clone(), created, model.clone(), 0u64, Option.None, Option.None, Option.Some(reason)))
+            if include_usage {
+                out.push(llm_api.usage_chunk_sse(id.clone(), created, model.clone(), llm_api.Usage.new(prompt_tokens, generated_tokens)))
+            }
+            out.push(llm_api.done_sse())
+        }
+        WireFormat.Anthropic => {
+            let anth_reason = match reason {
+                llm_api.FinishReason.Length => "max_tokens",
+                _ => if stop_sequence is .Some(_) { "stop_sequence" } else { "end_turn" },
+            }
+            out.push("event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n")
+            out.push("event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":")
+            out.push(jstr(anth_reason))
+            out.push(",\"stop_sequence\":")
+            match stop_sequence {
+                .Some(seq) => out.push(jstr(seq)),
+                .None => out.push("null"),
+            }
+            out.push("},\"usage\":{\"input_tokens\":")
+            std.text.push_u64(mut out, prompt_tokens)
+            out.push(",\"output_tokens\":")
+            std.text.push_u64(mut out, generated_tokens)
+            out.push("}}\n\n")
+            out.push("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+        }
+        WireFormat.OllamaChat | WireFormat.OllamaGenerate => {
+            let done_reason = match reason {
+                llm_api.FinishReason.Length => "length",
+                _ => "stop",
+            }
+            out.push("{\"model\":")
+            out.push(jstr(model))
+            out.push(",\"created_at\":")
+            out.push(jstr(timestamp_rfc3339(created)))
+            if w is WireFormat.OllamaChat {
+                out.push(",\"message\":{\"role\":\"assistant\",\"content\":\"\"}")
+            } else {
+                out.push(",\"response\":\"\"")
+            }
+            out.push(",\"done\":true,\"done_reason\":")
+            out.push(jstr(done_reason))
+            ollama_stats(mut out, prompt_tokens, generated_tokens, times, elapsed)
+            out.push("}\n")
+        }
+    }
+    out
+}
+
+/// Error tail for a stream already opened in the given wire format.
+pub fn stream_error(w: WireFormat, status: u16, message: str) -> str {
+    match w {
+        WireFormat.OpenAi => {
+            let err = llm_api.Error { message: message.clone(), status, kind: "server_error", code: "engine_error", param: Option.None }
+            sse_error_tail(err)
+        }
+        WireFormat.Anthropic => {
+            let out = "event: error\ndata: "
+            out.push(anthropic_error_json(status, message))
+            out.push("\n\n")
+            out
+        }
+        WireFormat.OllamaChat | WireFormat.OllamaGenerate => {
+            let out = ollama_error_json(message)
+            out.push("\n")
+            out
+        }
+    }
+}
+
+/// Non-streamed response body for the requested wire format.
+pub fn completion_body(w: WireFormat, completion: llm_api.Completion, stop_sequence: Option<str>, times: EvalTimes, elapsed: u64) -> str {
+    match w {
+        WireFormat.OpenAi => completion.json(),
+        WireFormat.Anthropic => {
+            let text = if completion.choices.len() > 0u64 { completion.choices[0u64].content.clone() } else { "" }
+            let finish = if completion.choices.len() > 0u64 { completion.choices[0u64].finish_reason } else { llm_api.FinishReason.Stop }
+            let reason = match finish {
+                llm_api.FinishReason.Length => "max_tokens",
+                _ => if stop_sequence is .Some(_) { "stop_sequence" } else { "end_turn" },
+            }
+            let out = "{\"id\":"
+            out.push(jstr(completion.id))
+            out.push(",\"type\":\"message\",\"role\":\"assistant\",\"model\":")
+            out.push(jstr(completion.model))
+            out.push(",\"content\":[{\"type\":\"text\",\"text\":")
+            out.push(jstr(text))
+            out.push("}],\"stop_reason\":")
+            out.push(jstr(reason))
+            out.push(",\"stop_sequence\":")
+            match stop_sequence {
+                .Some(seq) => out.push(jstr(seq)),
+                .None => out.push("null"),
+            }
+            out.push(",\"usage\":{\"input_tokens\":")
+            std.text.push_u64(mut out, completion.usage.prompt_tokens)
+            out.push(",\"output_tokens\":")
+            std.text.push_u64(mut out, completion.usage.completion_tokens)
+            out.push("}}")
+            out
+        }
+        WireFormat.OllamaChat | WireFormat.OllamaGenerate => {
+            let text = if completion.choices.len() > 0u64 { completion.choices[0u64].content.clone() } else { "" }
+            let finish = if completion.choices.len() > 0u64 { completion.choices[0u64].finish_reason } else { llm_api.FinishReason.Stop }
+            let reason = match finish {
+                llm_api.FinishReason.Length => "length",
+                _ => "stop",
+            }
+            let out = "{\"model\":"
+            out.push(jstr(completion.model))
+            out.push(",\"created_at\":")
+            out.push(jstr(timestamp_rfc3339(completion.created)))
+            if w is WireFormat.OllamaChat {
+                out.push(",\"message\":{\"role\":\"assistant\",\"content\":")
+                out.push(jstr(text))
+                out.push("}")
+            } else {
+                out.push(",\"response\":")
+                out.push(jstr(text))
+            }
+            out.push(",\"done\":true,\"done_reason\":")
+            out.push(jstr(reason))
+            ollama_stats(mut out, completion.usage.prompt_tokens, completion.usage.completion_tokens, times, elapsed)
+            out.push("}")
+            out
+        }
+    }
+}
+
+pub fn ollama_loaded_body(model: str, created: u64) -> str {
+    let out = "{\"model\":"
+    out.push(jstr(model))
+    out.push(",\"created_at\":")
+    out.push(jstr(timestamp_rfc3339(created)))
+    out.push(",\"response\":\"\",\"done\":true,\"done_reason\":\"load\"}")
+    out
+}
+
+/// Subset of ready fields published as bridge capabilities (Rust bridge_capabilities).
+pub fn bridge_info_json(ready_json: str) -> str {
+    let doc = try { std.json.decode_value_bytes(std.bytes.of_str(ready_json), 32)? } catch { std.json.Bad { .. } => return "{}" }
+    let bool_keys: [str; 18] = [
+        "chat_supported", "chat_enabled", "dflash_active", "dflash_supported", "dflash2_supported",
+        "dflash_sampling_supported", "dflash_configure_supported", "images_supported",
+        "memory_saver_supported", "agent_loop_supported", "tool_rounds_supported",
+        "workspace_features", "metal_enabled", "mlx_enabled", "rendered_prompt_supported",
+        "mtp_supported", "mtp_sampling_supported", "embeddings_supported",
+    ]
+    let num_keys: [str; 7] = ["bridge_protocol", "context_limit", "model_context_limit", "dflash_context_limit", "mcp_servers", "mcp_tools", "lfm3_fixed_width"]
+    let str_keys: [str; 5] = ["backend", "runtime_version", "version", "model_arch", "dflash_family"]
+    let out = "{"
+    let first = true
+    for i in 0..bool_keys.len() {
+        if doc.get_view(bool_keys[i]) is .Some(v) && v.as_bool() is .Some(_) {
+            if !first { out.push(",") }
+            out.push(jstr(bool_keys[i]))
+            out.push(":")
+            out.push(jval(v.clone()))
+            first = false
+        }
+    }
+    for i in 0..num_keys.len() {
+        if doc.get_view(num_keys[i]) is .Some(v) {
+            if v.as_u64() is .Some(_) {
+                if !first { out.push(",") }
+                out.push(jstr(num_keys[i]))
+                out.push(":")
+                out.push(jval(v.clone()))
+                first = false
+            }
+        }
+    }
+    for i in 0..str_keys.len() {
+        if doc.get_view(str_keys[i]) is .Some(v) && v.as_str() is .Some(_) {
+            if !first { out.push(",") }
+            out.push(jstr(str_keys[i]))
+            out.push(":")
+            out.push(jval(v.clone()))
+            first = false
+        }
+    }
+    out.push("}")
+    out
+}
+
+fn ready_bool(ready_json: str, key: str) -> bool {
+    let doc = try { std.json.decode_value_bytes(std.bytes.of_str(ready_json), 32)? } catch { std.json.Bad { .. } => return false }
+    match doc.get_view(key) {
+        .Some(v) => match v.as_bool() {
+            .Some(b) => b,
+            .None => false,
+        },
+        .None => false,
+    }
+}
+
+/// /v1/capabilities body mirroring Rust api_capabilities (honest about absent tools/MTP/DFlash).
+pub fn capabilities_body(model: str, ready_json: str) -> str {
+    let bridge = bridge_info_json(ready_json)
+    let dflash = ready_bool(ready_json, "dflash_active") && ready_bool(ready_json, "dflash2_supported")
+    let out = "{\"schema\":1,\"model\":"
+    out.push(jstr(model))
+    out.push(",\"api\":{\"chat_completions\":true,\"stream\":true,\"stream_usage\":true,\"text_only\":true,")
+    out.push("\"sampling\":{\"temperature\":true,\"top_k\":true,\"repetition_penalty\":true,\"top_p\":true,\"min_p\":true,\"frequency_penalty\":false,\"presence_penalty\":true},")
+    out.push("\"stop_sequences\":true,\"tool_calls\":false,\"tool_choice\":[],\"json_schema\":false,\"validated_json\":false,\"constrained_decoding\":false,")
+    out.push("\"response_formats\":[\"text\"],\"images\":false,\"seed\":true,\"logit_bias\":false,\"multiple_choices\":false,")
+    out.push("\"mtp\":false,\"dflash\":")
+    if dflash { out.push("true") } else { out.push("false") }
+    out.push(",\"chat_template_kwargs\":[],\"reasoning_effort\":false,\"anthropic_messages\":true,\"ollama\":true,\"queue_depth\":")
+    out.push("0")
+    out.push(",\"embeddings\":false,\"chat\":true},\"bridge\":")
+    out.push(bridge)
+    out.push("}")
+    out
+}
+
+pub fn version_body(ready_json: str) -> str {
+    let doc = try { std.json.decode_value_bytes(std.bytes.of_str(ready_json), 32)? } catch { std.json.Bad { .. } => return "{\"version\":\"0.13.0\",\"mlxl3\":null}" }
+    let runtime = match doc.get_view("runtime_version") {
+        .Some(v) => match v.as_str() {
+            .Some(s) => s.clone(),
+            .None => "",
+        },
+        .None => "",
+    }
+    let out = "{\"version\":\"0.13.0\",\"mlxl3\":"
+    if runtime.len() == 0u64 { out.push("null") } else { out.push(jstr(runtime)) }
+    out.push("}")
+    out
+}
+
+fn context_from_ready(ready_json: str) -> u64 {
+    let doc = try { std.json.decode_value_bytes(std.bytes.of_str(ready_json), 32)? } catch { std.json.Bad { .. } => return 0u64 }
+    if doc.get_view("context_limit") is .Some(v) && v.as_u64() is .Some(n) { return n }
+    if doc.get_view("model_context_limit") is .Some(v) && v.as_u64() is .Some(n) { return n }
+    0u64
+}
+
+pub fn model_entry_json(model: str, ollama: bool, running: bool) -> str {
+    let out = "{\"name\":"
+    out.push(jstr(model))
+    out.push(",\"model\":")
+    out.push(jstr(model))
+    out.push(",\"size\":0,\"digest\":\"\",\"details\":{\"format\":\"exl3\",\"family\":\"metal\",\"families\":null,\"parameter_size\":\"\",\"quantization_level\":\"EXL3\"}")
+    if ollama {
+        if running {
+            out.push(",\"expires_at\":\"2999-01-01T00:00:00Z\",\"size_vram\":0")
+        } else {
+            out.push(",\"modified_at\":\"1970-01-01T00:00:00Z\"")
+        }
+    }
+    out.push("}")
+    out
+}
+
+pub fn list_body(model: str, ollama: bool, running: bool) -> str {
+    let out = "{\"models\":["
+    out.push(model_entry_json(model, ollama, running))
+    out.push("]}")
+    out
+}
+
+pub fn show_body(model: str, ready_json: str) -> str {
+    let context = context_from_ready(ready_json)
+    let out = "{\"modelfile\":\"\",\"parameters\":\"\",\"template\":\"\",\"license\":\"\",\"details\":{\"format\":\"exl3\",\"family\":\"metal\",\"families\":null,\"parameter_size\":\"\",\"quantization_level\":\"EXL3\"},\"model_info\":{\"general.architecture\":\"mlxl3\",\"general.name\":"
+    out.push(jstr(model))
+    out.push(",\"mlxl3.context_length\":")
+    std.text.push_u64(mut out, context)
+    out.push("},\"capabilities\":[\"completion\"],\"modified_at\":\"1970-01-01T00:00:00Z\"}")
+    out
+}

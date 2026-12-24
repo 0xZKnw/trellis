@@ -8,8 +8,12 @@ namespace trellis_server
 /// Environment variable carrying the mandatory loopback bearer token.
 pub const ENV_TOKEN: str = "TRELLIS_BLOOD_SERVER_TOKEN"
 
-/// Default loopback port.
+/// Default loopback port (kept at 8787 for existing Blood clients; pass --port 8000
+/// to match the Rust reference default).
 pub const DEFAULT_PORT: u16 = 8787
+
+/// Port used by the Rust reference (mlxl3 serve) when no explicit port is given.
+pub const REFERENCE_PORT: u16 = 8000
 
 /// Default KV-cache capacity handed to the bridge (keeps the usual deployment small).
 pub const DEFAULT_CONTEXT_LENGTH: u64 = 2048
@@ -27,22 +31,25 @@ pub const READY_LINE: str = "{\"type\":\"ready\"}"
 /// Server-side limits layered on top of `llm_api.Limits`.
 @derive(Copy)
 pub struct Config {
-    /// Maximum decoded request body bytes (inclusive).
-    pub max_body_bytes: u64 = 1_048_576
+    /// Maximum decoded request body bytes (inclusive; Rust reference: 16 MiB).
+    pub max_body_bytes: u64 = 16_777_216
     /// Maximum messages in one request.
-    pub max_messages: u64 = 64
+    pub max_messages: u64 = 128
     /// Maximum flattened bytes per message.
-    pub max_message_bytes: u64 = 32_768
+    pub max_message_bytes: u64 = 65_536
     /// `max_tokens` when the request names neither token field.
     pub default_max_tokens: u64 = 512
     /// Largest `max_tokens` / `max_completion_tokens` accepted.
     pub max_tokens_cap: u64 = 4096
     /// Wall-clock budget for one bridge turn.
-    pub turn_timeout_ms: u64 = 120_000
+    pub turn_timeout_ms: u64 = 1_800_000
+    /// Inactivity limit between complete bridge events.
+    pub event_timeout_ms: u64 = 300_000
     /// Per-client SSE queue ceiling enforced by the HTTP reactor.
     pub stream_queue_bytes: u64 = 262_144
     /// Optional SSE keep-alive interval in milliseconds (0 disables).
     pub stream_heartbeat_ms: u64 = 0
+
 }
 
 /// Limits passed to `llm_api.parse_request_with_limits`.
@@ -64,19 +71,46 @@ pub struct CliError {
 pub struct Cli {
     pub engine: str
     pub model: str
+    pub host: str
     pub port: u16
     pub context_length: u64
+    pub api_key_stdin: bool
 }
 
 /// Short usage text printed for `--help` and argument errors.
 pub fn usage_text() -> str {
-    let out = "usage: trellis-server --engine PATH --model DIR [--port PORT] [--context-length N]\n"
-    out.push("environment: $ENV_TOKEN (required bearer token; never accepted on the command line)\n")
-    out.push("listens only on 127.0.0.1")
+    let out = "usage: trellis-server --engine PATH --model DIR [--host HOST] [--port PORT] [--context-length N]\n"
+    out.push("       [--api-key-stdin]\n")
+    out.push("environment: $ENV_TOKEN (bearer token; ignored when --api-key-stdin is given)\n")
+    out.push("--host accepts 127.0.0.1 or localhost (default 127.0.0.1; Rust reference default port 8000, Blood default 8787)")
     out
 }
 
-fn parse_u64_arg(text: str, flag: str, low: u64, high: u64) -> u64 fails { CliError } {
+/// Parse a --host value into the IPv4 address expected by http.listen_on.
+pub fn host_addr(host: str) -> Option<u32> {
+    if host == "127.0.0.1" || host == "localhost" { Option.Some(http.LOOPBACK) }
+    else { Option.None }
+}
+
+/// Validate a private key read from standard input: 1..=512 visible ASCII bytes with one
+/// optional trailing newline (mirrors Rust read_server_key).
+pub fn parse_server_key(text: str) -> Option<str> {
+    let n = text.len()
+    if n == 0u64 || n > MAX_TOKEN_BYTES + 1u64 { return Option.None }
+    let end = if text.byte(n - 1u64) == 10u8 {
+        if n == 1u64 { return Option.None }
+        n - 1u64
+    } else { n }
+    if end == 0u64 || end > MAX_TOKEN_BYTES { return Option.None }
+    for i in 0..end {
+        let b = text.byte(i)
+        if b < 33u8 || b > 126u8 { return Option.None }
+    }
+    let key = text[0..end].clone()
+    Option.Some(key)
+}
+
+priv fn parse_u64_arg(text: str, flag: str, low: u64, high: u64) -> u64 fails { CliError } {
     let value = try {
         std.num.parse_u64(text)?
     } catch {
@@ -94,17 +128,28 @@ fn parse_u64_arg(text: str, flag: str, low: u64, high: u64) -> u64 fails { CliEr
 pub fn parse_cli(args: [str]) -> Cli fails { CliError } {
     let engine = ""
     let model = ""
+    let host = "127.0.0.1"
     let port: u16 = DEFAULT_PORT
     let context_length: u64 = DEFAULT_CONTEXT_LENGTH
+    let api_key_stdin = false
     let saw_engine = false
     let saw_model = false
+    let saw_host = false
     let saw_port = false
     let saw_context = false
+    let saw_key_stdin = false
     let i: u64 = 0
     while i < args.len {
         let flag = args[i]
         if !flag.starts_with("--") {
             fail CliError { message: "unexpected positional argument: $flag" }
+        }
+        if flag == "--api-key-stdin" {
+            if saw_key_stdin { fail CliError { message: "--api-key-stdin was supplied more than once" } }
+            api_key_stdin = true
+            saw_key_stdin = true
+            i += 1
+            continue
         }
         if i + 1 >= args.len {
             fail CliError { message: "$flag requires a value" }
@@ -121,13 +166,20 @@ pub fn parse_cli(args: [str]) -> Cli fails { CliError } {
             if saw_model { fail CliError { message: "--model was supplied more than once" } }
             model = value.clone()
             saw_model = true
+        } else if flag == "--host" {
+            if saw_host { fail CliError { message: "--host was supplied more than once" } }
+            if host_addr(value) is .None {
+                fail CliError { message: "--host must be 127.0.0.1 or localhost" }
+            }
+            host = value.clone()
+            saw_host = true
         } else if flag == "--port" {
             if saw_port { fail CliError { message: "--port was supplied more than once" } }
             port = parse_u64_arg(value, "--port", 1u64, 65535u64)?.to_u16()
             saw_port = true
         } else if flag == "--context-length" {
             if saw_context { fail CliError { message: "--context-length was supplied more than once" } }
-            context_length = parse_u64_arg(value, "--context-length", 0u64, 262_144u64)?
+            context_length = parse_u64_arg(value, "--context-length", 0u64, 327_680u64)?
             saw_context = true
         } else {
             fail CliError { message: "unknown option: $flag" }
@@ -139,8 +191,10 @@ pub fn parse_cli(args: [str]) -> Cli fails { CliError } {
     Cli {
         engine,
         model,
+        host,
         port,
         context_length,
+        api_key_stdin,
     }
 }
 
@@ -196,7 +250,90 @@ pub fn authorization_ok(value: str, expected: str) -> bool {
     constant_time_eq(token, expected)
 }
 
-/// Construct an error envelope entry that `llm_api.Error.json()` can serialize.
+/// Check a raw x-api-key header value (Anthropic clients).
+pub fn api_key_ok(value: str, expected: str) -> bool {
+    if !token_acceptable(value) { return false }
+    constant_time_eq(value, expected)
+}
+
+/// Both credential headers are accepted; whichever is present must match. At least one
+/// header is required (mirrors Rust authorized, single value per header).
+pub fn credentials_ok(auth: Option<str>, api_key: Option<str>, expected: str) -> bool {
+    let saw = false
+    let ok = true
+    match auth {
+        .Some(value) => {
+            saw = true
+            if !authorization_ok(value, expected) { ok = false }
+        }
+        .None => {}
+    }
+    match api_key {
+        .Some(value) => {
+            saw = true
+            if !api_key_ok(value, expected) { ok = false }
+        }
+        .None => {}
+    }
+    saw && ok
+}
+
+/// Loopback authority check matching Rust loopback_authority.
+pub fn loopback_authority(authority: str) -> bool {
+    if authority.len() == 0 { return false }
+    for i in 0..authority.len() {
+        let b = authority.byte(i)
+        if b == '@' || b == '/' || b == '?' || b == '#' || b < 33u8 || b > 126u8 { return false }
+    }
+    let host = ""
+    let port = ""
+    if authority.byte(0) == '[' {
+        if authority == "[::1]" { return true }
+        if !authority.starts_with("[::1]:") { return false }
+        port = authority[6u64..].clone()
+        host = "::1"
+    } else {
+        let colon = authority.find(":") ?? authority.len()
+        host = authority[0..colon].clone()
+        if colon < authority.len() {
+            port = authority[colon + 1u64..].clone()
+        }
+    }
+    if authority.ends_with(":") { return false }
+    if port.len() > 0 {
+        for i in 0..port.len() { if port.byte(i) < 48u8 || port.byte(i) > 57u8 { return false } }
+        let parsed = try { std.num.parse_u64(port)? } catch {
+            std.Malformed { .. } => return false,
+            std.Overflow { .. } => return false,
+        }
+        if parsed == 0u64 || parsed > 65535u64 { return false }
+    }
+    if host.eq_ignore_ascii_case("localhost") { return true }
+    if host == "::1" { return true }
+    if host == "127.0.0.1" { return true }
+    false
+}
+
+/// Browser Origin accepted for loopback HTTP/HTTPS origins only (Rust origin_allowed).
+pub fn origin_allowed(origin: str) -> bool {
+    let sep = origin.find("://") ?? return false
+    let scheme = origin[0..sep]
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") { return false }
+    let authority = origin[sep + 3u64..].clone()
+    if authority.contains("/") || authority.contains("?") || authority.contains("#") { return false }
+    loopback_authority(authority)
+}
+
+/// HTTP paths this server answers (for CORS preflight and routing).
+pub fn route_known(path: str) -> bool {
+    if path == "/" || path == "/health" || path == "/ready" || path == "/v1/models"
+        || path == "/v1/capabilities" || path == "/v1/chat/completions" || path == "/v1/messages"
+        || path == "/api/version" || path == "/api/tags" || path == "/api/ps" || path == "/api/show"
+        || path == "/api/chat" || path == "/api/generate" || path == "/v1/embeddings"
+        || path == "/api/embed" || path == "/api/embeddings" { return true }
+    path.starts_with("/v1/models/")
+}
+
 pub fn api_error(status: u16, kind: str, code: str, message: str, move param: Option<str>) -> llm_api.Error {
     llm_api.Error {
         message: message.clone(),
@@ -305,13 +442,17 @@ pub fn generate_line(req: llm_api.ChatRequest, request_id: str, cfg: Config) -> 
     let o = std.json.object()
     o.push("type", js_str("generate"))
     o.push("request_id", js_str(request_id))
+    o.push("prefill_progress", std.json.Value.Bool { value: true })
     let messages = std.buf.new<std.json.Value>()
     for i in 0..req.messages.len() {
         messages.push(message_json(req.messages[i]))
     }
     o.push("messages", std.json.Value.List { items: messages })
     o.push("temperature", std.json.Value.from_f64(req.temperature))
+    o.push("top_k", std.json.Value.from_u64(req.top_k))
     o.push("top_p", std.json.Value.from_f64(req.top_p))
+    o.push("min_p", std.json.Value.from_f64(req.min_p))
+    o.push("repetition_penalty", std.json.Value.from_f64(req.repetition_penalty))
     o.push("max_tokens", std.json.Value.from_u64(req.token_limit(cfg.default_max_tokens)))
     let stops = std.buf.new<std.json.Value>()
     for i in 0..req.stop.len() {
@@ -324,12 +465,24 @@ pub fn generate_line(req: llm_api.ChatRequest, request_id: str, cfg: Config) -> 
         .None => 0u64,
     }
     o.push("seed", std.json.Value.from_u64(seed))
+    o.push("reuse_prompt_cache", std.json.Value.Bool { value: false })
     std.json.encode<std.json.Value>(o.finish())
 }
 
 /// A request id is non-empty and at most 512 bytes (mirrors the bridge contract).
 pub fn request_id_valid(id: str) -> bool {
     id.len() > 0 && id.len() <= 512
+}
+
+/// Measured by the bridge. Older bridges may omit both timings.
+pub struct EvalTimes {
+    pub prefill: Option<u64> = .None
+    pub decode: Option<u64> = .None
+}
+
+priv fn optional_ns(stats: std.json.Value, key: str) -> Option<u64> fails { ProtocolError } {
+    if stats.get_view(key) is .None { return .None }
+    .Some(event_u64(stats, key)?)
 }
 
 /// Decoded bridge event. Fields mirror the real `lfm3_blood bridge` JSONL protocol.
@@ -344,7 +497,10 @@ pub enum BridgeEvent {
         generated_tokens: u64,
         stop_reason: str,
         assistant_context: str,
+        times: EvalTimes,
+        stop_sequence: Option<str>,
     }
+    Progress { request_id: str }
     Cancelled { request_id: str }
     Error { request_id: Option<str>, message: str }
 }
@@ -408,6 +564,10 @@ pub fn parse_event(line: str) -> BridgeEvent fails { ProtocolError } {
         let text = event_str(value, "text")?
         return BridgeEvent.Delta { request_id, phase, text }
     }
+    if kind == "generation_mode" || kind == "generation_status" || kind == "tool_start" || kind == "tool_result" {
+        let request_id = event_req_id(value)?
+        return BridgeEvent.Progress { request_id }
+    }
     if kind == "complete" {
         let request_id = event_req_id(value)?
         let .Some(stats) = value.get_view("stats") else { fail bad("complete is missing stats") }
@@ -415,12 +575,20 @@ pub fn parse_event(line: str) -> BridgeEvent fails { ProtocolError } {
         let generated_tokens = event_u64(stats, "generated_tokens")?
         let stop_reason = event_str(value, "stop_reason")?
         let assistant_context = event_str(value, "assistant_context")?
+        let stop_sequence: Option<str> = if value.get_view("stop_sequence") is .Some(field) {
+            match field.as_str() {
+                .Some(text) => if text.len() == 0u64 { Option.None } else { Option.Some(text.clone()) },
+                .None => Option.None,
+            }
+        } else { Option.None }
         return BridgeEvent.Complete {
             request_id,
             prompt_tokens,
             generated_tokens,
             stop_reason,
+            times: EvalTimes { prefill: optional_ns(stats, "prefill_ns")?, decode: optional_ns(stats, "decode_ns")? },
             assistant_context,
+            stop_sequence,
         }
     }
     if kind == "cancelled" {
@@ -456,6 +624,8 @@ pub struct Turn {
     pub prompt_tokens: u64
     pub completion_tokens: u64
     pub finish_reason: Option<llm_api.FinishReason>
+    pub times: EvalTimes
+    pub stop_sequence: Option<str>
     pub usage: Option<llm_api.Usage>
     pub done: bool
 }
@@ -472,6 +642,8 @@ pub fn Turn.new(move request_id: str, move completion_id: str, move model: str, 
         prompt_tokens: 0,
         completion_tokens: 0,
         finish_reason: Option.None,
+        times: EvalTimes {},
+        stop_sequence: Option.None,
         usage: Option.None,
         done: false,
     }
@@ -483,6 +655,12 @@ pub fn Turn.apply(mut turn: Turn, event: BridgeEvent) -> TurnStep {
     match event {
         BridgeEvent.Loading => TurnStep.ProtocolError { error: protocol_error("loading event arrived during a turn") },
         BridgeEvent.Ready { .. } => TurnStep.ProtocolError { error: protocol_error("ready event arrived during a turn") },
+        BridgeEvent.Progress { request_id } => {
+            if request_id != turn.request_id {
+                return TurnStep.ProtocolError { error: protocol_error("request_id mismatch in progress event") }
+            }
+            TurnStep.Continue { text: Option.None }
+        },
         BridgeEvent.ContextUsage { request_id, used_tokens: _, context_limit: _ } => {
             if request_id != turn.request_id {
                 return TurnStep.ProtocolError { error: protocol_error("request_id mismatch in context_usage") }
@@ -503,25 +681,27 @@ pub fn Turn.apply(mut turn: Turn, event: BridgeEvent) -> TurnStep {
                 TurnStep.Continue { text: Option.Some(text.clone()) }
             }
         },
-        BridgeEvent.Complete { request_id, prompt_tokens, generated_tokens, stop_reason, assistant_context } => {
+        BridgeEvent.Complete { request_id, prompt_tokens, generated_tokens, stop_reason, assistant_context, stop_sequence, times } => {
             if request_id != turn.request_id {
                 return TurnStep.ProtocolError { error: protocol_error("request_id mismatch in complete") }
             }
             if assistant_context != turn.text {
                 return TurnStep.ProtocolError { error: protocol_error("complete text does not match streamed deltas") }
             }
-            let finish: llm_api.FinishReason = if stop_reason == "stop" {
+            let finish: llm_api.FinishReason = if stop_reason == "stop" || stop_reason == "eos" || stop_reason == "stop_sequence" {
                 llm_api.FinishReason.Stop
-            } else if stop_reason == "length" {
+            } else if stop_reason == "length" || stop_reason == "max_tokens" || stop_reason == "context_full" {
                 llm_api.FinishReason.Length
             } else {
                 return TurnStep.ProtocolError { error: protocol_error("unsupported stop_reason '$stop_reason'") }
             }
             let usage = llm_api.Usage.new(prompt_tokens, generated_tokens)
+            turn.times = times
             turn.prompt_tokens = prompt_tokens
             turn.completion_tokens = generated_tokens
             turn.usage = Option.Some(usage)
             turn.finish_reason = Option.Some(finish)
+            turn.stop_sequence = stop_sequence.clone()
             turn.done = true
             TurnStep.Complete
         },

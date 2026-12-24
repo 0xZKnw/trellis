@@ -16,6 +16,8 @@ impl Engine for MockEngine {
         true
     }
 
+    fn ready_info(e: Self) -> str { "{}" }
+
     fn next_event(mut e: Self, timeout_ms: u64) -> EnginePoll {
         let _ = timeout_ms
         if e.pos < e.lines.len() {
@@ -314,12 +316,12 @@ test "non-streaming validation failures return OpenAI errors without touching th
     cases.push(r#"{"model":"local/trellis","messages":[{"role":"developer","content":"x"},{"role":"user","content":"hi"}]}"#)
     cases.push(r#"{"model":"local/trellis","messages":[{"role":"user","content":"hi"},{"role":"system","content":"x"},{"role":"user","content":"hi"}]}"#)
     cases.push(r#"{"model":"local/trellis","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"x"}]}"#)
-    cases.push(r#"{"model":"local/trellis","messages":[{"role":"user","content":"hi"}],"tools":[]}"#)
+    cases.push(r#"{"model":"local/trellis","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f"}}]}"#)
     cases.push("not json")
     let expected_status: [u64; 9] = [404u64, 400u64, 400u64, 400u64, 400u64, 400u64, 400u64, 400u64, 400u64]
     let expected_code: [str; 9] = [
         "model_not_found", "invalid_value", "invalid_value", "invalid_value", "invalid_value",
-        "invalid_value", "invalid_value", "unknown_parameter", "invalid_json",
+        "invalid_value", "invalid_value", "unsupported_feature", "invalid_json",
     ]
     let expected_param: [str; 9] = ["model", "n", "frequency_penalty", "seed", "messages[0].role", "messages[1].role", "messages", "tools", ""]
     for i in 0..cases.len() {
@@ -526,4 +528,142 @@ test "engine EOF during a synchronous turn returns 502 and poisons further turns
     assert status_of(blocked.raw) == 503u64
     assert error_code(json_body(blocked.raw)?) == "engine_unavailable"
     assert api.engine.sent.len() == 1u64
+}
+
+test "Messages: system text, Unicode blocks, token usage and length" {
+    let events: Vec<str> = [usage_line("trellis-1", 8u64, 2048u64), delta_line("trellis-1", "été"),
+        complete_line("trellis-1", 8u64, 2u64, "length", "été")]
+    let api = new_api(move events, Config {})
+    let body = r#"{"model":"local/trellis","system":[{"type":"text","text":"fr"}],"messages":[{"role":"user","content":[{"type":"text","text":"été ?"}]}],"max_tokens":2}"#
+    let res = call_api(mut api, "POST", "/v1/messages", .Some("Bearer test-token"), body, conn_one())?
+    assert status_of(res.raw) == 200u64
+    let doc = json_body(res.raw)?
+    assert text_field(doc, "type") == "message" && text_field(doc, "stop_reason") == "max_tokens"
+    assert text_field(array_at(array_field(doc, "content"), 0u64), "text") == "été"
+    assert u64_field(object_field(doc, "usage"), "output_tokens") == 2u64
+    let sent = std.json.decode_value_bytes(std.bytes.of_str(api.engine.sent[0]), 32)?
+    assert text_field(array_at(array_field(sent, "messages"), 0u64), "role") == "system"
+    assert u64_field(sent, "max_tokens") == 2u64
+}
+
+test "Messages SSE: event ordering and one terminal frame" {
+    let events: Vec<str> = [usage_line("trellis-1", 8u64, 2048u64), delta_line("trellis-1", "abc"),
+        complete_line("trellis-1", 8u64, 1u64, "stop", "abc")]
+    let api = new_api(move events, Config {})
+    let body = r#"{"model":"local/trellis","messages":[{"role":"user","content":"Hi"}],"stream":true,"max_tokens":5}"#
+    let res = call_api(mut api, "POST", "/v1/messages", .Some("Bearer test-token"), body, conn_one())?
+    assert res.raw.contains("Content-Type: text/event-stream\r\n")
+    api.pump()
+    let frames = api.take_frames()
+    assert frames.len() == 3u64 && frames[2].close_after && !api.active()
+    assert frames[0].bytes.starts_with("event: message_start\n") && frames[0].bytes.contains("event: content_block_start\n")
+    assert frames[1].bytes.starts_with("event: content_block_delta\n")
+    assert frames[2].bytes.starts_with("event: content_block_stop\n")
+    assert frames[2].bytes.contains("event: message_delta\n") && frames[2].bytes.contains("event: message_stop\n")
+    assert !frames[2].bytes.contains("[DONE]")
+}
+
+test "Ollama: default NDJSON, escaped newline and final counters" {
+    for path in ["/api/chat", "/api/generate"] {
+        let events: Vec<str> = [usage_line("trellis-1", 8u64, 2048u64), delta_line("trellis-1", "a\nb"),
+            complete_line("trellis-1", 8u64, 2u64, "stop", "a\nb")]
+        let api = new_api(move events, Config {})
+        let body = if path == "/api/chat" {
+            r#"{"model":"local/trellis","messages":[{"role":"user","content":"Hi"}],"options":{"num_predict":5}}"#
+        } else { r#"{"model":"local/trellis","prompt":"Hi","options":{"num_predict":5}}"# }
+        let res = call_api(mut api, "POST", path, .Some("Bearer test-token"), body, conn_one())?
+        assert res.raw.contains("Content-Type: application/x-ndjson\r\n")
+        api.pump()
+        let frames = api.take_frames()
+        assert frames.len() == 2u64 && frames[1].close_after && !api.active()
+        let payload = std.json.decode_value_bytes(std.bytes.of_str(frames[0].bytes), 32)?
+        let final = std.json.decode_value_bytes(std.bytes.of_str(frames[1].bytes), 32)?
+        let text = if path == "/api/chat" { text_field(object_field(payload, "message"), "content") } else { text_field(payload, "response") }
+        assert text == "a\nb" && text_field(final, "done_reason") == "stop"
+        assert u64_field(final, "eval_count") == 2u64 && u64_field(final, "prompt_eval_count") == 8u64
+        let sent = std.json.decode_value_bytes(std.bytes.of_str(api.engine.sent[0]), 32)?
+        assert u64_field(sent, "max_tokens") == 5u64
+    }
+}
+
+test "API keys, origin policy and text-only rejections before engine dispatch" {
+    assert credentials_ok(.None, .Some(TEST_TOKEN), TEST_TOKEN)
+    assert !credentials_ok(.Some("Bearer wrong"), .Some(TEST_TOKEN), TEST_TOKEN)
+    assert !credentials_ok(.Some("Bearer test-token"), .Some("wrong"), TEST_TOKEN)
+    assert origin_allowed("http://127.0.0.1:8000") && !origin_allowed("https://example.org")
+    let api = new_api([], Config {})
+    let body = r#"{"model":"local/trellis","messages":[{"role":"user","content":"x"}],"tools":[{"name":"read"}],"max_tokens":4}"#
+    let res = call_api(mut api, "POST", "/v1/messages", .Some("Bearer test-token"), body, conn_one())?
+    assert status_of(res.raw) == 400u64 && text_field(json_body(res.raw)?, "type") == "error"
+    let ollama = call_api(mut api, "POST", "/api/generate", .Some("Bearer test-token"), r#"{"model":"local/trellis","prompt":"x","format":"json"}"#, conn_one())?
+    assert status_of(ollama.raw) == 400u64 && !text_field(json_body(ollama.raw)?, "error").is_empty()
+    assert api.engine.sent.len() == 0u64
+}
+
+test "Bridge deadlines: progress renews the event budget inside the fixed turn budget" {
+    let cfg = Config {}
+    let end = cfg.turn_timeout_ms
+    assert end == 1_800_000u64 && cfg.event_timeout_ms == 300_000u64
+    assert event_deadline(10u64, end, cfg.event_timeout_ms) == 300010u64
+    assert event_deadline(299999u64, end, cfg.event_timeout_ms) == 599999u64
+    assert event_deadline(1799999u64, end, cfg.event_timeout_ms) == end
+    let events: Vec<str> = [
+        r#"{"type":"generation_status","request_id":"trellis-1","phase":"prefill","completed":128,"total":260}"#,
+        delta_line("trellis-1", "ok"), complete_line("trellis-1", 260u64, 1u64, "stop", "ok")]
+    let api = new_api(move events, cfg)
+    let res = post_chat(mut api, r#"{"model":"local/trellis","stream":true,"messages":[{"role":"user","content":"Hi"}]}"#)?
+    assert status_of(res.raw) == 200u64
+    api.pump()
+    let frames = api.take_frames()
+    assert frames.len() == 4u64 && !api.active()
+    for f in frames { assert !f.bytes.contains("generation_status") }
+    assert api.engine.sent[0].contains("prefill_progress")
+}
+
+test "Ollama publishes measured bridge durations in nanoseconds for JSON and NDJSON" {
+    let line = r#"{"type":"complete","request_id":"trellis-1","stats":{"prompt_tokens":12,"generated_tokens":3,"prefill_ns":123456789,"decode_ns":7654321},"stop_reason":"length","assistant_context":"ok"}"#
+    for stream in [false, true] {
+        let events: Vec<str> = [delta_line("trellis-1", "ok"), line.clone()]
+        let api = new_api(move events, Config {})
+        let body = if stream { r#"{"model":"local/trellis","prompt":"Hi"}"# }
+            else { r#"{"model":"local/trellis","prompt":"Hi","stream":false}"# }
+        let res = call_api(mut api, "POST", "/api/generate", .Some("Bearer test-token"), body, conn_one())?
+        assert status_of(res.raw) == 200u64
+        let doc = if stream {
+            api.pump()
+            let frames = api.take_frames()
+            assert frames.len() == 2u64
+            std.json.decode_value_bytes(std.bytes.of_str(frames[1].bytes), 32)?
+        } else { json_body(res.raw)? }
+        assert u64_field(doc, "prompt_eval_duration") == 123456789u64
+        assert u64_field(doc, "eval_duration") == 7654321u64
+        assert u64_field(doc, "load_duration") == 0u64 && u64_field(doc, "total_duration") > 0u64
+    }
+}
+
+test "Messages: separate a matched Unicode stop sequence from a natural end" {
+    let line = r#"{"type":"complete","request_id":"trellis-1","stats":{"prompt_tokens":7,"generated_tokens":3},"stop_reason":"stop","stop_sequence":"été","assistant_context":"ok"}"#
+    for stream in [false, true] {
+        let events: Vec<str> = [delta_line("trellis-1", "ok"), line.clone()]
+        let api = new_api(move events, Config {})
+        let body = if stream {
+            r#"{"model":"local/trellis","messages":[{"role":"user","content":"Hi"}],"stop_sequences":["fin","été"],"stream":true,"max_tokens":5}"#
+        } else {
+            r#"{"model":"local/trellis","messages":[{"role":"user","content":"Hi"}],"stop_sequences":["fin","été"],"max_tokens":5}"#
+        }
+        let res = call_api(mut api, "POST", "/v1/messages", .Some("Bearer test-token"), body, conn_one())?
+        assert status_of(res.raw) == 200u64
+        let sent = std.json.decode_value_bytes(std.bytes.of_str(api.engine.sent[0]), 32)?
+        assert array_at(array_field(sent, "stop"), 1u64).as_str() is .Some("été")
+        if stream {
+            api.pump()
+            let frames = api.take_frames()
+            assert frames.len() == 3u64 && !frames[1].bytes.contains("été")
+            assert frames[2].bytes.contains("\"stop_reason\":\"stop_sequence\",\"stop_sequence\":\"été\"")
+        } else {
+            let doc = json_body(res.raw)?
+            assert text_field(doc, "stop_reason") == "stop_sequence" && text_field(doc, "stop_sequence") == "été"
+            assert text_field(array_at(array_field(doc, "content"), 0u64), "text") == "ok"
+        }
+    }
 }

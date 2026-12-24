@@ -11,7 +11,8 @@ This repository contains four programs:
 - **Native desktop:** the macOS Blood UI in [desktop](desktop/README.md) connects
   directly to the resident Blood/Metal engine.
 - **Local API:** [trellis-server](server/README.md) exposes the selected model
-  on loopback with bearer authentication and JSON or SSE responses.
+  through local OpenAI, Anthropic and Ollama text endpoints. It listens on
+  loopback, requires an API key and supports streaming.
 - **Native LFM3, Mistral 5 Nano and Qwen4:** the Blood/Metal decoder in `lfm3/`, built as
   `./lfm3_blood`. It is native and runs without Python at runtime.
 - **Tiny CPU Trellis fixture:** the scalar CPU reference decoder in `runtime/`,

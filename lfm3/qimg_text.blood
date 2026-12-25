@@ -288,29 +288,139 @@ priv fn qimg_file_exists(path: str) -> bool needs { std.sys.Fs } {
     ok
 }
 
-/// Resolve the auxiliary Qwen-Image-2.1 directory containing `processor/`,
-/// `text_encoder/`, and `vae/`.
-pub fn qimg_resolve_aux(override_dir: str) -> str needs { std.sys.Fs, std.sys.Env } fails { CliError } {
-    let candidate = override_dir.clone()
-    if candidate.is_empty() {
-        candidate = std.sys.Env.var("TRELLIS_BLOOD_IMAGE_AUX") ?? ""
+priv fn qimg_validate_te_shards(te_dir: str) -> str needs { std.sys.Fs } {
+    let idx_path = std.path.join(te_dir, "model.safetensors.index.json")
+    if !qimg_file_exists(idx_path) {
+        return "text_encoder/model.safetensors.index.json"
     }
-    if candidate.is_empty() {
-        let home = std.sys.Env.var("HOME") ?? ""
-        if !home.is_empty() {
-            candidate = std.path.join(home, QIMG_AUX_REL)
+    let raw = try { qte_read_file_follow(idx_path, 16u64 * 1024u64 * 1024u64)? } catch {
+        CliError { .. } => return "text_encoder/model.safetensors.index.json",
+    }
+    let text = try { std.text.from_utf8_slice(raw.view_of())? } catch {
+        std.Malformed { .. } => return "text_encoder/model.safetensors.index.json",
+    }
+    let doc = try { std.json.decode_value_bytes(text, 16)? } catch {
+        std.json.Bad { .. } => return "text_encoder/model.safetensors.index.json",
+    }
+    if doc.get_view("weight_map") is .Some(wm) {
+        match wm.to_owned() {
+            .Object { keys: _, values } => {
+                let seen: Vec<str> = []
+                for i in 0..values.len() {
+                    if values[i].as_str() is .Some(shard) {
+                        if shard.is_empty() || shard.contains("..") || shard.contains("/") || shard.contains("\\") {
+                            return "text_encoder/$shard"
+                        }
+                        let dup = false
+                        for s in seen { if s == shard { dup = true; break } }
+                        if dup { continue }
+                        seen.push(shard.clone())
+                        if !qimg_file_exists(std.path.join(te_dir, shard)) {
+                            return "text_encoder/$shard"
+                        }
+                    }
+                }
+            }
+            _ => return "text_encoder/model.safetensors.index.json",
         }
     }
-    if candidate.is_empty() || !qimg_dir_exists(candidate) {
-        fail CliError { message: "qimg: missing auxiliary Qwen-Image-2.1 folder (set --aux DIR or TRELLIS_BLOOD_IMAGE_AUX)" }
+    ""
+}
+
+/// Returns empty string if `dir` holds complete Qwen-Image-2.1 auxiliary files,
+/// else names the missing or broken component.
+pub fn qimg_aux_missing(dir: str) -> str needs { std.sys.Fs } {
+    if dir.is_empty() || !qimg_dir_exists(dir) {
+        return "folder"
     }
-    let tok_path = std.path.join(std.path.join(candidate, "processor"), "tokenizer.json")
-    let te_idx = std.path.join(std.path.join(candidate, "text_encoder"), "model.safetensors.index.json")
-    let vae_file = std.path.join(std.path.join(candidate, "vae"), "0.safetensors")
-    if !qimg_file_exists(tok_path) || !qimg_file_exists(te_idx) || !qimg_file_exists(vae_file) {
-        fail CliError { message: "qimg: auxiliary folder is missing processor/tokenizer.json, text_encoder/ or vae/0.safetensors: $candidate" }
+    let tok_path = std.path.join(std.path.join(dir, "processor"), "tokenizer.json")
+    if !qimg_file_exists(tok_path) {
+        return "processor/tokenizer.json"
     }
-    candidate
+    let te_miss = qimg_validate_te_shards(std.path.join(dir, "text_encoder"))
+    if !te_miss.is_empty() {
+        return te_miss
+    }
+    let vae_file = std.path.join(std.path.join(dir, "vae"), "0.safetensors")
+    if !qimg_file_exists(vae_file) {
+        return "vae/0.safetensors"
+    }
+    ""
+}
+
+priv fn qimg_probe_hf_aux_repo(hub_root: str) -> str needs { std.sys.Fs } {
+    if hub_root.is_empty() || !qimg_dir_exists(hub_root) { return "" }
+    let repo_dir = std.path.join(hub_root, "models--mlx-community--Qwen-Image-2.1-mflux-q4")
+    if !qimg_dir_exists(repo_dir) { return "" }
+    let snaps = std.path.join(repo_dir, "snapshots")
+    if !qimg_dir_exists(snaps) { return "" }
+    // Prefer the pinned refs/main SHA if present and complete.
+    let ref_main = std.path.join(std.path.join(repo_dir, "refs"), "main")
+    if qimg_file_exists(ref_main) {
+        let sha_opt: Option<str> = try {
+            let raw = qte_read_file_follow(ref_main, 256u64)?
+            .Some(std.text.from_utf8_slice(raw.view_of())?.trim().clone())
+        } catch {
+            CliError { .. } => .None,
+            std.Malformed { .. } => .None,
+        }
+        if sha_opt is .Some(sha) && !sha.is_empty() && !sha.contains("/") && !sha.contains("..") {
+            let cand = std.path.join(snaps, sha)
+            if qimg_aux_missing(cand).is_empty() { return cand }
+        }
+    }
+    let entries = try { std.sys.Fs.list(snaps)? } catch { std.sys.IoError { .. } => return "" }
+    for e in entries {
+        if e.kind is .Dir && !e.name.starts_with(".") {
+            let cand = std.path.join(snaps, e.name)
+            if qimg_aux_missing(cand).is_empty() { return cand }
+        }
+    }
+    ""
+}
+
+/// Resolve the auxiliary Qwen-Image-2.1 directory containing `processor/`,
+/// `text_encoder/` (index + all referenced shards), and `vae/`.
+/// Priority: explicit `--aux`, `TRELLIS_BLOOD_IMAGE_AUX`, app-managed dir,
+/// `HF_HUB_CACHE`, `HF_HOME/hub`, `$HOME/.cache/huggingface/hub`, fixed fallback.
+pub fn qimg_resolve_aux(override_dir: str) -> str needs { std.sys.Fs, std.sys.Env } fails { CliError } {
+    if !override_dir.is_empty() {
+        let miss = qimg_aux_missing(override_dir)
+        if !miss.is_empty() {
+            fail CliError { message: "qimg: auxiliary folder (--aux) is missing $miss: $override_dir" }
+        }
+        return override_dir.clone()
+    }
+    let env_dir = std.sys.Env.var("TRELLIS_BLOOD_IMAGE_AUX") ?? ""
+    if !env_dir.is_empty() {
+        let miss = qimg_aux_missing(env_dir)
+        if !miss.is_empty() {
+            fail CliError { message: "qimg: TRELLIS_BLOOD_IMAGE_AUX is missing $miss: $env_dir" }
+        }
+        return env_dir
+    }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if !home.is_empty() {
+        let managed = std.path.join(home, "Library/Application Support/io.mlxl3.desktop/ImageModels/Qwen-Image-2.1-mflux-q4")
+        if qimg_aux_missing(managed).is_empty() { return managed }
+    }
+    let hf_hub = std.sys.Env.var("HF_HUB_CACHE") ?? ""
+    let found = qimg_probe_hf_aux_repo(hf_hub)
+    if !found.is_empty() { return found }
+    let hf_home = std.sys.Env.var("HF_HOME") ?? ""
+    if !hf_home.is_empty() {
+        let found2 = qimg_probe_hf_aux_repo(std.path.join(hf_home, "hub"))
+        if !found2.is_empty() { return found2 }
+    }
+    if !home.is_empty() {
+        let found3 = qimg_probe_hf_aux_repo(std.path.join(home, ".cache/huggingface/hub"))
+        if !found3.is_empty() { return found3 }
+        let fallback = std.path.join(home, QIMG_AUX_REL)
+        if qimg_aux_missing(fallback).is_empty() { return fallback }
+        let miss = qimg_aux_missing(fallback)
+        fail CliError { message: "qimg: missing auxiliary Qwen-Image-2.1 files ($miss). Set --aux DIR, TRELLIS_BLOOD_IMAGE_AUX, or cache mlx-community/Qwen-Image-2.1-mflux-q4 in HF_HUB_CACHE/HF_HOME." }
+    }
+    fail CliError { message: "qimg: missing auxiliary Qwen-Image-2.1 folder (set --aux DIR, TRELLIS_BLOOD_IMAGE_AUX, or HF_HUB_CACHE)" }
 }
 
 priv fn qte_read_file_follow(path: str, max_bytes: u64) -> Vec<u8> needs { std.sys.Fs } fails { CliError } {

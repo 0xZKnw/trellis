@@ -3,13 +3,17 @@
 #import <AppKit/AppKit.h>
 #import <AVFoundation/AVFoundation.h>
 #import <Carbon/Carbon.h>
+#import <CommonCrypto/CommonDigest.h>
 #import <Foundation/Foundation.h>
+#import <PDFKit/PDFKit.h>
 #import <Speech/Speech.h>
 #import <UserNotifications/UserNotifications.h>
+#import <Vision/Vision.h>
 #import <WebKit/WebKit.h>
 #include <fcntl.h>
 #include <stdint.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <unistd.h>
 
 extern void *blood_mac_nswindow(uint64_t host);
@@ -573,8 +577,14 @@ didReceiveResponse:(NSURLResponse *)response
     if ([response isKindOfClass:NSHTTPURLResponse.class]) {
         self.statusCode = (int32_t)((NSHTTPURLResponse *)response).statusCode;
     }
+    if (self.statusCode == 200 && self.received > 0 && self.fd >= 0) {
+        // Server ignored Range header: restart file cleanly from byte 0.
+        lseek(self.fd, 0, SEEK_SET);
+        ftruncate(self.fd, 0);
+        self.received = 0;
+    }
     int64_t exp = response.expectedContentLength;
-    self.expected = exp > 0 ? (uint64_t)exp : 0;
+    self.expected = exp > 0 ? (uint64_t)exp + self.received : 0;
     [lock unlock];
     completionHandler(NSURLSessionResponseAllow);
 }
@@ -634,8 +644,11 @@ didCompleteWithError:(NSError *)error {
             unlink(tmpPath.fileSystemRepresentation);
             self.failCode = -3;
         }
+    } else if (cancelled && self.maxBytes > 0 && fail == -5) {
+        // Hard cancel already unlinked tmpPath; pause keeps partial bytes.
     } else if (tmpPath.length) {
-        unlink(tmpPath.fileSystemRepresentation);
+        // Keep partial file on network drop (-4) so Range resume can continue.
+        if (fail != -4) unlink(tmpPath.fileSystemRepresentation);
     }
     self.done = YES;
     self.task = nil;
@@ -768,6 +781,288 @@ void trellis_mac_https_release(uint32_t handle) {
     }
     [lock unlock];
     if (stillRunning) trellis_mac_https_cancel(handle);
+}
+
+// Starts a resumable strict HTTPS-only bounded GET starting from byte `offset`.
+// On HTTP 200 (server ignored Range), resets the `.part` file cleanly.
+uint32_t trellis_mac_https_start_range(const uint8_t *urlBytes, uint64_t urlLen,
+                                       const uint8_t *tokBytes, uint64_t tokLen,
+                                       const uint8_t *outBytes, uint64_t outLen,
+                                       uint64_t maxBytes, uint64_t offset) {
+    @autoreleasepool {
+        if (!urlBytes || !urlLen || !outBytes || !outLen || maxBytes == 0) return 0;
+        NSString *urlStr = [[NSString alloc] initWithBytes:urlBytes length:urlLen encoding:NSUTF8StringEncoding];
+        NSURL *url = urlStr ? [NSURL URLWithString:urlStr] : nil;
+        if (!url || ![url.scheme.lowercaseString isEqualToString:@"https"] || !url.host.length) return 0;
+        NSString *outPath = [[NSString alloc] initWithBytes:outBytes length:outLen encoding:NSUTF8StringEncoding];
+        if (!outPath.length) return 0;
+        NSString *tmpPath = [outPath stringByAppendingString:@".part"];
+        uint64_t resumeAt = offset;
+        struct stat st;
+        if (resumeAt > 0 && (lstat(tmpPath.fileSystemRepresentation, &st) != 0 || !S_ISREG(st.st_mode) || (uint64_t)st.st_size != resumeAt)) {
+            resumeAt = 0;
+        }
+        int flags = O_WRONLY | O_CREAT | O_NOFOLLOW | (resumeAt > 0 ? O_APPEND : O_TRUNC);
+        int fd = open(tmpPath.fileSystemRepresentation, flags, 0600);
+        if (fd < 0) return 0;
+
+        TrellisHttpsJob *job = [TrellisHttpsJob new];
+        job.fd = fd;
+        job.maxBytes = maxBytes;
+        job.received = resumeAt;
+        job.tmpPath = tmpPath;
+        job.outPath = outPath;
+
+        NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+        cfg.timeoutIntervalForRequest = 30.0;
+        cfg.timeoutIntervalForResource = 1800.0;
+        NSURLSession *session = [NSURLSession sessionWithConfiguration:cfg delegate:job delegateQueue:nil];
+        NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
+        [req setValue:@"Trellis-Blood/0.1.0" forHTTPHeaderField:@"User-Agent"];
+        if (resumeAt > 0) {
+            [req setValue:[NSString stringWithFormat:@"bytes=%llu-", (unsigned long long)resumeAt] forHTTPHeaderField:@"Range"];
+        }
+        if (tokBytes && tokLen > 0) {
+            NSString *tok = [[NSString alloc] initWithBytes:tokBytes length:tokLen encoding:NSUTF8StringEncoding];
+            if (tok.length > 0 && ![tok containsString:@"\r"] && ![tok containsString:@"\n"]) {
+                [req setValue:[@"Bearer " stringByAppendingString:tok] forHTTPHeaderField:@"Authorization"];
+            }
+        }
+        NSURLSessionDataTask *task = [session dataTaskWithRequest:req];
+        job.session = session;
+        job.task = task;
+
+        NSLock *lock = trellis_https_lock();
+        [lock lock];
+        uint32_t handle = gTrellisHttpsNextId++;
+        if (gTrellisHttpsNextId == 0) gTrellisHttpsNextId = 1;
+        trellis_https_jobs()[@(handle)] = job;
+        [lock unlock];
+
+        [task resume];
+        return handle;
+    }
+}
+
+// Stops an active download while preserving partial bytes on disk for later resume.
+void trellis_mac_https_pause(uint32_t handle) {
+    if (handle == 0) return;
+    NSURLSession *session = nil;
+    NSURLSessionDataTask *task = nil;
+    NSLock *lock = trellis_https_lock();
+    [lock lock];
+    NSMutableDictionary<NSNumber *, TrellisHttpsJob *> *jobs = trellis_https_jobs();
+    TrellisHttpsJob *job = jobs[@(handle)];
+    if (job) {
+        job.cancelled = YES;
+        if (job.failCode == 0) job.failCode = -5;
+        if (job.fd >= 0) { close(job.fd); job.fd = -1; }
+        task = job.task;
+        session = job.session;
+        job.task = nil;
+        job.session = nil;
+        [jobs removeObjectForKey:@(handle)];
+    }
+    [lock unlock];
+    [task cancel];
+    [session invalidateAndCancel];
+}
+
+// Returns available bytes for unprivileged writes on the filesystem containing `path`.
+uint64_t trellis_mac_disk_free_bytes(const uint8_t *pathBytes, uint64_t pathLen) {
+    @autoreleasepool {
+        if (!pathBytes || !pathLen) return 0;
+        NSString *p = [[NSString alloc] initWithBytes:pathBytes length:pathLen encoding:NSUTF8StringEncoding];
+        if (!p.length) return 0;
+        struct statvfs vfs;
+        if (statvfs(p.fileSystemRepresentation, &vfs) != 0) return 0;
+        return (uint64_t)vfs.f_bavail * (uint64_t)vfs.f_frsize;
+    }
+}
+
+// Computes lowercase hex SHA-256 of a regular file (O_NOFOLLOW). Returns 64 or 0 on error.
+uint64_t trellis_mac_sha256_file(const uint8_t *pathBytes, uint64_t pathLen, uint8_t *outBuf, uint64_t outCap) {
+    @autoreleasepool {
+        if (!pathBytes || !pathLen || !outBuf || outCap < 64) return 0;
+        NSString *p = [[NSString alloc] initWithBytes:pathBytes length:pathLen encoding:NSUTF8StringEncoding];
+        if (!p.length) return 0;
+        int fd = open(p.fileSystemRepresentation, O_RDONLY | O_NOFOLLOW);
+        if (fd < 0) return 0;
+        struct stat st;
+        if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { close(fd); return 0; }
+        CC_SHA256_CTX ctx;
+        CC_SHA256_Init(&ctx);
+        uint8_t buf[65536];
+        for (;;) {
+            ssize_t r = read(fd, buf, sizeof(buf));
+            if (r == 0) break;
+            if (r < 0) { close(fd); return 0; }
+            CC_SHA256_Update(&ctx, buf, (CC_LONG)r);
+        }
+        close(fd);
+        unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+        CC_SHA256_Final(digest, &ctx);
+        static const char hex[] = "0123456789abcdef";
+        for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) {
+            outBuf[i * 2] = (uint8_t)hex[(digest[i] >> 4) & 0x0f];
+            outBuf[i * 2 + 1] = (uint8_t)hex[digest[i] & 0x0f];
+        }
+        return 64;
+    }
+}
+
+// Opens the native macOS file chooser (NSOpenPanel) synchronously on the main thread.
+uint64_t trellis_mac_pick_file(uint8_t *outBuf, uint64_t outCap) {
+    if (!outBuf || outCap == 0) return 0;
+    __block uint64_t written = 0;
+    void (^block)(void) = ^{
+        @autoreleasepool {
+            NSOpenPanel *panel = [NSOpenPanel openPanel];
+            panel.canChooseFiles = YES;
+            panel.canChooseDirectories = NO;
+            panel.allowsMultipleSelection = NO;
+            if ([panel runModal] == NSModalResponseOK && panel.URL.isFileURL) {
+                NSData *utf8 = [panel.URL.path dataUsingEncoding:NSUTF8StringEncoding];
+                if (utf8.length > 0 && utf8.length <= outCap) {
+                    memcpy(outBuf, utf8.bytes, (size_t)utf8.length);
+                    written = (uint64_t)utf8.length;
+                }
+            }
+        }
+    };
+    if ([NSThread isMainThread]) block();
+    else dispatch_sync(dispatch_get_main_queue(), block);
+    return written;
+}
+
+// Extracts UTF-8 text per page using PDFKit; falls back to local on-device Vision OCR
+// on scanned pages (< 20 non-whitespace chars). Never uploads data anywhere.
+// Returns page count (>0), -1 unreadable, -2 locked/encrypted, -3 empty/corrupt, -4 write error.
+int32_t trellis_mac_pdf_extract(const uint8_t *pdfBytes, uint64_t pdfLen,
+                                const uint8_t *outBytes, uint64_t outLen,
+                                uint64_t maxPages) {
+    @autoreleasepool {
+        if (!pdfBytes || !pdfLen || !outBytes || !outLen) return -1;
+        NSString *pdfPath = [[NSString alloc] initWithBytes:pdfBytes length:pdfLen encoding:NSUTF8StringEncoding];
+        NSString *outPath = [[NSString alloc] initWithBytes:outBytes length:outLen encoding:NSUTF8StringEncoding];
+        if (!pdfPath.length || !outPath.length) return -1;
+        struct stat st;
+        if (lstat(pdfPath.fileSystemRepresentation, &st) != 0 || !S_ISREG(st.st_mode)) return -1;
+        NSURL *url = [NSURL fileURLWithPath:pdfPath];
+        PDFDocument *doc = [[PDFDocument alloc] initWithURL:url];
+        if (!doc) return -3;
+        if (doc.isLocked) return -2;
+        NSUInteger total = doc.pageCount;
+        if (total == 0) return -3;
+        NSUInteger limit = (maxPages > 0 && maxPages < total) ? (NSUInteger)maxPages : total;
+
+        NSMutableString *acc = [NSMutableString new];
+        NSCharacterSet *ws = [NSCharacterSet whitespaceAndNewlineCharacterSet];
+        for (NSUInteger i = 0; i < limit; i++) {
+            PDFPage *page = [doc pageAtIndex:i];
+            if (!page) continue;
+            NSString *txt = page.string ?: @"";
+            NSString *trimmed = [[txt componentsSeparatedByCharactersInSet:ws] componentsJoinedByString:@""];
+            BOOL usedOcr = NO;
+            if (trimmed.length < 20) {
+                NSImage *img = [page thumbnailOfSize:NSMakeSize(1400, 1400) forBox:kPDFDisplayBoxMediaBox];
+                CGImageRef cg = img ? [img CGImageForProposedRect:NULL context:nil hints:nil] : NULL;
+                if (cg) {
+                    NSMutableArray<NSString *> *lines = [NSMutableArray new];
+                    VNRecognizeTextRequest *req = [[VNRecognizeTextRequest alloc] initWithCompletionHandler:^(VNRequest *r, NSError *e) {
+                        if (e) return;
+                        for (VNRecognizedTextObservation *obs in r.results) {
+                            VNRecognizedText *top = [obs topCandidates:1].firstObject;
+                            if (top.string.length) [lines addObject:top.string];
+                        }
+                    }];
+                    req.recognitionLevel = VNRequestTextRecognitionLevelAccurate;
+                    req.usesLanguageCorrection = YES;
+                    req.recognitionLanguages = @[@"fr-FR", @"en-US"];
+                    VNImageRequestHandler *handler = [[VNImageRequestHandler alloc] initWithCGImage:cg options:@{}];
+                    NSError *ocrErr = nil;
+                    if ([handler performRequests:@[req] error:&ocrErr] && lines.count > 0) {
+                        txt = [lines componentsJoinedByString:@"\n"];
+                        usedOcr = YES;
+                    }
+                }
+            }
+            if (usedOcr) [acc appendFormat:@"\n=== Page %lu [OCR] ===\n%@\n", (unsigned long)(i + 1), txt];
+            else if (txt.length > 0) [acc appendFormat:@"\n=== Page %lu ===\n%@\n", (unsigned long)(i + 1), txt];
+            else [acc appendFormat:@"\n=== Page %lu [aucun texte détecté] ===\n", (unsigned long)(i + 1)];
+        }
+        if (limit < total) {
+            [acc appendFormat:@"\n[PDF tronqué : %lu / %lu pages lues]\n", (unsigned long)limit, (unsigned long)total];
+        }
+        NSData *utf8 = [acc dataUsingEncoding:NSUTF8StringEncoding];
+        int fd = open(outPath.fileSystemRepresentation, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
+        if (fd < 0) return -4;
+        const uint8_t *ptr = (const uint8_t *)utf8.bytes;
+        size_t left = (size_t)utf8.length;
+        while (left > 0) {
+            ssize_t w = write(fd, ptr, left);
+            if (w <= 0) { close(fd); unlink(outPath.fileSystemRepresentation); return -4; }
+            ptr += w;
+            left -= (size_t)w;
+        }
+        close(fd);
+        return (int32_t)limit;
+    }
+}
+
+// Transcribes an imported local audio file using on-device Speech.framework.
+// Returns byte count (>=0), -1 unauthorized/unavailable, -2 corrupt/failed, -3 timeout, -4 write error.
+int32_t trellis_mac_audio_transcribe(const uint8_t *audioBytes, uint64_t audioLen,
+                                     const uint8_t *localeBytes, uint64_t localeLen,
+                                     const uint8_t *outBytes, uint64_t outLen) {
+    @autoreleasepool {
+        if (!audioBytes || !audioLen || !outBytes || !outLen) return -2;
+        if (![[NSBundle mainBundle] bundleIdentifier]) return -1;
+        NSString *audioPath = [[NSString alloc] initWithBytes:audioBytes length:audioLen encoding:NSUTF8StringEncoding];
+        NSString *outPath = [[NSString alloc] initWithBytes:outBytes length:outLen encoding:NSUTF8StringEncoding];
+        if (!audioPath.length || !outPath.length) return -2;
+        struct stat st;
+        if (lstat(audioPath.fileSystemRepresentation, &st) != 0 || !S_ISREG(st.st_mode)) return -2;
+        if ([SFSpeechRecognizer authorizationStatus] != SFSpeechRecognizerAuthorizationStatusAuthorized) return -1;
+        NSString *locStr = (localeBytes && localeLen > 0)
+            ? [[NSString alloc] initWithBytes:localeBytes length:localeLen encoding:NSUTF8StringEncoding]
+            : @"fr-FR";
+        SFSpeechRecognizer *rec = [[SFSpeechRecognizer alloc] initWithLocale:[NSLocale localeWithLocaleIdentifier:locStr ?: @"fr-FR"]];
+        if (!rec || !rec.isAvailable) return -1;
+        NSURL *url = [NSURL fileURLWithPath:audioPath];
+        SFSpeechURLRecognitionRequest *req = [[SFSpeechURLRecognitionRequest alloc] initWithURL:url];
+        if (rec.supportsOnDeviceRecognition) req.requiresOnDeviceRecognition = YES;
+
+        __block NSString *resultText = nil;
+        __block BOOL failed = NO;
+        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+        SFSpeechRecognitionTask *task = [rec recognitionTaskWithRequest:req resultHandler:^(SFSpeechRecognitionResult *res, NSError *err) {
+            if (res && res.bestTranscription.formattedString.length) {
+                resultText = [res.bestTranscription.formattedString copy];
+            }
+            if (err) { failed = YES; dispatch_semaphore_signal(sem); }
+            else if (res && res.isFinal) { dispatch_semaphore_signal(sem); }
+        }];
+        long timedOut = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC));
+        if (timedOut != 0) {
+            [task cancel];
+            return -3;
+        }
+        if (failed && !resultText.length) return -2;
+        NSData *utf8 = [(resultText ?: @"") dataUsingEncoding:NSUTF8StringEncoding];
+        int fd = open(outPath.fileSystemRepresentation, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
+        if (fd < 0) return -4;
+        const uint8_t *ptr = (const uint8_t *)utf8.bytes;
+        size_t left = (size_t)utf8.length;
+        while (left > 0) {
+            ssize_t w = write(fd, ptr, left);
+            if (w <= 0) { close(fd); unlink(outPath.fileSystemRepresentation); return -4; }
+            ptr += w;
+            left -= (size_t)w;
+        }
+        close(fd);
+        return (int32_t)utf8.length;
+    }
 }
 
 // ---------------------------------------------------------------------------

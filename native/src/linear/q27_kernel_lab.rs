@@ -949,6 +949,7 @@ impl Module {
                 l.cb,
                 l.cols / 16,
                 0,
+                false,
             ),
             Self::Group(g) => {
                 let mut outputs = Vec::with_capacity(g.widths.len());
@@ -967,6 +968,7 @@ impl Module {
                         g.cb,
                         g.cols / 16,
                         tiles,
+                        false,
                     )?);
                     tiles += width / 16;
                     scales += width;

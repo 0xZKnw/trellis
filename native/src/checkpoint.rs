@@ -510,8 +510,12 @@ pub fn inspect(path: &Path) -> Result<Checkpoint> {
         }
     }
     ensure!(!tensors.is_empty(), "checkpoint has no safetensors weights");
+    let standalone_draft = config["architectures"].as_array().is_some_and(|list| {
+        list.iter()
+            .any(|name| name.as_str() == Some("DFlash2DraftModel"))
+    });
     ensure!(
-        tokenizer,
+        tokenizer || standalone_draft,
         "missing tokenizer files; download the complete checkpoint"
     );
     let model_type = config["model_type"]

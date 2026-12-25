@@ -1124,7 +1124,7 @@ priv fn nb_mtp_cycle(mut opt: Option<Q4Mtp>, mut model: NbModel, anchor: u32, ma
     }
 }
 
-priv fn nano_bridge_generate(
+priv fn nb_generate_once(
     mut model: NbModel,
     mut q4_mtp: Option<Q4Mtp>,
     mtp_enabled: bool,
@@ -1133,7 +1133,9 @@ priv fn nano_bridge_generate(
     request: std.json.Value,
     capacity: u64,
     watcher: std.sys.SignalWatcher,
-) needs { std.sys.Stdio, std.sys.Env, metal.MetalSys, std.sys.Signals, std.sys.Fs, std.os.Libc }
+    emit_complete: bool,
+) -> (Vec<ParsedToolCall>, str)
+    needs { std.sys.Stdio, std.sys.Env, metal.MetalSys, std.sys.Signals, std.sys.Fs, std.os.Libc }
     fails { CliError, metal.Error, sampling.Error, std.sys.IoError } {
     let begin = std.perf.now_ns()
     let rid = req_string(request, "request_id")?
@@ -1219,7 +1221,7 @@ priv fn nano_bridge_generate(
     let prefill_start = std.perf.now_ns()
     if bridge_cancelled(watcher)? {
         bridge_send(turn_event("cancelled", rid).finish())?
-        return
+        return (Vec.new<ParsedToolCall>(), "".clone())
     }
     let want_prefill_logits = !budget.done()
     // Keep Nano's conversation cache and snapshot boundaries intact. For
@@ -1262,7 +1264,7 @@ priv fn nano_bridge_generate(
             if bridge_cancelled(watcher)? {
                 budget.cancel()
                 bridge_send(turn_event("cancelled", rid).finish())?
-                return
+                return (Vec.new<ParsedToolCall>(), "".clone())
             }
             if report && (last_report == 0u64 || start - last_report >= 128u64) {
                 let progress = turn_event("generation_status", rid)
@@ -1285,7 +1287,7 @@ priv fn nano_bridge_generate(
     if bridge_cancelled(watcher)? {
         budget.cancel()
         bridge_send(turn_event("cancelled", rid).finish())?
-        return
+        return (Vec.new<ParsedToolCall>(), "".clone())
     }
     if !budget.done() && !compact_muse {
         nb_require_logits_checked(arch, logits.view_of())?
@@ -1299,7 +1301,7 @@ priv fn nano_bridge_generate(
         if bridge_cancelled(watcher)? {
             budget.cancel()
             bridge_send(turn_event("cancelled", rid).finish())?
-            return
+            return (Vec.new<ParsedToolCall>(), "".clone())
         }
         let id = if pending_idx < pending_mtp.len() {
             let tok = pending_mtp[pending_idx]
@@ -1406,20 +1408,147 @@ priv fn nano_bridge_generate(
         (Vec.new<ParsedToolCall>(), answer.clone())
     }
     let has_parsed_calls = parsed_calls.0.len() > 0u64
-    let complete = turn_event("complete", rid)
-    complete.push("stats", stats.finish())
-    complete.push("token_hash", js_text(bridge_token_hash(emitted.view_of())))
-    if stops.matched() is .Some(seq) { complete.push("stop_sequence", js_text(seq)) }
-    let stop_str = if has_parsed_calls { "tool_calls" } else if stops.stopped() { "stop" } else { budget.reason() }
-    complete.push("stop_reason", js_text(stop_str))
-    complete.push("assistant_context", js_text(answer))
-    complete.push("cache_context", js_text(answer))
-    if has_parsed_calls {
-        complete.push("tool_calls", tool_calls_to_json(parsed_calls.0.view_of()))
-        complete.push("visible_content", js_text(parsed_calls.1))
+    if emit_complete || !has_parsed_calls {
+        let complete = turn_event("complete", rid)
+        complete.push("stats", stats.finish())
+        complete.push("token_hash", js_text(bridge_token_hash(emitted.view_of())))
+        if stops.matched() is .Some(seq) { complete.push("stop_sequence", js_text(seq)) }
+        let stop_str = if has_parsed_calls { "tool_calls" } else if stops.stopped() { "stop" } else { budget.reason() }
+        complete.push("stop_reason", js_text(stop_str))
+        complete.push("assistant_context", js_text(answer))
+        complete.push("cache_context", js_text(answer))
+        if has_parsed_calls {
+            complete.push("tool_calls", tool_calls_to_json(parsed_calls.0.view_of()))
+            complete.push("visible_content", js_text(parsed_calls.1))
+        }
+        complete.push("context_full", std.json.Value.Bool { value: ids.len() + n >= capacity })
+        bridge_send(complete.finish())?
     }
-    complete.push("context_full", std.json.Value.Bool { value: ids.len() + n >= capacity })
-    bridge_send(complete.finish())?
+    (parsed_calls.0, answer)
+}
+
+priv fn nb_allowed_tools_list(request: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if request.get_view("allowed_tools") is .Some(av) && av.is_array() {
+        for i in 0..av.len() {
+            if av.at_view(i) is .Some(v) && v.as_str() is .Some(s) && !s.is_empty() {
+                out.push(s.clone())
+            }
+        }
+    }
+    out
+}
+
+priv fn nb_clone_req_with(request: std.json.Value, messages: std.json.Value, tools: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    match request {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let k = keys[i].clone()
+                if k == "messages" || k == "tools" { continue }
+                o.push(k, values[i].clone())
+            }
+        }
+        _ => {},
+    }
+    o.push("messages", messages)
+    o.push("tools", tools)
+    o.finish()
+}
+
+priv fn nb_append_mcp_exchange(messages: std.json.Value, assistant_text: str, calls: [ParsedToolCall], results: [str]) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    if messages.is_array() {
+        for i in 0..messages.len() {
+            if messages.at_view(i) is .Some(m) { items.push(m.to_owned()) }
+        }
+    }
+    let am = std.json.object()
+    am.push("role", js_text("assistant"))
+    am.push("content", js_text(assistant_text))
+    let tc_items = std.buf.new<std.json.Value>()
+    for i in 0..calls.len() {
+        let fn_o = std.json.object()
+        fn_o.push("name", js_text(calls[i].name.clone()))
+        let args_obj = try { std.json.decode<std.json.Value>(calls[i].arguments_json.clone())? } catch {
+            std.json.Bad { .. } => bridge_empty_object(),
+        }
+        fn_o.push("arguments", args_obj)
+        let tc = std.json.object()
+        tc.push("id", js_text(calls[i].id.clone()))
+        tc.push("type", js_text("function"))
+        tc.push("function", fn_o.finish())
+        tc_items.push(tc.finish())
+    }
+    am.push("tool_calls", std.json.Value.List { items: tc_items })
+    items.push(am.finish())
+    for i in 0..calls.len() {
+        let tm = std.json.object()
+        tm.push("role", js_text("tool"))
+        tm.push("tool_call_id", js_text(calls[i].id.clone()))
+        tm.push("name", js_text(calls[i].name.clone()))
+        tm.push("content", js_text(results[i].clone()))
+        items.push(tm.finish())
+    }
+    std.json.Value.List { items }
+}
+
+priv fn nano_bridge_generate_mcp(
+    mut model: NbModel,
+    mut q4_mtp: Option<Q4Mtp>,
+    mtp_enabled: bool,
+    mut text: NbText,
+    mut mcp_hub: McpStdioHub,
+    arch: str,
+    request: std.json.Value,
+    capacity: u64,
+    watcher: std.sys.SignalWatcher,
+) needs { std.sys.Stdio, std.sys.Env, metal.MetalSys, std.sys.Signals, std.sys.Fs, std.os.Libc, std.sys.ProcSys, std.sys.Process, std.sys.Clock }
+    fails { CliError, metal.Error, sampling.Error, std.sys.IoError } {
+    let mcp_on = match request.get_view("mcp_enabled") { .Some(v) => v.as_bool() == .Some(true), .None => false }
+    let has_rendered = request.get_view("rendered_prompt").is_some()
+    let has_explicit_tools = match request.get_view("tools") { .Some(tv) => tv.is_array() && tv.len() > 0u64, .None => false }
+    let can_loop = mcp_on && mcp_hub.enabled && !has_rendered && !has_explicit_tools && (arch == "qwen4_moe" || arch == "nemochonk")
+    let allowed = nb_allowed_tools_list(request)
+    let tool_defs = if can_loop { mcp_hub_tool_defs(mcp_hub, allowed) } else { std.json.Value.List { items: std.buf.new<std.json.Value>() } }
+    if !can_loop || tool_defs.len() == 0u64 {
+        let _ = nb_generate_once(mut model, mut q4_mtp, mtp_enabled, mut text, arch, request, capacity, watcher, true)?
+        return
+    }
+    let rounds = match request.get_view("tool_rounds") {
+        .Some(rv) => match rv.as_u64() {
+            .Some(v) => if v >= 1u64 && v <= 16u64 { v } else { 4u64 },
+            .None => 4u64,
+        },
+        .None => 4u64,
+    }
+    let rid = req_string(request, "request_id")?
+    let msgs = match request.get_view("messages") { .Some(mv) => mv.clone(), .None => fail CliError { message: "messages required for MCP tool loop" } }
+    for round in 0..rounds {
+        let is_last = round + 1u64 >= rounds
+        let req_i = nb_clone_req_with(request.clone(), msgs.clone(), if is_last { std.json.Value.List { items: std.buf.new<std.json.Value>() } } else { tool_defs.clone() })
+        let (calls, answer) = nb_generate_once(mut model, mut q4_mtp, mtp_enabled, mut text, arch, req_i, capacity, watcher, is_last)?
+        if is_last || calls.is_empty() {
+            return
+        }
+        let results: Vec<str> = []
+        for i in 0..calls.len() {
+            let call_ev = turn_event("mcp_tool_call", rid)
+            call_ev.push("name", js_text(calls[i].name.clone()))
+            call_ev.push("arguments", js_text(calls[i].arguments_json.clone()))
+            bridge_send(call_ev.finish())?
+            let out_text = match mcp_hub_call(mut mcp_hub, calls[i].name.clone(), calls[i].arguments_json.clone()) {
+                .Ok(t) => t,
+                .Err(e) => "Error: $e",
+            }
+            let res_ev = turn_event("mcp_tool_result", rid)
+            res_ev.push("name", js_text(calls[i].name.clone()))
+            res_ev.push("text", js_text(out_text.clone()))
+            bridge_send(res_ev.finish())?
+            results.push(out_text)
+        }
+        msgs = nb_append_mcp_exchange(msgs, answer, calls.view_of(), results.view_of())
+    }
 }
 
 /// Run the JSONL loop for a Nano/Qwen checkpoint. The caller has already sent
@@ -1434,7 +1563,7 @@ pub fn nano_run_bridge(
     mtp_mode: u8,
     mtp_depth: u64,
 ) -> u8
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.os.Libc, metal.MetalSys, std.sys.Signals }
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.os.Libc, metal.MetalSys, std.sys.Signals, std.sys.ProcSys, std.sys.Process, std.sys.Clock }
     fails { CliError, metal.Error, std.sys.IoError } {
     let arch = nb_require_arch(dir)?
     if arch != "qwen4_moe" && (mtp_mode == 1u8 || mtp_depth > 0u64) {
@@ -1478,6 +1607,8 @@ pub fn nano_run_bridge(
         _ => 0u64,
     }
     let load_seconds = (std.perf.now_ns() - load_start).to_f64() / 1_000_000_000.0
+    let mcp_hub = mcp_hub_new()
+    defer mcp_hub_close(mut mcp_hub)
     bridge_send(nb_ready_event(name, limit, load_seconds, arch, model_limit, mtp_active, mtp_compact, mtp_cur_depth, resident_layers))?
 
     let reader = std.io.StdinLineReader.new(std.io.Options {
@@ -1517,7 +1648,7 @@ pub fn nano_run_bridge(
                     let _ = bridge_cancelled(watcher)?
                     let request_id = bridge_field_str(request, "request_id")
                     let failure: Option<str> = try {
-                        let _ = nano_bridge_generate(mut model, mut q4_mtp, mtp_enabled, mut text, arch, request, limit, watcher)?
+                        let _ = nano_bridge_generate_mcp(mut model, mut q4_mtp, mtp_enabled, mut text, mut mcp_hub, arch, request, limit, watcher)?
                         Option<str>.None
                     } catch {
                         CliError { message } => .Some(message),
@@ -1532,10 +1663,32 @@ pub fn nano_run_bridge(
                 } else if kind == "ping" {
                     bridge_emit_pong(bridge_field_str(request, "request_id"))?
                 } else if kind == "shutdown" {
+                    mcp_hub_close(mut mcp_hub)
                     bridge_emit_shutdown_ack(bridge_field_str(request, "request_id"))?
                     return 0u8
                 } else if kind == "mcp_tool_catalog" {
-                    bridge_emit_mcp_catalog(bridge_field_str(request, "request_id"))?
+                    bridge_send(mcp_hub_catalog_event(mcp_hub, bridge_field_str(request, "request_id")))?
+                } else if kind == "mcp_call" {
+                    let rid = bridge_field_str(request, "request_id")
+                    let tname = bridge_field_str(request, "name") ?? ""
+                    let args_json = match request.get_view("arguments") {
+                        .Some(av) => std.json.encode<std.json.Value>(av.clone()),
+                        .None => "{}".clone(),
+                    }
+                    let o = std.json.object()
+                    o.push("type", bridge_json_str("mcp_result"))
+                    match rid { .Some(id) => o.push("request_id", std.json.Value.Str { value: id }), .None => {} }
+                    match mcp_hub_call(mut mcp_hub, tname, args_json) {
+                        .Ok(txt) => {
+                            o.push("ok", bridge_json_bool(true))
+                            o.push("text", bridge_json_str(txt))
+                        }
+                        .Err(e) => {
+                            o.push("ok", bridge_json_bool(false))
+                            o.push("text", bridge_json_str(e))
+                        }
+                    }
+                    bridge_send(o.finish())?
                 } else if kind == "set_dflash" {
                     bridge_emit_error(bridge_field_str(request, "request_id"), "DFlash2 requires LFM3")?
                 } else if kind == "set_mtp" {
@@ -1577,7 +1730,8 @@ pub fn nano_run_bridge(
                     }
                     nb_emit_mtp_status(move rid, true, mtp_enabled, compact_now, mtp_cur_depth)?
                 } else if kind == "set_mcp" {
-                    bridge_emit_mcp_status(bridge_field_str(request, "request_id"))?
+                    mcp_hub_configure(mut mcp_hub, request)
+                    bridge_send(mcp_hub_status_event(mcp_hub, bridge_field_str(request, "request_id")))?
                 } else {
                     bridge_emit_error(bridge_field_str(request, "request_id"), "unsupported request type")?
                 }

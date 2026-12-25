@@ -28,6 +28,7 @@ struct NanoModel {
     anchor_ids: Vec<u32>,
     anchor_pos: u64,
     anchor_dsa_state: Option<metal.Buffer>,
+    argmax: GpuArgmax,
 }
 
 priv fn nano_connection(mut b: MoeBank, p: str) needs { std.sys.Fs, metal.MetalSys } fails { metal.Error } {
@@ -255,6 +256,7 @@ fn NanoModel.load(dev: metal.Device, dir: str, capacity: u64) -> NanoModel needs
     } else {
         .None
     }
+    let argmax = GpuArgmax.new(dev)?
     NanoModel {
         bank: b, ops, mixer, embed, grouped, cache, capacity, pos: 0, ev, ev_seq: 0, pf,
         dsa,
@@ -263,6 +265,7 @@ fn NanoModel.load(dev: metal.Device, dir: str, capacity: u64) -> NanoModel needs
         long_dsa_state,
         anchor_state, anchor_ids: Vec.new<u32>(), anchor_pos: 0u64,
         anchor_dsa_state,
+        argmax,
     }
 }
 
@@ -272,6 +275,7 @@ fn NanoModel.close(move m: NanoModel) needs { std.sys.Fs, metal.MetalSys } {
     nano_option_buf_close(move m.long_dsa_state)
     nano_option_buf_close(move m.long_cache_state)
     nano_option_dsa_close(move m.dsa)
+    m.argmax.close()
     m.pf.close()
     m.ev.close()
     m.grouped.close()
@@ -693,6 +697,98 @@ pub fn NanoModel.step_into(mut m: NanoModel, token: u32, want_logits: bool, mut 
         m.bank.get("logits")?.read_f32(0, mut dst)?
     }
     nano_checked_argmax(logits.view_of())?
+}
+
+/// Fast greedy decode step: computes checked argmax on GPU and reads back 8 bytes.
+pub fn NanoModel.step_argmax(mut m: NanoModel, token: u32) -> u32 needs { std.sys.Fs, std.os.Libc, metal.MetalSys } fails { metal.Error } {
+    let pending = false
+    if m.pos >= m.capacity || token >= 262144 { fail metal.Error { message: "invalid Nano token or context exhausted" } }
+    let layer = 0u64
+    let i = 0u64
+    while layer < 40u64 {
+        let cb0 = m.bank.queue.new_command_buffer()?
+        let enc0 = cb0.compute_encoder()?
+        let e_layer = 40u64
+        let e_gdp = false
+        let encode_error: Option<str> = try {
+            if layer == 0u64 {
+                m.embed.encode(enc0, m.bank.get("$NANO_ROOT.embed_tokens.trellis")?, m.bank.get("$NANO_ROOT.embed_tokens.signs")?, m.bank.get("streams")?, token.to_u64())?
+            }
+            if pending {
+                let prev = layer - 1u64
+                nano_routed(m.bank, m.ops, m.grouped, enc0, prev, "$NANO_ROOT.layers.$prev.ffn")?
+            }
+            while i < NANO_PATTERN.len() {
+                let c = NANO_PATTERN.byte(i)
+                i += 1u64
+                if c != 'M' && c != '*' { continue }
+                let ff = NANO_PATTERN.byte(i)
+                let gdp = c == 'M'
+                if ff == 'E' {
+                    e_layer = layer
+                    e_gdp = gdp
+                    nano_e_prefix(m.bank, m.ops, enc0, "$NANO_ROOT.layers.$layer")?
+                    break
+                }
+                m.block(enc0, layer, gdp, ff, layer == 39u64)?
+                layer += 1u64
+                if layer == 40u64 {
+                    enc0.memory_barrier(.Buffers)?
+                    m.argmax.encode(enc0, m.bank.get("logits")?, NANO_LOGIT_COUNT)?
+                    break
+                }
+            }
+            Option<str>.None
+        } catch {
+            metal.Error { message } => Option<str>.Some(message),
+        }
+        enc0.end()?
+        enc0.close()
+        match encode_error {
+            .Some(message) => {
+                cb0.close()
+                fail metal.Error { message: message }
+            }
+            .None => {}
+        }
+        cb0.commit()?
+        if e_layer == 40u64 {
+            cb0.wait()?
+            cb0.close()
+            pending = false
+            break
+        }
+        let cb1 = m.bank.queue.new_command_buffer()?
+        let enc1 = cb1.compute_encoder()?
+        let tail_error: Option<str> = try {
+            nano_e_tail(m.bank, m.ops, m.mixer, m.dsa, enc1, "$NANO_ROOT.layers.$e_layer", e_layer, e_gdp, m.pos)?
+            Option<str>.None
+        } catch {
+            metal.Error { message } => Option<str>.Some(message),
+        }
+        enc1.end()?
+        enc1.close()
+        match tail_error {
+            .Some(message) => {
+                let _drained = try { cb0.wait()?; true } catch { metal.Error { .. } => false }
+                cb0.close()
+                cb1.close()
+                fail metal.Error { message: message }
+            }
+            .None => {}
+        }
+        cb1.commit()?
+        cb0.wait()?
+        cb0.close()
+        let raw: [u8; 40] = [0; 40]
+        m.bank.get("ids")?.read(0, mut raw)?
+        m.cache.select(mut m.bank, e_layer, "$NANO_ROOT.layers.$e_layer.ffn.experts", raw, true)?
+        cb1.close()
+        pending = true
+        layer = e_layer + 1u64
+    }
+    m.pos += 1
+    m.argmax.read(NANO_LOGIT_COUNT)?
 }
 
 /// Vector-returning wrapper kept for CLI/tests: same GPU path and validation

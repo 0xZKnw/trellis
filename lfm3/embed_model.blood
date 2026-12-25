@@ -1,6 +1,8 @@
 /// Native Metal BF16 bidirectional LFM2 encoder (`Lfm2BidirectionalModel`,
 /// e.g. `LFM2.5-Embedding-350M`).
 ///
+/// Uses batched single-command-buffer execution across sequences with a
+/// `simdgroup_float8x8` 32x64 tiled BF16 GEMM and reused GPU scratch buffers.
 /// Matches Trellis 3.0.9's embedding bridge contract:
 ///   - `ready` advertises `embeddings_supported: true`, `chat_supported: false`,
 ///     `embedding_dimensions`, `context_limit` and `model_context_limit`.
@@ -11,9 +13,11 @@
 namespace lfm3
 
 priv const EMB_MAX_MODEL_BYTES: u64 = 1_500_000_000u64
+priv const EMB_BATCH_TOKEN_CHUNK: u64 = 2048u64
 
 priv const EMB_MSL: str = r#"
 #include <metal_stdlib>
+#include <metal_simdgroup_matrix>
 using namespace metal;
 
 static inline float emb_bf16(ushort bits) {
@@ -37,6 +41,38 @@ kernel void emb_gather(
 }
 
 kernel void emb_rmsnorm(
+    device const float *x [[buffer(0)]],
+    device const ushort *w [[buffer(1)]],
+    device bfloat *y [[buffer(2)]],
+    constant uint *cfg [[buffer(3)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]]
+) {
+    uint dim = cfg[0];
+    uint head_mod = cfg[1];
+    float eps = as_type<float>(cfg[2]);
+    uint w_off = (head_mod > 0u) ? ((tgid % head_mod) * dim) : 0u;
+    device const float *xr = x + ulong(tgid) * dim;
+    device bfloat *yr = y + ulong(tgid) * dim;
+    threadgroup float red[64];
+    float acc = 0.0f;
+    for (uint i = tid; i < dim; i += 64u) {
+        float v = xr[i];
+        acc += v * v;
+    }
+    red[tid] = acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint s = 32u; s > 0u; s >>= 1u) {
+        if (tid < s) red[tid] += red[tid + s];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    float inv = rsqrt(red[0] / float(dim) + eps);
+    for (uint i = tid; i < dim; i += 64u) {
+        yr[i] = bfloat(xr[i] * inv * emb_bf16(w[w_off + i]));
+    }
+}
+
+kernel void emb_rmsnorm_f32(
     device const float *x [[buffer(0)]],
     device const ushort *w [[buffer(1)]],
     device float *y [[buffer(2)]],
@@ -68,50 +104,151 @@ kernel void emb_rmsnorm(
     }
 }
 
-// Tiled FP32-accum GEMM: Y[M, N] = X[M, K] @ W[N, K]^T (W stored raw BF16).
+kernel void emb_rmsnorm_gather(
+    device const float *x [[buffer(0)]],
+    device const ushort *w [[buffer(1)]],
+    device const uint *pool_idx [[buffer(2)]],
+    device float *y [[buffer(3)]],
+    constant uint *cfg [[buffer(4)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]]
+) {
+    uint dim = cfg[0];
+    float eps = as_type<float>(cfg[1]);
+    uint src = pool_idx[tgid];
+    device const float *xr = x + ulong(src) * dim;
+    device float *yr = y + ulong(tgid) * dim;
+    threadgroup float red[64];
+    float acc = 0.0f;
+    for (uint i = tid; i < dim; i += 64u) {
+        float v = xr[i];
+        acc += v * v;
+    }
+    red[tid] = acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint s = 32u; s > 0u; s >>= 1u) {
+        if (tid < s) red[tid] += red[tid + s];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    float inv = rsqrt(red[0] / float(dim) + eps);
+    for (uint i = tid; i < dim; i += 64u) {
+        yr[i] = xr[i] * inv * emb_bf16(w[i]);
+    }
+}
+
+// Fast simdgroup_float8x8 tiled GEMM: Y[M, N] = X[M, K] @ W[N, K]^T (W raw BF16).
+// Tile: BM=32, BN=64, BK=16, 128 threads (4 simdgroups, each owns 16x32 = 2x4 8x8 tiles).
 // cfg = [M, K, N, mode] where mode=0 overwrites Y, mode=1 adds to Y.
 kernel void emb_gemm_bf16(
     device const float *x [[buffer(0)]],
     device const ushort *w [[buffer(1)]],
     device float *y [[buffer(2)]],
-    constant uint *cfg [[buffer(3)]],
-    uint2 tgid [[threadgroup_position_in_grid]],
-    uint2 tid [[thread_position_in_threadgroup]]
+    constant uint4 &cfg [[buffer(3)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint2 g [[threadgroup_position_in_grid]]
 ) {
-    uint M = cfg[0];
-    uint K = cfg[1];
-    uint N = cfg[2];
-    uint mode = cfg[3];
-    uint row = tgid.y * 16u + tid.y;
-    uint col = tgid.x * 16u + tid.x;
-    threadgroup float As[16][16];
-    threadgroup float Bs[16][16];
-    float acc = 0.0f;
-    for (uint kb = 0u; kb < K; kb += 16u) {
-        uint kx = kb + tid.x;
-        uint kw = kb + tid.y;
-        uint brow = tgid.x * 16u + tid.x;
-        As[tid.y][tid.x] = (row < M && kx < K) ? x[ulong(row) * K + kx] : 0.0f;
-        Bs[tid.y][tid.x] = (brow < N && kw < K) ? emb_bf16(w[ulong(brow) * K + kw]) : 0.0f;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint j = 0u; j < 16u; j++) {
-            acc = fma(As[tid.y][j], Bs[j][tid.x], acc);
+    uint M = cfg.x, K = cfg.y, N = cfg.z, mode = cfg.w;
+    uint m0 = g.y * 32u;
+    uint n0 = g.x * 64u;
+    uint sgm = (sg >> 1u) * 16u;
+    uint sgn = (sg & 1u) * 32u;
+
+    threadgroup float As[32][16];
+    threadgroup float Bs[64][16];
+    threadgroup float Cs[32][64];
+
+    simdgroup_float8x8 acc00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc02 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc03 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc12 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc13 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    for (uint k0 = 0u; k0 < K; k0 += 16u) {
+        for (uint idx = tid; idx < 512u; idx += 128u) {
+            uint r = idx >> 4u;
+            uint c = idx & 15u;
+            uint gr = m0 + r;
+            uint gk = k0 + c;
+            As[r][c] = (gr < M && gk < K) ? x[ulong(gr) * K + gk] : 0.0f;
+        }
+        for (uint idx = tid; idx < 1024u; idx += 128u) {
+            uint r = idx >> 4u;
+            uint c = idx & 15u;
+            uint gn = n0 + r;
+            uint gk = k0 + c;
+            Bs[r][c] = (gn < N && gk < K) ? emb_bf16(w[ulong(gn) * K + gk]) : 0.0f;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        simdgroup_float8x8 a0, a1, b0, b1, b2, b3;
+        simdgroup_load(a0, &As[sgm][0], 16);
+        simdgroup_load(a1, &As[sgm + 8u][0], 16);
+        simdgroup_load(b0, &Bs[sgn][0], 16, ulong2(0, 0), true);
+        simdgroup_load(b1, &Bs[sgn + 8u][0], 16, ulong2(0, 0), true);
+        simdgroup_load(b2, &Bs[sgn + 16u][0], 16, ulong2(0, 0), true);
+        simdgroup_load(b3, &Bs[sgn + 24u][0], 16, ulong2(0, 0), true);
+        simdgroup_multiply_accumulate(acc00, a0, b0, acc00);
+        simdgroup_multiply_accumulate(acc01, a0, b1, acc01);
+        simdgroup_multiply_accumulate(acc02, a0, b2, acc02);
+        simdgroup_multiply_accumulate(acc03, a0, b3, acc03);
+        simdgroup_multiply_accumulate(acc10, a1, b0, acc10);
+        simdgroup_multiply_accumulate(acc11, a1, b1, acc11);
+        simdgroup_multiply_accumulate(acc12, a1, b2, acc12);
+        simdgroup_multiply_accumulate(acc13, a1, b3, acc13);
+
+        simdgroup_load(a0, &As[sgm][8], 16);
+        simdgroup_load(a1, &As[sgm + 8u][8], 16);
+        simdgroup_load(b0, &Bs[sgn][8], 16, ulong2(0, 0), true);
+        simdgroup_load(b1, &Bs[sgn + 8u][8], 16, ulong2(0, 0), true);
+        simdgroup_load(b2, &Bs[sgn + 16u][8], 16, ulong2(0, 0), true);
+        simdgroup_load(b3, &Bs[sgn + 24u][8], 16, ulong2(0, 0), true);
+        simdgroup_multiply_accumulate(acc00, a0, b0, acc00);
+        simdgroup_multiply_accumulate(acc01, a0, b1, acc01);
+        simdgroup_multiply_accumulate(acc02, a0, b2, acc02);
+        simdgroup_multiply_accumulate(acc03, a0, b3, acc03);
+        simdgroup_multiply_accumulate(acc10, a1, b0, acc10);
+        simdgroup_multiply_accumulate(acc11, a1, b1, acc11);
+        simdgroup_multiply_accumulate(acc12, a1, b2, acc12);
+        simdgroup_multiply_accumulate(acc13, a1, b3, acc13);
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    if (row < M && col < N) {
-        ulong idx = ulong(row) * N + col;
-        y[idx] = (mode == 1u) ? (y[idx] + acc) : acc;
+
+    simdgroup_store(acc00, &Cs[sgm][sgn], 64);
+    simdgroup_store(acc01, &Cs[sgm][sgn + 8u], 64);
+    simdgroup_store(acc02, &Cs[sgm][sgn + 16u], 64);
+    simdgroup_store(acc03, &Cs[sgm][sgn + 24u], 64);
+    simdgroup_store(acc10, &Cs[sgm + 8u][sgn], 64);
+    simdgroup_store(acc11, &Cs[sgm + 8u][sgn + 8u], 64);
+    simdgroup_store(acc12, &Cs[sgm + 8u][sgn + 16u], 64);
+    simdgroup_store(acc13, &Cs[sgm + 8u][sgn + 24u], 64);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint idx = tid; idx < 2048u; idx += 128u) {
+        uint r = idx >> 6u;
+        uint c = idx & 63u;
+        uint gr = m0 + r;
+        uint gc = n0 + c;
+        if (gr < M && gc < N) {
+            ulong off = ulong(gr) * N + gc;
+            y[off] = (mode == 1u) ? (y[off] + Cs[r][c]) : Cs[r][c];
+        }
     }
 }
 
-// Non-causal Lfm2ShortConv: k=3, pad=1, groups=dim.
-// bcx is [n, 3 * dim] packed as [B | C | x].
+// Non-causal batched Lfm2ShortConv: k=3, pad=1, groups=dim.
+// Respects per-sequence [seq_start[row], seq_end[row]) bounds.
 kernel void emb_shortconv(
     device const float *bcx [[buffer(0)]],
     device const ushort *w [[buffer(1)]],
-    device float *out [[buffer(2)]],
-    constant uint *cfg [[buffer(3)]],
+    device const uint *seq_start [[buffer(2)]],
+    device const uint *seq_end [[buffer(3)]],
+    device bfloat *out [[buffer(4)]],
+    constant uint *cfg [[buffer(5)]],
     uint2 gid [[thread_position_in_grid]]
 ) {
     uint col = gid.x;
@@ -119,11 +256,13 @@ kernel void emb_shortconv(
     uint n = cfg[0];
     uint dim = cfg[1];
     if (row >= n || col >= dim) return;
+    int lo = int(seq_start[row]);
+    int hi = int(seq_end[row]);
     ulong stride = ulong(3u * dim);
     float acc = 0.0f;
     for (int k = 0; k < 3; k++) {
         int src_r = int(row) + k - 1;
-        if (src_r >= 0 && src_r < int(n)) {
+        if (src_r >= lo && src_r < hi) {
             ulong base = ulong(src_r) * stride;
             float b = bcx[base + col];
             float xv = bcx[base + 2u * dim + col];
@@ -131,15 +270,16 @@ kernel void emb_shortconv(
         }
     }
     float c = bcx[ulong(row) * stride + dim + col];
-    out[ulong(row) * dim + col] = c * acc;
+    out[ulong(row) * dim + col] = bfloat(c * acc);
 }
 
-// Split-half rotate_half RoPE applied in-place to Q [n, Hq*hd] and K [n, Hkv*hd].
+// Split-half rotate_half RoPE applied in-place using per-row sequence position.
 // cfg = [n, Hq, Hkv, hd, theta_bits]
 kernel void emb_rope(
     device float *q [[buffer(0)]],
     device float *k [[buffer(1)]],
-    constant uint *cfg [[buffer(2)]],
+    device const uint *seq_pos [[buffer(2)]],
+    constant uint *cfg [[buffer(3)]],
     uint3 tgid [[threadgroup_position_in_grid]],
     uint3 tid3 [[thread_position_in_threadgroup]]
 ) {
@@ -154,7 +294,7 @@ kernel void emb_rope(
     if (row >= n || tid >= half_hd) return;
     float theta = as_type<float>(cfg[4]);
     float inv_freq = pow(theta, -float(2u * tid) / float(hd));
-    float angle = float(row) * inv_freq;
+    float angle = float(seq_pos[row]) * inv_freq;
     float cs = cos(angle);
     float sn = sin(angle);
     if (head < hq) {
@@ -173,25 +313,28 @@ kernel void emb_rope(
     }
 }
 
-// Bidirectional GQA attention with online softmax in FP32.
+// Bidirectional GQA attention with online softmax in FP32, isolated per sequence.
 // Grid: (Hq, n, 1), threadgroup: (hd, 1, 1) with hd <= 128.
 // cfg = [n, Hq, Hkv, hd]
 kernel void emb_attn(
     device const float *q [[buffer(0)]],
     device const float *k [[buffer(1)]],
     device const float *v [[buffer(2)]],
-    device float *out [[buffer(3)]],
-    constant uint *cfg [[buffer(4)]],
+    device const uint *seq_start [[buffer(3)]],
+    device const uint *seq_end [[buffer(4)]],
+    device bfloat *out [[buffer(5)]],
+    constant uint *cfg [[buffer(6)]],
     uint2 tgid [[threadgroup_position_in_grid]],
     uint2 tid2 [[thread_position_in_threadgroup]]
 ) {
     uint tid = tid2.x;
     uint h = tgid.x;
     uint row = tgid.y;
-    uint n = cfg[0];
     uint hq = cfg[1];
     uint hkv = cfg[2];
     uint hd = cfg[3];
+    uint lo = seq_start[row];
+    uint hi = seq_end[row];
     uint groups = hq / hkv;
     uint kvh = h / groups;
     float scale = rsqrt(float(hd));
@@ -200,7 +343,7 @@ kernel void emb_attn(
     float m = -INFINITY;
     float l = 0.0f;
     float acc = 0.0f;
-    for (uint t = 0u; t < n; t++) {
+    for (uint t = lo; t < hi; t++) {
         ulong kv_base = (ulong(t) * hkv + kvh) * hd;
         red[tid] = q_val * k[kv_base + tid];
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -219,20 +362,86 @@ kernel void emb_attn(
         m = m_new;
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    out[(ulong(row) * hq + h) * hd + tid] = (l > 0.0f) ? (acc / l) : 0.0f;
+    out[(ulong(row) * hq + h) * hd + tid] = bfloat((l > 0.0f) ? (acc / l) : 0.0f);
 }
 
 kernel void emb_silu_mul(
     device const float *gate [[buffer(0)]],
     device const float *up [[buffer(1)]],
-    device float *out [[buffer(2)]],
+    device bfloat *out [[buffer(2)]],
     constant uint *cfg [[buffer(3)]],
     uint gid [[thread_position_in_grid]]
 ) {
     uint total = cfg[0];
     if (gid >= total) return;
     float g = gate[gid];
-    out[gid] = (g / (1.0f + exp(-g))) * up[gid];
+    out[gid] = bfloat((g / (1.0f + exp(-g))) * up[gid]);
+}
+"#
+
+priv const EMB_MPP_MSL: str = r#"
+#include <metal_stdlib>
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+using namespace metal;
+using namespace mpp::tensor_ops;
+
+// Direct BF16 x BF16 -> FP32 Metal 4 MPP matmul2d (zero staging copy).
+// cfg = [M, K, N, mode], mode=0 overwrite, mode=1 residual add.
+kernel void emb_gemm_mpp(
+    device const bfloat *x [[buffer(0)]],
+    device const bfloat *w [[buffer(1)]],
+    device float *y [[buffer(2)]],
+    constant uint4 &cfg [[buffer(3)]],
+    uint2 g [[threadgroup_position_in_grid]]
+) {
+    int M = int(cfg.x);
+    int K = int(cfg.y);
+    int N = int(cfg.z);
+    uint mode = cfg.w;
+    constexpr int TM = 32;
+    constexpr int TN = 64;
+    constexpr int TK = 32;
+    int m0 = int(g.y) * TM;
+    int n0 = int(g.x) * TN;
+    if (m0 >= M || n0 >= N) return;
+
+    tensor<device bfloat, dextents<int, 2>, tensor_inline> tA(
+        const_cast<device bfloat *>(x), dextents<int, 2>{K, M}, array<int, 2>{1, K});
+    tensor<device bfloat, dextents<int, 2>, tensor_inline> tB(
+        const_cast<device bfloat *>(w), dextents<int, 2>{K, N}, array<int, 2>{1, K});
+    tensor<device float, dextents<int, 2>, tensor_inline> tC(
+        y, dextents<int, 2>{N, M}, array<int, 2>{1, N});
+    auto c_slice = tC.slice<TN, TM>(n0, m0);
+
+    if (mode == 1u) {
+        constexpr auto desc_acc = matmul2d_descriptor(
+            TM, TN, TK, false, true, false,
+            matmul2d_descriptor::mode::multiply_accumulate);
+        matmul2d<desc_acc, execution_simdgroups<4>> op;
+        for (int k0 = 0; k0 < K; k0 += TK) {
+            auto a_slice = tA.slice<TK, TM>(k0, m0);
+            auto b_slice = tB.slice<TK, TN>(k0, n0);
+            op.run(a_slice, b_slice, c_slice);
+        }
+    } else {
+        constexpr auto desc_mul = matmul2d_descriptor(
+            TM, TN, TK, false, true, false,
+            matmul2d_descriptor::mode::multiply);
+        constexpr auto desc_acc = matmul2d_descriptor(
+            TM, TN, TK, false, true, false,
+            matmul2d_descriptor::mode::multiply_accumulate);
+        matmul2d<desc_mul, execution_simdgroups<4>> op0;
+        matmul2d<desc_acc, execution_simdgroups<4>> op1;
+        auto a0 = tA.slice<TK, TM>(0, m0);
+        auto b0 = tB.slice<TK, TN>(0, n0);
+        op0.run(a0, b0, c_slice);
+        for (int k0 = TK; k0 < K; k0 += TK) {
+            auto a_slice = tA.slice<TK, TM>(k0, m0);
+            auto b_slice = tB.slice<TK, TN>(k0, n0);
+            op1.run(a_slice, b_slice, c_slice);
+        }
+    }
 }
 "#
 
@@ -243,11 +452,9 @@ priv struct EmbLayer {
     w1: metal.Buffer,
     w2: metal.Buffer,
     w3: metal.Buffer,
-    // Conv weights (valid when !is_attn) or unused 2-byte dummy buffers
     conv_in: Option<metal.Buffer>,
     conv_k: Option<metal.Buffer>,
     conv_out: Option<metal.Buffer>,
-    // Attention weights (valid when is_attn)
     q_proj: Option<metal.Buffer>,
     k_proj: Option<metal.Buffer>,
     v_proj: Option<metal.Buffer>,
@@ -256,11 +463,59 @@ priv struct EmbLayer {
     o_proj: Option<metal.Buffer>,
 }
 
+priv struct EmbScratch {
+    cap_n: u64,
+    cap_seqs: u64,
+    id_buf: metal.Buffer,
+    start_buf: metal.Buffer,
+    end_buf: metal.Buffer,
+    pos_buf: metal.Buffer,
+    pool_idx_buf: metal.Buffer,
+    x_buf: metal.Buffer,
+    norm_buf: metal.Buffer,
+    bcx_buf: metal.Buffer,
+    conv_buf: metal.Buffer,
+    q_buf: metal.Buffer,
+    qn_buf: metal.Buffer,
+    k_buf: metal.Buffer,
+    kn_buf: metal.Buffer,
+    v_buf: metal.Buffer,
+    attn_buf: metal.Buffer,
+    gate_buf: metal.Buffer,
+    up_buf: metal.Buffer,
+    act_buf: metal.Buffer,
+    pool_out_buf: metal.Buffer,
+}
+
+priv fn emb_scratch_close(move s: EmbScratch) needs { metal.MetalSys } {
+    s.id_buf.close()
+    s.start_buf.close()
+    s.end_buf.close()
+    s.pos_buf.close()
+    s.pool_idx_buf.close()
+    s.x_buf.close()
+    s.norm_buf.close()
+    s.bcx_buf.close()
+    s.conv_buf.close()
+    s.q_buf.close()
+    s.qn_buf.close()
+    s.k_buf.close()
+    s.kn_buf.close()
+    s.v_buf.close()
+    s.attn_buf.close()
+    s.gate_buf.close()
+    s.up_buf.close()
+    s.act_buf.close()
+    s.pool_out_buf.close()
+}
+
 pub struct EmbedModel {
     dev: metal.Device,
     queue: metal.Queue,
     gather_pipe: metal.Pipeline,
     rms_pipe: metal.Pipeline,
+    rms_f32_pipe: metal.Pipeline,
+    rms_gather_pipe: metal.Pipeline,
     gemm_pipe: metal.Pipeline,
     conv_pipe: metal.Pipeline,
     rope_pipe: metal.Pipeline,
@@ -269,6 +524,7 @@ pub struct EmbedModel {
     embed_tokens: metal.Buffer,
     final_norm: metal.Buffer,
     layers: Vec<EmbLayer>,
+    scratch: Option<EmbScratch>,
     pub hidden_size: u64,
     pub intermediate_size: u64,
     pub num_heads: u64,
@@ -413,8 +669,14 @@ priv fn emb_close_layers(move layers: Vec<EmbLayer>) needs { metal.MetalSys } {
 }
 
 pub fn EmbedModel.close(move m: EmbedModel) needs { metal.MetalSys } {
+    match move m.scratch {
+        .Some(s) => emb_scratch_close(move s),
+        .None => {},
+    }
     m.gather_pipe.close()
     m.rms_pipe.close()
+    m.rms_f32_pipe.close()
+    m.rms_gather_pipe.close()
     m.gemm_pipe.close()
     m.conv_pipe.close()
     m.rope_pipe.close()
@@ -497,7 +759,6 @@ pub fn EmbedModel.load(dev: metal.Device, dir: str) -> EmbedModel needs { std.sy
     }
     defer safetensors.Reader.close(move reader)
 
-    // Infer actual SwiGLU hidden size from tensor weights (config may list pre-adjusted value).
     let w1_shape = try { reader.shape("layers.0.feed_forward.w1.weight")? } catch {
         safetensors.Error { message } => fail metal.Error { message: "embed: w1 shape: $message" },
     }
@@ -513,7 +774,14 @@ pub fn EmbedModel.load(dev: metal.Device, dir: str) -> EmbedModel needs { std.sy
     defer lib.close()
     let gather_pipe = emb_pipe(dev, lib, "emb_gather")?; errdefer gather_pipe.close()
     let rms_pipe = emb_pipe(dev, lib, "emb_rmsnorm")?; errdefer rms_pipe.close()
-    let gemm_pipe = emb_pipe(dev, lib, "emb_gemm_bf16")?; errdefer gemm_pipe.close()
+    let rms_f32_pipe = emb_pipe(dev, lib, "emb_rmsnorm_f32")?; errdefer rms_f32_pipe.close()
+    let rms_gather_pipe = emb_pipe(dev, lib, "emb_rmsnorm_gather")?; errdefer rms_gather_pipe.close()
+    let mpp_opts = metal.CompileOptions.new()
+    defer mpp_opts.close()
+    mpp_opts.set_language_version(.V4_0)?
+    let mpp_lib = dev.new_library_with_options(EMB_MPP_MSL, mpp_opts)?
+    defer mpp_lib.close()
+    let gemm_pipe = emb_pipe(dev, mpp_lib, "emb_gemm_mpp")?; errdefer gemm_pipe.close()
     let conv_pipe = emb_pipe(dev, lib, "emb_shortconv")?; errdefer conv_pipe.close()
     let rope_pipe = emb_pipe(dev, lib, "emb_rope")?; errdefer rope_pipe.close()
     let attn_pipe = emb_pipe(dev, lib, "emb_attn")?; errdefer attn_pipe.close()
@@ -568,8 +836,9 @@ pub fn EmbedModel.load(dev: metal.Device, dir: str) -> EmbedModel needs { std.sy
 
     EmbedModel {
         dev: dev.clone(), queue,
-        gather_pipe, rms_pipe, gemm_pipe, conv_pipe, rope_pipe, attn_pipe, silu_pipe,
+        gather_pipe, rms_pipe, rms_f32_pipe, rms_gather_pipe, gemm_pipe, conv_pipe, rope_pipe, attn_pipe, silu_pipe,
         embed_tokens, final_norm, layers,
+        scratch: .None,
         hidden_size: hidden,
         intermediate_size: ff,
         num_heads: hq,
@@ -585,6 +854,35 @@ pub fn EmbedModel.load(dev: metal.Device, dir: str) -> EmbedModel needs { std.sy
     }
 }
 
+priv fn emb_new_scratch(dev: metal.Device, cap_n: u64, cap_seqs: u64, d: u64, ff: u64, q_dim: u64, kv_dim: u64) -> EmbScratch needs { metal.MetalSys } fails { metal.Error } {
+    let id_buf = dev.new_buffer(cap_n * 4u64)?; errdefer id_buf.close()
+    let start_buf = dev.new_buffer(cap_n * 4u64)?; errdefer start_buf.close()
+    let end_buf = dev.new_buffer(cap_n * 4u64)?; errdefer end_buf.close()
+    let pos_buf = dev.new_buffer(cap_n * 4u64)?; errdefer pos_buf.close()
+    let pool_idx_buf = dev.new_buffer(cap_seqs * 4u64)?; errdefer pool_idx_buf.close()
+    let x_buf = dev.new_buffer(cap_n * d * 4u64)?; errdefer x_buf.close()
+    let norm_buf = dev.new_buffer(cap_n * d * 4u64)?; errdefer norm_buf.close()
+    let bcx_buf = dev.new_buffer(cap_n * 3u64 * d * 4u64)?; errdefer bcx_buf.close()
+    let conv_buf = dev.new_buffer(cap_n * d * 4u64)?; errdefer conv_buf.close()
+    let q_buf = dev.new_buffer(cap_n * q_dim * 4u64)?; errdefer q_buf.close()
+    let qn_buf = dev.new_buffer(cap_n * q_dim * 4u64)?; errdefer qn_buf.close()
+    let k_buf = dev.new_buffer(cap_n * kv_dim * 4u64)?; errdefer k_buf.close()
+    let kn_buf = dev.new_buffer(cap_n * kv_dim * 4u64)?; errdefer kn_buf.close()
+    let v_buf = dev.new_buffer(cap_n * kv_dim * 4u64)?; errdefer v_buf.close()
+    let attn_buf = dev.new_buffer(cap_n * q_dim * 4u64)?; errdefer attn_buf.close()
+    let gate_buf = dev.new_buffer(cap_n * ff * 4u64)?; errdefer gate_buf.close()
+    let up_buf = dev.new_buffer(cap_n * ff * 4u64)?; errdefer up_buf.close()
+    let act_buf = dev.new_buffer(cap_n * ff * 4u64)?; errdefer act_buf.close()
+    let pool_out_buf = dev.new_buffer(cap_seqs * d * 4u64)?; errdefer pool_out_buf.close()
+    EmbScratch {
+        cap_n, cap_seqs,
+        id_buf, start_buf, end_buf, pos_buf, pool_idx_buf,
+        x_buf, norm_buf, bcx_buf, conv_buf,
+        q_buf, qn_buf, k_buf, kn_buf, v_buf, attn_buf,
+        gate_buf, up_buf, act_buf, pool_out_buf,
+    }
+}
+
 priv fn emb_gemm(
     m: EmbedModel, enc: metal.Encoder, x: metal.Buffer, w: metal.Buffer, y: metal.Buffer,
     rows: u64, k: u64, n: u64, mode: u32,
@@ -595,7 +893,21 @@ priv fn emb_gemm(
     enc.set_buffer(1, w, 0)?
     enc.set_buffer(2, y, 0)?
     enc.set_u32s(3u64, cfg)?
-    enc.dispatch((n + 15u64) / 16u64, (rows + 15u64) / 16u64, 1u64, 16u64, 16u64, 1u64)?
+    enc.dispatch((n + 63u64) / 64u64, (rows + 31u64) / 32u64, 1u64, 128u64, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+}
+
+priv fn emb_rms_f32(
+    m: EmbedModel, enc: metal.Encoder, x: metal.Buffer, w: metal.Buffer, y: metal.Buffer,
+    rows: u64, dim: u64, head_mod: u32,
+) needs { metal.MetalSys } fails { metal.Error } {
+    let cfg: [u32; 3] = [dim.to_u32(), head_mod, m.norm_eps.to_bits()]
+    enc.set_pipeline(m.rms_f32_pipe)?
+    enc.set_buffer(0, x, 0)?
+    enc.set_buffer(1, w, 0)?
+    enc.set_buffer(2, y, 0)?
+    enc.set_u32s(3u64, cfg)?
+    enc.dispatch(rows, 1u64, 1u64, 64u64, 1u64, 1u64)?
     enc.memory_barrier(.Buffers)?
 }
 
@@ -637,20 +949,30 @@ pub fn emb_unit_f64(vec: [f32]) -> Vec<f64> fails { metal.Error } {
     out
 }
 
-/// Encode token IDs into a unit-length `f64` embedding vector of size `hidden_size`.
-pub fn EmbedModel.encode(m: EmbedModel, ids: [u32]) -> Vec<f64> needs { metal.MetalSys } fails { metal.Error } {
-    let n = ids.len()
-    if n == 0u64 {
-        fail metal.Error { message: "embedding input encoded to zero tokens" }
+/// Encode a batch of token-ID sequences in ONE GPU command buffer.
+/// Each sequence attends and convolves strictly within its own [start, end) span.
+pub fn EmbedModel.encode_batch(mut m: EmbedModel, batch: [Vec<u32>]) -> Vec<Vec<f64>> needs { metal.MetalSys } fails { metal.Error } {
+    let num_seqs = batch.len()
+    if num_seqs == 0u64 {
+        return []
     }
-    if n > m.context_limit {
-        fail metal.Error { message: "embedding input exceeds model context limit" }
-    }
-    for i in 0..n {
-        if ids[i].to_u64() >= m.vocab_size {
-            fail metal.Error { message: "token id out of vocabulary" }
+    let total_n: u64 = 0u64
+    for s in 0..num_seqs {
+        let len = batch[s].len()
+        if len == 0u64 {
+            fail metal.Error { message: "embedding input encoded to zero tokens" }
         }
+        if len > m.context_limit {
+            fail metal.Error { message: "embedding input exceeds model context limit" }
+        }
+        for i in 0..len {
+            if batch[s][i].to_u64() >= m.vocab_size {
+                fail metal.Error { message: "token id out of vocabulary" }
+            }
+        }
+        total_n += len
     }
+
     let d = m.hidden_size
     let ff = m.intermediate_size
     let hq = m.num_heads
@@ -659,119 +981,181 @@ pub fn EmbedModel.encode(m: EmbedModel, ids: [u32]) -> Vec<f64> needs { metal.Me
     let q_dim = hq * hd
     let kv_dim = hkv * hd
 
-    let id_bytes = std.bytes.Bytes.with_capacity(n * 4u64)
-    for id in ids { id_bytes.push_u32_le(id) }
-    let id_buf = m.dev.new_buffer(n * 4u64)?; defer id_buf.close()
-    id_buf.write(0u64, id_bytes.view_of())?
+    let need_alloc = match m.scratch {
+        .Some(sc) => sc.cap_n < total_n || sc.cap_seqs < num_seqs,
+        .None => true,
+    }
+    if need_alloc {
+        match move m.scratch {
+            .Some(old) => emb_scratch_close(move old),
+            .None => {},
+        }
+        m.scratch = .None
+        let cap_n = if total_n < 256u64 { 256u64 } else { total_n }
+        let cap_seqs = if num_seqs < 16u64 { 16u64 } else { num_seqs }
+        m.scratch = .Some(emb_new_scratch(m.dev, cap_n, cap_seqs, d, ff, q_dim, kv_dim)?)
+    }
 
-    let x_buf = m.dev.new_buffer(n * d * 4u64)?; defer x_buf.close()
-    let norm_buf = m.dev.new_buffer(n * d * 4u64)?; defer norm_buf.close()
-    let bcx_buf = m.dev.new_buffer(n * 3u64 * d * 4u64)?; defer bcx_buf.close()
-    let conv_buf = m.dev.new_buffer(n * d * 4u64)?; defer conv_buf.close()
-    let q_buf = m.dev.new_buffer(n * q_dim * 4u64)?; defer q_buf.close()
-    let qn_buf = m.dev.new_buffer(n * q_dim * 4u64)?; defer qn_buf.close()
-    let k_buf = m.dev.new_buffer(n * kv_dim * 4u64)?; defer k_buf.close()
-    let kn_buf = m.dev.new_buffer(n * kv_dim * 4u64)?; defer kn_buf.close()
-    let v_buf = m.dev.new_buffer(n * kv_dim * 4u64)?; defer v_buf.close()
-    let attn_buf = m.dev.new_buffer(n * q_dim * 4u64)?; defer attn_buf.close()
-    let gate_buf = m.dev.new_buffer(n * ff * 4u64)?; defer gate_buf.close()
-    let up_buf = m.dev.new_buffer(n * ff * 4u64)?; defer up_buf.close()
-    let act_buf = m.dev.new_buffer(n * ff * 4u64)?; defer act_buf.close()
+    let id_bytes = std.bytes.Bytes.with_capacity(total_n * 4u64)
+    let start_bytes = std.bytes.Bytes.with_capacity(total_n * 4u64)
+    let end_bytes = std.bytes.Bytes.with_capacity(total_n * 4u64)
+    let pos_bytes = std.bytes.Bytes.with_capacity(total_n * 4u64)
+    let pool_bytes = std.bytes.Bytes.with_capacity(num_seqs * 4u64)
+    let seq_starts: Vec<u64> = Vec.with_capacity(num_seqs)
+    let seq_lens: Vec<u64> = Vec.with_capacity(num_seqs)
+    let cursor: u64 = 0u64
+    for s in 0..num_seqs {
+        let len = batch[s].len()
+        let lo = cursor
+        let hi = cursor + len
+        seq_starts.push(lo)
+        seq_lens.push(len)
+        pool_bytes.push_u32_le(lo.to_u32())
+        for j in 0..len {
+            id_bytes.push_u32_le(batch[s][j])
+            start_bytes.push_u32_le(lo.to_u32())
+            end_bytes.push_u32_le(hi.to_u32())
+            pos_bytes.push_u32_le(j.to_u32())
+        }
+        cursor = hi
+    }
+
+    let .Some(sc) = m.scratch else { fail metal.Error { message: "embed: scratch missing" } }
+    sc.id_buf.write(0u64, id_bytes.view_of())?
+    sc.start_buf.write(0u64, start_bytes.view_of())?
+    sc.end_buf.write(0u64, end_bytes.view_of())?
+    sc.pos_buf.write(0u64, pos_bytes.view_of())?
+    sc.pool_idx_buf.write(0u64, pool_bytes.view_of())?
 
     let cb = m.queue.new_command_buffer()?; defer cb.close()
     let enc = cb.compute_encoder()?; defer enc.close()
 
-    let gcfg: [u32; 2] = [n.to_u32(), d.to_u32()]
+    let gcfg: [u32; 2] = [total_n.to_u32(), d.to_u32()]
     enc.set_pipeline(m.gather_pipe)?
     enc.set_buffer(0, m.embed_tokens, 0)?
-    enc.set_buffer(1, id_buf, 0)?
-    enc.set_buffer(2, x_buf, 0)?
+    enc.set_buffer(1, sc.id_buf, 0)?
+    enc.set_buffer(2, sc.x_buf, 0)?
     enc.set_u32s(3u64, gcfg)?
-    enc.dispatch((d + 15u64) / 16u64, n, 1u64, 16u64, 1u64, 1u64)?
+    enc.dispatch((d + 15u64) / 16u64, total_n, 1u64, 16u64, 1u64, 1u64)?
     enc.memory_barrier(.Buffers)?
 
     for li in 0..m.layers.len() {
         let blk = m.layers[li]
-        emb_rms(m, enc, x_buf, blk.op_norm, norm_buf, n, d, 0u32)?
+        emb_rms(m, enc, sc.x_buf, blk.op_norm, sc.norm_buf, total_n, d, 0u32)?
         if !blk.is_attn {
             match (blk.conv_in, blk.conv_k, blk.conv_out) {
                 (.Some(ci), .Some(ck), .Some(co)) => {
-                    emb_gemm(m, enc, norm_buf, ci, bcx_buf, n, d, 3u64 * d, 0u32)?
-                    let ccfg: [u32; 2] = [n.to_u32(), d.to_u32()]
+                    emb_gemm(m, enc, sc.norm_buf, ci, sc.bcx_buf, total_n, d, 3u64 * d, 0u32)?
+                    let ccfg: [u32; 2] = [total_n.to_u32(), d.to_u32()]
                     enc.set_pipeline(m.conv_pipe)?
-                    enc.set_buffer(0, bcx_buf, 0)?
+                    enc.set_buffer(0, sc.bcx_buf, 0)?
                     enc.set_buffer(1, ck, 0)?
-                    enc.set_buffer(2, conv_buf, 0)?
-                    enc.set_u32s(3u64, ccfg)?
-                    enc.dispatch((d + 255u64) / 256u64, n, 1u64, 256u64, 1u64, 1u64)?
+                    enc.set_buffer(2, sc.start_buf, 0)?
+                    enc.set_buffer(3, sc.end_buf, 0)?
+                    enc.set_buffer(4, sc.conv_buf, 0)?
+                    enc.set_u32s(5u64, ccfg)?
+                    enc.dispatch((d + 255u64) / 256u64, total_n, 1u64, 256u64, 1u64, 1u64)?
                     enc.memory_barrier(.Buffers)?
-                    emb_gemm(m, enc, conv_buf, co, x_buf, n, d, d, 1u32)?
+                    emb_gemm(m, enc, sc.conv_buf, co, sc.x_buf, total_n, d, d, 1u32)?
                 }
                 _ => fail metal.Error { message: "embed: missing conv weights at layer $li" },
             }
         } else {
             match (blk.q_proj, blk.k_proj, blk.v_proj, blk.q_norm, blk.k_norm, blk.o_proj) {
                 (.Some(qp), .Some(kp), .Some(vp), .Some(qn), .Some(kn), .Some(op)) => {
-                    emb_gemm(m, enc, norm_buf, qp, q_buf, n, d, q_dim, 0u32)?
-                    emb_gemm(m, enc, norm_buf, kp, k_buf, n, d, kv_dim, 0u32)?
-                    emb_gemm(m, enc, norm_buf, vp, v_buf, n, d, kv_dim, 0u32)?
-                    emb_rms(m, enc, q_buf, qn, qn_buf, n * hq, hd, 0u32)?
-                    emb_rms(m, enc, k_buf, kn, kn_buf, n * hkv, hd, 0u32)?
-                    let rcfg: [u32; 5] = [n.to_u32(), hq.to_u32(), hkv.to_u32(), hd.to_u32(), m.rope_theta.to_bits()]
+                    emb_gemm(m, enc, sc.norm_buf, qp, sc.q_buf, total_n, d, q_dim, 0u32)?
+                    emb_gemm(m, enc, sc.norm_buf, kp, sc.k_buf, total_n, d, kv_dim, 0u32)?
+                    emb_gemm(m, enc, sc.norm_buf, vp, sc.v_buf, total_n, d, kv_dim, 0u32)?
+                    emb_rms_f32(m, enc, sc.q_buf, qn, sc.qn_buf, total_n * hq, hd, 0u32)?
+                    emb_rms_f32(m, enc, sc.k_buf, kn, sc.kn_buf, total_n * hkv, hd, 0u32)?
+                    let rcfg: [u32; 5] = [total_n.to_u32(), hq.to_u32(), hkv.to_u32(), hd.to_u32(), m.rope_theta.to_bits()]
                     enc.set_pipeline(m.rope_pipe)?
-                    enc.set_buffer(0, qn_buf, 0)?
-                    enc.set_buffer(1, kn_buf, 0)?
-                    enc.set_u32s(2u64, rcfg)?
-                    enc.dispatch(n, hq, 1u64, hd / 2u64, 1u64, 1u64)?
+                    enc.set_buffer(0, sc.qn_buf, 0)?
+                    enc.set_buffer(1, sc.kn_buf, 0)?
+                    enc.set_buffer(2, sc.pos_buf, 0)?
+                    enc.set_u32s(3u64, rcfg)?
+                    enc.dispatch(total_n, hq, 1u64, hd / 2u64, 1u64, 1u64)?
                     enc.memory_barrier(.Buffers)?
-                    let acfg: [u32; 4] = [n.to_u32(), hq.to_u32(), hkv.to_u32(), hd.to_u32()]
+                    let acfg: [u32; 4] = [total_n.to_u32(), hq.to_u32(), hkv.to_u32(), hd.to_u32()]
                     enc.set_pipeline(m.attn_pipe)?
-                    enc.set_buffer(0, qn_buf, 0)?
-                    enc.set_buffer(1, kn_buf, 0)?
-                    enc.set_buffer(2, v_buf, 0)?
-                    enc.set_buffer(3, attn_buf, 0)?
-                    enc.set_u32s(4u64, acfg)?
-                    enc.dispatch(hq, n, 1u64, hd, 1u64, 1u64)?
+                    enc.set_buffer(0, sc.qn_buf, 0)?
+                    enc.set_buffer(1, sc.kn_buf, 0)?
+                    enc.set_buffer(2, sc.v_buf, 0)?
+                    enc.set_buffer(3, sc.start_buf, 0)?
+                    enc.set_buffer(4, sc.end_buf, 0)?
+                    enc.set_buffer(5, sc.attn_buf, 0)?
+                    enc.set_u32s(6u64, acfg)?
+                    enc.dispatch(hq, total_n, 1u64, hd, 1u64, 1u64)?
                     enc.memory_barrier(.Buffers)?
-                    emb_gemm(m, enc, attn_buf, op, x_buf, n, q_dim, d, 1u32)?
+                    emb_gemm(m, enc, sc.attn_buf, op, sc.x_buf, total_n, q_dim, d, 1u32)?
                 }
                 _ => fail metal.Error { message: "embed: missing attn weights at layer $li" },
             }
         }
-        emb_rms(m, enc, x_buf, blk.ffn_norm, norm_buf, n, d, 0u32)?
-        emb_gemm(m, enc, norm_buf, blk.w1, gate_buf, n, d, ff, 0u32)?
-        emb_gemm(m, enc, norm_buf, blk.w3, up_buf, n, d, ff, 0u32)?
-        let total_ff: [u32; 1] = [(n * ff).to_u32()]
+        emb_rms(m, enc, sc.x_buf, blk.ffn_norm, sc.norm_buf, total_n, d, 0u32)?
+        emb_gemm(m, enc, sc.norm_buf, blk.w1, sc.gate_buf, total_n, d, ff, 0u32)?
+        emb_gemm(m, enc, sc.norm_buf, blk.w3, sc.up_buf, total_n, d, ff, 0u32)?
+        let total_ff: [u32; 1] = [(total_n * ff).to_u32()]
         enc.set_pipeline(m.silu_pipe)?
-        enc.set_buffer(0, gate_buf, 0)?
-        enc.set_buffer(1, up_buf, 0)?
-        enc.set_buffer(2, act_buf, 0)?
+        enc.set_buffer(0, sc.gate_buf, 0)?
+        enc.set_buffer(1, sc.up_buf, 0)?
+        enc.set_buffer(2, sc.act_buf, 0)?
         enc.set_u32s(3u64, total_ff)?
-        enc.dispatch(((n * ff) + 255u64) / 256u64, 1u64, 1u64, 256u64, 1u64, 1u64)?
+        enc.dispatch(((total_n * ff) + 255u64) / 256u64, 1u64, 1u64, 256u64, 1u64, 1u64)?
         enc.memory_barrier(.Buffers)?
-        emb_gemm(m, enc, act_buf, blk.w2, x_buf, n, ff, d, 1u32)?
+        emb_gemm(m, enc, sc.act_buf, blk.w2, sc.x_buf, total_n, ff, d, 1u32)?
     }
 
-    let pool_rows = if m.mean_pooling { n } else { 1u64 }
-    emb_rms(m, enc, x_buf, m.final_norm, norm_buf, pool_rows, d, 0u32)?
+    if !m.mean_pooling {
+        let rgcfg: [u32; 2] = [d.to_u32(), m.norm_eps.to_bits()]
+        enc.set_pipeline(m.rms_gather_pipe)?
+        enc.set_buffer(0, sc.x_buf, 0)?
+        enc.set_buffer(1, m.final_norm, 0)?
+        enc.set_buffer(2, sc.pool_idx_buf, 0)?
+        enc.set_buffer(3, sc.pool_out_buf, 0)?
+        enc.set_u32s(4u64, rgcfg)?
+        enc.dispatch(num_seqs, 1u64, 1u64, 64u64, 1u64, 1u64)?
+        enc.end()?
+        cb.commit()?
+        cb.wait()?
+        let raw = Vec.filled<f32>(num_seqs * d, 0.0f32)
+        let raw_dst = raw.slice_mut(0, num_seqs * d)
+        sc.pool_out_buf.read_f32(0u64, mut raw_dst)?
+        let results: Vec<Vec<f64>> = Vec.with_capacity(num_seqs)
+        for s in 0..num_seqs {
+            results.push(emb_unit_f64(raw[s * d..(s + 1u64) * d])?)
+        }
+        return results
+    }
+
+    emb_rms_f32(m, enc, sc.x_buf, m.final_norm, sc.norm_buf, total_n, d, 0u32)?
     enc.end()?
     cb.commit()?
     cb.wait()?
-
-    let raw = Vec.filled<f32>(pool_rows * d, 0.0f32)
-    let raw_dst = raw.slice_mut(0, pool_rows * d)
-    norm_buf.read_f32(0u64, mut raw_dst)?
-
-    if !m.mean_pooling {
-        return emb_unit_f64(raw.view_of())?
+    let raw = Vec.filled<f32>(total_n * d, 0.0f32)
+    let raw_dst = raw.slice_mut(0, total_n * d)
+    sc.norm_buf.read_f32(0u64, mut raw_dst)?
+    let results: Vec<Vec<f64>> = Vec.with_capacity(num_seqs)
+    for s in 0..num_seqs {
+        let lo = seq_starts[s]
+        let len = seq_lens[s]
+        let avg = Vec.with_capacity<f32>(d)
+        for c in 0..d {
+            let acc: f64 = 0.0
+            for r in lo..(lo + len) { acc += raw[r * d + c].to_f64() }
+            avg.push((acc / len.to_f64()).to_f32())
+        }
+        results.push(emb_unit_f64(avg.view_of())?)
     }
-    let avg = Vec.with_capacity<f32>(d)
-    for c in 0..d {
-        let s: f64 = 0.0
-        for r in 0..n { s += raw[r * d + c].to_f64() }
-        avg.push((s / n.to_f64()).to_f32())
-    }
-    emb_unit_f64(avg.view_of())?
+    results
+}
+
+/// Encode a single token-ID sequence into a unit-length `f64` vector.
+pub fn EmbedModel.encode(mut m: EmbedModel, ids: [u32]) -> Vec<f64> needs { metal.MetalSys } fails { metal.Error } {
+    let owned: Vec<u32> = Vec.with_capacity(ids.len())
+    for id in ids { owned.push(id) }
+    let res = m.encode_batch([owned])?
+    res[0].clone()
 }
 
 priv fn emb_emit_error(request_id: Option<str>, message: str, invalid_request: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
@@ -983,28 +1367,44 @@ pub fn embed_run_bridge(
                     let total_tokens: u64 = 0u64
                     let cancelled = false
                     let run_err: Option<str> = .None
-                    for i in 0..batch.len() {
+                    let start: u64 = 0u64
+                    while start < batch.len() {
                         if bridge_cancelled(watcher)? {
                             cancelled = true
                             break
                         }
-                        let vres: std.Result<Vec<f64>, str> = try {
-                            .Ok(model.encode(batch[i].view_of())?)
+                        let chunk: Vec<Vec<u32>> = []
+                        let chunk_toks: u64 = 0u64
+                        let end = start
+                        while end < batch.len() {
+                            let blen = batch[end].len()
+                            if end > start && chunk_toks + blen > EMB_BATCH_TOKEN_CHUNK {
+                                break
+                            }
+                            chunk.push(batch[end].clone())
+                            chunk_toks += blen
+                            end += 1u64
+                        }
+                        let vres: std.Result<Vec<Vec<f64>>, str> = try {
+                            .Ok(model.encode_batch(chunk.view_of())?)
                         } catch {
                             metal.Error { message } => .Err(message),
                         }
                         match move vres {
-                            .Ok(vec) => {
-                                let row = std.buf.new<std.json.Value>()
-                                for fv in vec { row.push(std.json.Value.from_f64(fv)) }
-                                vectors.push(std.json.Value.List { items: row })
-                                total_tokens += batch[i].len()
+                            .Ok(vecs) => {
+                                for vi in 0..vecs.len() {
+                                    let row = std.buf.new<std.json.Value>()
+                                    for fv in vecs[vi] { row.push(std.json.Value.from_f64(fv)) }
+                                    vectors.push(std.json.Value.List { items: row })
+                                }
+                                total_tokens += chunk_toks
                             }
                             .Err(message) => {
                                 run_err = .Some(message)
                                 break
                             }
                         }
+                        start = end
                     }
                     if cancelled {
                         let c = std.json.object()

@@ -1,0 +1,101 @@
+/// Single-threadgroup GPU greedy argmax + finiteness check over `[vocab]` FP32 logits.
+/// Writes `[best_idx: u32, bad_flag: u32]` (8 bytes) so greedy decode avoids
+/// copying 1 MiB of logits and scanning 250k floats on the CPU every token.
+namespace lfm3
+
+priv const GPU_ARGMAX_MSL: str = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+kernel void lfm3_argmax_checked_f32(
+    device const float *logits [[buffer(0)]],
+    device uint *out [[buffer(1)]],
+    constant uint *cfg [[buffer(2)]],
+    uint tid [[thread_position_in_threadgroup]]
+) {
+    uint vocab = cfg[0];
+    float best_v = -INFINITY;
+    uint best_i = 0u;
+    uint bad = 0u;
+    for (uint i = tid; i < vocab; i += 256u) {
+        float v = logits[i];
+        if (!isfinite(v)) {
+            bad = 1u;
+        } else if (v > best_v) {
+            best_v = v;
+            best_i = i;
+        }
+    }
+    threadgroup float sv[256];
+    threadgroup uint si[256];
+    threadgroup uint sb[256];
+    sv[tid] = best_v;
+    si[tid] = best_i;
+    sb[tid] = bad;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            sb[tid] |= sb[tid + s];
+            float ov = sv[tid + s];
+            uint oi = si[tid + s];
+            if (ov > sv[tid] || (ov == sv[tid] && oi < si[tid])) {
+                sv[tid] = ov;
+                si[tid] = oi;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (tid == 0u) {
+        out[0] = si[0];
+        out[1] = sb[0];
+    }
+}
+"#
+
+pub struct GpuArgmax {
+    pipe: metal.Pipeline,
+    out_buf: metal.Buffer,
+}
+
+pub fn GpuArgmax.new(dev: metal.Device) -> GpuArgmax needs { metal.MetalSys } fails { metal.Error } {
+    let opts = metal.CompileOptions.new()
+    defer opts.close()
+    opts.set_fast_math(false)
+    let lib = dev.new_library_with_options(GPU_ARGMAX_MSL, opts)?
+    defer lib.close()
+    let f = lib.new_function("lfm3_argmax_checked_f32")?
+    defer f.close()
+    let pipe = dev.new_pipeline(f)?
+    errdefer pipe.close()
+    let out_buf = dev.new_buffer(8u64)?
+    errdefer out_buf.close()
+    GpuArgmax { pipe, out_buf }
+}
+
+pub fn GpuArgmax.close(move a: GpuArgmax) needs { metal.MetalSys } {
+    a.out_buf.close()
+    a.pipe.close()
+}
+
+pub fn GpuArgmax.encode(a: GpuArgmax, enc: metal.Encoder, logits: metal.Buffer, vocab: u64) needs { metal.MetalSys } fails { metal.Error } {
+    let cfg: [u32; 1] = [vocab.to_u32()]
+    enc.set_pipeline(a.pipe)?
+    enc.set_buffer(0u64, logits, 0u64)?
+    enc.set_buffer(1u64, a.out_buf, 0u64)?
+    enc.set_u32s(2u64, cfg)?
+    enc.dispatch(1u64, 1u64, 1u64, 256u64, 1u64, 1u64)?
+}
+
+pub fn GpuArgmax.read(a: GpuArgmax, vocab: u64) -> u32 needs { metal.MetalSys } fails { metal.Error } {
+    let raw: [u8; 8] = [0u8; 8]
+    a.out_buf.read(0u64, mut raw)?
+    let idx = raw[0].to_u32() | (raw[1].to_u32() << 8u32) | (raw[2].to_u32() << 16u32) | (raw[3].to_u32() << 24u32)
+    let bad = raw[4].to_u32() | (raw[5].to_u32() << 8u32) | (raw[6].to_u32() << 16u32) | (raw[7].to_u32() << 24u32)
+    if bad != 0u32 {
+        fail metal.Error { message: "lfm3: non-finite logit detected during greedy argmax" }
+    }
+    if idx.to_u64() >= vocab {
+        fail metal.Error { message: "lfm3: argmax index out of range: $idx" }
+    }
+    idx
+}

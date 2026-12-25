@@ -64,6 +64,7 @@ pub struct Q4Model {
     pos: u64,
     batch: Q4Batch,
     long: Option<QwenLong>,
+    argmax: GpuArgmax,
 }
 
 priv fn q4md_layer_prefix(layer: u64) -> str {
@@ -279,7 +280,8 @@ pub fn Q4Model.load(dev: metal.Device, dir: str, capacity: u64) -> Q4Model
     } else {
         .None
     }
-    let model = Q4Model { bank: b, ops, mixer, ple, grouped, cache, resident, capacity, pos: 0, batch, long: long_scratch }
+    let argmax = GpuArgmax.new(dev)?
+    let model = Q4Model { bank: b, ops, mixer, ple, grouped, cache, resident, capacity, pos: 0, batch, long: long_scratch, argmax }
     let warm_level = q4pf_warmup_level(std.sys.Env.var("TB_QWEN_LOAD_WARMUP"))
     if warm_level > 0u64 {
         let _ = try {
@@ -313,6 +315,7 @@ pub fn Q4Model.close(move m: Q4Model) needs { std.sys.Fs, metal.MetalSys } {
         .Some(ql) => ql.close(),
         .None => {}
     }
+    m.argmax.close()
     m.batch.close()
     m.grouped.close()
     m.ple.close()
@@ -361,9 +364,7 @@ priv fn q4md_moe_experts(mut b: MoeBank, grouped: Grouped, layer: u64, o: Q4Ops,
     pool_project_qwen_records(b, grouped, enc, key, "up_proj", 8, ids, x, u, true)?
     o.swiglu_group(enc, g, u)?
     pool_project_qwen_records(b, grouped, enc, key, "down_proj", 8, ids, g, out, false)?
-    for slot in 0..Q4MD_TOP {
-        o.accumulate_at(enc, total, out, weights, slot, slot * 2048 * 4)?
-    }
+    o.accumulate_8(enc, total, out, weights)?
     let f = "$p.mlp.shared_expert"
     b.project(enc, "$f.gate_proj", x, g)?
     b.project(enc, "$f.up_proj", x, u)?
@@ -447,7 +448,7 @@ priv fn q4md_encode_block(
 /// Append one token to every cache and return its logits when requested.
 /// Without logits the returned vector is empty and the final head pass is
 /// skipped (the streams still run all 40 layers and advance the position).
-pub fn Q4Model.step(mut m: Q4Model, token: u32, want_logits: bool) -> Vec<f32> needs { std.sys.Fs, std.os.Libc, metal.MetalSys } fails { metal.Error } {
+priv fn q4md_step_inner(mut m: Q4Model, token: u32, want_logits: bool, gpu_argmax: bool) needs { std.sys.Fs, std.os.Libc, metal.MetalSys } fails { metal.Error } {
     if m.pos >= m.capacity {
         let capacity = m.capacity
         fail metal.Error { message: "lfm3: Q4 context is full at capacity $capacity" }
@@ -458,9 +459,10 @@ pub fn Q4Model.step(mut m: Q4Model, token: u32, want_logits: bool) -> Vec<f32> n
     let streams = m.bank.get("q4.streams")?
     let gate_mlp = m.bank.get("q4.gate_mlp")?
 
-    // Layer 0 + its routed experts + MLP write, submitted without a wait.
-    // PLE.forward uses a separate command buffer on the same queue and waits
-    // for it, which also retires this encoder before layers 1..39.
+    // Layer 0 + its routed experts + MLP write submitted without waiting.
+    // While the GPU runs layer 0, the CPU fetches PLE rows into o.emb.
+    // Then PLE + layers 1..39 + lm_head (+ optional GPU argmax) are queued
+    // in order on the same Metal queue so there is NO mid-step wait bubble!
     let cb0 = m.bank.queue.new_command_buffer()?
     let enc0 = cb0.compute_encoder()?
     q4md_encode_block(mut m.bank, m.ops, m.mixer, enc0, 0u64, token, m.pos, m.long)?
@@ -470,18 +472,32 @@ pub fn Q4Model.step(mut m: Q4Model, token: u32, want_logits: bool) -> Vec<f32> n
     enc0.close()
     cb0.commit()?
 
-    m.ple.forward(m.bank.queue, streams, token)?
-    cb0.wait()?
-    cb0.close()
+    let ple_err: Option<str> = try {
+        m.ple.prepare_step(token)?
+        .None
+    } catch {
+        metal.Error { message } => .Some(message),
+    }
+    match ple_err {
+        .Some(message) => {
+            let _ = try { cb0.wait()?; true } catch { metal.Error { .. } => false }
+            cb0.close()
+            fail metal.Error { message }
+        }
+        .None => {},
+    }
 
-    // Each boundary retires all consumers of the shared pool before its
-    // next refill. Encode the previous experts and next router together.
     let first = 1u64
+    let ple_encoded = false
     for layer in m.resident..Q4MD_LAYERS {
         let part = m.bank.queue.new_command_buffer()?
         defer part.close()
         let route = part.compute_encoder()?
         defer route.close()
+        if !ple_encoded {
+            m.ple.encode(route, streams, token)?
+            ple_encoded = true
+        }
         if layer == m.resident {
             for i in 1..m.resident {
                 q4md_encode_block(mut m.bank, m.ops, m.mixer, route, i, token, m.pos, m.long)?
@@ -503,6 +519,9 @@ pub fn Q4Model.step(mut m: Q4Model, token: u32, want_logits: bool) -> Vec<f32> n
     defer cb.close()
     let enc = cb.compute_encoder()?
     defer enc.close()
+    if !ple_encoded {
+        m.ple.encode(enc, streams, token)?
+    }
     if first == Q4MD_LAYERS {
         q4md_moe_experts(mut m.bank, m.grouped, m.resident, m.ops, enc, q4md_layer_prefix(Q4MD_LAYERS - 1u64))?
         m.ops.write(enc, streams, gate_mlp, m.bank.get("q4.total")?)?
@@ -518,11 +537,20 @@ pub fn Q4Model.step(mut m: Q4Model, token: u32, want_logits: bool) -> Vec<f32> n
         let hm = Q4MD_MIXER_ROOT
         m.ops.read(enc, streams, m.bank.get("$hm.hc_norm.weight")?, m.bank.get("$hm.input_mix_weight_down.weight")?, m.bank.get("$hm.input_mix_weight_up.weight")?, m.bank.get("$Q4MD_LAYER_ROOT.39.mlp_hyper_connection.block_inject_weight.weight")?, gate_mlp, final_y, true)?
         m.bank.project(enc, "lm_head", final_y, logits)?
+        if gpu_argmax {
+            enc.memory_barrier(.Buffers)?
+            m.argmax.encode(enc, logits, Q4MD_VOCAB)?
+        }
     }
     enc.end()?
     cb.commit()?
     cb.wait()?
+    cb0.close()
     m.pos += 1u64
+}
+
+pub fn Q4Model.step(mut m: Q4Model, token: u32, want_logits: bool) -> Vec<f32> needs { std.sys.Fs, std.os.Libc, metal.MetalSys } fails { metal.Error } {
+    q4md_step_inner(mut m, token, want_logits, false)?
     if !want_logits {
         return []
     }
@@ -535,4 +563,11 @@ pub fn Q4Model.step(mut m: Q4Model, token: u32, want_logits: bool) -> Vec<f32> n
         }
     }
     out
+}
+
+/// Fast greedy decode step: fuses PLE + layers 1..39 + lm_head + GPU argmax
+/// into a single wait and reads back only 8 bytes instead of 1 MiB of logits.
+pub fn Q4Model.step_argmax(mut m: Q4Model, token: u32) -> u32 needs { std.sys.Fs, std.os.Libc, metal.MetalSys } fails { metal.Error } {
+    q4md_step_inner(mut m, token, true, true)?
+    m.argmax.read(Q4MD_VOCAB)?
 }

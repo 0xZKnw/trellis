@@ -66,6 +66,9 @@ struct ExpertPool {
     nano_bufs: Vec<metal.Buffer>,
     nano_dst_offs: Vec<u64>,
     nano_markers: Vec<u8>,
+    s3_state: Vec<u8>,
+    s3_shard: Vec<u32>,
+    s3_offs: Vec<u64>,
     stage: std.bytes.Bytes,
     hits: u64,
     misses: u64,
@@ -97,6 +100,9 @@ fn ExpertPool.new(capacity: u64) -> ExpertPool {
         nano_bufs: std.Vec.with_capacity<metal.Buffer>(80u64),
         nano_dst_offs: std.Vec.with_capacity<u64>(80u64),
         nano_markers: std.Vec.with_capacity<u8>(80u64),
+        s3_state: std.Vec.filled<u8>(40u64 * 512u64, 0u8),
+        s3_shard: std.Vec.filled<u32>(40u64 * 512u64, 0u32),
+        s3_offs: std.Vec.filled<u64>(40u64 * 512u64 * 6u64, 0u64),
         stage: std.bytes.Bytes.with_capacity(2u64 * 1024u64 * 1024u64),
         hits: 0, misses: 0,
     }
@@ -572,6 +578,138 @@ priv fn pool_load_nano_batch_fast(
         c.nano_dst_addrs[layer * 6u64 + 5u64],
     ]
     metal.Buffer.preload_nano_batch(fd_raw, c.nano_file_offs.view_of(), c.nano_slot_list.view_of(), bases, threads)?
+    true
+}
+
+/// Cached 1-phase 3-span loader for non-contiguous Nano exports (e.g. WynnD QAD).
+/// Validates offsets and mul1 markers once per (layer, expert), then loads all
+/// misses via reusable descriptor buffers in a single parallel preload call.
+priv fn pool_load_nano_3span_fast(
+    mut c: ExpertPool,
+    mut b: MoeBank,
+    layer: u64,
+    prefix: str,
+    ids: [u32; 10],
+    slots: [u64; 10],
+    n: u64,
+    threads: u32,
+) -> bool needs { std.sys.Fs, std.os.Libc, metal.MetalSys } fails { metal.Error } {
+    if n == 0u64 || n > 10u64 { return false }
+    pool_nano_dsts(mut c, b, layer)?
+    let t1 = c.nano_dsts[layer * 6u64 + 0u64]
+    let h1 = c.nano_dsts[layer * 6u64 + 1u64]
+    let v1 = c.nano_dsts[layer * 6u64 + 2u64]
+    let t2 = c.nano_dsts[layer * 6u64 + 3u64]
+    let h2 = c.nano_dsts[layer * 6u64 + 4u64]
+    let v2 = c.nano_dsts[layer * 6u64 + 5u64]
+
+    let need_mk = false
+    let shard0 = 0u32
+    let mk_idxs: Vec<u64> = []
+    let mk_w1: Vec<u64> = []
+    let mk_w2: Vec<u64> = []
+    let mk_w1_len: Vec<u64> = []
+    let mk_w2_len: Vec<u64> = []
+    for k in 0..n {
+        let id = ids[k]
+        if id >= 512u32 { return false }
+        let idx = layer * 512u64 + id.to_u64()
+        let st = c.s3_state[idx]
+        if st == 2u8 { return false }
+        if st == 0u8 {
+            let name = "$prefix.$id"
+            let w1 = pool_locate4(b, "$name.w1", 768, 4096)?
+            let w2 = pool_locate4(b, "$name.w2", 4096, 768)?
+            let sh = w1[0].shard
+            let ok = w1[1].shard == sh && w1[2].shard == sh && w1[3].shard == sh
+                && w2[0].shard == sh && w2[1].shard == sh && w2[2].shard == sh && w2[3].shard == sh
+                && w1[2].byte_len == 1536u64 && w1[3].byte_len == 8192u64
+                && w2[2].byte_len == 8192u64 && w2[3].byte_len == 1536u64
+                && w1[1].byte_len == 786432u64 && w2[1].byte_len == 786432u64
+                && pool_subspan_ok(sh, w1[0].file_off, w1[0].byte_len, sh, w2[0].file_off, w2[0].byte_len)
+                && pool_subspan_ok(sh, w1[1].file_off, w1[1].byte_len, sh, w2[1].file_off, w2[1].byte_len)
+            if !ok {
+                c.s3_state[idx] = 2u8
+                return false
+            }
+            let s_min = std.num.min<u64>(std.num.min<u64>(w1[2].file_off, w1[3].file_off), std.num.min<u64>(w2[2].file_off, w2[3].file_off))
+            let s_max = std.num.max<u64>(std.num.max<u64>(w1[2].file_off + w1[2].byte_len, w1[3].file_off + w1[3].byte_len),
+                                         std.num.max<u64>(w2[2].file_off + w2[2].byte_len, w2[3].file_off + w2[3].byte_len))
+            if s_max < s_min || s_max - s_min != 19456u64 {
+                c.s3_state[idx] = 2u8
+                return false
+            }
+            let o6 = idx * 6u64
+            c.s3_shard[idx] = sh.to_u32()
+            c.s3_offs[o6 + 0u64] = w1[2].file_off
+            c.s3_offs[o6 + 1u64] = w1[3].file_off
+            c.s3_offs[o6 + 2u64] = w2[2].file_off
+            c.s3_offs[o6 + 3u64] = w2[3].file_off
+            c.s3_offs[o6 + 4u64] = w1[1].file_off
+            c.s3_offs[o6 + 5u64] = w2[1].file_off
+            mk_idxs.push(idx)
+            mk_w1.push(w1[0].file_off); mk_w2.push(w2[0].file_off)
+            mk_w1_len.push(w1[0].byte_len); mk_w2_len.push(w2[0].byte_len)
+            need_mk = true
+        }
+        let sh_cur = c.s3_shard[idx]
+        if k == 0u64 { shard0 = sh_cur } else if sh_cur != shard0 { return false }
+    }
+    let fd_raw = b.shards.shard_fd(shard0.to_u64())?
+    if need_mk {
+        let mc = Vec.with_capacity<u32>(mk_idxs.len())
+        let mo = Vec.with_capacity<u64>(mk_idxs.len() * 2u64)
+        let ml = Vec.with_capacity<u64>(mk_idxs.len() * 2u64)
+        let md = Vec.with_capacity<metal.Buffer>(mk_idxs.len() * 2u64)
+        let mdo = Vec.with_capacity<u64>(mk_idxs.len() * 2u64)
+        let mm = Vec.with_capacity<u8>(mk_idxs.len() * 2u64)
+        for j in 0..mk_idxs.len() {
+            mc.push(2u32)
+            mo.push(mk_w1[j]); mo.push(mk_w2[j])
+            ml.push(mk_w1_len[j]); ml.push(mk_w2_len[j])
+            md.push(t1.clone()); md.push(t2.clone())
+            mdo.push(0u64); mdo.push(0u64)
+            mm.push(1u8); mm.push(1u8)
+        }
+        let mt: u32 = if mk_idxs.len() <= 2u64 { 1u32 } else { 2u32 }
+        metal.Buffer.preload_experts(
+            fd_raw, mc.view_of(), mo.view_of(), ml.view_of(),
+            md.view_of(), mdo.view_of(), mm.view_of(), mt,
+        )?
+        for j in 0..mk_idxs.len() {
+            c.s3_state[mk_idxs[j]] = 1u8
+        }
+    }
+
+    c.nano_counts.clear()
+    c.nano_file_offs.clear()
+    c.nano_lens.clear()
+    c.nano_bufs.clear()
+    c.nano_dst_offs.clear()
+    c.nano_markers.clear()
+    for k in 0..n {
+        let o6 = (layer * 512u64 + ids[k].to_u64()) * 6u64
+        let s = slots[k]
+        c.nano_counts.push(4u32)
+        c.nano_file_offs.push(c.s3_offs[o6 + 0u64]); c.nano_file_offs.push(c.s3_offs[o6 + 1u64])
+        c.nano_file_offs.push(c.s3_offs[o6 + 2u64]); c.nano_file_offs.push(c.s3_offs[o6 + 3u64])
+        c.nano_lens.push(1536u64); c.nano_lens.push(8192u64); c.nano_lens.push(8192u64); c.nano_lens.push(1536u64)
+        c.nano_bufs.push(h1.clone()); c.nano_bufs.push(v1.clone()); c.nano_bufs.push(h2.clone()); c.nano_bufs.push(v2.clone())
+        c.nano_dst_offs.push(s * 1536u64); c.nano_dst_offs.push(s * 8192u64)
+        c.nano_dst_offs.push(s * 8192u64); c.nano_dst_offs.push(s * 1536u64)
+        c.nano_markers.push(0u8); c.nano_markers.push(0u8); c.nano_markers.push(0u8); c.nano_markers.push(0u8)
+
+        c.nano_counts.push(2u32)
+        c.nano_file_offs.push(c.s3_offs[o6 + 4u64]); c.nano_file_offs.push(c.s3_offs[o6 + 5u64])
+        c.nano_lens.push(786432u64); c.nano_lens.push(786432u64)
+        c.nano_bufs.push(t1.clone()); c.nano_bufs.push(t2.clone())
+        c.nano_dst_offs.push(s * 786432u64); c.nano_dst_offs.push(s * 786432u64)
+        c.nano_markers.push(0u8); c.nano_markers.push(0u8)
+    }
+    metal.Buffer.preload_experts(
+        fd_raw, c.nano_counts.view_of(), c.nano_file_offs.view_of(), c.nano_lens.view_of(),
+        c.nano_bufs.view_of(), c.nano_dst_offs.view_of(), c.nano_markers.view_of(), threads,
+    )?
     true
 }
 
@@ -1139,6 +1277,10 @@ fn ExpertPool.select(mut c: ExpertPool, mut b: MoeBank, layer: u64, prefix: str,
         if misses > 0u64 {
             let threads: u32 = if misses <= 1u64 { 1u32 } else if misses <= 3u64 { 2u32 } else { 4u32 }
             loaded = pool_load_nano_batch_fast(mut c, mut b, layer, miss_ids, miss_slots, misses, threads)?
+        }
+        if !loaded && misses > 0u64 {
+            let threads3: u32 = if misses <= 1u64 { 1u32 } else { 4u32 }
+            loaded = pool_load_nano_3span_fast(mut c, mut b, layer, prefix, miss_ids, miss_slots, misses, threads3)?
         }
         if !loaded && misses > 0u64 {
             loaded = pool_load_nano_batch(mut b, key, prefix, miss_ids, miss_slots, misses)?

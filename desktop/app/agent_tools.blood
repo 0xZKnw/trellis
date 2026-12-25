@@ -1,10 +1,11 @@
-/// Registre d'outils de l'Agent Blood (lot L4) : noms, permissions projet
-/// (allowedTools), et outil `bash` lancé depuis le dossier projet, sans isolation avec timeout.
+/// Registre d'outils de l'Agent Blood (lot L4 / Lot 8) : noms, permissions
+/// projet (allowedTools), modes d'approbation (`ask` / `auto_edit` / `yolo`),
+/// et outil `bash` sans sandbox lancé depuis le dossier projet (cwd = racine).
 ///
-/// Tous les outils restent soumis à l'approbation explicite du tour
-/// (`driver.blood` / carte d'aperçu) : `agent_allowed_tool` décide seulement
-/// ce qui est proposé au modèle et accepté après clic ; `bash` n'est jamais
-/// exécuté automatiquement, même autorisé par le projet.
+/// L'environnement utilisateur réel (`HOME`, `PATH` avec Homebrew, `USER`,
+/// `TMPDIR`, `LANG`, `LC_ALL`) est hérité. La sortie stdout/stderr est capturée
+/// en mémoire via `std.sys.Process.run_status` avec délai borné 1..600 s ; en
+/// cas de troncature, la sortie complète est écrite dans `/tmp/trellis-bash-*.log`.
 namespace trellis
 
 pub const AGENT_TOOL_READ: str = "read"
@@ -17,10 +18,25 @@ pub const AGENT_TOOL_WRITE: str = "write"
 pub const AGENT_TOOL_EDIT: str = "edit"
 pub const AGENT_TOOL_BASH: str = "bash"
 
-pub const AGENT_BASH_TIMEOUT_DEFAULT_S: u64 = 5u64
-pub const AGENT_BASH_TIMEOUT_MAX_S: u64 = 30u64
+pub const AGENT_MODE_ASK: str = "ask"
+pub const AGENT_MODE_AUTO_EDIT: str = "auto_edit"
+pub const AGENT_MODE_YOLO: str = "yolo"
+
+pub const AGENT_BASH_TIMEOUT_DEFAULT_S: u64 = 60u64
+pub const AGENT_BASH_TIMEOUT_MAX_S: u64 = 600u64
 pub const AGENT_BASH_COMMAND_MAX: u64 = 16384u64
 pub const AGENT_BASH_OUTPUT_MAX: u64 = 262144u64
+
+pub fn agent_mode_valid(mode: str) -> bool {
+    mode == AGENT_MODE_ASK || mode == AGENT_MODE_AUTO_EDIT || mode == AGENT_MODE_YOLO
+}
+
+pub fn agent_set_mode(mut s: App, mode: str) -> bool {
+    if !agent_mode_valid(mode.clone()) { return false }
+    s.agent_mode = mode.clone()
+    s.error = ""
+    true
+}
 
 /// Outils en lecture seule, toujours proposés et exécutables par `agent_continue`
 /// (toujours après approbation UI côté driver).
@@ -95,9 +111,10 @@ pub fn agent_sync_allowed_from_task(mut s: App) {
     }
 }
 
-/// Vérifie qu'une commande bash reste dans la racine projet (meilleur effort
-/// sans bac à sable noyau) : pas de `..`, pas de chemin absolu hors racine,
-/// pas de `~` ni de caractère de contrôle. Refus par défaut.
+/// Validation syntaxique minimale d'une commande bash (zéro sandbox) :
+/// racine valide (absolue, ≠ `/`), commande non vide, taille bornée, pas de NUL
+/// ni de caractère de contrôle interdit. Tous les chemins (`../`, `~`, `/tmp`,
+/// `/opt/homebrew`, etc.), redirections et pipes sont autorisés.
 pub fn agent_bash_validate_command(root: str, command: str) -> bool {
     if root.is_empty() || root.byte(0u64) != 47u8 || root == "/" { return false }
     if command.trim().is_empty() || command.len() > AGENT_BASH_COMMAND_MAX { return false }
@@ -106,36 +123,69 @@ pub fn agent_bash_validate_command(root: str, command: str) -> bool {
         let b = command.byte(i)
         if b == 0u8 || (b < 32u8 && b != 10u8 && b != 13u8 && b != 9u8) || b == 127u8 { return false }
     }
-    let has_parent = std.text.contains(command, "../") || std.text.contains(command, "/..")
-        || std.text.contains(command, " ..") || command.starts_with(".. ") || command == ".."
-        || std.text.contains(command, "'..'") || std.text.contains(command, "\"..\"")
-        || std.text.contains(command, "=..") || std.text.contains(command, ";/..") || std.text.contains(command, "/..;") || std.text.contains(command, "/../")
-    if has_parent { return false }
-    if std.text.contains(command, "~/") || command.starts_with("~") { return false }
-    // Tout slash en début de jeton/chemin (après séparateur ou redirection) doit
-    // désigner la racine projet elle-même, jamais un chemin système.
-    let root_clean = root.clone()
-    let sep_before = true
-    let i = 0u64
-    while i < n {
-        let b = command.byte(i)
-        let is_sep = b == ' ' || b == 9u8 || b == 10u8 || b == 13u8 || b == '"' || b == 39u8 || b == '=' || b == '>' || b == '<' || b == ';' || b == '|' || b == '(' || b == '&' || b == ','
-        if b == 47u8 && sep_before {
-            let rest = command[i..n].clone()
-            if !(rest == root_clean || rest.starts_with("${root_clean}/")) { return false }
-        }
-        // Rejette aussi les chemins absolus collés à un préfixe de redirection ou d'option.
-        if b == 47u8 && i > 0u64 {
-            let prev = command.byte(i - 1u64)
-            if prev == '=' || prev == '>' || prev == '<' || prev == 58u8 {
-                let rest = command[i..n].clone()
-                if !(rest == root_clean || rest.starts_with("${root_clean}/")) { return false }
-            }
-        }
-        sep_before = is_sep
-        i += 1u64
-    }
     true
+}
+
+priv fn agent_bash_path_env() -> str needs { std.sys.Env } {
+    let cur = std.sys.Env.var("PATH") ?? ""
+    let extra = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+    if cur.is_empty() { return extra.clone() }
+    let out = cur.clone()
+    for part in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"] {
+        if !std.text.contains(out.clone(), part) {
+            out.push(":")
+            out.push(part)
+        }
+    }
+    out
+}
+
+priv fn agent_bash_env(root: str) -> Vec<str> needs { std.sys.Env } {
+    let envp: Vec<str> = []
+    let path = agent_bash_path_env()
+    envp.push("PATH=${path}")
+    let home = std.sys.Env.var("HOME") ?? root.clone()
+    envp.push("HOME=${home}")
+    let tmp = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    envp.push("TMPDIR=${tmp}")
+    if std.sys.Env.var("USER") is .Some(u) && !u.is_empty() {
+        envp.push("USER=${u}")
+    }
+    let lang = std.sys.Env.var("LANG") ?? "en_US.UTF-8"
+    envp.push("LANG=${lang}")
+    let lc = std.sys.Env.var("LC_ALL") ?? lang
+    envp.push("LC_ALL=${lc}")
+    envp
+}
+
+/// Écrit la sortie bash intégrale dans `/tmp/trellis-bash-<ns>.log` (meilleur
+/// effort). Renvoie le chemin écrit ou `""` en cas d'échec.
+pub fn agent_bash_save_log(output: str) -> str needs { std.sys.Fs } {
+    let path = "/tmp/trellis-bash-${std.perf.now_ns()}.log"
+    let ok = try {
+        std.sys.write_text(path.clone(), output)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if ok { path } else { "".clone() }
+}
+
+/// Raccourcit une sortie bash au budget token (tête 1/4, queue 3/4) et, en cas
+/// de troncature, sauvegarde la sortie complète dans `/tmp/trellis-bash-*.log`.
+pub fn agent_bash_format_output(output: str, max_tokens: u64) -> str needs { std.sys.Fs } {
+    let need_cap = (max_tokens > 0u64 && context_token_estimate(output.clone()) > max_tokens) || output.len() > AGENT_BASH_OUTPUT_MAX
+    if !need_cap { return output.clone() }
+    let budget = if max_tokens > 0u64 { max_tokens } else { agent_tool_output_budget(8192u64) }
+    let log_path = agent_bash_save_log(output.clone())
+    let body = agent_fit_tool_result(output.clone(), budget)
+    if body.len() > AGENT_BASH_OUTPUT_MAX {
+        body = agent_fit_tool_result(output.clone(), agent_tool_output_budget(2048u64))
+    }
+    if !log_path.is_empty() {
+        body.push("\n[Full output saved to ${log_path}]")
+    }
+    body
 }
 
 pub struct AgentBashResult {
@@ -145,11 +195,12 @@ pub struct AgentBashResult {
     pub seconds: u64 = 0u64,
 }
 
-/// Exécute `command` dans `/bin/sh -c` avec cwd = racine projet, environnement
-/// minimal et timeout borné 1..30 s. Ne fait aucune approbation elle-même :
-/// l'appelant (driver) ne doit l'invoquer qu'après clic explicite.
+/// Exécute `command` dans `/bin/sh -c` avec cwd = racine projet, zéro sandbox,
+/// environnement utilisateur hérité et timeout borné 1..600 s.
+/// Note : `std.sys.Process.run_status` capture stdout/stderr de manière
+/// tamponnée jusqu'à la fin ou l'expiration de `timeout_ns`.
 pub fn agent_bash_run(root: str, command: str, timeout_s: u64) -> AgentBashResult needs { std.sys.Process, std.sys.Env } {
-    let denied = AgentBashResult { ok: false, timed_out: false, output: "Error: command refused — it must stay inside the project folder.", seconds: timeout_s }
+    let denied = AgentBashResult { ok: false, timed_out: false, output: "Error: command refused — invalid command or project root.", seconds: timeout_s }
     if !agent_bash_validate_command(root.clone(), command.clone()) { return denied }
     let secs = if timeout_s < 1u64 { 1u64 } else if timeout_s > AGENT_BASH_TIMEOUT_MAX_S { AGENT_BASH_TIMEOUT_MAX_S } else { timeout_s }
     let cmd = std.sys.command("/bin/sh")
@@ -159,8 +210,7 @@ pub fn agent_bash_run(root: str, command: str, timeout_s: u64) -> AgentBashResul
     cmd.stdout = .Capture
     cmd.stderr = .Capture
     cmd.timeout_ns = secs * 1_000_000_000u64
-    let envp: Vec<str> = ["PATH=/usr/bin:/bin:/usr/sbin:/sbin", "HOME=${root}", "TMPDIR=/tmp", "LANG=C", "LC_ALL=C"]
-    cmd.env = .Some(envp)
+    cmd.env = .Some(agent_bash_env(root.clone()))
     let ran: Option<std.sys.Output> = try {
         .Some(std.sys.Process.run_status(cmd)?)
     } catch {
@@ -200,29 +250,32 @@ pub fn agent_bash_run(root: str, command: str, timeout_s: u64) -> AgentBashResul
     }
 }
 
+/// Parse et exécute un appel `bash` individuel déjà validé et renvoie le
+/// texte formaté (tronqué tête+queue avec log `/tmp/trellis-bash-*.log` si besoin).
+pub fn agent_bash_exec_single(clean_root: str, args: Vec<(str, str)>, default_timeout_s: u64, max_tokens: u64) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    if !agent_args_ok(args.clone(), "command", "timeout", "") { return .None }
+    let .Some(command) = agent_arg(args.clone(), "command") else { return .None }
+    let secs_opt = agent_arg(args.clone(), "timeout")
+    let timeout_s = if secs_opt is .Some(raw) {
+        let .Some(v) = agent_parse_count(raw) else { return .None }
+        if v == 0u64 || v > AGENT_BASH_TIMEOUT_MAX_S { return .None }
+        v
+    } else if default_timeout_s >= 1u64 && default_timeout_s <= AGENT_BASH_TIMEOUT_MAX_S {
+        default_timeout_s
+    } else {
+        AGENT_BASH_TIMEOUT_DEFAULT_S
+    }
+    let res = agent_bash_run(clean_root, command, timeout_s)
+    .Some(agent_bash_format_output(res.output.clone(), max_tokens))
+}
+
 /// Exécute un appel `bash` déjà approuvé et renvoie le transcript augmenté
 /// (message assistant + résultat outil). Renvoie "" si l'appel n'est pas un
 /// `bash` unique valide ou si la racine est invalide.
 pub fn agent_bash_call(transcript: str, answer: str, root: str, timeout_s: u64, max_tokens: u64) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     let .Some(calls) = agent_parse_answer(answer.clone()) else { return "".clone() }
     if calls.len() != 1u64 || calls[0].name != AGENT_TOOL_BASH { return "".clone() }
-    if !agent_args_ok(calls[0].args.clone(), "command", "timeout", "") { return "".clone() }
-    let .Some(command) = agent_arg(calls[0].args.clone(), "command") else { return "".clone() }
     let .Some(clean_root) = agent_clean_root(root) else { return "".clone() }
-    let secs = agent_arg(calls[0].args.clone(), "timeout")
-    let timeout_s = if secs is .Some(raw) {
-        let .Some(v) = agent_parse_count(raw) else { return "".clone() }
-        if v == 0u64 || v > AGENT_BASH_TIMEOUT_MAX_S { return "".clone() }
-        v
-    } else if timeout_s >= 1u64 && timeout_s <= AGENT_BASH_TIMEOUT_MAX_S {
-        timeout_s
-    } else {
-        AGENT_BASH_TIMEOUT_DEFAULT_S
-    }
-    let res = agent_bash_run(clean_root, command, timeout_s)
-    let limited = if max_tokens > 0u64 { agent_fit_tool_result(res.output.clone(), max_tokens) } else { res.output.clone() }
-    let raw = if limited.len() > AGENT_BASH_OUTPUT_MAX {
-        agent_fit_tool_result(res.output.clone(), agent_tool_output_budget(2048u64))
-    } else { limited }
+    let .Some(raw) = agent_bash_exec_single(clean_root, calls[0].args.clone(), timeout_s, max_tokens) else { return "".clone() }
     agent_append_exchange(transcript, answer, raw)
 }

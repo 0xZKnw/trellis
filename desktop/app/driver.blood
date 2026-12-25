@@ -85,6 +85,24 @@ priv fn driver_parse_bash(args: Vec<(str, str)>) -> Option<(str, u64)> {
 priv fn submit_turn(mut s: App, mut t: Transport) needs { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
     if !s.busy || !s.ready || s.submitted || !s.pending_call.is_empty() { return }
     // MCP connections are opened only by explicit desktop actions.
+    // Lot 8 — découverte des règles projet (AGENTS.md / CLAUDE.md / .trellis/rules.md)
+    // et expansion des mentions @fichier sur le dernier message utilisateur.
+    if !s.project.is_empty() && s.project != s.project_rules_root {
+        s.project_rules = agent_rules_discover(s.project.clone())
+        s.project_rules_root = s.project.clone()
+    } else if s.project.is_empty() && !s.project_rules_root.is_empty() {
+        s.project_rules = ""
+        s.project_rules_root = ""
+    }
+    s.mention_context = ""
+    if !s.project.is_empty() && has_task(s) {
+        let count = agent_task_count(s)
+        let last_user = agent_last_user_turn(s, count)
+        if last_user < count {
+            let utext = s.tasks[s.active.to_u64()].turns[last_user].content.clone()
+            s.mention_context = agent_expand_mentions(s.project.clone(), utext)
+        }
+    }
     // L3 — élagage puis compaction avant le rendu (Agent avec projet).
     if s.model_family != MODEL_FAMILY_MUSE && !agent_planning(s) && !s.project.is_empty() && !s.compact_failed && !s.compacting {
         let ctx = negotiated_context_limit(s)
@@ -204,6 +222,91 @@ priv fn read_calls_only(body: str) -> bool {
     true
 }
 
+priv fn driver_single_xml(call: AgentProtoCall) -> str {
+    let out = "<tool_call>\n<function=${call.name}>\n"
+    for i in 0..call.args.len() {
+        out.push("<parameter=${call.args[i].0}>\n${call.args[i].1}\n</parameter>\n")
+    }
+    out.push("</function>\n</tool_call>")
+    out
+}
+
+priv fn driver_call_is_edit(call: AgentProtoCall) -> bool {
+    call.name == AGENT_TOOL_WRITE || call.name == AGENT_TOOL_EDIT
+}
+
+priv fn driver_validate_calls(s: App, calls: Vec<AgentProtoCall>) -> str {
+    if calls.is_empty() {
+        return tr(s, "Appel d’outil vide.", "Empty tool call.")
+    }
+    let mcp_names = mcp_all_tool_names(s)
+    for i in 0..calls.len() {
+        let name = calls[i].name.clone()
+        if agent_tool_is_readonly(name.clone()) { continue }
+        if name == AGENT_TOOL_WRITE || name == AGENT_TOOL_EDIT {
+            if !s.propose_edits {
+                return tr(s, "Modification refusée : l’agent est en lecture seule.", "Edit refused: the agent is read-only.")
+            }
+            if !agent_allowed_tool(s, name) {
+                return tr(s, "Modification refusée : outil non autorisé pour ce projet.", "Edit refused: tool not allowed for this project.")
+            }
+            continue
+        }
+        if name == AGENT_TOOL_BASH {
+            if !agent_allowed_tool(s, AGENT_TOOL_BASH.clone()) {
+                return tr(s, "Commande refusée : bash n’est pas autorisé pour cette tâche (allowedTools).", "Command refused: bash is not allowed for this task (allowedTools).")
+            }
+            let .Some(parsed) = driver_parse_bash(calls[i].args.clone()) else {
+                return tr(s, "Appel bash invalide (commande ou délai 1 à 600 s).", "Invalid bash call (command or timeout 1 to 600 s).")
+            }
+            if !agent_bash_validate_command(s.project.clone(), parsed.0) {
+                return tr(s, "Commande bash invalide ou racine projet incorrecte.", "Invalid bash command or project root.")
+            }
+            continue
+        }
+        if mcp_names.contains(name.clone()) {
+            if !s.prefs.mcp || !mcp_available(s) {
+                return tr(s, "Outils MCP désactivés ou indisponibles pour ce modèle.", "MCP tools are disabled or unavailable for this model.")
+            }
+            if s.project.is_empty() || !project_allows(s, s.project.clone(), name) {
+                return tr(s, "Outil MCP non autorisé pour ce projet.", "MCP tool is not allowed for this project.")
+            }
+            continue
+        }
+        return tr(s, "Opération non prise en charge : ${name}.", "Unsupported tool operation: ${name}.")
+    }
+    "".clone()
+}
+
+priv fn driver_pending_auto_approve(s: App) -> bool {
+    if s.pending_call.is_empty() || s.readonly || s.project.is_empty() { return false }
+    if s.agent_mode == AGENT_MODE_YOLO { return true }
+    if s.agent_mode != AGENT_MODE_AUTO_EDIT { return false }
+    let .Some(calls) = agent_parse_answer(s.pending_call.clone()) else { return false }
+    if calls.is_empty() { return false }
+    for i in 0..calls.len() {
+        let name = calls[i].name.clone()
+        if !agent_tool_is_readonly(name.clone()) && name != AGENT_TOOL_WRITE && name != AGENT_TOOL_EDIT {
+            return false
+        }
+    }
+    true
+}
+
+priv fn driver_calls_status(s: App, calls: Vec<AgentProtoCall>) -> str {
+    let has_bash = false
+    let has_edit = false
+    for i in 0..calls.len() {
+        if calls[i].name == AGENT_TOOL_BASH { has_bash = true }
+        if driver_call_is_edit(calls[i]) { has_edit = true }
+    }
+    if calls.len() > 1u64 && (has_bash || has_edit) {
+        return tr(s, "Autorisation requise (${calls.len()} outils)", "Permission required (${calls.len()} tools)")
+    }
+    if has_bash { return tr(s, "Autorisation requise (bash)", "Permission required (bash)") }
+    tr(s, "Autorisation requise", "Permission required")
+}
+
 priv fn handle_complete(mut s: App) {
     let ix = s.active.to_u64()
     let n = s.tasks[ix].turns.len()
@@ -233,68 +336,9 @@ priv fn handle_complete(mut s: App) {
         }
         return
     }
-    let edit = agent_is_edit(body.clone())
-    if edit {
-        if !s.propose_edits {
-            finish_turn(mut s, tr(s, "Modification refusée : l’agent est en lecture seule.", "Edit refused: the agent is read-only."))
-            return
-        }
-        if !agent_allowed_tool(s, calls[0].name) {
-            finish_turn(mut s, tr(s, "Modification refusée : outil non autorisé pour ce projet.", "Edit refused: tool not allowed for this project."))
-            return
-        }
-        s.pending_call = body
-        s.page = "agent"
-        s.overlay = ""
-        s.inspector = false
-        s.status = tr(s, "Autorisation requise", "Permission required")
-        s.dirty = true
-        return
-    }
-    if calls.len() == 1u64 && calls[0].name == AGENT_TOOL_BASH {
-        if !agent_allowed_tool(s, AGENT_TOOL_BASH.clone()) {
-            finish_turn(mut s, tr(s, "Commande refusée : bash n’est pas autorisé pour cette tâche (allowedTools).", "Command refused: bash is not allowed for this task (allowedTools)."))
-            return
-        }
-        let .Some(parsed) = driver_parse_bash(calls[0].args.clone()) else {
-            finish_turn(mut s, tr(s, "Appel bash invalide (commande ou délai 1 à 30 s).", "Invalid bash call (command or timeout 1 to 30 s)."))
-            return
-        }
-        if !agent_bash_validate_command(s.project.clone(), parsed.0) {
-            finish_turn(mut s, tr(s, "Commande refusée : elle doit rester dans le dossier du projet.", "Command refused: it must stay inside the project folder."))
-            return
-        }
-        s.pending_call = body
-        s.page = "agent"
-        s.overlay = ""
-        s.inspector = false
-        s.status = tr(s, "Autorisation requise (bash)", "Permission required (bash)")
-        s.dirty = true
-        return
-    }
-    let single = agent_single_call(body.clone())
-    if single is .Some(pair) {
-        let call_name = pair.0.clone()
-        if mcp_all_tool_names(s).contains(call_name.clone()) {
-            if !s.prefs.mcp || !mcp_available(s) {
-                finish_turn(mut s, tr(s, "Outils MCP désactivés ou indisponibles pour ce modèle.", "MCP tools are disabled or unavailable for this model."))
-                return
-            }
-            if s.project.is_empty() || !project_allows(s, s.project.clone(), call_name.clone()) {
-                finish_turn(mut s, tr(s, "Outil MCP non autorisé pour ce projet.", "MCP tool is not allowed for this project."))
-                return
-            }
-            s.pending_call = body
-            s.page = "agent"
-            s.overlay = ""
-            s.inspector = false
-            s.status = tr(s, "Autorisation requise", "Permission required")
-            s.dirty = true
-            return
-        }
-    }
-    if !read_calls_only(body.clone()) {
-        finish_turn(mut s, tr(s, "Opération non prise en charge. Proposez une lecture ou une modification à la fois.", "Unsupported operation. Propose a read or one change at a time."))
+    let err = driver_validate_calls(s, calls.clone())
+    if !err.is_empty() {
+        finish_turn(mut s, err)
         return
     }
     // Permission belongs to this exact operation, never to a restored task.
@@ -302,7 +346,7 @@ priv fn handle_complete(mut s: App) {
     s.page = "agent"
     s.overlay = ""
     s.inspector = false
-    s.status = tr(s, "Autorisation requise", "Permission required")
+    s.status = driver_calls_status(s, calls)
     s.dirty = true
 }
 
@@ -335,16 +379,22 @@ priv fn approve_call(mut s: App, mut t: Transport) needs { std.sys.Host, std.sys
         finish_turn(mut s, tr(s, "Appel d’outil illisible.", "Unreadable tool call."))
         return
     }
-    let bash = calls.len() == 1u64 && calls[0].name == AGENT_TOOL_BASH
-    if !agent_tools_enabled(s) || ((bash || edit) && !agent_allowed_tool(s, calls[0].name.clone())) {
+    if !agent_tools_enabled(s) {
         finish_turn(mut s, tr(s, "Autorisation révoquée.", "Permission revoked."))
         return
     }
+    let verr = driver_validate_calls(s, calls.clone())
+    if !verr.is_empty() {
+        finish_turn(mut s, verr)
+        return
+    }
+    let mcp_names = mcp_all_tool_names(s)
     let transcript = ""
-    if calls.len() == 1u64 && mcp_all_tool_names(s).contains(calls[0].name.clone()) {
-        let result = mcp_execute_call(mut s, answer.clone())
-        transcript = agent_continue_mcp(s.transcript.clone(), answer.clone(), agent_fit_tool_result(result.text.clone(), agent_output_budget(s)))
-    } else if edit {
+    let has_mut = false
+    for i in 0..calls.len() {
+        if driver_call_is_edit(calls[i]) || calls[i].name == AGENT_TOOL_BASH { has_mut = true }
+    }
+    if calls.len() == 1u64 && edit && s.edit_review.is_some() {
         let .Some(review) = s.edit_review else { return }
         if !s.propose_edits || review.answer != answer || review.root != s.project { return }
         let rel_title = review.rel.clone()
@@ -355,31 +405,74 @@ priv fn approve_call(mut s: App, mut t: Transport) needs { std.sys.Host, std.sys
             return
         }
         let _ = driver_checkpoint(mut s, "Après modification — ${rel_title}")
-    } else if bash {
-        let .Some(parsed) = driver_parse_bash(calls[0].args.clone()) else {
-            finish_turn(mut s, tr(s, "Appel bash invalide.", "Invalid bash call."))
-            return
-        }
-        if !agent_bash_validate_command(s.project.clone(), parsed.0) {
-            finish_turn(mut s, tr(s, "Commande refusée : elle doit rester dans le dossier du projet.", "Command refused: it must stay inside the project folder."))
-            return
-        }
-        let _ = driver_checkpoint(mut s, "Avant commande bash")
-        transcript = agent_bash_call(s.transcript.clone(), answer.clone(), s.project.clone(), parsed.1, agent_output_budget(s))
-        let _ = driver_checkpoint(mut s, "Après commande bash")
-        if transcript.is_empty() || transcript.len() > AGENT_PROTO_TRANSCRIPT_MAX {
-            finish_turn(mut s, tr(s, "Commande refusée ou résultat trop long.", "Command rejected or result too long."))
-            return
-        }
-    } else {
+    } else if calls.len() == 1u64 && mcp_names.contains(calls[0].name.clone()) {
+        let result = mcp_execute_call(mut s, answer.clone())
+        transcript = agent_continue_mcp(s.transcript.clone(), answer.clone(), agent_fit_tool_result(result.text.clone(), agent_output_budget(s)))
+    } else if read_calls_only(answer.clone()) {
         transcript = agent_continue(s.transcript.clone(), answer.clone(), s.project.clone())
+    } else {
+        let .Some(clean_root) = agent_clean_root(s.project.clone()) else {
+            finish_turn(mut s, tr(s, "Sélectionnez à nouveau le dossier du projet.", "Select the project folder again."))
+            return
+        }
+        let .Some(msgs) = agent_transcript_decode(s.transcript.clone()) else {
+            finish_turn(mut s, tr(s, "Historique d’outils invalide.", "Invalid tool transcript."))
+            return
+        }
+        if has_mut { let _ = driver_checkpoint(mut s, "Avant exécution (${calls.len()} outils)") }
+        let budget = agent_output_budget(s)
+        let results: Vec<str> = []
+        for i in 0..calls.len() {
+            let call = calls[i]
+            let cname = call.name.clone()
+            let item_xml = driver_single_xml(call)
+            let out_text = if agent_tool_is_readonly(cname.clone()) {
+                let .Some(r) = agent_run_call(call, clean_root.clone()) else {
+                    finish_turn(mut s, tr(s, "Échec de l’outil ${cname}.", "Tool ${cname} failed."))
+                    return
+                }
+                r
+            } else if cname == AGENT_TOOL_WRITE || cname == AGENT_TOOL_EDIT {
+                let .Some(rv) = agent_review(item_xml.clone(), clean_root.clone()) else {
+                    finish_turn(mut s, tr(s, "Proposition ${cname} refusée (chemin, hash ou taille).", "Proposal ${cname} refused (path, hash or size)."))
+                    return
+                }
+                let applied = agent_apply_review("", rv)
+                if applied.is_empty() {
+                    finish_turn(mut s, tr(s, "Échec de l’application de ${cname}.", "Failed to apply ${cname}."))
+                    return
+                }
+                agent_transcript_last_tool(applied)
+            } else if cname == AGENT_TOOL_BASH {
+                let .Some(r) = agent_bash_exec_single(clean_root.clone(), call.args.clone(), AGENT_BASH_TIMEOUT_DEFAULT_S, budget) else {
+                    finish_turn(mut s, tr(s, "Appel bash invalide.", "Invalid bash call."))
+                    return
+                }
+                r
+            } else if mcp_names.contains(cname.clone()) {
+                let mr = mcp_execute_call(mut s, item_xml)
+                agent_fit_tool_result(mr.text.clone(), budget)
+            } else {
+                finish_turn(mut s, tr(s, "Outil non pris en charge : ${cname}.", "Unsupported tool: ${cname}."))
+                return
+            }
+            results.push(out_text)
+        }
+        if has_mut { let _ = driver_checkpoint(mut s, "Après exécution (${calls.len()} outils)") }
+        msgs.push(AgentProtoMsg { role: "assistant", content: answer.clone() })
+        for i in 0..results.len() {
+            msgs.push(AgentProtoMsg { role: "tool", content: results[i].clone() })
+        }
+        if msgs.len() <= AGENT_PROTO_MESSAGES_MAX {
+            transcript = agent_transcript_encode(msgs)
+        }
     }
     if transcript.is_empty() || transcript.len() > AGENT_PROTO_TRANSCRIPT_MAX {
         finish_turn(mut s, tr(s, "Appel refusé ou résultat trop long.", "Call rejected or result too long."))
         return
     }
     let result = agent_transcript_last_tool(transcript.clone())
-    let call_name = calls[0].name.clone()
+    let call_name = calls[calls.len() - 1u64].name.clone()
     let hash = agent_repeat_hash(call_name, answer.clone(), result.clone(), false)
     let observed = agent_repeat_observe(s.repeat_hash, s.repeat_count, hash)
     s.repeat_hash = observed.0
@@ -435,6 +528,9 @@ fn pump_bridge(mut s: App, mut t: Transport) needs { std.sys.Host, std.sys.ProcS
         if action == "complete" {
             lab_stamp(mut s, std.time.wall_ns().to_f64() / 1_000_000_000.0, image_today_day())
             handle_complete(mut s)
+            if !s.pending_call.is_empty() && driver_pending_auto_approve(s) {
+                approve_call(mut s, mut t)
+            }
         }
         if action == "compact_complete" {
             s.submitted = false

@@ -3,9 +3,13 @@
 /// et outil `bash` sans sandbox lancé depuis le dossier projet (cwd = racine).
 ///
 /// L'environnement utilisateur réel (`HOME`, `PATH` avec Homebrew, `USER`,
-/// `TMPDIR`, `LANG`, `LC_ALL`) est hérité. La sortie stdout/stderr est capturée
-/// en mémoire via `std.sys.Process.run_status` avec délai borné 1..600 s ; en
-/// cas de troncature, la sortie complète est écrite dans `/tmp/trellis-bash-*.log`.
+/// `TMPDIR`, `LANG`, `LC_ALL`) est hérité. Deux chemins d'exécution :
+/// - `agent_bash_spawn` / `agent_bash_poll` / `agent_bash_kill` : streaming
+///   temps réel non bloquant dans son propre groupe de processus (`SPAWN_SETPGROUP`,
+///   kill `-pid` immédiat sur Stop), utilisé par la boucle `driver.blood`.
+/// - `agent_bash_run` : appel synchrone borné 1..600 s conservé pour les tests
+///   et appels ponctuels. En cas de troncature, la sortie complète est écrite
+///   dans `/tmp/trellis-bash-*.log`.
 namespace trellis
 
 pub const AGENT_TOOL_READ: str = "read"
@@ -195,10 +199,257 @@ pub struct AgentBashResult {
     pub seconds: u64 = 0u64,
 }
 
+/// Sous-processus bash non bloquant avec streaming stdout/stderr en direct et
+/// kill immédiat du groupe de processus (`-pid`). État de session uniquement.
+pub struct AgentBashProc {
+    pub active: bool = false,
+    pub pid: u32 = 0u32,
+    pub out_fd: i32 = -1i32,
+    pub err_fd: i32 = -1i32,
+    pub out_eof: bool = false,
+    pub err_eof: bool = false,
+    pub stdout_buf: str = "",
+    pub stderr_buf: str = "",
+    pub deadline_ns: u64 = 0u64,
+    pub started_ns: u64 = 0u64,
+    pub timeout_s: u64 = AGENT_BASH_TIMEOUT_DEFAULT_S,
+    pub answer: str = "",
+    pub command: str = "",
+    pub clean_root: str = "",
+    pub pre_results: Vec<str> = [],
+    pub next_call_idx: u64 = 0u64,
+    pub has_mut: bool = false,
+    pub budget: u64 = 0u64,
+}
+
+pub struct AgentBashPoll {
+    pub done: bool = false,
+    pub timed_out: bool = false,
+    pub live_delta: str = "",
+    pub exit_text: str = "",
+}
+
+priv fn ab_close_fd(fd: i32) needs { std.os.Libc } {
+    if fd >= 0i32 { std.os.close_quiet(std.os.from_raw(fd)) }
+}
+
+priv fn ab_set_cloexec(fd: i32) -> bool needs { std.os.Libc } {
+    let rc: std.Result<i32, i32> = try {
+        .Ok(std.os.Libc.fcntl(fd, std.os.F_SETFD, std.os.FD_CLOEXEC)?)
+    } catch {
+        std.os.Errno { code } => .Err(code),
+    }
+    match rc { .Ok(v) => v == 0i32, .Err(_) => false }
+}
+
+priv fn ab_set_nonblocking(fd: i32) -> bool needs { std.os.Libc } {
+    let failed: bool = try {
+        std.os.fcntl_nonblocking(fd, true)?
+        false
+    } catch {
+        std.os.Errno { .. } => true,
+    }
+    !failed
+}
+
+priv fn ab_close_pipes(out_p: std.sys.PipePair, err_p: std.sys.PipePair) needs { std.os.Libc } {
+    ab_close_fd(out_p.read); ab_close_fd(out_p.write)
+    ab_close_fd(err_p.read); ab_close_fd(err_p.write)
+}
+
+/// Lance `command` via `/bin/sh -c` dans son propre groupe de processus avec
+/// stdout/stderr non bloquants (streaming live).
+pub fn agent_bash_spawn(root: str, command: str, timeout_s: u64) -> std.Result<AgentBashProc, str> needs { std.os.Libc, std.sys.ProcSys, std.sys.Process, std.sys.Env } {
+    if !agent_bash_validate_command(root.clone(), command.clone()) {
+        return .Err("Error: command refused — invalid command or project root.".clone())
+    }
+    let secs = if timeout_s < 1u64 { 1u64 } else if timeout_s > AGENT_BASH_TIMEOUT_MAX_S { AGENT_BASH_TIMEOUT_MAX_S } else { timeout_s }
+    let out_p = std.sys.PipePair { read: -1i32, write: -1i32 }
+    let err_p = std.sys.PipePair { read: -1i32, write: -1i32 }
+    let ok1: bool = try { std.sys.ProcSys.pipe(mut out_p)?; true } catch { std.os.Errno { .. } => false }
+    if !ok1 { return .Err("Error: could not create stdout pipe.".clone()) }
+    let ok2: bool = try { std.sys.ProcSys.pipe(mut err_p)?; true } catch { std.os.Errno { .. } => false }
+    if !ok2 { ab_close_pipes(out_p, err_p); return .Err("Error: could not create stderr pipe.".clone()) }
+    let flags_ok = ab_set_cloexec(out_p.read) && ab_set_cloexec(out_p.write)
+        && ab_set_cloexec(err_p.read) && ab_set_cloexec(err_p.write)
+        && ab_set_nonblocking(out_p.read) && ab_set_nonblocking(err_p.read)
+    if !flags_ok { ab_close_pipes(out_p, err_p); return .Err("Error: could not configure bash pipes.".clone()) }
+
+    let actions = std.sys.SpawnActions { words: [0u64; 12] }
+    if std.sys.ProcSys.actions_init(mut actions) != 0i32 {
+        ab_close_pipes(out_p, err_p)
+        return .Err("Error: could not init spawn actions.".clone())
+    }
+    defer { let _ = std.sys.ProcSys.actions_destroy(mut actions) }
+    let d1 = std.sys.ProcSys.actions_dup(mut actions, out_p.write, 1i32)
+    let d2 = std.sys.ProcSys.actions_dup(mut actions, err_p.write, 2i32)
+    let d_cwd = std.sys.actions_dir(mut actions, root.clone())
+    if d1 != 0i32 || d2 != 0i32 || d_cwd != 0i32 {
+        ab_close_pipes(out_p, err_p)
+        return .Err("Error: could not route bash stdio/cwd.".clone())
+    }
+    let attrs = std.sys.SpawnAttrs { words: [0u64; 48] }
+    if std.sys.ProcSys.attrs_init(mut attrs) != 0i32 {
+        ab_close_pipes(out_p, err_p)
+        return .Err("Error: could not init spawn attrs.".clone())
+    }
+    defer { let _ = std.sys.ProcSys.attrs_destroy(mut attrs) }
+    let _ = std.sys.ProcSys.attrs_flags(mut attrs, std.sys.SPAWN_SETPGROUP)
+    let _ = std.sys.ProcSys.attrs_pgroup(mut attrs, 0i32)
+
+    let argv: Vec<str> = ["/bin/sh", "-c", command.clone()]
+    let envp = agent_bash_env(root.clone())
+    let child_pid = std.sys.SpawnPid { value: 0i32 }
+    let rc: i32 = try {
+        std.sys.ProcSys.spawn_attrs(mut child_pid, "/bin/sh", .Some(actions), .Some(attrs), argv, envp)?
+    } catch {
+        std.os.Errno { code } => code,
+    }
+    if rc != 0i32 || child_pid.value <= 0i32 {
+        ab_close_pipes(out_p, err_p)
+        return .Err("Error: command could not be started (errno ${rc}).")
+    }
+    ab_close_fd(out_p.write)
+    ab_close_fd(err_p.write)
+    let now = std.perf.now_ns()
+    .Ok(AgentBashProc {
+        active: true,
+        pid: child_pid.value.to_u32(),
+        out_fd: out_p.read,
+        err_fd: err_p.read,
+        started_ns: now,
+        deadline_ns: now + secs * 1_000_000_000u64,
+        timeout_s: secs,
+        command: command.clone(),
+        clean_root: root.clone(),
+    })
+}
+
+priv fn ab_drain_fd(fd: i32, mut eof: bool, mut acc: str, mut delta: str, prefix_stderr: bool) needs { std.os.Libc } {
+    if fd < 0i32 || eof { return }
+    let scratch: [u8; 8192] = [0u8; 8192]
+    for _ in 0..8 {
+        let res: std.Result<i64, i32> = try { .Ok(std.os.Libc.read(fd, mut scratch)?) } catch { std.os.Errno { code } => .Err(code) }
+        match res {
+            .Ok(n) => {
+                if n == 0i64 { eof = true; break }
+                if n < 0i64 { continue }
+                let got = n.to_u64()
+                let chunk = std.text.from_utf8_lossy(scratch[0..got])
+                if !chunk.is_empty() {
+                    if acc.len() < 2_097_152u64 { acc.push(chunk.clone()) }
+                    if prefix_stderr && delta.is_empty() { delta.push("[stderr] ") }
+                    delta.push(chunk)
+                }
+            }
+            .Err(code) => {
+                if code == std.os.EINTR { continue }
+                if code == std.os.EAGAIN { break }
+                eof = true
+                break
+            }
+        }
+    }
+}
+
+/// Tue immédiatement le groupe de processus (`-pid`), récolte le fils et ferme
+/// les descripteurs (idempotent).
+pub fn agent_bash_kill(mut p: AgentBashProc) needs { std.os.Libc, std.sys.ProcSys, std.sys.Clock } {
+    if p.pid != 0u32 {
+        let pid = p.pid.to_i32()
+        let _: std.Result<i32, i32> = try { .Ok(std.sys.ProcSys.send_signal(-pid, std.sys.SIGKILL)?) } catch { std.os.Errno { .. } => .Err(0i32) }
+        let _ = std.sys.ProcSys.kill(pid, std.sys.SIGKILL)
+        let status = std.sys.SpawnStatus { value: 0i32 }
+        let deadline = std.perf.now_ns() + 500_000_000u64
+        while std.perf.now_ns() < deadline {
+            let res: std.Result<i32, i32> = try { .Ok(std.sys.ProcSys.wait(pid, mut status, std.sys.WNOHANG)?) } catch { std.os.Errno { code } => .Err(code) }
+            match res {
+                .Ok(rc) => if rc == pid || rc < 0i32 { break },
+                .Err(code) => if code != std.os.EINTR { break },
+            }
+            std.time.sleep(std.time.nanos(2_000_000u64))
+        }
+        p.pid = 0u32
+    }
+    ab_close_fd(p.out_fd); p.out_fd = -1i32
+    ab_close_fd(p.err_fd); p.err_fd = -1i32
+    p.active = false
+}
+
+priv fn ab_combine(p: AgentBashProc, status_line: str) -> str {
+    let combined = p.stdout_buf.clone()
+    if !p.stderr_buf.is_empty() {
+        if !combined.is_empty() && !combined.ends_with("\n") { combined.push("\n") }
+        combined.push("[stderr]\n")
+        combined.push(p.stderr_buf.clone())
+    }
+    if status_line.is_empty() {
+        if combined.is_empty() { return "(no output)".clone() }
+        return combined
+    }
+    if combined.is_empty() { return status_line.clone() }
+    "${status_line}\n${combined}"
+}
+
+/// Lit les octets stdout/stderr disponibles, vérifie le timeout et la sortie.
+pub fn agent_bash_poll(mut p: AgentBashProc) -> AgentBashPoll needs { std.os.Libc, std.sys.ProcSys, std.sys.Clock } {
+    if !p.active { return AgentBashPoll { done: true } }
+    let delta = ""
+    let out_eof = p.out_eof
+    let err_eof = p.err_eof
+    ab_drain_fd(p.out_fd, mut out_eof, mut p.stdout_buf, mut delta, false)
+    ab_drain_fd(p.err_fd, mut err_eof, mut p.stderr_buf, mut delta, true)
+    p.out_eof = out_eof
+    p.err_eof = err_eof
+
+    if std.perf.now_ns() >= p.deadline_ns {
+        let secs = p.timeout_s
+        agent_bash_kill(mut p)
+        return AgentBashPoll {
+            done: true, timed_out: true, live_delta: delta,
+            exit_text: ab_combine(p, "Error: command timed out after ${secs}s."),
+        }
+    }
+    if p.pid == 0u32 {
+        ab_close_fd(p.out_fd); p.out_fd = -1i32
+        ab_close_fd(p.err_fd); p.err_fd = -1i32
+        p.active = false
+        return AgentBashPoll { done: true, live_delta: delta, exit_text: ab_combine(p, "") }
+    }
+    let pid = p.pid.to_i32()
+    let status = std.sys.SpawnStatus { value: 0i32 }
+    let res: std.Result<i32, i32> = try { .Ok(std.sys.ProcSys.wait(pid, mut status, std.sys.WNOHANG)?) } catch { std.os.Errno { code } => .Err(code) }
+    match res {
+        .Ok(rc) if rc == pid => {
+            // Drain final bytes emitted right before exit.
+            let oe2 = p.out_eof
+            let ee2 = p.err_eof
+            ab_drain_fd(p.out_fd, mut oe2, mut p.stdout_buf, mut delta, false)
+            ab_drain_fd(p.err_fd, mut ee2, mut p.stderr_buf, mut delta, true)
+            p.pid = 0u32
+            ab_close_fd(p.out_fd); p.out_fd = -1i32
+            ab_close_fd(p.err_fd); p.err_fd = -1i32
+            p.active = false
+            let st_line = match std.sys.wait_exit(status.value) {
+                .Code { code } => if code == 0u8 { "".clone() } else { "Error: command exited with status ${code}." },
+                .Signal { number } => "Error: command terminated by signal ${number}.",
+                .Unknown => "Error: command did not exit normally.",
+            }
+            AgentBashPoll { done: true, live_delta: delta, exit_text: ab_combine(p, st_line) }
+        }
+        .Err(code) if code == std.os.ECHILD => {
+            p.pid = 0u32
+            ab_close_fd(p.out_fd); p.out_fd = -1i32
+            ab_close_fd(p.err_fd); p.err_fd = -1i32
+            p.active = false
+            AgentBashPoll { done: true, live_delta: delta, exit_text: ab_combine(p, "") }
+        }
+        _ => AgentBashPoll { done: false, live_delta: delta },
+    }
+}
+
 /// Exécute `command` dans `/bin/sh -c` avec cwd = racine projet, zéro sandbox,
-/// environnement utilisateur hérité et timeout borné 1..600 s.
-/// Note : `std.sys.Process.run_status` capture stdout/stderr de manière
-/// tamponnée jusqu'à la fin ou l'expiration de `timeout_ns`.
+/// environnement utilisateur hérité et timeout borné 1..600 s (appel synchrone).
 pub fn agent_bash_run(root: str, command: str, timeout_s: u64) -> AgentBashResult needs { std.sys.Process, std.sys.Env } {
     let denied = AgentBashResult { ok: false, timed_out: false, output: "Error: command refused — invalid command or project root.", seconds: timeout_s }
     if !agent_bash_validate_command(root.clone(), command.clone()) { return denied }

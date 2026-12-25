@@ -980,7 +980,7 @@ priv fn nb_validate_prompt_ids(arch: str, ids: [u32]) fails { CliError } {
     }
 }
 
-priv fn nb_ready_event(name: str, capacity: u64, load_seconds: f64, arch: str, model_limit: u64, mtp_active: bool, mtp_compact: bool, resident_layers: u64) -> std.json.Value {
+priv fn nb_ready_event(name: str, capacity: u64, load_seconds: f64, arch: str, model_limit: u64, mtp_active: bool, mtp_compact: bool, mtp_depth: u64, resident_layers: u64) -> std.json.Value {
     let o = std.json.object()
     o.push("type", bridge_json_str("ready"))
     o.push("model", bridge_json_str(name))
@@ -993,6 +993,7 @@ priv fn nb_ready_event(name: str, capacity: u64, load_seconds: f64, arch: str, m
     o.push("mtp_active", bridge_json_bool(mtp_active))
     o.push("mtp_compact_head", bridge_json_bool(mtp_compact))
     if arch == "qwen4_moe" {
+        o.push("mtp_depth", std.json.Value.from_u64(mtp_depth))
         o.push("resident_layers", std.json.Value.from_u64(resident_layers))
     }
     o.push("rendered_prompt_supported", bridge_json_bool(true))
@@ -1031,11 +1032,11 @@ priv fn nb_cache_owner(request: std.json.Value) -> str fails { CliError } {
     owner
 }
 
-priv fn nb_load_q4_mtp(mut model: NbModel, dev: metal.Device, dir: str, limit: u64) -> Option<Q4Mtp>
+priv fn nb_load_q4_mtp_opts(mut model: NbModel, dev: metal.Device, dir: str, limit: u64, enabled: bool, depth_override: u64) -> Option<Q4Mtp>
     needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, metal.MetalSys } {
     match move model {
         .Qwen(q) => {
-            let opt = Q4Mtp.try_load(dev, dir, mut q.bank, limit, q.long is .Some(_))
+            let opt = Q4Mtp.try_load_opts(dev, dir, mut q.bank, limit, q.long is .Some(_), enabled, depth_override)
             model = .Qwen(q)
             opt
         }
@@ -1044,6 +1045,18 @@ priv fn nb_load_q4_mtp(mut model: NbModel, dev: metal.Device, dir: str, limit: u
             .None
         }
     }
+}
+
+priv fn nb_emit_mtp_status(move request_id: Option<str>, supported: bool, active: bool, compact: bool, depth: u64)
+    needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let o = std.json.object()
+    o.push("type", bridge_json_str("mtp_status"))
+    match request_id { .Some(id) => o.push("request_id", std.json.Value.Str { value: id }), .None => {} }
+    o.push("mtp_supported", bridge_json_bool(supported))
+    o.push("mtp_active", bridge_json_bool(active))
+    o.push("mtp_compact_head", bridge_json_bool(compact))
+    o.push("mtp_depth", std.json.Value.from_u64(depth))
+    bridge_send(o.finish())?
 }
 
 priv fn nb_mtp_close(move opt: Option<Q4Mtp>) needs { metal.MetalSys } {
@@ -1112,6 +1125,7 @@ priv fn nb_mtp_cycle(mut opt: Option<Q4Mtp>, mut model: NbModel, anchor: u32, ma
 priv fn nano_bridge_generate(
     mut model: NbModel,
     mut q4_mtp: Option<Q4Mtp>,
+    mtp_enabled: bool,
     mut text: NbText,
     arch: str,
     request: std.json.Value,
@@ -1164,7 +1178,7 @@ priv fn nano_bridge_generate(
 
     model.reset(owner)?
     nb_mtp_reset_turn(mut q4_mtp)
-    let use_mtp = arch == "qwen4_moe" && mode == .Greedy && settings.frequency == 0.0f32 && (q4_mtp is .Some(_))
+    let use_mtp = mtp_enabled && arch == "qwen4_moe" && mode == .Greedy && settings.frequency == 0.0f32 && (q4_mtp is .Some(_))
     let compact_muse = arch == "muse_glimmer" && mode != .Logits
     if compact_muse { model.muse_output(mode) }
     let logits: Vec<f32> = if arch == "nemochonk" {
@@ -1373,10 +1387,15 @@ pub fn nano_run_bridge(
     name: str,
     capacity: u64,
     watcher: std.sys.SignalWatcher,
+    mtp_mode: u8,
+    mtp_depth: u64,
 ) -> u8
     needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.os.Libc, metal.MetalSys, std.sys.Signals }
     fails { CliError, metal.Error, std.sys.IoError } {
     let arch = nb_require_arch(dir)?
+    if arch != "qwen4_moe" && (mtp_mode == 1u8 || mtp_depth > 0u64) {
+        fail CliError { message: "MTP requires Qwen4-MoE" }
+    }
     let tier_env = std.sys.Env.var("TB_QWEN_LONG_CONTEXT")
     // Qwen4/Cyber: capacity > 2048 auto long, env optional to cap/disable;
     // default effective ceiling is 262144 tokens with streamed experts above 61440.
@@ -1388,13 +1407,24 @@ pub fn nano_run_bridge(
     defer dev.close()
     let model = nb_load_model(arch, dev, dir, limit)?
     defer model.close()
-    let q4_mtp: Option<Q4Mtp> = if arch == "qwen4_moe" {
-        nb_load_q4_mtp(mut model, dev, dir, limit)
+    let env_mtp = (std.sys.Env.var("TB_QWEN4_MTP") ?? "") == "1"
+    let mtp_enabled = if arch == "qwen4_moe" {
+        if mtp_mode == 1u8 { true } else if mtp_mode == 2u8 { false } else { env_mtp }
+    } else {
+        false
+    }
+    let q4_mtp: Option<Q4Mtp> = if arch == "qwen4_moe" && mtp_enabled {
+        nb_load_q4_mtp_opts(mut model, dev, dir, limit, true, mtp_depth)
     } else {
         .None
     }
     defer nb_mtp_close(move q4_mtp)
-    let mtp_active = q4_mtp is .Some(_)
+    let mtp_cur_depth = match q4_mtp {
+        .Some(mt) => mt.depth,
+        .None => if mtp_depth >= 1u64 && mtp_depth <= Q4MTP_MAX_DEPTH { mtp_depth } else { 3u64 },
+    }
+    if q4_mtp is .None { mtp_enabled = false }
+    let mtp_active = mtp_enabled && (q4_mtp is .Some(_))
     let mtp_compact = match q4_mtp {
         .Some(mt) => mt.compact_active(),
         .None => false,
@@ -1404,7 +1434,7 @@ pub fn nano_run_bridge(
         _ => 0u64,
     }
     let load_seconds = (std.perf.now_ns() - load_start).to_f64() / 1_000_000_000.0
-    bridge_send(nb_ready_event(name, limit, load_seconds, arch, model_limit, mtp_active, mtp_compact, resident_layers))?
+    bridge_send(nb_ready_event(name, limit, load_seconds, arch, model_limit, mtp_active, mtp_compact, mtp_cur_depth, resident_layers))?
 
     let reader = std.io.StdinLineReader.new(std.io.Options {
         max_line_bytes: bridge_MAX_LINE_BYTES,
@@ -1443,7 +1473,7 @@ pub fn nano_run_bridge(
                     let _ = bridge_cancelled(watcher)?
                     let request_id = bridge_field_str(request, "request_id")
                     let failure: Option<str> = try {
-                        let _ = nano_bridge_generate(mut model, mut q4_mtp, mut text, arch, request, limit, watcher)?
+                        let _ = nano_bridge_generate(mut model, mut q4_mtp, mtp_enabled, mut text, arch, request, limit, watcher)?
                         Option<str>.None
                     } catch {
                         CliError { message } => .Some(message),
@@ -1464,6 +1494,44 @@ pub fn nano_run_bridge(
                     bridge_emit_mcp_catalog(bridge_field_str(request, "request_id"))?
                 } else if kind == "set_dflash" {
                     bridge_emit_error(bridge_field_str(request, "request_id"), "DFlash2 requires LFM3")?
+                } else if kind == "set_mtp" {
+                    let rid = bridge_field_str(request, "request_id")
+                    if arch != "qwen4_moe" {
+                        bridge_emit_error(move rid, "MTP requires Qwen4-MoE")?
+                        continue
+                    }
+                    let want_on = mtp_enabled
+                    if request.get_view("enabled") is .Some(ev) {
+                        if ev.as_bool() is .Some(b) { want_on = b }
+                        else { bridge_emit_error(move rid, "enabled must be a boolean")?; continue }
+                    }
+                    let next_depth = mtp_cur_depth
+                    if request.get_view("depth") is .Some(dv) {
+                        if dv.as_u64() is .Some(n) && n >= 1u64 && n <= Q4MTP_MAX_DEPTH { next_depth = n }
+                        else { bridge_emit_error(move rid, "depth must be in 1..3")?; continue }
+                    }
+                    if want_on && (q4_mtp is .None) {
+                        let loaded = nb_load_q4_mtp_opts(mut model, dev, dir, limit, true, next_depth)
+                        if loaded is .None {
+                            bridge_emit_error(move rid, "MTP head unavailable for this checkpoint")?
+                            continue
+                        }
+                        q4_mtp = loaded
+                    }
+                    mtp_cur_depth = next_depth
+                    match move q4_mtp {
+                        .Some(mt) => {
+                            mt.depth = next_depth
+                            q4_mtp = .Some(mt)
+                        }
+                        .None => { q4_mtp = .None }
+                    }
+                    mtp_enabled = want_on && (q4_mtp is .Some(_))
+                    let compact_now = match q4_mtp {
+                        .Some(mt) => mt.compact_active(),
+                        .None => false,
+                    }
+                    nb_emit_mtp_status(move rid, true, mtp_enabled, compact_now, mtp_cur_depth)?
                 } else if kind == "set_mcp" {
                     bridge_emit_mcp_status(bridge_field_str(request, "request_id"))?
                 } else {

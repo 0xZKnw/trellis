@@ -982,12 +982,27 @@ priv fn nb_vision_close(move opt: Option<Q4Vision>) needs { metal.MetalSys } {
     }
 }
 
+priv fn nb_nv_vision_close(move opt: Option<NanoVision>) needs { std.sys.Fs, metal.MetalSys } {
+    match move opt {
+        .Some(v) => v.close(),
+        .None => {},
+    }
+}
+
 priv fn nb_ensure_vision(mut opt: Option<Q4Vision>, dev: metal.Device, dir: str) needs { std.sys.Fs, std.os.Libc, metal.MetalSys } fails { metal.Error } {
     if opt is .Some(_) { return }
     if !q4v_present(dir) {
         fail metal.Error { message: "lfm3: checkpoint has no vision encoder" }
     }
     opt = .Some(Q4Vision.load(dev, dir)?)
+}
+
+priv fn nb_ensure_nv_vision(mut opt: Option<NanoVision>, dev: metal.Device, dir: str) needs { std.sys.Fs, std.sys.Env, metal.MetalSys } fails { metal.Error } {
+    if opt is .Some(_) { return }
+    if !nano_vision_present(dir) {
+        fail metal.Error { message: "lfm3: checkpoint has no NemoChonk vision encoder" }
+    }
+    opt = .Some(NanoVision.load(dev, dir)?)
 }
 
 priv fn nb_validate_request(request: std.json.Value) fails { CliError } {
@@ -1192,6 +1207,7 @@ priv fn nb_generate_once(
     mut model: NbModel,
     mut q4_mtp: Option<Q4Mtp>,
     mut q4_vis: Option<Q4Vision>,
+    mut nv_vis: Option<NanoVision>,
     dir: str,
     mtp_enabled: bool,
     mut text: NbText,
@@ -1229,14 +1245,15 @@ priv fn nb_generate_once(
     }
     let image_urls = nb_extract_image_urls(request)
     let has_images = image_urls.len() > 0u64
-    if has_images && arch != "qwen4_moe" {
-        fail CliError { message: "images are only supported on Qwen4/Cyber-Frost vision checkpoints" }
+    if has_images && arch != "qwen4_moe" && arch != "nemochonk" {
+        fail CliError { message: "images are only supported on Qwen4/Cyber-Frost and NemoChonk vision checkpoints" }
     }
     let vis_rows = Vec.new<f32>()
     let vis_spans = Vec.new<Q4ImageSpan>()
     let vis_pos3 = Vec.new<i32>()
     let vis_shift: i64 = 0i64
-    if has_images {
+    let nv_vis_pos = Vec.new<u64>()
+    if has_images && arch == "qwen4_moe" {
         let prepped = Vec.with_capacity<Q4PreparedImage>(image_urls.len())
         for i in 0..image_urls.len() {
             prepped.push(q4v_preprocess_data_url(image_urls[i].clone())?)
@@ -1258,6 +1275,38 @@ priv fn nb_generate_once(
                 }
             }
             .None => { fail CliError { message: "vision encoder unavailable" } }
+        }
+    } else if has_images && arch == "nemochonk" {
+        let prepped = Vec.with_capacity<NanoPreparedImage>(image_urls.len())
+        for i in 0..image_urls.len() {
+            prepped.push(nv_preprocess_data_url(image_urls[i].clone())?)
+        }
+        let (exp_ids, npos) = nv_expand_tokens(ids.view_of(), prepped.view_of())?
+        ids = exp_ids
+        nv_vis_pos = npos
+        match model {
+            .Nano(n) => { nb_ensure_nv_vision(mut nv_vis, n.bank.dev, dir)? }
+            _ => { fail CliError { message: "images require NemoChonk model" } }
+        }
+        match move nv_vis {
+            .Some(v) => {
+                let v = move v
+                let enc_err: Option<str> = try {
+                    for i in 0..prepped.len() {
+                        let rows = v.encode(prepped[i])?
+                        for r in rows { vis_rows.push(r) }
+                    }
+                    .None
+                } catch {
+                    metal.Error { message } => .Some(message),
+                }
+                nv_vis = .Some(v)
+                match enc_err {
+                    .Some(message) => fail metal.Error { message },
+                    .None => {},
+                }
+            }
+            .None => { nv_vis = .None; fail CliError { message: "vision encoder unavailable" } }
         }
     }
     if ids.len() >= capacity {
@@ -1337,7 +1386,7 @@ priv fn nb_generate_once(
     }
     let prefill_ids_start = if arch == "muse_glimmer" { model.muse_reuse(ids.view_of()) } else { 0u64 }
     let prefill_slice = ids[prefill_ids_start..]
-    let prefill_info = if has_images {
+    let prefill_info = if has_images && arch == "qwen4_moe" {
         let inject_p = match q4_vis {
             .Some(v) => v.inject_pipe,
             .None => fail metal.Error { message: "lfm3: missing vision inject pipe" },
@@ -1351,6 +1400,21 @@ priv fn nb_generate_once(
                 NbLogits.Qwen(lv)
             }
             other => { model = other; fail metal.Error { message: "lfm3: images require Qwen4 model" } },
+        }
+    } else if has_images && arch == "nemochonk" {
+        let inject_p = match nv_vis {
+            .Some(v) => v.inject_pipe,
+            .None => fail metal.Error { message: "lfm3: missing NemoChonk vision inject pipe" },
+        }
+        match move model {
+            .Nano(n) => {
+                let top = try { n.prefill_vision(ids.view_of(), vis_rows.view_of(), nv_vis_pos.view_of(), inject_p, want_prefill_logits, mut logits)? } catch {
+                    metal.Error { message } => { model = .Nano(n); fail metal.Error { message } },
+                }
+                model = .Nano(n)
+                NbLogits.Nano(top)
+            }
+            other => { model = other; fail metal.Error { message: "lfm3: images require NemoChonk model" } },
         }
     } else if prefill_slice.len() <= chunk_limit {
         let info = model.prefill_into(prefill_slice, want_prefill_logits, mut logits)?
@@ -1616,6 +1680,7 @@ priv fn nano_bridge_generate_mcp(
     mut model: NbModel,
     mut q4_mtp: Option<Q4Mtp>,
     mut q4_vis: Option<Q4Vision>,
+    mut nv_vis: Option<NanoVision>,
     dir: str,
     mtp_enabled: bool,
     mut text: NbText,
@@ -1633,7 +1698,7 @@ priv fn nano_bridge_generate_mcp(
     let allowed = nb_allowed_tools_list(request)
     let tool_defs = if can_loop { mcp_hub_tool_defs(mcp_hub, allowed) } else { std.json.Value.List { items: std.buf.new<std.json.Value>() } }
     if !can_loop || tool_defs.len() == 0u64 {
-        let _ = nb_generate_once(mut model, mut q4_mtp, mut q4_vis, dir, mtp_enabled, mut text, arch, request, capacity, watcher, true)?
+        let _ = nb_generate_once(mut model, mut q4_mtp, mut q4_vis, mut nv_vis, dir, mtp_enabled, mut text, arch, request, capacity, watcher, true)?
         return
     }
     let rounds = match request.get_view("tool_rounds") {
@@ -1648,7 +1713,7 @@ priv fn nano_bridge_generate_mcp(
     for round in 0..rounds {
         let is_last = round + 1u64 >= rounds
         let req_i = nb_clone_req_with(request.clone(), msgs.clone(), if is_last { std.json.Value.List { items: std.buf.new<std.json.Value>() } } else { tool_defs.clone() })
-        let (calls, answer) = nb_generate_once(mut model, mut q4_mtp, mut q4_vis, dir, mtp_enabled, mut text, arch, req_i, capacity, watcher, is_last)?
+        let (calls, answer) = nb_generate_once(mut model, mut q4_mtp, mut q4_vis, mut nv_vis, dir, mtp_enabled, mut text, arch, req_i, capacity, watcher, is_last)?
         if is_last || calls.is_empty() {
             return
         }
@@ -1728,9 +1793,11 @@ pub fn nano_run_bridge(
         _ => 0u64,
     }
     let load_seconds = (std.perf.now_ns() - load_start).to_f64() / 1_000_000_000.0
-    let images_ok = arch == "qwen4_moe" && q4v_present(dir)
+    let images_ok = (arch == "qwen4_moe" && q4v_present(dir)) || (arch == "nemochonk" && nano_vision_present(dir))
     let q4_vis: Option<Q4Vision> = .None
     defer nb_vision_close(move q4_vis)
+    let nv_vis: Option<NanoVision> = .None
+    defer nb_nv_vision_close(move nv_vis)
     let mcp_hub = mcp_hub_new()
     defer mcp_hub_close(mut mcp_hub)
     bridge_send(nb_ready_event(name, limit, load_seconds, arch, model_limit, mtp_active, mtp_compact, mtp_cur_depth, resident_layers, images_ok))?
@@ -1772,7 +1839,7 @@ pub fn nano_run_bridge(
                     let _ = bridge_cancelled(watcher)?
                     let request_id = bridge_field_str(request, "request_id")
                     let failure: Option<str> = try {
-                        let _ = nano_bridge_generate_mcp(mut model, mut q4_mtp, mut q4_vis, dir, mtp_enabled, mut text, mut mcp_hub, arch, request, limit, watcher)?
+                        let _ = nano_bridge_generate_mcp(mut model, mut q4_mtp, mut q4_vis, mut nv_vis, dir, mtp_enabled, mut text, mut mcp_hub, arch, request, limit, watcher)?
                         Option<str>.None
                     } catch {
                         CliError { message } => .Some(message),

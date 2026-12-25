@@ -1021,7 +1021,25 @@ priv fn nano_long_cache_copy(b: MoeBank, cache: metal.Buffer, restore: bool) nee
 /// continuing. Capacity <= 2048 never allocates or touches this cache.
 pub fn NanoModel.prefill_into(mut m: NanoModel, ids: [u32], want_logits: bool, mut logits: Vec<f32>) -> u32
     needs { std.sys.Fs, std.os.Libc, metal.MetalSys } fails { metal.Error } {
-    let (_, argmax) = m.prefill_part(ids, want_logits, mut logits, 0u64, false)?
+    let empty_f: Vec<f32> = []
+    let empty_u: Vec<u64> = []
+    let (_, argmax) = m.prefill_part_inner(ids, want_logits, mut logits, 0u64, false, false, empty_f.view_of(), empty_u.view_of(), .None)?
+    argmax
+}
+
+/// Prefill a prompt containing expanded `[IMG]` tokens, injecting pre-encoded
+/// vision rows into all 3 FP32 streams after `embed_batch`. Bypasses long-prefix
+/// cache reuse/snapshots so image states never collide with text-only prefixes.
+pub fn NanoModel.prefill_vision(
+    mut m: NanoModel,
+    ids: [u32],
+    vis_rows: [f32],
+    vis_pos: [u64],
+    inject_pipe: metal.Pipeline,
+    want_logits: bool,
+    mut logits: Vec<f32>,
+) -> u32 needs { std.sys.Fs, std.os.Libc, metal.MetalSys } fails { metal.Error } {
+    let (_, argmax) = m.prefill_part_inner(ids, want_logits, mut logits, 0u64, false, true, vis_rows, vis_pos, .Some(inject_pipe.clone()))?
     argmax
 }
 
@@ -1032,6 +1050,14 @@ pub fn NanoModel.prefill_into(mut m: NanoModel, ids: [u32], want_logits: bool, m
 /// state and can only restore a complete, matching conversation snapshot.
 fn NanoModel.prefill_part(mut m: NanoModel, ids: [u32], want_logits: bool, mut logits: Vec<f32>,
     cursor: u64, one_chunk: bool) -> (u64, u32)
+    needs { std.sys.Fs, std.os.Libc, metal.MetalSys } fails { metal.Error } {
+    let empty_f: Vec<f32> = []
+    let empty_u: Vec<u64> = []
+    m.prefill_part_inner(ids, want_logits, mut logits, cursor, one_chunk, false, empty_f.view_of(), empty_u.view_of(), .None)?
+}
+
+fn NanoModel.prefill_part_inner(mut m: NanoModel, ids: [u32], want_logits: bool, mut logits: Vec<f32>,
+    cursor: u64, one_chunk: bool, has_vis: bool, vis_rows: [f32], vis_pos: [u64], inject_opt: Option<metal.Pipeline>) -> (u64, u32)
     needs { std.sys.Fs, std.os.Libc, metal.MetalSys } fails { metal.Error } {
     let total = ids.len()
     if total == 0u64 {
@@ -1051,11 +1077,24 @@ fn NanoModel.prefill_part(mut m: NanoModel, ids: [u32], want_logits: bool, mut l
     if want_logits && logits.len() != NANO_LOGIT_COUNT {
         fail metal.Error { message: "Nano logits buffer must hold 262144 values" }
     }
+    let vis_buf_opt: Option<metal.Buffer> = if has_vis && vis_rows.len() > 0u64 {
+        let vb = m.bank.dev.new_buffer(vis_rows.len() * 4u64)?
+        vb.write_f32(0u64, vis_rows)?
+        .Some(vb)
+    } else {
+        .None
+    }
+    defer {
+        match move vis_buf_opt {
+            .Some(vb) => vb.close(),
+            .None => {},
+        }
+    }
     let start_pos = m.pos
     // Long-mode prefix reuse: restore the 128-token boundary snapshot only
     // when every cached token id matches. Always leave >= 1 token to run.
     let first = if cursor == 0u64 { 0u64 } else { m.reused_tokens }
-    if cursor == 0u64 && nano_long_reuse_allowed(m.capacity, start_pos, m.long_cache_pos, total)
+    if !has_vis && cursor == 0u64 && nano_long_reuse_allowed(m.capacity, start_pos, m.long_cache_pos, total)
         && m.long_cache_ids.len() == m.long_cache_pos
         && nano_long_prefix_ids_match(m.long_cache_ids.view_of(), ids, m.long_cache_pos) {
         match m.long_cache_state {
@@ -1072,7 +1111,7 @@ fn NanoModel.prefill_part(mut m: NanoModel, ids: [u32], want_logits: bool, mut l
     }
     // Fallback to the 2048-token anchor when the latest 128-block diverged
     // but the first 2048 ids still match (reference NanoSnapshots::resume).
-    if cursor == 0u64 && first == 0u64
+    if !has_vis && cursor == 0u64 && first == 0u64
         && nano_dsa_anchor_reuse_allowed(m.capacity, start_pos, m.anchor_pos, total)
         && m.anchor_ids.len() == m.anchor_pos
         && nano_long_prefix_ids_match(m.anchor_ids.view_of(), ids, m.anchor_pos) {
@@ -1117,6 +1156,7 @@ fn NanoModel.prefill_part(mut m: NanoModel, ids: [u32], want_logits: bool, mut l
             let enc = cb.compute_encoder()?
             let phase = 0u64
             let route_now = 0u64
+            let inj_tmp: Option<(metal.Buffer, metal.Buffer)> = .None
             // Encode everything fallible under try/catch, then ALWAYS end the
             // encoder before releasing it. A deferred close without a matching
             // end releases an open MTLComputeCommandEncoder as soon as any
@@ -1131,6 +1171,19 @@ fn NanoModel.prefill_part(mut m: NanoModel, ids: [u32], want_logits: bool, mut l
                         m.bank.get("$NANO_ROOT.embed_tokens.trellis")?,
                         m.bank.get("$NANO_ROOT.embed_tokens.signs")?,
                         m.pf.tokens, m.pf.streams, t)?
+                    if has_vis {
+                        match vis_buf_opt {
+                            .Some(vb) => {
+                                match inject_opt {
+                                    .Some(ip) => {
+                                        inj_tmp = nv_inject_chunk(m.bank.dev, enc, ip.clone(), vb.clone(), m.pf.streams, vis_pos, local_start, t)?
+                                    }
+                                    .None => {}
+                                }
+                            }
+                            .None => {}
+                        }
+                    }
                     started = true
                 }
                 if pending {
@@ -1182,6 +1235,10 @@ fn NanoModel.prefill_part(mut m: NanoModel, ids: [u32], want_logits: bool, mut l
             enc.close()
             match encode_error {
                 .Some(message) => {
+                    match move inj_tmp {
+                        .Some((a, b)) => { a.close(); b.close() },
+                        .None => {},
+                    }
                     cb.close()
                     fail metal.Error { message: message }
                 }
@@ -1190,6 +1247,10 @@ fn NanoModel.prefill_part(mut m: NanoModel, ids: [u32], want_logits: bool, mut l
             cb.commit()?
             cb.wait()?
             cb.close()
+            match move inj_tmp {
+                .Some((a, b)) => { a.close(); b.close() },
+                .None => {},
+            }
             if phase == 1u64 || phase == 2u64 {
                 if phase == 1u64 {
                     m.pf.ids.read(0u64, mut raw_ids)?
@@ -1223,7 +1284,7 @@ fn NanoModel.prefill_part(mut m: NanoModel, ids: [u32], want_logits: bool, mut l
         // copy runs after the chunk's logits read and before the next chunk.
         // DSA planes are copied too (8 layers * checkpoint rows * 660 B).
         let checkpoint = base_pos + t
-        if !m.cache_owner.is_empty() && nano_long_snapshot_due(m.capacity, start_pos, checkpoint, total) {
+        if !has_vis && !m.cache_owner.is_empty() && nano_long_snapshot_due(m.capacity, start_pos, checkpoint, total) {
             match m.long_cache_state {
                 .Some(cache) => {
                     let new_ids = Vec.with_capacity<u32>(checkpoint)
@@ -1245,7 +1306,7 @@ fn NanoModel.prefill_part(mut m: NanoModel, ids: [u32], want_logits: bool, mut l
         }
         // Reference anchor: after the first 2048 tokens, when the blocked
         // prefix boundary lies beyond row 2048, keep GDP/ring KV + DSA state.
-        if !m.cache_owner.is_empty() && start_pos == 0u64 && nano_dsa_anchor_capture(m.capacity, first, total, checkpoint) {
+        if !has_vis && !m.cache_owner.is_empty() && start_pos == 0u64 && nano_dsa_anchor_capture(m.capacity, first, total, checkpoint) {
             match m.anchor_state {
                 .Some(cache) => {
                     let anchor_ids_new = Vec.with_capacity<u32>(NANO_DENSE_CONTEXT)

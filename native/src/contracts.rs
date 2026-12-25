@@ -3001,6 +3001,13 @@ pub(crate) fn exl3_lane_order(
             (5120, 6144, false) => k == 2,
             (6144, 5120, false) => matches!(k, 2 | 3),
             (17408, 5120, false) => (1..=3).contains(&k),
+            // Muse-Glimmer 1.5 30B (hidden 6656, FFN 19968, padded head 202112).
+            (6656, 4096, false) => (1..=6).contains(&k),
+            (6656, 256, false) => (1..=6).contains(&k),
+            (4096, 6656, false) => (1..=6).contains(&k),
+            (6656, 19968, false) => (1..=6).contains(&k),
+            (19968, 6656, false) => (1..=6).contains(&k),
+            (6656, 202112, false) => (1..=6).contains(&k),
             _ => false,
         }
 }
@@ -3022,7 +3029,7 @@ pub(crate) fn dense_shared_rows(rows: i32, lane: bool, enabled: bool) -> bool {
 /// Five to eight rows as two consecutive chunks of two to four rows, each decoded once.
 #[cfg(any(feature = "mlx", test, kani))]
 pub(crate) fn dense_shared_chunks(rows: i32, lane: bool, enabled: bool) -> Option<(i32, i32)> {
-    (enabled && lane && (5..=8).contains(&rows)).then(|| ((rows + 1) / 2, rows / 2))
+    (enabled && lane && (5..=8).contains(&rows)).then_some(((rows + 1) / 2, rows / 2))
 }
 
 /// Dense MLP rows batched through the shared-decode layouts (three to eight rows).
@@ -3328,7 +3335,7 @@ fn exl3_lane_order_matches_all_sixteen_inventory_shapes_and_fallbacks() {
 #[test]
 fn exl3_lane_permutation_matches_independent_table_for_every_inventory_input() {
     let expected = [0, 1, 8, 9, 2, 3, 10, 11, 4, 5, 12, 13, 6, 7, 14, 15];
-    for input in [5120u32, 6144, 17408] {
+    for input in [4096u32, 5120, 6144, 6656, 17408, 19968] {
         let mut seen = vec![false; input as usize];
         for index in 0..input {
             let mapped = exl3_lane_source_index(index);
@@ -3403,9 +3410,9 @@ fn exl3_lane_order_preserves_shape_and_large_m_fallback() {
     let selected = exl3_lane_order(rows, input, output, k, grouped, mul1, m5, enabled);
     if selected {
         assert!(enabled && m5 && mul1 && (rows == 1 || rows == 2));
-        assert!(matches!(input, 5120 | 6144 | 17408));
+        assert!(matches!(input, 4096 | 5120 | 6144 | 6656 | 17408 | 19968));
         assert!(output > 0 && output <= 248320 && output % 128 == 0);
-        assert!((1..=4).contains(&k));
+        assert!((1..=6).contains(&k));
         assert!(!grouped || (input == 5120 && matches!(output, 16384 | 34816)));
         let index: u32 = kani::any();
         if index < input as u32 {
@@ -5057,4 +5064,34 @@ fn q36_head_lane_layout_admission_and_grid() {
     kani::cover!(prepared && splits == 1 && simdgroups == 8 && rows == 5 && layout.is_none());
     kani::cover!(prepared && splits == 2 && simdgroups == 8 && rows == 3 && layout.is_none());
     kani::cover!(!prepared && splits == 1 && simdgroups == 8 && rows == 4 && layout.is_none());
+}
+
+#[test]
+fn muse_lane_order_shapes_are_enabled_for_all_rates() {
+    for (input, output) in [
+        (6656, 4096),
+        (6656, 256),
+        (4096, 6656),
+        (6656, 19968),
+        (19968, 6656),
+        (6656, 202112),
+    ] {
+        for k in 1..=6 {
+            assert!(exl3_lane_order(
+                1, input, output, k, false, true, true, true
+            ));
+            assert!(!exl3_lane_order(
+                1, input, output, k, true, true, true, true
+            ));
+            assert!(!exl3_lane_order(
+                1, input, output, k, false, true, true, false
+            ));
+            assert!(!exl3_lane_order(
+                24, input, output, k, false, true, true, true
+            ));
+        }
+        assert!(!exl3_lane_order(
+            1, input, output, 7, false, true, true, true
+        ));
+    }
 }

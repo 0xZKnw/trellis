@@ -3,6 +3,18 @@
 // of `_qmm_tensor_kernel.metal` (same descriptor, same operands, same order on its accumulator),
 // so outputs are expected bit for bit; the BK x BN weight tile of each depth step is decoded once
 // per threadgroup into threadgroup memory instead of once per row block.
+#ifndef MLXL3_K_HALF
+#define MLXL3_K_HALF 0
+#endif
+#ifndef MLXL3_K_PAIR
+#define MLXL3_K_PAIR 1
+#endif
+#if MLXL3_K_HALF
+#define MLXL3_EVEN_SHIFT (K_BITS + 1u)
+#else
+#define MLXL3_EVEN_SHIFT K_BITS
+#endif
+
 uint column_block = threadgroup_position_in_grid.x;
 uint row_group = threadgroup_position_in_grid.y;
 uint simdgroup = simdgroup_index_in_threadgroup;
@@ -58,15 +70,20 @@ for (uint j = 0u; j < PER_THREAD; ++j) {
     uint local = (input_row & 15u) * 16u + (output_column & 15u);
     uint source = uint(mlxl3_perm_inv[local]);
     uint position = source >> 1u;
+#if MLXL3_K_HALF
+    int end = int((position + 1u) * MLXL3_K_PAIR + 128u * MLXL3_K_PAIR);
+    int begin = end - int(K_BITS + 1u) - 16;
+#else
     int begin = int(position * 2u * K_BITS + K_BITS) - 16 + int(256u * K_BITS);
     int end = begin + int(K_BITS) + 16;
+#endif
     uint word0 = uint(begin / 32) % PACKED_U32;
     uint word1 = uint((end - 1) / 32) % PACKED_U32;
     // BK 32 (Q27P-03) spans two 16-deep trellis tiles per step.
     uint tile_base = ((input_row >> 4u) * TILES_N + tile_n) * PACKED_U32;
     offset0[j] = tile_base + word0;
     offset1[j] = tile_base + word1;
-    shifts[j] = uint(((end - 1) / 32 + 1) * 32 - end) + ((source & 1u) ? 0u : K_BITS);
+    shifts[j] = uint(((end - 1) / 32 + 1) * 32 - end) + ((source & 1u) ? 0u : MLXL3_EVEN_SHIFT);
 }
 // Where each lane reads its cooperative right elements in the shared tile.
 constexpr uint RIGHT_CAPACITY = BN * BK / 32u;

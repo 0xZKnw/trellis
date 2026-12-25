@@ -21,6 +21,9 @@ pub(crate) const INKLING_INVOKE: &str = "<|content_invoke_tool_json|>";
 /// another, after optional text; a value holding `<`, `&` or a newline is a `<![CDATA[…]]>` block.
 const MINICPM_OPEN: &str = "<function name=\"";
 const MINICPM_CLOSE: &str = "</function>";
+/// Muse Glimmer: one or more `<atem:invoke name="TOOL">` blocks inside `<atem:function_calls>`.
+const ATEM_OPEN: &str = "<atem:function_calls>";
+const ATEM_CLOSE: &str = "</atem:function_calls>";
 /// Part of the tool guidelines the MiniCPM5 chat template writes when tools are offered.
 pub const MINICPM_TOOL_GUIDE: &str = "<function name=\"function-name\"><param name=\"param-name\">";
 /// Part of the tool guidelines the Qwen4 chat template writes when tools are offered. Qwen4
@@ -72,6 +75,9 @@ pub fn parse(response: &str) -> Result<Vec<ToolCall>> {
 /// Parse an already channel-separated answer, without lexical reasoning removal.
 pub fn parse_answer(response: &str) -> Result<Vec<ToolCall>> {
     let response = response.trim();
+    if response.contains(ATEM_OPEN) {
+        return parse_muse_calls(response);
+    }
     if response.contains(INKLING_INVOKE) {
         return parse_inkling_calls(response);
     }
@@ -88,6 +94,75 @@ pub fn parse_answer(response: &str) -> Result<Vec<ToolCall>> {
         return parse_minicpm_calls(&response[start..]);
     }
     Ok(Vec::new())
+}
+
+/// Muse Glimmer ATEM calls: visible text may precede the first `<atem:function_calls>` block.
+fn parse_muse_calls(response: &str) -> Result<Vec<ToolCall>> {
+    let mut input = &response[response
+        .find(ATEM_OPEN)
+        .context("missing Muse tool call block")?..];
+    let mut calls = Vec::new();
+    while !input.trim().is_empty() {
+        input = input.trim_start();
+        let body = input
+            .strip_prefix(ATEM_OPEN)
+            .context("ordinary text mixed with a Muse tool call; nothing executed")?;
+        let (block, after) = body
+            .split_once(ATEM_CLOSE)
+            .context("unfinished Muse tool call; nothing executed")?;
+        let mut rest = block;
+        while !rest.trim_start().is_empty() {
+            rest = rest.trim_start();
+            let invoke = rest
+                .strip_prefix("<atem:invoke name=\"")
+                .context("malformed Muse tool invocation")?;
+            let (name, after_name) = invoke
+                .split_once("\">")
+                .context("malformed Muse tool invocation name")?;
+            ensure!(
+                !name.is_empty()
+                    && name.len() <= 256
+                    && name.chars().all(|c| tool_name_char(c) || c == ':'),
+                "invalid tool name"
+            );
+            let mut tail = after_name;
+            let mut arguments = Map::new();
+            loop {
+                tail = tail.trim_start();
+                if let Some(after) = tail.strip_prefix("</atem:invoke>") {
+                    tail = after;
+                    break;
+                }
+                let param = tail
+                    .strip_prefix("<atem:parameter name=\"")
+                    .context("malformed Muse tool parameter")?;
+                let (key, after_key) = param
+                    .split_once("\">")
+                    .context("malformed Muse tool parameter name")?;
+                ensure!(
+                    !key.is_empty() && !key.contains(['<', '>', '"']),
+                    "invalid function parameter name"
+                );
+                let (value, after_value) = after_key
+                    .split_once("</atem:parameter>")
+                    .context("unfinished Muse tool parameter")?;
+                ensure!(value.len() <= 65_536, "tool payload too large");
+                ensure!(
+                    arguments.insert(key.into(), minicpm_value(value)).is_none(),
+                    "duplicate function parameter"
+                );
+                tail = after_value;
+            }
+            rest = tail;
+            calls.push(ToolCall {
+                name: name.into(),
+                arguments: Value::Object(arguments),
+            });
+        }
+        input = after;
+    }
+    ensure!(!calls.is_empty(), "tool marker contained no calls");
+    Ok(calls)
 }
 
 /// Start of the first MiniCPM5 call: the marker at the start of the answer or of a line (the
@@ -181,6 +256,12 @@ pub fn without_calls(response: &str) -> String {
         && parse_minicpm_calls(&text[start..]).is_ok()
     {
         text.truncate(start);
+    }
+    if let Some(start) = text.find(ATEM_OPEN) {
+        let suffix = &text[start..];
+        if parse_muse_calls(suffix).is_ok() {
+            text.truncate(start);
+        }
     }
     for (open, close) in [
         (PYTHON_OPEN, PYTHON_CLOSE),
@@ -795,6 +876,8 @@ pub struct StreamFilter {
     /// Qwen4 and LFM3: the same, from a `<tool_call>` anywhere in the text.
     qwen4: bool,
     lfm3: bool,
+    /// Muse Glimmer: visible text up to `<atem:function_calls>`, calls kept in tool_text.
+    muse: bool,
     /// Whether the held text starts a line (nothing shown yet, or the shown text ended one).
     line_start: bool,
     /// Whether text other than whitespace was shown: whitespace before a first call is not.
@@ -818,6 +901,7 @@ impl StreamFilter {
             minicpm: false,
             qwen4: false,
             lfm3: false,
+            muse: false,
             line_start: true,
             shown_text: false,
         }
@@ -833,6 +917,8 @@ impl StreamFilter {
                 lfm3: true,
                 ..Self::qwen4()
             }
+        } else if rendered.contains(ATEM_OPEN) {
+            Self::muse()
         } else if rendered.contains("<|message_system|>tool_declare<|content_xml|>") {
             Self::inkling()
         } else if rendered.contains(MINICPM_TOOL_GUIDE) {
@@ -866,6 +952,14 @@ impl StreamFilter {
     /// Flush the last visible fragment and leave just the calls for the parser.
     pub fn finish_answer(&mut self, answer: &mut String) -> Vec<String> {
         let mut visible = self.finish();
+        if self.muse {
+            if let Some(start) = answer.find(ATEM_OPEN) {
+                answer.drain(..start);
+            } else {
+                answer.clear();
+            }
+            return visible;
+        }
         if !self.qwen4 {
             return visible;
         }
@@ -941,6 +1035,33 @@ impl StreamFilter {
         }
     }
 
+    /// Filter for prompts whose Muse Glimmer template declares `<atem:function_calls>`.
+    pub fn muse() -> Self {
+        Self {
+            muse: true,
+            ..Self::new()
+        }
+    }
+
+    fn feed_muse(&mut self, visible: &mut Vec<String>) {
+        if self.inside {
+            self.buffer.clear();
+            return;
+        }
+        if let Some(position) = self.buffer.find(ATEM_OPEN) {
+            if position > 0 {
+                visible.push(self.buffer[..position].to_owned());
+            }
+            self.buffer.clear();
+            self.inside = true;
+            return;
+        }
+        let held = marker_suffix_start(self.buffer.as_bytes(), ATEM_OPEN.as_bytes());
+        if held > 0 {
+            visible.push(self.buffer.drain(..held).collect());
+        }
+    }
+
     /// Filter for prompts that offer tools in the Qwen4 format (`QWEN4_TOOL_GUIDE`).
     pub fn qwen4() -> Self {
         Self {
@@ -1009,6 +1130,10 @@ impl StreamFilter {
     pub fn feed(&mut self, text: &str) -> Vec<String> {
         self.buffer.push_str(text);
         let mut visible = Vec::new();
+        if self.muse {
+            self.feed_muse(&mut visible);
+            return visible;
+        }
         if self.inkling {
             self.feed_inkling(&mut visible);
             return visible;

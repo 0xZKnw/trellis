@@ -170,6 +170,10 @@ pub mod minicpm5;
 #[cfg(feature = "mlx")]
 pub mod moe;
 pub mod mtp;
+#[cfg(feature = "mlx")]
+pub mod muse_dflash;
+#[cfg(feature = "mlx")]
+pub mod muse_glimmer;
 #[cfg(any(all(target_os = "macos", feature = "direct-metal"), test, kani))]
 mod native_executor;
 pub mod nemochonk;

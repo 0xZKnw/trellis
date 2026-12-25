@@ -499,6 +499,13 @@ impl ChatTokenizer {
                         | "<|content_thinking|>"
                         | "<|content_text|>"
                         | "<|end_message|>"
+                        // Muse Glimmer message structure (see streaming::ThinkingSplitter)
+                        | "<|start|>"
+                        | "<|message|>"
+                        | "<|eom|>"
+                        | "<|eot|>"
+                        | "<|begin_of_text|>"
+                        | "<|end_of_text|>"
                 )
             })
             .map(|(id, token)| (id, token.content))

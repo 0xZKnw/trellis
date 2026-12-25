@@ -203,8 +203,10 @@ dérive de protocole, `request_id` inattendu ou événement inconnu donne
   demande l’annulation par `SIGUSR1` et vide les événements restants du bridge.
   Une déconnexion dans la file retire uniquement la requête concernée.
 - Après timeout, EOF ou erreur de protocole, le moteur est marqué indisponible
-  (`503 engine_unavailable`) et le serveur doit être redémarré. Le processus
-  enfant n'est récolté qu'à l'arrêt du serveur.
+  (`503 engine_unavailable`), puis le serveur tente automatiquement jusqu’à
+  5 redémarrages avec backoff borné (`2..30 s`, compteur réinitialisé après
+  60 s de santé) tout en gardant la boucle HTTP active ; l’ancien processus
+  est arrêté proprement via `shutdown()`.
 - Le streaming interroge le tube du bridge par pas de 5 ms pendant un tour actif
   (pas de thread par connexion ; le tube n'est pas enregistré dans le reactor).
 - Pas de TLS, pas d'accès réseau externe.

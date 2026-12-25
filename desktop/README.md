@@ -26,9 +26,9 @@ make audit
 codesign --verify --deep --strict "dist/Trellis Blood.app"
 ```
 
-`dist/Trellis Blood.app` contains `trellis` (5.2 MiB, 16 system deps),
-`lfm3_blood` (4.8 MiB, 7 system deps) and `trellis-server` (1.2 MiB, 1 system
-dep) in `Contents/MacOS` (24 system-only dependencies total, zero Python, MLX,
+`dist/Trellis Blood.app` contains `trellis` (5.3 MiB, 19 system deps),
+`lfm3_blood` (4.9 MiB, 7 system deps) and `trellis-server` (1.2 MiB, 1 system
+dep) in `Contents/MacOS` (27 system-only dependencies total, zero Python, MLX,
 Rune or Pi runtime). The build uses Python, the macOS SDK, the
 Blood compiler and the Apple signing tools. The application uses native
 Blood executables and macOS system frameworks. The audit checks linked
@@ -45,11 +45,11 @@ identifier `com.0xzknw.trellis-blood` are for local use. The build leaves
 - Select a local checkpoint on the Models page or set `TRELLIS_BLOOD_MODEL`.
   LFM3 1.7B EXL3 MCG (5 bpw v2 or 8 bpw) can use a LiquidAI BF16 draft
   via `TRELLIS_BLOOD_DFLASH2`. LFM3 takes priority during initial discovery.
-  Muse-Glimmer 1.5 30B EXL3 Mul1 3.0 bpw supports text and image chat on the Agent page
-  up to **32,768** tokens with FP16 KV, 2,048-slot sliding ring buffers,
-  cross-turn prefix reuse, `reasoning_effort`, `Mul1Mpp` and native Metal EXL3
-  vision (50 layers streamed). Select its local folder on the Models page.
-  Project tools, MCP and DFlash remain unavailable for Muse.
+  Muse-Glimmer 1.5 30B EXL3 Mul1 3.0 bpw supports text, image chat, `tool_calls`
+  (`<atem:function_calls>`) and stdio MCP on the Agent page up to **32,768**
+  tokens with FP16 KV, 2,048-slot sliding ring buffers, cross-turn prefix reuse,
+  `reasoning_effort`, `Mul1Mpp` and native Metal EXL3 vision (50 layers streamed).
+  DFlash remains LFM3-only.
   Mistral 5 Nano (NemoChonk turboderp or WynnD QAD), Qwen4 35B-A3B and
   Cyber-Frost 35B use sharded EXL3 Mul1 weights. The desktop does not hard-cap
   a family at 2,048 tokens: it passes the requested context to the engine,
@@ -109,7 +109,7 @@ identifier `com.0xzknw.trellis-blood` are for local use. The build leaves
   A completed run contributes measurements even if the other model fails.
   Time to first text starts at request submission and excludes model loading.
   The local vote requires two nonempty completed answers and resets on a new
-  comparison. Comparing reasoning targets on one model is unavailable.
+  comparison, plus same-model reasoning-effort comparison (`brief`/`balanced`/`extended`).
   The optional live test requires `TB_COMPARE_ENGINE`, `TB_COMPARE_A` and
   `TB_COMPARE_B` (absolute executable and two local model paths). Run
   `blood test app --release -k "Native comparison integration real Metal"`
@@ -164,14 +164,15 @@ identifier `com.0xzknw.trellis-blood` are for local use. The build leaves
   General holds language, resume-last-task, native macOS background
   notifications (`UNUserNotificationCenter`), the native `NSStatusItem`
   menu bar item and the global `⌥⇧Space` show/hide hotkey (`Carbon`
-  HIToolbox, no Accessibility permission prompt). Automatic MTP
-  calibration remains unavailable.
+  HIToolbox, no Accessibility permission prompt). Activity exposes live MTP
+  auto-calibration across depths `0..3` on Qwen4/Cyber-Frost, and the composer
+  includes native macOS microphone dictation (`Speech.framework` + `AVAudioEngine`).
   Connections holds the session Hugging Face token field, the direct
   asynchronous HTTPS Hugging Face repo downloader (`NSURLSession`, strict
   HTTPS-only, live file/byte progress and Cancel) and MCP preference;
   Privacy shows local processing and image autosave; Updates chooses the
   stable/beta channel and runs a strict HTTPS asynchronous GitHub Releases check.
-  Quantization Studio and `--reference-image` editing remain unavailable.
+  Quantization Studio remains outside this zero-Python runtime.
 - Settings → Conversations imports missing tasks from native or Rune v1/v2
   snapshots and manages memories (stored atomically in
   `workspace.json.memories.json`, 64 entries / 4000 characters max). History
@@ -254,11 +255,12 @@ Reference and SVG source checks validate file type and size. On **Generate an im
 `Qwen-Image-2.1-Turbo-EXL3-4bit` checkpoint (with local `text_encoder`, `vae`
 and `processor` weights in the Hugging Face cache) launches `lfm3_blood image`
 through the shared local transport with live step progress (`step/steps`),
-`SIGUSR1` cancellation and automatic History saving (when **Save generated
+`SIGUSR1` cancellation, native AppKit PNG preview (also in **History** and
+**Image to SVG** source) and automatic History saving (when **Save generated
 images** is enabled). Missing Turbo or Unlimited-SVG packages download
 asynchronously via strict HTTPS-only `NSURLSession` with live progress,
-SHA-256 verification and Cancel. Reference-image editing remains gated until
-ported natively. The engine command `image-info MODEL_DIR` checks checkpoint
+SHA-256 verification and Cancel. Turbo also supports `--reference-image PATH`
+Img2Img editing via the native Metal VAE encoder. The engine command `image-info MODEL_DIR` checks checkpoint
 metadata without running inference. On the **Image to SVG** tab, selecting an installed `Unlimited-SVG-EXL3-8bpw` checkpoint and
 a validated source image launches `lfm3_blood svg` through the shared local
 transport with live token progress, `SIGUSR1` cancellation, code toggle and

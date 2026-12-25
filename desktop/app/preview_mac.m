@@ -1,12 +1,15 @@
 // Native host for the single preview surface declared by Blood. All routing,
 // source selection and layout are owned by the conversation view.
 #import <AppKit/AppKit.h>
+#import <AVFoundation/AVFoundation.h>
 #import <Carbon/Carbon.h>
 #import <Foundation/Foundation.h>
+#import <Speech/Speech.h>
 #import <UserNotifications/UserNotifications.h>
 #import <WebKit/WebKit.h>
 #include <fcntl.h>
 #include <stdint.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 extern void *blood_mac_nswindow(uint64_t host);
@@ -165,6 +168,94 @@ void trellis_code_present(uint64_t host, const uint8_t *key, uint64_t keyLen,
         activePreview.frame = frame;
         activePreview.web.frame = NSOffsetRect(rect, -NSMinX(mask), -NSMinY(mask));
         if (fresh) [activePreview loadPage:source];
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Native AppKit PNG/image preview overlay (Générer / Historique / SVG source).
+// ---------------------------------------------------------------------------
+
+static NSView *activeImageHost;
+static NSImageView *activeImageView;
+static NSString *activeImagePath;
+static off_t activeImageSize = -1;
+static time_t activeImageMtime = 0;
+
+void trellis_image_hide(void) {
+    activeImageHost.hidden = YES;
+}
+
+void trellis_image_detach(void) {
+    [activeImageView removeFromSuperview];
+    [activeImageHost removeFromSuperview];
+    activeImageView = nil;
+    activeImageHost = nil;
+    activeImagePath = nil;
+    activeImageSize = -1;
+    activeImageMtime = 0;
+}
+
+void trellis_image_present(uint64_t host, const uint8_t *pathBytes, uint64_t pathLen,
+                           float x, float y, float w, float h,
+                           float cx, float cy, float cw, float ch) {
+    @autoreleasepool {
+        NSWindow *window = (__bridge NSWindow *)blood_mac_nswindow(host);
+        NSView *root = window.contentView;
+        if (!root || !pathBytes || !pathLen) { trellis_image_detach(); return; }
+        NSRect rect = NSMakeRect(x, y, w, h);
+        NSRect mask = NSIntersectionRect(rect, root.bounds);
+        if (cw > 0 && ch > 0) mask = NSIntersectionRect(mask, NSMakeRect(cx, cy, cw, ch));
+        if (NSIsEmptyRect(mask)) { trellis_image_hide(); return; }
+
+        NSString *path = [[NSString alloc] initWithBytes:pathBytes length:pathLen encoding:NSUTF8StringEncoding];
+        if (!path.length || ![path hasPrefix:@"/"]) { trellis_image_detach(); return; }
+
+        struct stat st;
+        int fd = open(path.fileSystemRepresentation, O_RDONLY | O_NOFOLLOW);
+        if (fd < 0 || fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 || st.st_size > 64 * 1024 * 1024) {
+            if (fd >= 0) close(fd);
+            trellis_image_detach();
+            return;
+        }
+        BOOL fresh = activeImageHost.superview != root || ![activeImagePath isEqualToString:path] ||
+                     activeImageSize != st.st_size || activeImageMtime != st.st_mtimespec.tv_sec;
+        if (fresh) {
+            NSMutableData *data = [NSMutableData dataWithLength:(NSUInteger)st.st_size];
+            uint8_t *dst = (uint8_t *)data.mutableBytes;
+            size_t left = (size_t)st.st_size;
+            while (left > 0) {
+                ssize_t r = read(fd, dst, left);
+                if (r <= 0) break;
+                dst += r;
+                left -= (size_t)r;
+            }
+            close(fd);
+            if (left != 0) { trellis_image_detach(); return; }
+            NSImage *img = [[NSImage alloc] initWithData:data];
+            if (!img) { trellis_image_detach(); return; }
+            if (!activeImageHost || activeImageHost.superview != root) {
+                trellis_image_detach();
+                activeImageHost = [[NSView alloc] initWithFrame:mask];
+                activeImageHost.wantsLayer = YES;
+                activeImageHost.layer.masksToBounds = YES;
+                activeImageView = [[NSImageView alloc] initWithFrame:activeImageHost.bounds];
+                activeImageView.imageScaling = NSImageScaleProportionallyUpOrDown;
+                activeImageView.imageAlignment = NSImageAlignCenter;
+                [activeImageHost addSubview:activeImageView];
+                [root addSubview:activeImageHost];
+            }
+            activeImageView.image = img;
+            activeImagePath = [path copy];
+            activeImageSize = st.st_size;
+            activeImageMtime = st.st_mtimespec.tv_sec;
+        } else {
+            close(fd);
+        }
+        activeImageHost.hidden = NO;
+        NSRect frame = mask;
+        if (!root.isFlipped) frame.origin.y = NSHeight(root.bounds) - NSMaxY(mask);
+        activeImageHost.frame = frame;
+        activeImageView.frame = NSOffsetRect(rect, -NSMinX(mask), -NSMinY(mask));
     }
 }
 
@@ -677,4 +768,135 @@ void trellis_mac_https_release(uint32_t handle) {
     }
     [lock unlock];
     if (stillRunning) trellis_mac_https_cancel(handle);
+}
+
+// ---------------------------------------------------------------------------
+// Native macOS microphone dictation (Speech.framework + AVAudioEngine).
+// ---------------------------------------------------------------------------
+
+static NSLock *gDictLock;
+static AVAudioEngine *gDictAudio;
+static SFSpeechRecognizer *gDictRec;
+static SFSpeechAudioBufferRecognitionRequest *gDictReq;
+static SFSpeechRecognitionTask *gDictTask;
+static NSString *gDictText = @"";
+static int32_t gDictState = 0; // 0 = idle, 1 = listening, -1 = denied/unavailable
+
+static void trellis_dict_init_lock(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ gDictLock = [NSLock new]; });
+}
+
+void trellis_mac_dictation_stop(void) {
+    trellis_dict_init_lock();
+    AVAudioEngine *audio = nil;
+    SFSpeechAudioBufferRecognitionRequest *req = nil;
+    SFSpeechRecognitionTask *task = nil;
+    [gDictLock lock];
+    audio = gDictAudio; gDictAudio = nil;
+    req = gDictReq; gDictReq = nil;
+    task = gDictTask; gDictTask = nil;
+    if (gDictState == 1) gDictState = 0;
+    [gDictLock unlock];
+    if (audio) {
+        [audio.inputNode removeTapOnBus:0];
+        [audio stop];
+    }
+    if (req) [req endAudio];
+    if (task) [task cancel];
+}
+
+int32_t trellis_mac_dictation_start(const uint8_t *localeBytes, uint64_t localeLen) {
+    @autoreleasepool {
+        trellis_dict_init_lock();
+        trellis_mac_dictation_stop();
+        if (![[NSBundle mainBundle] bundleIdentifier]) {
+            [gDictLock lock]; gDictState = -1; [gDictLock unlock];
+            return -1;
+        }
+        NSString *locStr = (localeBytes && localeLen > 0)
+            ? [[NSString alloc] initWithBytes:localeBytes length:localeLen encoding:NSUTF8StringEncoding]
+            : @"fr-FR";
+        NSLocale *loc = locStr.length ? [NSLocale localeWithLocaleIdentifier:locStr] : [NSLocale currentLocale];
+        SFSpeechRecognizer *rec = [[SFSpeechRecognizer alloc] initWithLocale:loc];
+        if (!rec || !rec.isAvailable) {
+            [gDictLock lock]; gDictState = -1; [gDictLock unlock];
+            return -1;
+        }
+        [gDictLock lock];
+        gDictText = @"";
+        gDictState = 1;
+        gDictRec = rec;
+        [gDictLock unlock];
+
+        [SFSpeechRecognizer requestAuthorization:^(SFSpeechRecognizerAuthorizationStatus auth) {
+            if (auth != SFSpeechRecognizerAuthorizationStatusAuthorized) {
+                [gDictLock lock]; gDictState = -1; [gDictLock unlock];
+                return;
+            }
+            dispatch_async(dispatch_get_main_queue(), ^{
+                AVAudioEngine *engine = [AVAudioEngine new];
+                SFSpeechAudioBufferRecognitionRequest *req = [SFSpeechAudioBufferRecognitionRequest new];
+                req.shouldReportPartialResults = YES;
+                if (rec.supportsOnDeviceRecognition) req.requiresOnDeviceRecognition = YES;
+                AVAudioInputNode *input = engine.inputNode;
+                AVAudioFormat *fmt = [input outputFormatForBus:0];
+                if (!fmt || fmt.sampleRate <= 0 || fmt.channelCount == 0) {
+                    [gDictLock lock]; gDictState = -1; [gDictLock unlock];
+                    return;
+                }
+                [input installTapOnBus:0 bufferSize:1024 format:fmt block:^(AVAudioPCMBuffer *buf, AVAudioTime *when) {
+                    (void)when;
+                    [req appendAudioPCMBuffer:buf];
+                }];
+                [engine prepare];
+                NSError *err = nil;
+                if (![engine startAndReturnError:&err]) {
+                    [input removeTapOnBus:0];
+                    [gDictLock lock]; gDictState = -1; [gDictLock unlock];
+                    return;
+                }
+                SFSpeechRecognitionTask *task = [rec recognitionTaskWithRequest:req resultHandler:^(SFSpeechRecognitionResult *res, NSError *taskErr) {
+                    [gDictLock lock];
+                    if (res && res.bestTranscription.formattedString.length) {
+                        gDictText = [res.bestTranscription.formattedString copy];
+                    }
+                    if (taskErr || (res && res.isFinal)) {
+                        if (gDictState == 1) gDictState = 0;
+                    }
+                    [gDictLock unlock];
+                    if (taskErr || (res && res.isFinal)) {
+                        trellis_mac_dictation_stop();
+                    }
+                }];
+                [gDictLock lock];
+                gDictAudio = engine;
+                gDictReq = req;
+                gDictTask = task;
+                [gDictLock unlock];
+            });
+        }];
+        return 1;
+    }
+}
+
+int32_t trellis_mac_dictation_state(void) {
+    trellis_dict_init_lock();
+    [gDictLock lock];
+    int32_t st = gDictState;
+    [gDictLock unlock];
+    return st;
+}
+
+uint64_t trellis_mac_dictation_copy_text(uint8_t *outBuf, uint64_t outCap) {
+    trellis_dict_init_lock();
+    if (!outBuf || outCap == 0) return 0;
+    [gDictLock lock];
+    NSData *utf8 = [gDictText dataUsingEncoding:NSUTF8StringEncoding];
+    [gDictLock unlock];
+    if (!utf8 || utf8.length == 0) return 0;
+    uint64_t n = (uint64_t)utf8.length;
+    if (n > outCap) n = outCap;
+    memcpy(outBuf, utf8.bytes, (size_t)n);
+    return n;
 }

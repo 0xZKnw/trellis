@@ -222,3 +222,73 @@ int32_t bm_image_write_png_rgba(const uint8_t *path_ptr, size_t path_len,
         return 0;
     }
 }
+
+// Decode any ImageIO-supported image (EXIF-oriented, white background for
+// alpha), resize with high-quality interpolation to exact target (w, h), and
+// write straight RGBA8 pixels into out_ptr. Returns 0 on success.
+int32_t bm_image_decode_rgba_resized(const uint8_t *path_ptr, size_t path_len,
+                                     uint64_t width, uint64_t height,
+                                     uint8_t *out_ptr, size_t out_len) {
+    if (!path_ptr || path_len == 0 || !out_ptr || width == 0 || height == 0) return -1;
+    if (width > 4096 || height > 4096) return -2;
+    uint64_t expected = width * height * 4ULL;
+    if ((uint64_t)out_len != expected) return -1;
+    @autoreleasepool {
+        NSString *path = [[NSString alloc] initWithBytes:path_ptr length:path_len encoding:NSUTF8StringEncoding];
+        if (!path.length) return -1;
+        NSURL *url = [NSURL fileURLWithPath:path];
+        CGImageSourceRef src = url ? CGImageSourceCreateWithURL((__bridge CFURLRef)url, NULL) : NULL;
+        if (!src || CGImageSourceGetCount(src) == 0) {
+            if (src) CFRelease(src);
+            return -1;
+        }
+        int orientation = 1;
+        CFDictionaryRef props = CGImageSourceCopyPropertiesAtIndex(src, 0, NULL);
+        if (props) {
+            CFNumberRef ori = (CFNumberRef)CFDictionaryGetValue(props, kCGImagePropertyOrientation);
+            if (ori) CFNumberGetValue(ori, kCFNumberIntType, &orientation);
+            CFRelease(props);
+        }
+        CGImageRef img = CGImageSourceCreateImageAtIndex(src, 0, NULL);
+        CFRelease(src);
+        if (!img) return -1;
+        size_t iw = CGImageGetWidth(img), ih = CGImageGetHeight(img);
+        if (iw == 0 || ih == 0 || iw > 16384 || ih > 16384) {
+            CGImageRelease(img);
+            return -2;
+        }
+        size_t ow = iw, oh = ih;
+        CGAffineTransform xform = bm_exif_transform(orientation, iw, ih, &ow, &oh);
+        // First render upright with EXIF orientation onto opaque white.
+        uint8_t *upright = (uint8_t *)malloc(ow * oh * 4ULL);
+        if (!upright) { CGImageRelease(img); return -3; }
+        memset(upright, 255, ow * oh * 4ULL);
+        CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+        CGContextRef c0 = CGBitmapContextCreate(
+            upright, ow, oh, 8, ow * 4ULL, cs,
+            kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+        if (!c0) { free(upright); CGColorSpaceRelease(cs); CGImageRelease(img); return -3; }
+        CGContextConcatCTM(c0, xform);
+        CGContextDrawImage(c0, CGRectMake(0, 0, (CGFloat)iw, (CGFloat)ih), img);
+        CGImageRef oriented = CGBitmapContextCreateImage(c0);
+        CGContextRelease(c0);
+        CGImageRelease(img);
+        free(upright);
+        if (!oriented) { CGColorSpaceRelease(cs); return -3; }
+
+        // Resize to exact (width, height) using high-quality interpolation.
+        memset(out_ptr, 255, out_len);
+        CGContextRef c1 = CGBitmapContextCreate(
+            out_ptr, (size_t)width, (size_t)height, 8, (size_t)(width * 4ULL), cs,
+            kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+        CGColorSpaceRelease(cs);
+        if (!c1) { CGImageRelease(oriented); return -3; }
+        CGContextSetInterpolationQuality(c1, kCGInterpolationHigh);
+        CGContextDrawImage(c1, CGRectMake(0, 0, (CGFloat)width, (CGFloat)height), oriented);
+        CGContextRelease(c1);
+        CGImageRelease(oriented);
+        // Force opaque alpha channel (RGB was composited on white).
+        for (size_t i = 3; i < out_len; i += 4) out_ptr[i] = 255;
+        return 0;
+    }
+}

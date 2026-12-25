@@ -32,7 +32,7 @@ including `config.json`, `generation_config.json` and `tokenizer.json`.
 Supports direct text replies, chat history, `reasoning_effort`, FP16 KV cache,
 2,048-slot sliding ring buffers, cross-turn prefix reuse, `Mul1Mpp` prefill
 up to **32,768** tokens, and native Metal EXL3 vision (`lfm3/muse_vision.blood`,
-50 layers streamed). Tool calls and MCP remain unavailable on Muse.
+50 layers streamed), `tool_calls` (`<atem:function_calls>`) and stdio MCP (`set_mcp`).
 
 Keep the index and all its shards together. The engine validates headers,
 keeps the active expert weights in reusable Metal buffers and reads the
@@ -48,7 +48,7 @@ and answer share this budget. Request a smaller allocation with
 | LFM3 1.7B (5/8 bpw) | 262,144 | hybrid | DFlash2 (`--dflash2`), stdio MCP (`set_mcp`) |
 | Mistral 5 Nano (`turboderp` / `WynnD QAD`) | 327,680 | DSA + prefix cache | `reasoning_effort`, `tool_calls`, `json_schema`, stdio MCP (`set_mcp`), native Metal EXL3 Pixtral vision (`lfm3/nano_vision.blood`, 30 layers streamed; 0 audio tensors in local exports) |
 | Qwen4 and Cyber-Frost 35B | 262,144 | QSA (40/40 resident on 24 GiB Macs via 18 GiB auto budget) | opt-in MTP (`--mtp`, `set_mtp`), `reasoning_effort`, `tool_calls`, `json_schema`, stdio MCP (`set_mcp`), native BF16 Metal vision + interleaved M-RoPE (`lfm3/q4_vision.blood`) |
-| Muse-Glimmer 1.5 30B | 32,768 | 2,048-slot sliding ring; global every 4th layer; FP16 KV | `reasoning_effort`, prefix reuse, `Mul1Mpp`, native Metal EXL3 vision (`lfm3/muse_vision.blood`, 50 layers streamed) |
+| Muse-Glimmer 1.5 30B | 32,768 | 2,048-slot sliding ring; global every 4th layer; FP16 KV | `reasoning_effort`, prefix reuse, `Mul1Mpp`, `tool_calls`, stdio MCP (`set_mcp`), native Metal EXL3 vision (`lfm3/muse_vision.blood`, 50 layers streamed) |
 | LFM2.5-Embedding-350M | — | Bidirectional BF16, Metal 4 MPP `matmul2d` `32×64` | Native embeddings (`/v1/embeddings` float & base64, `/api/embed`, `/api/embeddings`) |
 | Unlimited-SVG 8 bpw | — | DeepEncoder SAM + CLIP-L + DeepSeek-V2 MoE | Image-to-SVG byte-for-byte identical to Rust (`test_rgba.png`: 8.87 s cold M5) |
 | Qwen-Image-2.1 Turbo EXL3 4-bit | — | Qwen3-VL Q4 text encoder + 32-block EXL3 DiT (Metal 4 MPP) + RGBA VAE | Native text-to-image (`512×512`, 8 steps: **39.68 s** M5; zero Python/MLX) |
@@ -83,9 +83,9 @@ checkpoint and checks auxiliary weight availability (`text_encoder`, `vae`,
 `Qwen3-VL` MLX 4-bit affine text encoder (36 streamed layers), `QwenImage21`
 32-block EXL3 4-bit DiT with Metal 4 MPP `matmul2d`, FWHT-128 Hadamard
 rotations, cached `t=0` text-prefix K/V, barrier-free `simd_sum` FlashAttention,
-8-step `Qwen21TurboScheduler`, and `QwenImage21VAE` RGBA decoder with atomic
+8-step `Qwen21TurboScheduler`, and `QwenImage21VAE` RGBA encoder/decoder with atomic
 ImageIO PNG output (`512×512` cold M5: **39.68 s** EN, **39.85 s** FR;
-Turbo-only, `--reference-image` editing remains unimplemented).
+Turbo-only; supports `--reference-image PATH --strength F` Img2Img editing).
 
 `lfm3_blood svg-info MODEL_DIR` inspects Unlimited-SVG checkpoint metadata.
 `lfm3_blood svg MODEL_DIR --image PATH` runs native image-to-SVG generation on

@@ -1,0 +1,991 @@
+/// Native Metal BF16 bidirectional LFM2 encoder (`Lfm2BidirectionalModel`,
+/// e.g. `LFM2.5-Embedding-350M`).
+///
+/// Matches Trellis 3.0.9's embedding bridge contract:
+///   - `ready` advertises `embeddings_supported: true`, `chat_supported: false`,
+///     `embedding_dimensions`, `context_limit` and `model_context_limit`.
+///   - `embed` requests accept `input: [str]` and optional `truncate: bool`
+///     (default true), tokenize every text first, return unit-length `f64`
+///     vectors in `embeddings` event (`data`, `prompt_tokens`), and honor
+///     `SIGUSR1` cancellation.
+namespace lfm3
+
+priv const EMB_MAX_MODEL_BYTES: u64 = 1_500_000_000u64
+
+priv const EMB_MSL: str = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+static inline float emb_bf16(ushort bits) {
+    return as_type<float>(uint(bits) << 16u);
+}
+
+kernel void emb_gather(
+    device const ushort *table [[buffer(0)]],
+    device const uint *ids [[buffer(1)]],
+    device float *out [[buffer(2)]],
+    constant uint *cfg [[buffer(3)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint col = gid.x;
+    uint row = gid.y;
+    uint n = cfg[0];
+    uint dim = cfg[1];
+    if (row >= n || col >= dim) return;
+    ulong tok = ulong(ids[row]);
+    out[ulong(row) * dim + col] = emb_bf16(table[tok * dim + col]);
+}
+
+kernel void emb_rmsnorm(
+    device const float *x [[buffer(0)]],
+    device const ushort *w [[buffer(1)]],
+    device float *y [[buffer(2)]],
+    constant uint *cfg [[buffer(3)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]]
+) {
+    uint dim = cfg[0];
+    uint head_mod = cfg[1];
+    float eps = as_type<float>(cfg[2]);
+    uint w_off = (head_mod > 0u) ? ((tgid % head_mod) * dim) : 0u;
+    device const float *xr = x + ulong(tgid) * dim;
+    device float *yr = y + ulong(tgid) * dim;
+    threadgroup float red[64];
+    float acc = 0.0f;
+    for (uint i = tid; i < dim; i += 64u) {
+        float v = xr[i];
+        acc += v * v;
+    }
+    red[tid] = acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint s = 32u; s > 0u; s >>= 1u) {
+        if (tid < s) red[tid] += red[tid + s];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    float inv = rsqrt(red[0] / float(dim) + eps);
+    for (uint i = tid; i < dim; i += 64u) {
+        yr[i] = xr[i] * inv * emb_bf16(w[w_off + i]);
+    }
+}
+
+// Tiled FP32-accum GEMM: Y[M, N] = X[M, K] @ W[N, K]^T (W stored raw BF16).
+// cfg = [M, K, N, mode] where mode=0 overwrites Y, mode=1 adds to Y.
+kernel void emb_gemm_bf16(
+    device const float *x [[buffer(0)]],
+    device const ushort *w [[buffer(1)]],
+    device float *y [[buffer(2)]],
+    constant uint *cfg [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 tid [[thread_position_in_threadgroup]]
+) {
+    uint M = cfg[0];
+    uint K = cfg[1];
+    uint N = cfg[2];
+    uint mode = cfg[3];
+    uint row = tgid.y * 16u + tid.y;
+    uint col = tgid.x * 16u + tid.x;
+    threadgroup float As[16][16];
+    threadgroup float Bs[16][16];
+    float acc = 0.0f;
+    for (uint kb = 0u; kb < K; kb += 16u) {
+        uint kx = kb + tid.x;
+        uint kw = kb + tid.y;
+        uint brow = tgid.x * 16u + tid.x;
+        As[tid.y][tid.x] = (row < M && kx < K) ? x[ulong(row) * K + kx] : 0.0f;
+        Bs[tid.y][tid.x] = (brow < N && kw < K) ? emb_bf16(w[ulong(brow) * K + kw]) : 0.0f;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint j = 0u; j < 16u; j++) {
+            acc = fma(As[tid.y][j], Bs[j][tid.x], acc);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (row < M && col < N) {
+        ulong idx = ulong(row) * N + col;
+        y[idx] = (mode == 1u) ? (y[idx] + acc) : acc;
+    }
+}
+
+// Non-causal Lfm2ShortConv: k=3, pad=1, groups=dim.
+// bcx is [n, 3 * dim] packed as [B | C | x].
+kernel void emb_shortconv(
+    device const float *bcx [[buffer(0)]],
+    device const ushort *w [[buffer(1)]],
+    device float *out [[buffer(2)]],
+    constant uint *cfg [[buffer(3)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint col = gid.x;
+    uint row = gid.y;
+    uint n = cfg[0];
+    uint dim = cfg[1];
+    if (row >= n || col >= dim) return;
+    ulong stride = ulong(3u * dim);
+    float acc = 0.0f;
+    for (int k = 0; k < 3; k++) {
+        int src_r = int(row) + k - 1;
+        if (src_r >= 0 && src_r < int(n)) {
+            ulong base = ulong(src_r) * stride;
+            float b = bcx[base + col];
+            float xv = bcx[base + 2u * dim + col];
+            acc = fma(emb_bf16(w[ulong(col) * 3u + uint(k)]), b * xv, acc);
+        }
+    }
+    float c = bcx[ulong(row) * stride + dim + col];
+    out[ulong(row) * dim + col] = c * acc;
+}
+
+// Split-half rotate_half RoPE applied in-place to Q [n, Hq*hd] and K [n, Hkv*hd].
+// cfg = [n, Hq, Hkv, hd, theta_bits]
+kernel void emb_rope(
+    device float *q [[buffer(0)]],
+    device float *k [[buffer(1)]],
+    constant uint *cfg [[buffer(2)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]]
+) {
+    uint row = tgid.x;
+    uint head = tgid.y;
+    uint n = cfg[0];
+    uint hq = cfg[1];
+    uint hkv = cfg[2];
+    uint hd = cfg[3];
+    uint half_hd = hd >> 1u;
+    if (row >= n || tid >= half_hd) return;
+    float theta = as_type<float>(cfg[4]);
+    float inv_freq = pow(theta, -float(2u * tid) / float(hd));
+    float angle = float(row) * inv_freq;
+    float cs = cos(angle);
+    float sn = sin(angle);
+    if (head < hq) {
+        ulong base = (ulong(row) * hq + head) * hd;
+        float x1 = q[base + tid];
+        float x2 = q[base + tid + half_hd];
+        q[base + tid] = x1 * cs - x2 * sn;
+        q[base + tid + half_hd] = x1 * sn + x2 * cs;
+    }
+    if (head < hkv) {
+        ulong base = (ulong(row) * hkv + head) * hd;
+        float x1 = k[base + tid];
+        float x2 = k[base + tid + half_hd];
+        k[base + tid] = x1 * cs - x2 * sn;
+        k[base + tid + half_hd] = x1 * sn + x2 * cs;
+    }
+}
+
+// Bidirectional GQA attention with online softmax in FP32.
+// Grid: (Hq, n, 1), threadgroup: (hd, 1, 1) with hd <= 128.
+// cfg = [n, Hq, Hkv, hd]
+kernel void emb_attn(
+    device const float *q [[buffer(0)]],
+    device const float *k [[buffer(1)]],
+    device const float *v [[buffer(2)]],
+    device float *out [[buffer(3)]],
+    constant uint *cfg [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]]
+) {
+    uint h = tgid.x;
+    uint row = tgid.y;
+    uint n = cfg[0];
+    uint hq = cfg[1];
+    uint hkv = cfg[2];
+    uint hd = cfg[3];
+    uint groups = hq / hkv;
+    uint kvh = h / groups;
+    float scale = rsqrt(float(hd));
+    float q_val = q[(ulong(row) * hq + h) * hd + tid];
+    threadgroup float red[128];
+    float m = -INFINITY;
+    float l = 0.0f;
+    float acc = 0.0f;
+    for (uint t = 0u; t < n; t++) {
+        ulong kv_base = (ulong(t) * hkv + kvh) * hd;
+        red[tid] = q_val * k[kv_base + tid];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint s = 64u; s > 0u; s >>= 1u) {
+            if (tid < s && (tid + s) < hd) {
+                red[tid] += red[tid + s];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        float score = red[0] * scale;
+        float m_new = max(m, score);
+        float alpha = (l == 0.0f) ? 0.0f : exp(m - m_new);
+        float p = exp(score - m_new);
+        l = l * alpha + p;
+        acc = acc * alpha + p * v[kv_base + tid];
+        m = m_new;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    out[(ulong(row) * hq + h) * hd + tid] = (l > 0.0f) ? (acc / l) : 0.0f;
+}
+
+kernel void emb_silu_mul(
+    device const float *gate [[buffer(0)]],
+    device const float *up [[buffer(1)]],
+    device float *out [[buffer(2)]],
+    constant uint *cfg [[buffer(3)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    uint total = cfg[0];
+    if (gid >= total) return;
+    float g = gate[gid];
+    out[gid] = (g / (1.0f + exp(-g))) * up[gid];
+}
+"#
+
+priv struct EmbLayer {
+    is_attn: bool,
+    op_norm: metal.Buffer,
+    ffn_norm: metal.Buffer,
+    w1: metal.Buffer,
+    w2: metal.Buffer,
+    w3: metal.Buffer,
+    // Conv weights (valid when !is_attn) or unused 2-byte dummy buffers
+    conv_in: Option<metal.Buffer>,
+    conv_k: Option<metal.Buffer>,
+    conv_out: Option<metal.Buffer>,
+    // Attention weights (valid when is_attn)
+    q_proj: Option<metal.Buffer>,
+    k_proj: Option<metal.Buffer>,
+    v_proj: Option<metal.Buffer>,
+    q_norm: Option<metal.Buffer>,
+    k_norm: Option<metal.Buffer>,
+    o_proj: Option<metal.Buffer>,
+}
+
+pub struct EmbedModel {
+    dev: metal.Device,
+    queue: metal.Queue,
+    gather_pipe: metal.Pipeline,
+    rms_pipe: metal.Pipeline,
+    gemm_pipe: metal.Pipeline,
+    conv_pipe: metal.Pipeline,
+    rope_pipe: metal.Pipeline,
+    attn_pipe: metal.Pipeline,
+    silu_pipe: metal.Pipeline,
+    embed_tokens: metal.Buffer,
+    final_norm: metal.Buffer,
+    layers: Vec<EmbLayer>,
+    pub hidden_size: u64,
+    pub intermediate_size: u64,
+    pub num_heads: u64,
+    pub num_kv_heads: u64,
+    pub head_dim: u64,
+    pub vocab_size: u64,
+    pub bos_token_id: u32,
+    pub norm_eps: f32,
+    pub rope_theta: f32,
+    pub context_limit: u64,
+    pub mean_pooling: bool,
+    pub prepend_bos: bool,
+}
+
+/// True when `dir/config.json` describes an `Lfm2BidirectionalModel` retrieval encoder.
+pub fn embed_is_dir(dir: str) -> bool needs { std.sys.Fs } {
+    let cfg_path = std.path.join(dir, "config.json")
+    let raw = try {
+        std.sys.Fs.read_regular_bounded(cfg_path, 4 * 1024 * 1024)?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    let text = try { std.text.from_utf8_slice(raw.view_of())? } catch {
+        std.Malformed { .. } => return false,
+    }
+    let v = try { std.json.decode_value_bytes(text, 32)? } catch {
+        std.json.Bad { .. } => return false,
+    }
+    if v.get_view("architectures") is .Some(arr) && arr.is_array() {
+        for i in 0..arr.len() {
+            if arr.at_view(i) is .Some(item) && item.as_str() == .Some("Lfm2BidirectionalModel") {
+                return true
+            }
+        }
+    }
+    if v.get_view("auto_map") is .Some(am) && am.get_view("AutoModel") is .Some(m) {
+        if m.as_str() is .Some(s) && s.contains("Lfm2BidirectionalModel") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn emb_pipe(dev: metal.Device, lib: metal.Library, name: str) -> metal.Pipeline needs { metal.MetalSys } fails { metal.Error } {
+    let f = lib.new_function(name)?
+    defer f.close()
+    dev.new_pipeline(f)?
+}
+
+priv fn emb_read_json(path: str) -> std.json.Value needs { std.sys.Fs } fails { metal.Error } {
+    let raw = try { std.sys.Fs.read_regular_bounded(path, 4 * 1024 * 1024)? } catch {
+        std.sys.IoError { .. } => fail metal.Error { message: "embed: cannot read $path" },
+    }
+    let text = try { std.text.from_utf8_slice(raw.view_of())? } catch {
+        std.Malformed { .. } => fail metal.Error { message: "embed: invalid UTF-8 in $path" },
+    }
+    try { std.json.decode_value_bytes(text, 32)? } catch {
+        std.json.Bad { .. } => fail metal.Error { message: "embed: invalid JSON in $path" },
+    }
+}
+
+priv fn emb_json_u64(v: std.json.Value, key: str, def: u64) -> u64 {
+    match v.get_view(key) {
+        .Some(x) => x.as_u64() ?? def,
+        .None => def,
+    }
+}
+
+priv fn emb_json_f32(v: std.json.Value, key: str, def: f64) -> f32 {
+    match v.get_view(key) {
+        .Some(x) => (x.as_f64() ?? def).to_f32(),
+        .None => def.to_f32(),
+    }
+}
+
+priv fn emb_load_bf16(
+    dev: metal.Device,
+    mut reader: safetensors.Reader,
+    name: str,
+    want_shape: [u64],
+) -> metal.Buffer needs { std.sys.Fs, metal.MetalSys } fails { metal.Error } {
+    let dt = try { reader.dtype(name)? } catch {
+        safetensors.Error { message } => fail metal.Error { message: "embed: $name: $message" },
+    }
+    if dt != safetensors.DType.BF16 {
+        fail metal.Error { message: "embed: $name expected BF16, got ${dt.name()}" }
+    }
+    let shape = try { reader.shape(name)? } catch {
+        safetensors.Error { message } => fail metal.Error { message: "embed: $name: $message" },
+    }
+    if shape.len() != want_shape.len() {
+        fail metal.Error { message: "embed: $name rank mismatch" }
+    }
+    for i in 0..want_shape.len() {
+        if shape[i] != want_shape[i] {
+            fail metal.Error { message: "embed: $name shape mismatch at dim $i (got ${shape[i]}, want ${want_shape[i]})" }
+        }
+    }
+    let byte_len = try { reader.byte_len(name)? } catch {
+        safetensors.Error { message } => fail metal.Error { message: "embed: $name: $message" },
+    }
+    let buf = dev.new_buffer(byte_len)?
+    errdefer buf.close()
+    let at = 0u64
+    while at < byte_len {
+        let chunk = try { reader.chunk(name, at)? } catch {
+            safetensors.Error { message } => fail metal.Error { message: "embed: $name: $message" },
+        }
+        if chunk.len() == 0u64 {
+            fail metal.Error { message: "embed: $name truncated" }
+        }
+        buf.write(at, chunk)?
+        at += chunk.len()
+    }
+    buf
+}
+
+priv fn emb_close_opt(move opt: Option<metal.Buffer>) needs { metal.MetalSys } {
+    match move opt {
+        .Some(b) => b.close(),
+        .None => {},
+    }
+}
+
+priv fn emb_close_layers(move layers: Vec<EmbLayer>) needs { metal.MetalSys } {
+    for l in move layers {
+        l.op_norm.close()
+        l.ffn_norm.close()
+        l.w1.close()
+        l.w2.close()
+        l.w3.close()
+        emb_close_opt(move l.conv_in)
+        emb_close_opt(move l.conv_k)
+        emb_close_opt(move l.conv_out)
+        emb_close_opt(move l.q_proj)
+        emb_close_opt(move l.k_proj)
+        emb_close_opt(move l.v_proj)
+        emb_close_opt(move l.q_norm)
+        emb_close_opt(move l.k_norm)
+        emb_close_opt(move l.o_proj)
+    }
+}
+
+pub fn EmbedModel.close(move m: EmbedModel) needs { metal.MetalSys } {
+    m.gather_pipe.close()
+    m.rms_pipe.close()
+    m.gemm_pipe.close()
+    m.conv_pipe.close()
+    m.rope_pipe.close()
+    m.attn_pipe.close()
+    m.silu_pipe.close()
+    m.embed_tokens.close()
+    m.final_norm.close()
+    emb_close_layers(move m.layers)
+    m.queue.close()
+    m.dev.close()
+}
+
+priv fn emb_detect_mean_pooling(dir: str) -> bool needs { std.sys.Fs } {
+    let p = std.path.join(std.path.join(dir, "1_Pooling"), "config.json")
+    let v = try { emb_read_json(p)? } catch { metal.Error { .. } => return false }
+    if v.get_view("pooling_mode_cls_token") is .Some(c) && c.as_bool() == .Some(true) {
+        return false
+    }
+    if v.get_view("pooling_mode_mean_tokens") is .Some(m) && m.as_bool() == .Some(true) {
+        return true
+    }
+    false
+}
+
+priv fn emb_detect_prepend_bos(dir: str) -> bool needs { std.sys.Fs } {
+    let p = std.path.join(dir, "tokenizer.json")
+    let v = try { emb_read_json(p)? } catch { metal.Error { .. } => return true }
+    if v.get_view("post_processor") is .Some(pp) {
+        let s = std.json.encode<std.json.Value>(pp)
+        return s.contains("TemplateProcessing")
+    }
+    false
+}
+
+priv fn emb_trained_max_seq(dir: str) -> Option<u64> needs { std.sys.Fs } {
+    let p = std.path.join(dir, "sentence_bert_config.json")
+    let v = try { emb_read_json(p)? } catch { metal.Error { .. } => return .None }
+    if v.get_view("max_seq_length") is .Some(m) && m.as_u64() is .Some(n) && n > 0u64 {
+        return .Some(n)
+    }
+    .None
+}
+
+pub fn EmbedModel.load(dev: metal.Device, dir: str) -> EmbedModel needs { std.sys.Fs, metal.MetalSys } fails { metal.Error } {
+    let cfg = emb_read_json(std.path.join(dir, "config.json"))?
+    let hidden = emb_json_u64(cfg, "hidden_size", 0u64)
+    let n_layers = emb_json_u64(cfg, "num_hidden_layers", 0u64)
+    let hq = emb_json_u64(cfg, "num_attention_heads", 0u64)
+    let hkv = emb_json_u64(cfg, "num_key_value_heads", hq)
+    let vocab = emb_json_u64(cfg, "vocab_size", 0u64)
+    let bos = emb_json_u64(cfg, "bos_token_id", 1u64).to_u32()
+    let ctx_lim = emb_json_u64(cfg, "max_position_embeddings", 512u64)
+    let norm_eps = emb_json_f32(cfg, "norm_eps", 0.00001)
+    let rope_theta = match cfg.get_view("rope_parameters") {
+        .Some(rp) => emb_json_f32(rp, "rope_theta", emb_json_f32(cfg, "rope_theta", 1000000.0).to_f64()),
+        .None => emb_json_f32(cfg, "rope_theta", 1000000.0),
+    }
+    if hidden == 0u64 || n_layers == 0u64 || hq == 0u64 || hkv == 0u64 || vocab == 0u64 {
+        fail metal.Error { message: "embed: missing required dimensions in config.json" }
+    }
+    let hd = hidden / hq
+    if hd == 0u64 || hd > 128u64 || (hd % 2u64) != 0u64 || (hq % hkv) != 0u64 {
+        fail metal.Error { message: "embed: unsupported head geometry hq=$hq hkv=$hkv hd=$hd" }
+    }
+    let ltypes: Vec<str> = []
+    if cfg.get_view("layer_types") is .Some(lt) && lt.is_array() && lt.len() == n_layers {
+        for i in 0..n_layers {
+            match lt.at_view(i) {
+                .Some(s) => ltypes.push(s.as_str() ?? ""),
+                .None => fail metal.Error { message: "embed: invalid layer_types[$i]" },
+            }
+        }
+    } else {
+        fail metal.Error { message: "embed: config.json missing layer_types matching num_hidden_layers" }
+    }
+
+    let model_path = std.path.join(dir, "model.safetensors")
+    let reader = try { safetensors.Reader.open(model_path, EMB_MAX_MODEL_BYTES)? } catch {
+        safetensors.Error { message } => fail metal.Error { message: "embed: safetensors: $message" },
+    }
+    defer safetensors.Reader.close(move reader)
+
+    // Infer actual SwiGLU hidden size from tensor weights (config may list pre-adjusted value).
+    let w1_shape = try { reader.shape("layers.0.feed_forward.w1.weight")? } catch {
+        safetensors.Error { message } => fail metal.Error { message: "embed: w1 shape: $message" },
+    }
+    if w1_shape.len() != 2u64 || w1_shape[1] != hidden {
+        fail metal.Error { message: "embed: unexpected layers.0.feed_forward.w1.weight shape" }
+    }
+    let ff = w1_shape[0]
+
+    let opts = metal.CompileOptions.new()
+    defer opts.close()
+    opts.set_fast_math(false)
+    let lib = dev.new_library_with_options(EMB_MSL, opts)?
+    defer lib.close()
+    let gather_pipe = emb_pipe(dev, lib, "emb_gather")?; errdefer gather_pipe.close()
+    let rms_pipe = emb_pipe(dev, lib, "emb_rmsnorm")?; errdefer rms_pipe.close()
+    let gemm_pipe = emb_pipe(dev, lib, "emb_gemm_bf16")?; errdefer gemm_pipe.close()
+    let conv_pipe = emb_pipe(dev, lib, "emb_shortconv")?; errdefer conv_pipe.close()
+    let rope_pipe = emb_pipe(dev, lib, "emb_rope")?; errdefer rope_pipe.close()
+    let attn_pipe = emb_pipe(dev, lib, "emb_attn")?; errdefer attn_pipe.close()
+    let silu_pipe = emb_pipe(dev, lib, "emb_silu_mul")?; errdefer silu_pipe.close()
+    let queue = dev.new_queue()?; errdefer queue.close()
+
+    let embed_tokens = emb_load_bf16(dev, mut reader, "embed_tokens.weight", [vocab, hidden])?; errdefer embed_tokens.close()
+    let final_norm = emb_load_bf16(dev, mut reader, "embedding_norm.weight", [hidden])?; errdefer final_norm.close()
+
+    let layers: Vec<EmbLayer> = Vec.with_capacity(n_layers)
+    try {
+        for i in 0..n_layers {
+            let p = "layers.$i"
+            let op_norm = emb_load_bf16(dev, mut reader, "$p.operator_norm.weight", [hidden])?
+            let ffn_norm = emb_load_bf16(dev, mut reader, "$p.ffn_norm.weight", [hidden])?
+            let w1 = emb_load_bf16(dev, mut reader, "$p.feed_forward.w1.weight", [ff, hidden])?
+            let w2 = emb_load_bf16(dev, mut reader, "$p.feed_forward.w2.weight", [hidden, ff])?
+            let w3 = emb_load_bf16(dev, mut reader, "$p.feed_forward.w3.weight", [ff, hidden])?
+            if ltypes[i] == "conv" {
+                let ci = emb_load_bf16(dev, mut reader, "$p.conv.in_proj.weight", [3u64 * hidden, hidden])?
+                let ck = emb_load_bf16(dev, mut reader, "$p.conv.conv.weight", [hidden, 1u64, 3u64])?
+                let co = emb_load_bf16(dev, mut reader, "$p.conv.out_proj.weight", [hidden, hidden])?
+                layers.push(EmbLayer {
+                    is_attn: false, op_norm, ffn_norm, w1, w2, w3,
+                    conv_in: .Some(ci), conv_k: .Some(ck), conv_out: .Some(co),
+                    q_proj: .None, k_proj: .None, v_proj: .None, q_norm: .None, k_norm: .None, o_proj: .None,
+                })
+            } else if ltypes[i] == "full_attention" {
+                let qp = emb_load_bf16(dev, mut reader, "$p.self_attn.q_proj.weight", [hq * hd, hidden])?
+                let kp = emb_load_bf16(dev, mut reader, "$p.self_attn.k_proj.weight", [hkv * hd, hidden])?
+                let vp = emb_load_bf16(dev, mut reader, "$p.self_attn.v_proj.weight", [hkv * hd, hidden])?
+                let qn = emb_load_bf16(dev, mut reader, "$p.self_attn.q_layernorm.weight", [hd])?
+                let kn = emb_load_bf16(dev, mut reader, "$p.self_attn.k_layernorm.weight", [hd])?
+                let op = emb_load_bf16(dev, mut reader, "$p.self_attn.out_proj.weight", [hidden, hq * hd])?
+                layers.push(EmbLayer {
+                    is_attn: true, op_norm, ffn_norm, w1, w2, w3,
+                    conv_in: .None, conv_k: .None, conv_out: .None,
+                    q_proj: .Some(qp), k_proj: .Some(kp), v_proj: .Some(vp),
+                    q_norm: .Some(qn), k_norm: .Some(kn), o_proj: .Some(op),
+                })
+            } else {
+                op_norm.close(); ffn_norm.close(); w1.close(); w2.close(); w3.close()
+                fail metal.Error { message: "embed: unsupported layer type ${ltypes[i]} at layer $i" }
+            }
+        }
+    } catch {
+        metal.Error { message } => {
+            emb_close_layers(move layers)
+            fail metal.Error { message }
+        }
+    }
+
+    EmbedModel {
+        dev, queue,
+        gather_pipe, rms_pipe, gemm_pipe, conv_pipe, rope_pipe, attn_pipe, silu_pipe,
+        embed_tokens, final_norm, layers,
+        hidden_size: hidden,
+        intermediate_size: ff,
+        num_heads: hq,
+        num_kv_heads: hkv,
+        head_dim: hd,
+        vocab_size: vocab,
+        bos_token_id: bos,
+        norm_eps,
+        rope_theta,
+        context_limit: ctx_lim,
+        mean_pooling: emb_detect_mean_pooling(dir),
+        prepend_bos: emb_detect_prepend_bos(dir),
+    }
+}
+
+priv fn emb_gemm(
+    m: EmbedModel, enc: metal.Encoder, x: metal.Buffer, w: metal.Buffer, y: metal.Buffer,
+    rows: u64, k: u64, n: u64, mode: u32,
+) needs { metal.MetalSys } fails { metal.Error } {
+    let cfg: [u32; 4] = [rows.to_u32(), k.to_u32(), n.to_u32(), mode]
+    enc.set_pipeline(m.gemm_pipe)?
+    enc.set_buffer(0, x, 0)?
+    enc.set_buffer(1, w, 0)?
+    enc.set_buffer(2, y, 0)?
+    enc.set_u32s(3u64, cfg)?
+    enc.dispatch((n + 15u64) / 16u64, (rows + 15u64) / 16u64, 1u64, 16u64, 16u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+}
+
+priv fn emb_rms(
+    m: EmbedModel, enc: metal.Encoder, x: metal.Buffer, w: metal.Buffer, y: metal.Buffer,
+    rows: u64, dim: u64, head_mod: u32,
+) needs { metal.MetalSys } fails { metal.Error } {
+    let cfg: [u32; 3] = [dim.to_u32(), head_mod, m.norm_eps.to_bits()]
+    enc.set_pipeline(m.rms_pipe)?
+    enc.set_buffer(0, x, 0)?
+    enc.set_buffer(1, w, 0)?
+    enc.set_buffer(2, y, 0)?
+    enc.set_u32s(3u64, cfg)?
+    enc.dispatch(rows, 1u64, 1u64, 64u64, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+}
+
+/// Scale `vec` to L2 unit length in `f64`, rejecting empty, non-finite, or zero vectors.
+pub fn emb_unit_f64(vec: [f32]) -> Vec<f64> fails { metal.Error } {
+    if vec.is_empty() {
+        fail metal.Error { message: "empty embedding" }
+    }
+    let sum: f64 = 0.0
+    for i in 0..vec.len() {
+        if !vec[i].is_finite() {
+            fail metal.Error { message: "embedding has non-finite values" }
+        }
+        let v = vec[i].to_f64()
+        sum += v * v
+    }
+    let norm = std.f64.sqrt(sum)
+    if norm <= 0.0 || !norm.is_finite() {
+        fail metal.Error { message: "embedding has no direction" }
+    }
+    let out = Vec.with_capacity<f64>(vec.len())
+    for i in 0..vec.len() {
+        out.push(vec[i].to_f64() / norm)
+    }
+    out
+}
+
+/// Encode token IDs into a unit-length `f64` embedding vector of size `hidden_size`.
+pub fn EmbedModel.encode(m: EmbedModel, ids: [u32]) -> Vec<f64> needs { metal.MetalSys } fails { metal.Error } {
+    let n = ids.len()
+    if n == 0u64 {
+        fail metal.Error { message: "embedding input encoded to zero tokens" }
+    }
+    if n > m.context_limit {
+        fail metal.Error { message: "embedding input exceeds model context limit" }
+    }
+    for i in 0..n {
+        if ids[i].to_u64() >= m.vocab_size {
+            fail metal.Error { message: "token id out of vocabulary" }
+        }
+    }
+    let d = m.hidden_size
+    let ff = m.intermediate_size
+    let hq = m.num_heads
+    let hkv = m.num_kv_heads
+    let hd = m.head_dim
+    let q_dim = hq * hd
+    let kv_dim = hkv * hd
+
+    let id_bytes = std.bytes.Bytes.with_capacity(n * 4u64)
+    for id in ids { id_bytes.push_u32_le(id) }
+    let id_buf = m.dev.new_buffer(n * 4u64)?; defer id_buf.close()
+    id_buf.write(0u64, id_bytes.view_of())?
+
+    let x_buf = m.dev.new_buffer(n * d * 4u64)?; defer x_buf.close()
+    let norm_buf = m.dev.new_buffer(n * d * 4u64)?; defer norm_buf.close()
+    let bcx_buf = m.dev.new_buffer(n * 3u64 * d * 4u64)?; defer bcx_buf.close()
+    let conv_buf = m.dev.new_buffer(n * d * 4u64)?; defer conv_buf.close()
+    let q_buf = m.dev.new_buffer(n * q_dim * 4u64)?; defer q_buf.close()
+    let qn_buf = m.dev.new_buffer(n * q_dim * 4u64)?; defer qn_buf.close()
+    let k_buf = m.dev.new_buffer(n * kv_dim * 4u64)?; defer k_buf.close()
+    let kn_buf = m.dev.new_buffer(n * kv_dim * 4u64)?; defer kn_buf.close()
+    let v_buf = m.dev.new_buffer(n * kv_dim * 4u64)?; defer v_buf.close()
+    let attn_buf = m.dev.new_buffer(n * q_dim * 4u64)?; defer attn_buf.close()
+    let gate_buf = m.dev.new_buffer(n * ff * 4u64)?; defer gate_buf.close()
+    let up_buf = m.dev.new_buffer(n * ff * 4u64)?; defer up_buf.close()
+    let act_buf = m.dev.new_buffer(n * ff * 4u64)?; defer act_buf.close()
+
+    let cb = m.queue.new_command_buffer()?; defer cb.close()
+    let enc = cb.compute_encoder()?; defer enc.close()
+
+    let gcfg: [u32; 2] = [n.to_u32(), d.to_u32()]
+    enc.set_pipeline(m.gather_pipe)?
+    enc.set_buffer(0, m.embed_tokens, 0)?
+    enc.set_buffer(1, id_buf, 0)?
+    enc.set_buffer(2, x_buf, 0)?
+    enc.set_u32s(3u64, gcfg)?
+    enc.dispatch((d + 15u64) / 16u64, n, 1u64, 16u64, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+
+    for li in 0..m.layers.len() {
+        let blk = m.layers[li]
+        emb_rms(m, enc, x_buf, blk.op_norm, norm_buf, n, d, 0u32)?
+        if !blk.is_attn {
+            match (blk.conv_in, blk.conv_k, blk.conv_out) {
+                (.Some(ci), .Some(ck), .Some(co)) => {
+                    emb_gemm(m, enc, norm_buf, ci, bcx_buf, n, d, 3u64 * d, 0u32)?
+                    let ccfg: [u32; 2] = [n.to_u32(), d.to_u32()]
+                    enc.set_pipeline(m.conv_pipe)?
+                    enc.set_buffer(0, bcx_buf, 0)?
+                    enc.set_buffer(1, ck, 0)?
+                    enc.set_buffer(2, conv_buf, 0)?
+                    enc.set_u32s(3u64, ccfg)?
+                    enc.dispatch((d + 255u64) / 256u64, n, 1u64, 256u64, 1u64, 1u64)?
+                    enc.memory_barrier(.Buffers)?
+                    emb_gemm(m, enc, conv_buf, co, x_buf, n, d, d, 1u32)?
+                }
+                _ => fail metal.Error { message: "embed: missing conv weights at layer $li" },
+            }
+        } else {
+            match (blk.q_proj, blk.k_proj, blk.v_proj, blk.q_norm, blk.k_norm, blk.o_proj) {
+                (.Some(qp), .Some(kp), .Some(vp), .Some(qn), .Some(kn), .Some(op)) => {
+                    emb_gemm(m, enc, norm_buf, qp, q_buf, n, d, q_dim, 0u32)?
+                    emb_gemm(m, enc, norm_buf, kp, k_buf, n, d, kv_dim, 0u32)?
+                    emb_gemm(m, enc, norm_buf, vp, v_buf, n, d, kv_dim, 0u32)?
+                    emb_rms(m, enc, q_buf, qn, qn_buf, n * hq, hd, 0u32)?
+                    emb_rms(m, enc, k_buf, kn, kn_buf, n * hkv, hd, 0u32)?
+                    let rcfg: [u32; 5] = [n.to_u32(), hq.to_u32(), hkv.to_u32(), hd.to_u32(), m.rope_theta.to_bits()]
+                    enc.set_pipeline(m.rope_pipe)?
+                    enc.set_buffer(0, qn_buf, 0)?
+                    enc.set_buffer(1, kn_buf, 0)?
+                    enc.set_u32s(2u64, rcfg)?
+                    enc.dispatch(n, hq, 1u64, hd / 2u64, 1u64, 1u64)?
+                    enc.memory_barrier(.Buffers)?
+                    let acfg: [u32; 4] = [n.to_u32(), hq.to_u32(), hkv.to_u32(), hd.to_u32()]
+                    enc.set_pipeline(m.attn_pipe)?
+                    enc.set_buffer(0, qn_buf, 0)?
+                    enc.set_buffer(1, kn_buf, 0)?
+                    enc.set_buffer(2, v_buf, 0)?
+                    enc.set_buffer(3, attn_buf, 0)?
+                    enc.set_u32s(4u64, acfg)?
+                    enc.dispatch(hq, n, 1u64, hd, 1u64, 1u64)?
+                    enc.memory_barrier(.Buffers)?
+                    emb_gemm(m, enc, attn_buf, op, x_buf, n, q_dim, d, 1u32)?
+                }
+                _ => fail metal.Error { message: "embed: missing attn weights at layer $li" },
+            }
+        }
+        emb_rms(m, enc, x_buf, blk.ffn_norm, norm_buf, n, d, 0u32)?
+        emb_gemm(m, enc, norm_buf, blk.w1, gate_buf, n, d, ff, 0u32)?
+        emb_gemm(m, enc, norm_buf, blk.w3, up_buf, n, d, ff, 0u32)?
+        let total_ff: [u32; 1] = [(n * ff).to_u32()]
+        enc.set_pipeline(m.silu_pipe)?
+        enc.set_buffer(0, gate_buf, 0)?
+        enc.set_buffer(1, up_buf, 0)?
+        enc.set_buffer(2, act_buf, 0)?
+        enc.set_u32s(3u64, total_ff)?
+        enc.dispatch(((n * ff) + 255u64) / 256u64, 1u64, 1u64, 256u64, 1u64, 1u64)?
+        enc.memory_barrier(.Buffers)?
+        emb_gemm(m, enc, act_buf, blk.w2, x_buf, n, ff, d, 1u32)?
+    }
+
+    let pool_rows = if m.mean_pooling { n } else { 1u64 }
+    emb_rms(m, enc, x_buf, m.final_norm, norm_buf, pool_rows, d, 0u32)?
+    enc.end_encoding()
+    cb.commit()
+    cb.wait()?
+
+    let raw = Vec.with_capacity<f32>(pool_rows * d)
+    for _ in 0..(pool_rows * d) { raw.push(0.0f32) }
+    norm_buf.read_f32(0u64, mut raw)?
+
+    if !m.mean_pooling {
+        return emb_unit_f64(raw.view_of())
+    }
+    let avg = Vec.with_capacity<f32>(d)
+    for c in 0..d {
+        let s: f64 = 0.0
+        for r in 0..n { s += raw[r * d + c].to_f64() }
+        avg.push((s / n.to_f64()).to_f32())
+    }
+    emb_unit_f64(avg.view_of())
+}
+
+priv fn emb_emit_error(request_id: Option<str>, message: str, invalid_request: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let o = std.json.object()
+    o.push("type", bridge_json_str("error"))
+    o.push("request_id", match request_id {
+        .Some(id) => std.json.Value.Str { value: id },
+        .None => bridge_json_str(""),
+    })
+    o.push("message", bridge_json_str(message))
+    if invalid_request {
+        o.push("invalid_request", bridge_json_bool(true))
+    }
+    bridge_send(o.finish())
+}
+
+pub fn embed_run_bridge(
+    dir: str,
+    name: str,
+    context_arg: Option<str>,
+    watcher: std.sys.SignalWatcher,
+) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, metal.MetalSys, std.sys.Signals }
+    fails { CliError, metal.Error, tokenizers.Error, std.sys.IoError, std.Malformed } {
+    let load_start = std.perf.now_ns()
+    let tokenizer = load_tokenizer(std.path.join(dir, "tokenizer.json"))?
+    let dev = metal.Device.system_default()?
+    let model = try { EmbedModel.load(dev, dir)? } catch {
+        metal.Error { message } => {
+            dev.close()
+            fail metal.Error { message }
+        }
+    }
+    defer model.close()
+
+    let model_limit = model.context_limit
+    let requested = match context_arg {
+        .Some(text) => {
+            try { std.num.parse_u64(text)? } catch {
+                std.Malformed { .. } => fail CliError { message: "--context-length expects a non-negative integer: $text" },
+                std.Overflow { .. } => model_limit,
+            }
+        }
+        .None => 0u64,
+    }
+    if requested > model_limit {
+        fail CliError { message: "context length must be between 1 and $model_limit, or 0 for automatic" }
+    }
+    let trained = emb_trained_max_seq(dir)
+    let limit = if requested > 0u64 {
+        requested
+    } else {
+        match trained {
+            .Some(t) => if t < model_limit { t } else { model_limit },
+            .None => model_limit,
+        }
+    }
+    let load_seconds = (std.perf.now_ns() - load_start).to_f64() / 1_000_000_000.0
+    let ready = std.json.object()
+    ready.push("type", bridge_json_str("ready"))
+    ready.push("model", bridge_json_str(name))
+    ready.push("embeddings_supported", bridge_json_bool(true))
+    ready.push("chat_supported", bridge_json_bool(false))
+    ready.push("embedding_dimensions", std.json.Value.from_u64(model.hidden_size))
+    ready.push("context_limit", std.json.Value.from_u64(limit))
+    ready.push("model_context_limit", std.json.Value.from_u64(model_limit))
+    ready.push("images_supported", bridge_json_bool(false))
+    ready.push("backend", bridge_json_str("metal"))
+    ready.push("bridge_protocol", std.json.Value.from_u64(1u64))
+    ready.push("mlx_enabled", bridge_json_bool(false))
+    ready.push("runtime_version", bridge_json_str("lfm3-blood"))
+    ready.push("version", bridge_json_str(bridge_VERSION))
+    ready.push("load_seconds", std.json.Value.from_f64(load_seconds))
+    bridge_send(ready.finish())?
+
+    loop {
+        let line_opt: Option<str> = try {
+            std.sys.Stdio.read_line(bridge_MAX_LINE_BYTES)?
+        } catch {
+            std.Malformed { .. } => {
+                emb_emit_error(.None, "request line is not valid UTF-8", true)?
+                continue
+            }
+            std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+        }
+        let line = match line_opt {
+            .Some(text) => text,
+            .None => break,
+        }
+        if line.trim().len() == 0u64 { continue }
+        let request: std.json.Value = try {
+            std.json.decode_value_bytes(line, 32)?
+        } catch {
+            std.json.Bad { .. } => {
+                emb_emit_error(.None, "invalid JSON", true)?
+                continue
+            }
+        }
+        let rid = bridge_field_str(request, "request_id")
+        match bridge_field_str(request, "type") {
+            .Some(kind) => {
+                if kind == "shutdown" {
+                    bridge_emit_shutdown_ack(move rid)?
+                    return 0u8
+                } else if kind == "ping" {
+                    bridge_emit_pong(move rid)?
+                } else if kind == "embed" {
+                    let _ = bridge_cancelled(watcher)?
+                    let truncate = match request.get_view("truncate") {
+                        .Some(tv) => tv.as_bool() ?? true,
+                        .None => true,
+                    }
+                    let .Some(inp) = request.get_view("input") else {
+                        emb_emit_error(move rid, "input must be an array of texts", true)?
+                        continue
+                    }
+                    if !inp.is_array() || inp.len() == 0u64 {
+                        emb_emit_error(move rid, "input must be an array of texts", true)?
+                        continue
+                    }
+                    let batch: Vec<Vec<u32>> = Vec.with_capacity(inp.len())
+                    let tok_err: Option<str> = .None
+                    for i in 0..inp.len() {
+                        let .Some(tv) = inp.at_view(i) else {
+                            tok_err = .Some("input must be an array of texts")
+                            break
+                        }
+                        let .Some(txt) = tv.as_str() else {
+                            tok_err = .Some("input must be an array of texts")
+                            break
+                        }
+                        let ids = Vec.new<u32>()
+                        if model.prepend_bos { ids.push(model.bos_token_id) }
+                        let enc_res: std.Result<Vec<u32>, str> = try {
+                            .Ok(tokenizer.encode(txt)?)
+                        } catch {
+                            tokenizers.Error { message } => .Err(message),
+                        }
+                        match move enc_res {
+                            .Ok(enc_ids) => {
+                                for tok in enc_ids { ids.push(tok) }
+                            }
+                            .Err(message) => {
+                                tok_err = .Some("tokenization failed: $message")
+                                break
+                            }
+                        }
+                        if ids.len() > limit {
+                            if !truncate {
+                                tok_err = .Some("input $i has ${ids.len()} tokens; this model reads at most $limit")
+                                break
+                            }
+                            let cut = Vec.with_capacity<u32>(limit)
+                            for k in 0..limit { cut.push(ids[k]) }
+                            ids = cut
+                        }
+                        batch.push(ids)
+                    }
+                    if tok_err is .Some(msg) {
+                        emb_emit_error(move rid, msg, true)?
+                        continue
+                    }
+                    let vectors = std.buf.new<std.json.Value>()
+                    let total_tokens: u64 = 0u64
+                    let cancelled = false
+                    let run_err: Option<str> = .None
+                    for i in 0..batch.len() {
+                        if bridge_cancelled(watcher)? {
+                            cancelled = true
+                            break
+                        }
+                        let vres: std.Result<Vec<f64>, str> = try {
+                            .Ok(model.encode(batch[i].view_of())?)
+                        } catch {
+                            metal.Error { message } => .Err(message),
+                        }
+                        match move vres {
+                            .Ok(vec) => {
+                                let row = std.buf.new<std.json.Value>()
+                                for fv in vec { row.push(std.json.Value.from_f64(fv)) }
+                                vectors.push(std.json.Value.List { items: row })
+                                total_tokens += batch[i].len()
+                            }
+                            .Err(message) => {
+                                run_err = .Some(message)
+                                break
+                            }
+                        }
+                    }
+                    if cancelled {
+                        let c = std.json.object()
+                        c.push("type", bridge_json_str("cancelled"))
+                        match move rid {
+                            .Some(id) => c.push("request_id", std.json.Value.Str { value: id }),
+                            .None => c.push("request_id", bridge_json_str("")),
+                        }
+                        bridge_send(c.finish())?
+                    } else if run_err is .Some(msg) {
+                        emb_emit_error(move rid, msg, false)?
+                    } else {
+                        let ev = std.json.object()
+                        ev.push("type", bridge_json_str("embeddings"))
+                        match move rid {
+                            .Some(id) => ev.push("request_id", std.json.Value.Str { value: id }),
+                            .None => ev.push("request_id", bridge_json_str("")),
+                        }
+                        ev.push("data", std.json.Value.List { items: vectors })
+                        ev.push("prompt_tokens", std.json.Value.from_u64(total_tokens))
+                        bridge_send(ev.finish())?
+                    }
+                } else {
+                    emb_emit_error(move rid, "this model makes embeddings only", true)?
+                }
+            }
+            .None => emb_emit_error(move rid, "missing request type", true)?,
+        }
+    }
+    0u8
+}

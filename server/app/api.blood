@@ -568,6 +568,145 @@ priv fn begin_stream_headers(mut tx: std.bytes.Bytes, wire: WireFormat, date: [u
     http.finish_headers(mut tx, move r)
 }
 
+priv fn Api.handle_embeddings<E: Engine + ?Discard>(
+    mut a: Api<E>,
+    path: str,
+    req: http.WireRequest,
+    rx: [u8],
+    date: [u8],
+    close: bool,
+    mut tx: std.bytes.Bytes,
+    wire: WireFormat,
+) -> http.StreamAction {
+    let ready = a.engine.ready_info()
+    if !ready_bool(ready, "embeddings_supported") {
+        let err = api_error(400, "invalid_request_error", "unsupported_feature", "This model does not make embeddings; serve an embedding model (for example LFM2.5-Embedding) for this endpoint", Option.None)
+        send_error(mut tx, wire, err, date, close, a.cors_header.clone(), false)
+        return http.StreamAction.Respond
+    }
+    if a.active() {
+        let err = busy_error()
+        send_error(mut tx, wire, err, date, close, a.cors_header.clone(), false)
+        return http.StreamAction.Respond
+    }
+    if a.engine_failed {
+        let err = engine_unavailable_error()
+        send_error(mut tx, wire, err, date, close, a.cors_header.clone(), false)
+        return http.StreamAction.Respond
+    }
+    let off = req.body.off.to_u64()
+    let end = off + req.body.len.to_u64()
+    if off > rx.len || end > rx.len {
+        let err = api_error(400, "invalid_request_error", "invalid_request", "Request body is out of bounds", Option.None)
+        send_error(mut tx, wire, err, date, close, a.cors_header.clone(), false)
+        return http.StreamAction.Respond
+    }
+    let api_kind = if path == "/v1/embeddings" { EMBED_API_OPENAI }
+        else if path == "/api/embed" { EMBED_API_OLLAMA }
+        else { EMBED_API_OLLAMA_LEGACY }
+    let dims = ready_u64(ready, "embedding_dimensions")
+    let parsed = match parse_embedding_request(api_kind, rx[off..end], dims) {
+        .Ok(r) => r,
+        .Err(msg) => {
+            let err = api_error(400, "invalid_request_error", "invalid_request", msg, Option.None)
+            send_error(mut tx, wire, err, date, close, a.cors_header.clone(), false)
+            return http.StreamAction.Respond
+        }
+    }
+    a.seq += 1u64
+    let req_id = "emb-${a.seq}"
+    let line = build_embed_bridge_req(req_id, parsed.texts.view_of(), parsed.truncate)
+    if !a.engine.submit(line) {
+        a.engine_failed = true
+        let err = engine_unavailable_error()
+        send_error(mut tx, wire, err, date, close, a.cors_header.clone(), false)
+        return http.StreamAction.Respond
+    }
+    let polls: u64 = 0u64
+    while polls < 120u64 {
+        polls += 1u64
+        match a.engine.next_event(1000u64) {
+            EnginePoll.Timeout => continue,
+            EnginePoll.Eof => {
+                a.engine_failed = true
+                let err = api_error(502, "api_error", "bridge_error", "MLXL3 embedding bridge stopped", Option.None)
+                send_error(mut tx, wire, err, date, close, a.cors_header.clone(), false)
+                return http.StreamAction.Respond
+            }
+            EnginePoll.Failed => {
+                a.engine_failed = true
+                let err = api_error(502, "api_error", "bridge_error", "MLXL3 embedding bridge failed", Option.None)
+                send_error(mut tx, wire, err, date, close, a.cors_header.clone(), false)
+                return http.StreamAction.Respond
+            }
+            EnginePoll.Event { line: ev_line } => {
+                let doc = try { std.json.decode_value_bytes(std.bytes.of_str(ev_line), 32)? } catch {
+                    std.json.Bad { .. } => {
+                        let err = api_error(502, "api_error", "bridge_error", "Invalid embedding bridge event", Option.None)
+                        send_error(mut tx, wire, err, date, close, a.cors_header.clone(), false)
+                        return http.StreamAction.Respond
+                    }
+                }
+                let ev_rid = match doc.get_view("request_id") {
+                    .Some(rv) => rv.as_str() ?? "",
+                    .None => "",
+                }
+                if !ev_rid.is_empty() && ev_rid != req_id { continue }
+                let ev_type = match doc.get_view("type") {
+                    .Some(tv) => tv.as_str() ?? "",
+                    .None => "",
+                }
+                if ev_type == "embeddings" {
+                    let .Some(data_v) = doc.get_view("data") else {
+                        let err = api_error(502, "api_error", "bridge_error", "Missing embeddings data", Option.None)
+                        send_error(mut tx, wire, err, date, close, a.cors_header.clone(), false)
+                        return http.StreamAction.Respond
+                    }
+                    let ptok = match doc.get_view("prompt_tokens") {
+                        .Some(pv) => pv.as_u64() ?? 0u64,
+                        .None => 0u64,
+                    }
+                    match format_embed_response(api_kind, a.model_id.clone(), data_v.clone(), ptok, parsed.base64) {
+                        .Ok(reply) => {
+                            send_body_with_status(mut tx, 200u16, reply, date, close, a.cors_header.clone(), false)
+                            return http.StreamAction.Respond
+                        }
+                        .Err(msg) => {
+                            let err = api_error(502, "api_error", "bridge_error", msg, Option.None)
+                            send_error(mut tx, wire, err, date, close, a.cors_header.clone(), false)
+                            return http.StreamAction.Respond
+                        }
+                    }
+                }
+                if ev_type == "error" {
+                    let msg = match doc.get_view("message") {
+                        .Some(mv) => mv.as_str() ?? "embedding error",
+                        .None => "embedding error",
+                    }
+                    let invalid = match doc.get_view("invalid_request") {
+                        .Some(iv) => iv.as_bool() == .Some(true),
+                        .None => false,
+                    }
+                    let status = if invalid { 400u16 } else { 502u16 }
+                    let kind = if invalid { "invalid_request_error" } else { "api_error" }
+                    let code = if invalid { "invalid_request" } else { "bridge_error" }
+                    let err = api_error(status, kind, code, msg, Option.None)
+                    send_error(mut tx, wire, err, date, close, a.cors_header.clone(), false)
+                    return http.StreamAction.Respond
+                }
+                if ev_type == "cancelled" {
+                    let err = api_error(499, "invalid_request_error", "cancelled", "Embedding request cancelled", Option.None)
+                    send_error(mut tx, wire, err, date, close, a.cors_header.clone(), false)
+                    return http.StreamAction.Respond
+                }
+            }
+        }
+    }
+    let err = api_error(504, "api_error", "timeout", "Embedding request timed out", Option.None)
+    send_error(mut tx, wire, err, date, close, a.cors_header.clone(), false)
+    http.StreamAction.Respond
+}
+
 priv fn Api.handle_chat<E: Engine + ?Discard>(
     mut a: Api<E>,
     id: http.ConnId,
@@ -578,7 +717,12 @@ priv fn Api.handle_chat<E: Engine + ?Discard>(
     mut tx: std.bytes.Bytes,
     wire: WireFormat,
 ) -> http.StreamAction {
-    if a.active() && a.waiting.len() >= a.cfg.queue_depth {
+        if !ready_bool_default(a.engine.ready_info(), "chat_supported", true) {
+            let err = api_error(400, "invalid_request_error", "unsupported_feature", "This model makes embeddings only; use /v1/embeddings or /api/embed", Option.None)
+            send_error(mut tx, wire, err, date, close, a.cors_header.clone(), false)
+            return http.StreamAction.Respond
+        }
+        if a.active() && a.waiting.len() >= a.cfg.queue_depth {
         let err = busy_error()
         send_error(mut tx, wire, err, date, close, a.cors_header.clone(), false)
         return http.StreamAction.Respond
@@ -881,9 +1025,7 @@ impl<E: Engine + ?Discard> http.StreamHandler for Api<E> {
         }
         if method == http.Method.Post {
             if is_embedding_path(path) {
-                let err = api_error(400, "invalid_request_error", "unsupported_feature", "This model does not make embeddings; serve an embedding model for this endpoint", Option.None)
-                send_error(mut tx, wire, err, date, close, cors.clone(), false)
-                return http.StreamAction.Respond
+                return h.handle_embeddings(path, req, rx, date, close, mut tx, wire)
             }
             if path == "/api/show" {
                 let off = req.body.off.to_u64()

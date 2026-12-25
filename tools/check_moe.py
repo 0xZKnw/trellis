@@ -100,7 +100,7 @@ def moe_agent_prompt(arch, task, transcript=""):
         "<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n"
         "{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n"
         "<|im_start|>user\n" + task + "<|im_end|>\n" + transcript
-        + "<|im_start|>assistant\n thinkingresponse"
+        + "<|im_start|>assistant\n<think></think>"
     )
 
 
@@ -108,7 +108,7 @@ def moe_agent_transcript(arch, answer):
     if arch == "nemochonk":
         return answer + "</s>[TOOL_RESULTS]1| alpha-42[/TOOL_RESULTS]"
     return (
-        "<|im_start|>assistant\n thinkingresponse" + answer + "<|im_end|>\n"
+        "<|im_start|>assistant\n<think></think>" + answer + "<|im_end|>\n"
         "<|im_start|>tool\n1| alpha-42\n<|im_end|>\n"
     )
 

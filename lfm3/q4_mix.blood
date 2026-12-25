@@ -756,6 +756,131 @@ kernel void q4m_attn_prepare_batch(
     dst[lane + 32u] = b * cs + a * sn;
 }
 
+// Batched dense causal QSA attention with interleaved M-RoPE [11, 11, 10].
+// pos3 holds [total * 3] i32 (t, h, w) coordinates; kv slot stays p[0] + t.
+kernel void q4m_attn_prepare_batch_mrope(
+    device const float* q [[buffer(0)]],
+    device const float* k [[buffer(1)]],
+    device const float* v [[buffer(2)]],
+    device const ushort* qn [[buffer(3)]],
+    device const ushort* kn [[buffer(4)]],
+    device float* qprep [[buffer(5)]],
+    device float* kcache [[buffer(6)]],
+    device float* vcache [[buffer(7)]],
+    constant uint* p [[buffer(8)]],
+    device const int* pos3 [[buffer(9)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float normed[64];
+    uint g = group.x;
+    uint t = group.y;
+    uint pos = p[0] + t;
+    uint capacity = p[1];
+    if (g >= 18u) {
+        uint h = g - 18u;
+        ulong soff = ulong(t) * 512ul + ulong(h) * 256ul + ulong(lane) * 8ul;
+        ulong doff = (ulong(h) * ulong(capacity) + ulong(pos)) * 256ul + ulong(lane) * 8ul;
+        const device float4* rp = reinterpret_cast<const device float4*>(v + soff);
+        device float4* dp = reinterpret_cast<device float4*>(vcache + doff);
+        dp[0] = rp[0];
+        dp[1] = rp[1];
+        return;
+    }
+    bool is_q = g < 16u;
+    uint h = is_q ? g : g - 16u;
+    device const float* raw = is_q ? (q + ulong(t) * 8192ul + ulong(h) * 512ul)
+                                   : (k + ulong(t) * 512ul + ulong(h) * 256ul);
+    device const ushort* gain_w = is_q ? qn : kn;
+    ulong roff = ulong(lane) * 8ul;
+    const float4 r0 = *reinterpret_cast<const device float4*>(raw + roff);
+    const float4 r1 = *reinterpret_cast<const device float4*>(raw + roff + 4ul);
+    float x[8] = { r0.x, r0.y, r0.z, r0.w, r1.x, r1.y, r1.z, r1.w };
+    float ss = 0.0f;
+    for (uint j = 0u; j < 8u; ++j) ss += x[j] * x[j];
+    float inv = metal::precise::rsqrt(simd_sum(ss) * (1.0f / 256.0f) + 1.0e-6f);
+    const ushort4 g0 = *reinterpret_cast<const device ushort4*>(gain_w + roff);
+    const ushort4 g1 = *reinterpret_cast<const device ushort4*>(gain_w + roff + 4ul);
+    float ns[8] = {
+        x[0] * inv * (1.0f + q4m_bf16(g0.x)), x[1] * inv * (1.0f + q4m_bf16(g0.y)),
+        x[2] * inv * (1.0f + q4m_bf16(g0.z)), x[3] * inv * (1.0f + q4m_bf16(g0.w)),
+        x[4] * inv * (1.0f + q4m_bf16(g1.x)), x[5] * inv * (1.0f + q4m_bf16(g1.y)),
+        x[6] * inv * (1.0f + q4m_bf16(g1.z)), x[7] * inv * (1.0f + q4m_bf16(g1.w))
+    };
+    device float* dst = is_q ? (qprep + ulong(t) * 4096ul + ulong(h) * 256ul)
+                             : (kcache + (ulong(h) * ulong(capacity) + ulong(pos)) * 256ul);
+    if (lane < 8u) {
+        for (uint j = 0u; j < 8u; ++j) normed[lane * 8u + j] = ns[j];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane >= 8u) {
+        device float4* dp = reinterpret_cast<device float4*>(dst + roff);
+        dp[0] = float4(ns[0], ns[1], ns[2], ns[3]);
+        dp[1] = float4(ns[4], ns[5], ns[6], ns[7]);
+    }
+    uint axis = (lane % 3u == 1u && lane < 33u) ? 1u : ((lane % 3u == 2u && lane < 30u) ? 2u : 0u);
+    float rope_pos = float(pos3[ulong(pos) * 3ul + axis]);
+    float angle = rope_pos * Q4M_ROPE_FREQ[lane];
+    float cs = metal::precise::cos(angle);
+    float sn = metal::precise::sin(angle);
+    float a = normed[lane];
+    float b = normed[lane + 32u];
+    dst[lane] = a * cs - b * sn;
+    dst[lane + 32u] = b * cs + a * sn;
+}
+
+// Single-token QSA prepare with explicit rope_pos = p[2] (used after image spans).
+kernel void q4m_attn_prepare_mrope(
+    device const float* q [[buffer(0)]],
+    device const float* k [[buffer(1)]],
+    device const float* v [[buffer(2)]],
+    device const ushort* qn [[buffer(3)]],
+    device const ushort* kn [[buffer(4)]],
+    device float* qprep [[buffer(5)]],
+    device float* kcache [[buffer(6)]],
+    device float* vcache [[buffer(7)]],
+    constant uint* p [[buffer(8)]],
+    uint group [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float normed[256];
+    uint pos = p[0];
+    uint capacity = p[1];
+    uint rope_pos = p[2];
+    if (group >= 18u) {
+        uint h = group - 18u;
+        device const float* raw = v + h * 256u;
+        device float* dst = vcache + (ulong(h) * capacity + pos) * 256u;
+        for (uint j = 0u; j < 8u; ++j) dst[lane * 8u + j] = raw[lane * 8u + j];
+        return;
+    }
+    bool is_q = group < 16u;
+    uint h = is_q ? group : group - 16u;
+    device const float* raw = is_q ? (q + h * 512u) : (k + h * 256u);
+    device const ushort* gain_w = is_q ? qn : kn;
+    float x[8];
+    float ss = 0.0f;
+    for (uint j = 0u; j < 8u; ++j) {
+        x[j] = raw[lane * 8u + j];
+        ss += x[j] * x[j];
+    }
+    float inv = metal::precise::rsqrt(simd_sum(ss) * (1.0f / 256.0f) + 1.0e-6f);
+    for (uint j = 0u; j < 8u; ++j) {
+        uint d = lane * 8u + j;
+        normed[d] = x[j] * inv * (1.0f + q4m_bf16(gain_w[d]));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    device float* dst = is_q ? (qprep + h * 256u) : (kcache + (ulong(h) * capacity + pos) * 256u);
+    if (lane < 32u) {
+        float angle = float(rope_pos) * Q4M_ROPE_FREQ[lane];
+        float cs = metal::precise::cos(angle);
+        float sn = metal::precise::sin(angle);
+        float a = normed[lane];
+        float b = normed[lane + 32u];
+        dst[lane] = a * cs - b * sn;
+        dst[lane + 32u] = b * cs + a * sn;
+    }
+    for (uint slot = lane; slot < 192u; slot += 32u) dst[64u + slot] = normed[64u + slot];
+}
+
 // Batched dense causal QSA attention: grid (16 heads, T tokens) of 1024
 // threads. For token t, count = base_pos + t + 1, same online softmax and
 // combine order as q4m_attn_attention. p = [base_pos, capacity].
@@ -1355,6 +1480,150 @@ kernel void q4m_long_attn_prepare_batch(
     }
 }
 
+// Long QSA F16 cache batched preparation with interleaved M-RoPE [11, 11, 10].
+kernel void q4m_long_attn_prepare_batch_mrope(
+    device const float* q [[buffer(0)]],
+    device const float* k [[buffer(1)]],
+    device const float* v [[buffer(2)]],
+    device const ushort* qn [[buffer(3)]],
+    device const ushort* kn [[buffer(4)]],
+    device float* qprep [[buffer(5)]],
+    device half* kcache [[buffer(6)]],
+    device half* vcache [[buffer(7)]],
+    constant uint* p [[buffer(8)]],
+    device const int* pos3 [[buffer(9)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float normed[64];
+    uint g = group.x;
+    uint t = group.y;
+    uint pos = p[0] + t;
+    uint capacity = p[1];
+    if (g >= 18u) {
+        uint h = g - 18u;
+        ulong soff = ulong(t) * 512ul + ulong(h) * 256ul + ulong(lane) * 8ul;
+        ulong doff = (ulong(h) * ulong(capacity) + ulong(pos)) * 256ul + ulong(lane) * 8ul;
+        const device float4* rp = reinterpret_cast<const device float4*>(v + soff);
+        device half4* dp = reinterpret_cast<device half4*>(vcache + doff);
+        dp[0] = half4(rp[0]);
+        dp[1] = half4(rp[1]);
+        return;
+    }
+    bool is_q = g < 16u;
+    uint h = is_q ? g : g - 16u;
+    device const float* raw = is_q ? (q + ulong(t) * 8192ul + ulong(h) * 512ul)
+                                   : (k + ulong(t) * 512ul + ulong(h) * 256ul);
+    device const ushort* gain_w = is_q ? qn : kn;
+    ulong roff = ulong(lane) * 8ul;
+    const float4 r0 = *reinterpret_cast<const device float4*>(raw + roff);
+    const float4 r1 = *reinterpret_cast<const device float4*>(raw + roff + 4ul);
+    float x[8] = { r0.x, r0.y, r0.z, r0.w, r1.x, r1.y, r1.z, r1.w };
+    float ss = 0.0f;
+    for (uint j = 0u; j < 8u; ++j) ss += x[j] * x[j];
+    float inv = metal::precise::rsqrt(simd_sum(ss) * (1.0f / 256.0f) + 1.0e-6f);
+    const ushort4 g0 = *reinterpret_cast<const device ushort4*>(gain_w + roff);
+    const ushort4 g1 = *reinterpret_cast<const device ushort4*>(gain_w + roff + 4ul);
+    float ns[8] = {
+        x[0] * inv * (1.0f + q4l_bf16(g0.x)), x[1] * inv * (1.0f + q4l_bf16(g0.y)),
+        x[2] * inv * (1.0f + q4l_bf16(g0.z)), x[3] * inv * (1.0f + q4l_bf16(g0.w)),
+        x[4] * inv * (1.0f + q4l_bf16(g1.x)), x[5] * inv * (1.0f + q4l_bf16(g1.y)),
+        x[6] * inv * (1.0f + q4l_bf16(g1.z)), x[7] * inv * (1.0f + q4l_bf16(g1.w))
+    };
+    device float* qdst = qprep + ulong(t) * 4096ul + ulong(h) * 256ul;
+    device half* kdst = kcache + (ulong(h) * ulong(capacity) + ulong(pos)) * 256ul;
+    if (lane < 8u) {
+        for (uint j = 0u; j < 8u; ++j) normed[lane * 8u + j] = ns[j];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane >= 8u) {
+        if (is_q) {
+            device float4* dp = reinterpret_cast<device float4*>(qdst + roff);
+            dp[0] = float4(ns[0], ns[1], ns[2], ns[3]);
+            dp[1] = float4(ns[4], ns[5], ns[6], ns[7]);
+        } else {
+            device half4* dp = reinterpret_cast<device half4*>(kdst + roff);
+            dp[0] = half4(float4(ns[0], ns[1], ns[2], ns[3]));
+            dp[1] = half4(float4(ns[4], ns[5], ns[6], ns[7]));
+        }
+    }
+    uint axis = (lane % 3u == 1u && lane < 33u) ? 1u : ((lane % 3u == 2u && lane < 30u) ? 2u : 0u);
+    float rope_pos = float(pos3[ulong(pos) * 3ul + axis]);
+    float angle = rope_pos * Q4L_ROPE_FREQ[lane];
+    float cs = precise::cos(angle);
+    float sn = precise::sin(angle);
+    float a = normed[lane];
+    float b = normed[lane + 32u];
+    float r0v = a * cs - b * sn;
+    float r1v = b * cs + a * sn;
+    if (is_q) {
+        qdst[lane] = r0v;
+        qdst[lane + 32u] = r1v;
+    } else {
+        kdst[lane] = half(r0v);
+        kdst[lane + 32u] = half(r1v);
+    }
+}
+
+// Long single-token QSA F16 cache prepare with explicit rope_pos = p[2].
+kernel void q4m_long_attn_prepare_mrope(
+    device const float* q [[buffer(0)]],
+    device const float* k [[buffer(1)]],
+    device const float* v [[buffer(2)]],
+    device const ushort* qn [[buffer(3)]],
+    device const ushort* kn [[buffer(4)]],
+    device float* qprep [[buffer(5)]],
+    device half* kcache [[buffer(6)]],
+    device half* vcache [[buffer(7)]],
+    constant uint* p [[buffer(8)]],
+    uint group [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float normed[256];
+    uint pos = p[0];
+    uint capacity = p[1];
+    uint rope_pos = p[2];
+    if (group >= 18u) {
+        uint h = group - 18u;
+        device const float* raw = v + h * 256u;
+        device half* dst = vcache + (ulong(h) * capacity + pos) * 256u;
+        for (uint j = 0u; j < 8u; ++j) dst[lane * 8u + j] = half(raw[lane * 8u + j]);
+        return;
+    }
+    bool is_q = group < 16u;
+    uint h = is_q ? group : group - 16u;
+    device const float* raw = is_q ? (q + h * 512u) : (k + h * 256u);
+    device const ushort* gain_w = is_q ? qn : kn;
+    float x[8];
+    float ss = 0.0f;
+    for (uint j = 0u; j < 8u; ++j) {
+        x[j] = raw[lane * 8u + j];
+        ss += x[j] * x[j];
+    }
+    float inv = metal::precise::rsqrt(simd_sum(ss) * (1.0f / 256.0f) + 1.0e-6f);
+    for (uint j = 0u; j < 8u; ++j) {
+        uint d = lane * 8u + j;
+        normed[d] = x[j] * inv * (1.0f + q4l_bf16(gain_w[d]));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    device float* qdst = qprep + h * 256u;
+    device half* kdst = kcache + (ulong(h) * capacity + pos) * 256u;
+    if (lane < 32u) {
+        float angle = float(rope_pos) * Q4L_ROPE_FREQ[lane];
+        float cs = precise::cos(angle);
+        float sn = precise::sin(angle);
+        float a = normed[lane];
+        float b = normed[lane + 32u];
+        float r0 = a * cs - b * sn;
+        float r1 = b * cs + a * sn;
+        if (is_q) { qdst[lane] = r0; qdst[lane + 32u] = r1; }
+        else { kdst[lane] = half(r0); kdst[lane + 32u] = half(r1); }
+    }
+    for (uint slot = lane; slot < 192u; slot += 32u) {
+        uint d = 64u + slot;
+        if (is_q) qdst[d] = normed[d];
+        else kdst[d] = half(normed[d]);
+    }
+}
+
 // Sparse/gathered QSA attention: grid (16 heads, rows) of 1024 threads.
 // Identical online softmax and combine order to q4m_attn_attention_batch,
 // reading key/value positions from sel_pos[row, 0..sel_len[row]). p=[capacity].
@@ -1493,6 +1762,12 @@ pub struct Q4Mix {
     attn_sparse_pipe: Option<metal.Pipeline>,
     long_prepare_pipe: Option<metal.Pipeline>,
     long_prepare_batch_pipe: Option<metal.Pipeline>,
+    attn_prepare_mrope_pipe: metal.Pipeline,
+    attn_prepare_batch_mrope_pipe: metal.Pipeline,
+    long_prepare_mrope_pipe: Option<metal.Pipeline>,
+    long_prepare_batch_mrope_pipe: Option<metal.Pipeline>,
+    mrope_pos3: Option<metal.Buffer>,
+    mrope_shift: i64,
 }
 
 priv fn q4m_pipeline(dev: metal.Device, lib: metal.Library, name: str, threads: u64)
@@ -1536,6 +1811,10 @@ pub fn Q4Mix.new(dev: metal.Device) -> Q4Mix needs { metal.MetalSys } fails { me
     errdefer gdn_norm_gate_batch_pipe.close()
     let attn_prepare_batch_pipe = q4m_pipeline(dev, lib, "q4m_attn_prepare_batch", 32)?;
     errdefer attn_prepare_batch_pipe.close()
+    let attn_prepare_mrope_pipe = q4m_pipeline(dev, lib, "q4m_attn_prepare_mrope", 32)?;
+    errdefer attn_prepare_mrope_pipe.close()
+    let attn_prepare_batch_mrope_pipe = q4m_pipeline(dev, lib, "q4m_attn_prepare_batch_mrope", 32)?;
+    errdefer attn_prepare_batch_mrope_pipe.close()
     let attn_attention_batch_pipe = q4m_pipeline(dev, lib, "q4m_attn_attention_batch", 1024)?;
     errdefer attn_attention_batch_pipe.close()
     let gdn_work = dev.new_buffer(Q4M_GDN_QKV * 4u64)?
@@ -1583,12 +1862,20 @@ pub fn Q4Mix.new(dev: metal.Device) -> Q4Mix needs { metal.MetalSys } fails { me
         attn_sparse_pipe: .None,
         long_prepare_pipe: .None,
         long_prepare_batch_pipe: .None,
+        attn_prepare_mrope_pipe,
+        attn_prepare_batch_mrope_pipe,
+        long_prepare_mrope_pipe: .None,
+        long_prepare_batch_mrope_pipe: .None,
+        mrope_pos3: .None,
+        mrope_shift: 0i64,
     }
 }
 
 /// Release every compiled pipeline and scratch buffer. Close only after queued
 /// work using them has completed.
 pub fn Q4Mix.close(move o: Q4Mix) needs { metal.MetalSys } {
+    match move o.long_prepare_batch_mrope_pipe { .Some(p) => p.close(), .None => {} }
+    match move o.long_prepare_mrope_pipe { .Some(p) => p.close(), .None => {} }
     match move o.long_prepare_batch_pipe { .Some(p) => p.close(), .None => {} }
     match move o.long_prepare_pipe { .Some(p) => p.close(), .None => {} }
     match move o.attn_sparse_pipe { .Some(p) => p.close(), .None => {} }
@@ -1605,6 +1892,8 @@ pub fn Q4Mix.close(move o: Q4Mix) needs { metal.MetalSys } {
     o.gdn_out.close()
     o.gdn_gates.close()
     o.gdn_work.close()
+    o.attn_prepare_batch_mrope_pipe.close()
+    o.attn_prepare_mrope_pipe.close()
     o.attn_attention_batch_pipe.close()
     o.attn_prepare_batch_pipe.close()
     o.gdn_norm_gate_batch_pipe.close()
@@ -1726,18 +2015,35 @@ pub fn Q4Mix.attn(
     let prepare_params: [u32; 2] = [pos.to_u32(), capacity.to_u32()]
     let attention_params: [u32; 2] = [(pos + 1u64).to_u32(), capacity.to_u32()]
 
-    enc.set_pipeline(o.attn_prepare_pipe)?
-    enc.set_buffer(0, q, 0)?
-    enc.set_buffer(1, k, 0)?
-    enc.set_buffer(2, v, 0)?
-    enc.set_buffer(3, qn, 0)?
-    enc.set_buffer(4, kn, 0)?
-    enc.set_buffer(5, o.attn_q, 0)?
-    enc.set_buffer(6, kcache, 0)?
-    enc.set_buffer(7, vcache, 0)?
-    enc.set_u32s(8u64, prepare_params)?
-    enc.dispatch(20u64, 1u64, 1u64, 32u64, 1u64, 1u64)?
-    enc.memory_barrier(.Buffers)?
+    if o.mrope_shift != 0i64 {
+        let rpos = (pos.to_i64() + o.mrope_shift).to_u32()
+        let mp: [u32; 3] = [pos.to_u32(), capacity.to_u32(), rpos]
+        enc.set_pipeline(o.attn_prepare_mrope_pipe)?
+        enc.set_buffer(0, q, 0)?
+        enc.set_buffer(1, k, 0)?
+        enc.set_buffer(2, v, 0)?
+        enc.set_buffer(3, qn, 0)?
+        enc.set_buffer(4, kn, 0)?
+        enc.set_buffer(5, o.attn_q, 0)?
+        enc.set_buffer(6, kcache, 0)?
+        enc.set_buffer(7, vcache, 0)?
+        enc.set_u32s(8u64, mp)?
+        enc.dispatch(20u64, 1u64, 1u64, 32u64, 1u64, 1u64)?
+        enc.memory_barrier(.Buffers)?
+    } else {
+        enc.set_pipeline(o.attn_prepare_pipe)?
+        enc.set_buffer(0, q, 0)?
+        enc.set_buffer(1, k, 0)?
+        enc.set_buffer(2, v, 0)?
+        enc.set_buffer(3, qn, 0)?
+        enc.set_buffer(4, kn, 0)?
+        enc.set_buffer(5, o.attn_q, 0)?
+        enc.set_buffer(6, kcache, 0)?
+        enc.set_buffer(7, vcache, 0)?
+        enc.set_u32s(8u64, prepare_params)?
+        enc.dispatch(20u64, 1u64, 1u64, 32u64, 1u64, 1u64)?
+        enc.memory_barrier(.Buffers)?
+    }
 
     enc.set_pipeline(o.attn_attention_pipe)?
     enc.set_buffer(0, q, 0)?
@@ -1968,18 +2274,37 @@ pub fn Q4Mix.attn_batch(
     }
     let attn_params: [u32; 2] = [base_pos.to_u32(), capacity.to_u32()]
 
-    enc.set_pipeline(o.attn_prepare_batch_pipe)?
-    enc.set_buffer(0, q, 0)?
-    enc.set_buffer(1, k, 0)?
-    enc.set_buffer(2, v, 0)?
-    enc.set_buffer(3, qn, 0)?
-    enc.set_buffer(4, kn, 0)?
-    enc.set_buffer(5, o.attn_q_batch, 0)?
-    enc.set_buffer(6, kcache, 0)?
-    enc.set_buffer(7, vcache, 0)?
-    enc.set_u32s(8u64, attn_params)?
-    enc.dispatch(20u64, batch, 1u64, 32u64, 1u64, 1u64)?
-    enc.memory_barrier(.Buffers)?
+    match o.mrope_pos3 {
+        .Some(pos3_buf) => {
+            enc.set_pipeline(o.attn_prepare_batch_mrope_pipe)?
+            enc.set_buffer(0, q, 0)?
+            enc.set_buffer(1, k, 0)?
+            enc.set_buffer(2, v, 0)?
+            enc.set_buffer(3, qn, 0)?
+            enc.set_buffer(4, kn, 0)?
+            enc.set_buffer(5, o.attn_q_batch, 0)?
+            enc.set_buffer(6, kcache, 0)?
+            enc.set_buffer(7, vcache, 0)?
+            enc.set_u32s(8u64, attn_params)?
+            enc.set_buffer(9, pos3_buf, 0)?
+            enc.dispatch(20u64, batch, 1u64, 32u64, 1u64, 1u64)?
+            enc.memory_barrier(.Buffers)?
+        }
+        .None => {
+            enc.set_pipeline(o.attn_prepare_batch_pipe)?
+            enc.set_buffer(0, q, 0)?
+            enc.set_buffer(1, k, 0)?
+            enc.set_buffer(2, v, 0)?
+            enc.set_buffer(3, qn, 0)?
+            enc.set_buffer(4, kn, 0)?
+            enc.set_buffer(5, o.attn_q_batch, 0)?
+            enc.set_buffer(6, kcache, 0)?
+            enc.set_buffer(7, vcache, 0)?
+            enc.set_u32s(8u64, attn_params)?
+            enc.dispatch(20u64, batch, 1u64, 32u64, 1u64, 1u64)?
+            enc.memory_barrier(.Buffers)?
+        }
+    }
 
     enc.set_pipeline(o.attn_attention_batch_pipe)?
     enc.set_buffer(0, q, 0)?
@@ -2012,6 +2337,8 @@ pub fn Q4Mix.enable_long(mut o: Q4Mix, dev: metal.Device) -> () needs { metal.Me
     o.attn_sparse_pipe = .Some(q4m_pipeline(dev, lib, "q4m_long_attn_sparse", 1024)?)
     o.long_prepare_pipe = .Some(q4m_pipeline(dev, lib, "q4m_long_attn_prepare", 32)?)
     o.long_prepare_batch_pipe = .Some(q4m_pipeline(dev, lib, "q4m_long_attn_prepare_batch", 32)?)
+    o.long_prepare_mrope_pipe = .Some(q4m_pipeline(dev, lib, "q4m_long_attn_prepare_mrope", 32)?)
+    o.long_prepare_batch_mrope_pipe = .Some(q4m_pipeline(dev, lib, "q4m_long_attn_prepare_batch_mrope", 32)?)
     o.long_ready = true
 }
 
@@ -2088,19 +2415,37 @@ pub fn Q4Mix.attn_long(
     let cap32 = capacity.to_u32()
     let prep: [u32; 2] = [pos32, cap32]
 
-    let prepare_pipe = q4m_long_pipe(o, 6u64)?
-    enc.set_pipeline(prepare_pipe)?
-    enc.set_buffer(0, q, 0)?
-    enc.set_buffer(1, k, 0)?
-    enc.set_buffer(2, v, 0)?
-    enc.set_buffer(3, qn, 0)?
-    enc.set_buffer(4, kn, 0)?
-    enc.set_buffer(5, o.attn_q, 0)?
-    enc.set_buffer(6, kcache, 0)?
-    enc.set_buffer(7, vcache, 0)?
-    enc.set_u32s(8u64, prep)?
-    enc.dispatch(20u64, 1u64, 1u64, 32u64, 1u64, 1u64)?
-    enc.memory_barrier(.Buffers)?
+    if o.mrope_shift != 0i64 {
+        let rpos = (pos.to_i64() + o.mrope_shift).to_u32()
+        let mp: [u32; 3] = [pos32, cap32, rpos]
+        let mp_pipe = match o.long_prepare_mrope_pipe { .Some(p) => p, .None => fail metal.Error { message: "lfm3: missing long mrope pipe" } }
+        enc.set_pipeline(mp_pipe)?
+        enc.set_buffer(0, q, 0)?
+        enc.set_buffer(1, k, 0)?
+        enc.set_buffer(2, v, 0)?
+        enc.set_buffer(3, qn, 0)?
+        enc.set_buffer(4, kn, 0)?
+        enc.set_buffer(5, o.attn_q, 0)?
+        enc.set_buffer(6, kcache, 0)?
+        enc.set_buffer(7, vcache, 0)?
+        enc.set_u32s(8u64, mp)?
+        enc.dispatch(20u64, 1u64, 1u64, 32u64, 1u64, 1u64)?
+        enc.memory_barrier(.Buffers)?
+    } else {
+        let prepare_pipe = q4m_long_pipe(o, 6u64)?
+        enc.set_pipeline(prepare_pipe)?
+        enc.set_buffer(0, q, 0)?
+        enc.set_buffer(1, k, 0)?
+        enc.set_buffer(2, v, 0)?
+        enc.set_buffer(3, qn, 0)?
+        enc.set_buffer(4, kn, 0)?
+        enc.set_buffer(5, o.attn_q, 0)?
+        enc.set_buffer(6, kcache, 0)?
+        enc.set_buffer(7, vcache, 0)?
+        enc.set_u32s(8u64, prep)?
+        enc.dispatch(20u64, 1u64, 1u64, 32u64, 1u64, 1u64)?
+        enc.memory_barrier(.Buffers)?
+    }
 
     let idx_prep: [u32; 2] = [pos32, 1u32]
     enc.set_pipeline(q4m_long_pipe(o, 0u64)?)?
@@ -2202,19 +2547,39 @@ pub fn Q4Mix.attn_batch_long(
     let cap32 = capacity.to_u32()
     let prep: [u32; 2] = [base32, cap32]
 
-    let prepare_pipe = q4m_long_pipe(o, 7u64)?
-    enc.set_pipeline(prepare_pipe)?
-    enc.set_buffer(0, q, 0)?
-    enc.set_buffer(1, k, 0)?
-    enc.set_buffer(2, v, 0)?
-    enc.set_buffer(3, qn, 0)?
-    enc.set_buffer(4, kn, 0)?
-    enc.set_buffer(5, o.attn_q_batch, 0)?
-    enc.set_buffer(6, kcache, 0)?
-    enc.set_buffer(7, vcache, 0)?
-    enc.set_u32s(8u64, prep)?
-    enc.dispatch(20u64, batch, 1u64, 32u64, 1u64, 1u64)?
-    enc.memory_barrier(.Buffers)?
+    match o.mrope_pos3 {
+        .Some(pos3_buf) => {
+            let mp_pipe = match o.long_prepare_batch_mrope_pipe { .Some(p) => p, .None => fail metal.Error { message: "lfm3: missing long batch mrope pipe" } }
+            enc.set_pipeline(mp_pipe)?
+            enc.set_buffer(0, q, 0)?
+            enc.set_buffer(1, k, 0)?
+            enc.set_buffer(2, v, 0)?
+            enc.set_buffer(3, qn, 0)?
+            enc.set_buffer(4, kn, 0)?
+            enc.set_buffer(5, o.attn_q_batch, 0)?
+            enc.set_buffer(6, kcache, 0)?
+            enc.set_buffer(7, vcache, 0)?
+            enc.set_u32s(8u64, prep)?
+            enc.set_buffer(9, pos3_buf, 0)?
+            enc.dispatch(20u64, batch, 1u64, 32u64, 1u64, 1u64)?
+            enc.memory_barrier(.Buffers)?
+        }
+        .None => {
+            let prepare_pipe = q4m_long_pipe(o, 7u64)?
+            enc.set_pipeline(prepare_pipe)?
+            enc.set_buffer(0, q, 0)?
+            enc.set_buffer(1, k, 0)?
+            enc.set_buffer(2, v, 0)?
+            enc.set_buffer(3, qn, 0)?
+            enc.set_buffer(4, kn, 0)?
+            enc.set_buffer(5, o.attn_q_batch, 0)?
+            enc.set_buffer(6, kcache, 0)?
+            enc.set_buffer(7, vcache, 0)?
+            enc.set_u32s(8u64, prep)?
+            enc.dispatch(20u64, batch, 1u64, 32u64, 1u64, 1u64)?
+            enc.memory_barrier(.Buffers)?
+        }
+    }
 
     let idx_prep: [u32; 2] = [base32, batch.to_u32()]
     enc.set_pipeline(q4m_long_pipe(o, 0u64)?)?

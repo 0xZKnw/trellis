@@ -221,6 +221,9 @@ pub struct Q4Batch {
     tmp_out: metal.Buffer,
     chunk_limit: u64,
     ext_pref: u64,
+    vis_rows: Option<metal.Buffer>,
+    vis_spans: Vec<Q4ImageSpan>,
+    vis_inject_pipe: Option<metal.Pipeline>,
 }
 
 const Q4PF_MSL: str = """
@@ -540,6 +543,9 @@ pub fn Q4Batch.new_qwen(dev: metal.Device) -> Q4Batch needs { std.sys.Env, metal
         final_y, final_last, tmp_in, tmp_out,
         chunk_limit: Q4PF_MAX_T,
         ext_pref,
+        vis_rows: .None,
+        vis_spans: [],
+        vis_inject_pipe: .None,
     }
 }
 
@@ -705,6 +711,26 @@ priv fn q4pf_route(
     let p = "model.language_model.layers.$layer"
     if layer == 0u64 {
         o.embed_batch(enc, b.get("model.language_model.embed_tokens.weight")?, pf.streams, pf.tokens, t)?
+        if pf.vis_rows is .Some(vbuf) && pf.vis_inject_pipe is .Some(ipipe) && !pf.vis_spans.is_empty() {
+            let chunk_end = base_pos + t
+            for si in 0..pf.vis_spans.len() {
+                let sp = pf.vis_spans[si]
+                let s_end = sp.first + sp.tokens()
+                let lo = if sp.first > base_pos { sp.first } else { base_pos }
+                let hi = if s_end < chunk_end { s_end } else { chunk_end }
+                if hi <= lo { continue }
+                let count = hi - lo
+                let dst_start = lo - base_pos
+                let src_off = sp.row_offset + (lo - sp.first)
+                let cfg: [u32; 4] = [dst_start.to_u32(), count.to_u32(), src_off.to_u32(), Q4V_OUT_HIDDEN.to_u32()]
+                enc.set_pipeline(ipipe)?
+                enc.set_buffer(0, vbuf, 0)?
+                enc.set_buffer(1, pf.streams, 0)?
+                enc.set_u32s(2u64, cfg)?
+                enc.dispatch((Q4V_OUT_HIDDEN + 255u64) / 256u64, count, 1u64, 256u64, 1u64, 1u64)?
+                enc.memory_barrier(.Buffers)?
+            }
+        }
     }
     let ha = "$p.attn_hyper_connection"
     let hm = "$p.mlp_hyper_connection"
@@ -1075,7 +1101,52 @@ pub fn Q4Model.prefill(mut m: Q4Model, ids: [u32], want_logits: bool) -> Vec<f32
     out
 }
 
-/// Option B (load-opt) warm-up plan. The scratch-only level runs the layer-0
+/// Prefill prompt `ids` containing Qwen4 image spans, injecting encoded vision
+/// embeddings into layer 0 streams and applying interleaved M-RoPE [11, 11, 10].
+/// Trailing decode steps automatically keep `rope_shift` until `model.reset()`.
+pub fn Q4Model.prefill_vision(
+    mut m: Q4Model,
+    ids: [u32],
+    vis_rows: [f32],
+    spans: [Q4ImageSpan],
+    pos3: [i32],
+    rope_shift: i64,
+    inject_pipe: metal.Pipeline,
+    want_logits: bool,
+) -> Vec<f32> needs { std.os.Libc, metal.MetalSys } fails { metal.Error } {
+    let vbuf = m.bank.dev.new_buffer(vis_rows.len() * 4u64)?
+    vbuf.write_f32(0u64, vis_rows)?
+    let p3bytes = std.bytes.Bytes.with_capacity(pos3.len() * 4u64)
+    for i in 0..pos3.len() { p3bytes.push_u32_le(pos3[i].to_u32()) }
+    let p3buf = m.bank.dev.new_buffer(pos3.len() * 4u64)?
+    p3buf.write(0u64, p3bytes.view_of())?
+
+    let span_vec = Vec.with_capacity<Q4ImageSpan>(spans.len())
+    for i in 0..spans.len() { span_vec.push(spans[i].clone()) }
+    m.batch.vis_rows = .Some(vbuf.clone())
+    m.batch.vis_spans = span_vec
+    m.batch.vis_inject_pipe = .Some(inject_pipe.clone())
+    m.mixer.mrope_pos3 = .Some(p3buf.clone())
+    m.mixer.mrope_shift = rope_shift
+    let res = try { m.prefill(ids, want_logits)? } catch {
+        metal.Error { message } => {
+            m.batch.vis_rows = .None
+            m.batch.vis_spans = []
+            m.batch.vis_inject_pipe = .None
+            m.mixer.mrope_pos3 = .None
+            vbuf.close()
+            p3buf.close()
+            fail metal.Error { message }
+        }
+    }
+    m.batch.vis_rows = .None
+    m.batch.vis_spans = []
+    m.batch.vis_inject_pipe = .None
+    m.mixer.mrope_pos3 = .None
+    vbuf.close()
+    p3buf.close()
+    res
+}
 /// shared-expert gate projection (Mul1 K=5, rows 2048, cols 512) at the three
 /// Mul1Mpp batch buckets and the layer-0 routed gate projection (8 pairs) on
 /// zeroed Q4Batch scratch buffers, warming the MPP / fallback pipelines,

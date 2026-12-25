@@ -141,8 +141,9 @@ kernel void emb_rope(
     device float *k [[buffer(1)]],
     constant uint *cfg [[buffer(2)]],
     uint3 tgid [[threadgroup_position_in_grid]],
-    uint tid [[thread_position_in_threadgroup]]
+    uint3 tid3 [[thread_position_in_threadgroup]]
 ) {
+    uint tid = tid3.x;
     uint row = tgid.x;
     uint head = tgid.y;
     uint n = cfg[0];
@@ -182,8 +183,9 @@ kernel void emb_attn(
     device float *out [[buffer(3)]],
     constant uint *cfg [[buffer(4)]],
     uint2 tgid [[threadgroup_position_in_grid]],
-    uint tid [[thread_position_in_threadgroup]]
+    uint2 tid2 [[thread_position_in_threadgroup]]
 ) {
+    uint tid = tid2.x;
     uint h = tgid.x;
     uint row = tgid.y;
     uint n = cfg[0];
@@ -565,7 +567,7 @@ pub fn EmbedModel.load(dev: metal.Device, dir: str) -> EmbedModel needs { std.sy
     }
 
     EmbedModel {
-        dev, queue,
+        dev: dev.clone(), queue,
         gather_pipe, rms_pipe, gemm_pipe, conv_pipe, rope_pipe, attn_pipe, silu_pipe,
         embed_tokens, final_norm, layers,
         hidden_size: hidden,
@@ -752,16 +754,16 @@ pub fn EmbedModel.encode(m: EmbedModel, ids: [u32]) -> Vec<f64> needs { metal.Me
 
     let pool_rows = if m.mean_pooling { n } else { 1u64 }
     emb_rms(m, enc, x_buf, m.final_norm, norm_buf, pool_rows, d, 0u32)?
-    enc.end_encoding()
-    cb.commit()
+    enc.end()?
+    cb.commit()?
     cb.wait()?
 
-    let raw = Vec.with_capacity<f32>(pool_rows * d)
-    for _ in 0..(pool_rows * d) { raw.push(0.0f32) }
-    norm_buf.read_f32(0u64, mut raw)?
+    let raw = Vec.filled<f32>(pool_rows * d, 0.0f32)
+    let raw_dst = raw.slice_mut(0, pool_rows * d)
+    norm_buf.read_f32(0u64, mut raw_dst)?
 
     if !m.mean_pooling {
-        return emb_unit_f64(raw.view_of())
+        return emb_unit_f64(raw.view_of())?
     }
     let avg = Vec.with_capacity<f32>(d)
     for c in 0..d {
@@ -769,21 +771,57 @@ pub fn EmbedModel.encode(m: EmbedModel, ids: [u32]) -> Vec<f64> needs { metal.Me
         for r in 0..n { s += raw[r * d + c].to_f64() }
         avg.push((s / n.to_f64()).to_f32())
     }
-    emb_unit_f64(avg.view_of())
+    emb_unit_f64(avg.view_of())?
 }
 
 priv fn emb_emit_error(request_id: Option<str>, message: str, invalid_request: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
     let o = std.json.object()
     o.push("type", bridge_json_str("error"))
     o.push("request_id", match request_id {
-        .Some(id) => std.json.Value.Str { value: id },
+        .Some(id) => std.json.Value.Str { value: id.clone() },
         .None => bridge_json_str(""),
     })
     o.push("message", bridge_json_str(message))
     if invalid_request {
         o.push("invalid_request", bridge_json_bool(true))
     }
-    bridge_send(o.finish())
+    bridge_send(o.finish())?
+}
+
+priv fn emb_load_tokenizer(path: str) -> (tokenizers.Tokenizer, bool) needs { std.sys.Fs } fails { tokenizers.Error, std.sys.IoError, std.Malformed, metal.Error } {
+    let raw = std.sys.Fs.read_regular_bounded(path, 64 * 1024 * 1024)?
+    let text = std.text.from_utf8_slice(raw.view_of())?
+    let doc = try { std.json.decode_value_bytes(text, 32)? } catch {
+        std.json.Bad { .. } => fail metal.Error { message: "embed: invalid tokenizer.json" },
+    }
+    let prepend_bos = false
+    let out = std.json.object()
+    match move doc {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let k = keys[i].clone()
+                if k == "truncation" || k == "padding" {
+                    out.push(k, std.json.Value.Null)
+                } else if k == "decoder" {
+                    let dec = std.json.object()
+                    dec.push("type", bridge_json_str("ByteLevel"))
+                    dec.push("add_prefix_space", bridge_json_bool(true))
+                    dec.push("trim_offsets", bridge_json_bool(true))
+                    dec.push("use_regex", bridge_json_bool(true))
+                    out.push(k, dec.finish())
+                } else if k == "post_processor" {
+                    let s = std.json.encode<std.json.Value>(values[i].clone())
+                    if s.contains("TemplateProcessing") { prepend_bos = true }
+                    out.push(k, std.json.Value.Null)
+                } else {
+                    out.push(k, values[i].clone())
+                }
+            }
+        }
+        _ => fail metal.Error { message: "embed: tokenizer.json must be an object" },
+    }
+    let cleaned = std.json.encode<std.json.Value>(out.finish())
+    (tokenizers.parse(cleaned)?, prepend_bos)
 }
 
 pub fn embed_run_bridge(
@@ -795,7 +833,7 @@ pub fn embed_run_bridge(
     needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, metal.MetalSys, std.sys.Signals }
     fails { CliError, metal.Error, tokenizers.Error, std.sys.IoError, std.Malformed } {
     let load_start = std.perf.now_ns()
-    let tokenizer = load_tokenizer(std.path.join(dir, "tokenizer.json"))?
+    let (tokenizer, tok_bos) = emb_load_tokenizer(std.path.join(dir, "tokenizer.json"))?
     let dev = metal.Device.system_default()?
     let model = try { EmbedModel.load(dev, dir)? } catch {
         metal.Error { message } => {
@@ -803,6 +841,7 @@ pub fn embed_run_bridge(
             fail metal.Error { message }
         }
     }
+    if tok_bos { model.prepend_bos = true }
     defer model.close()
 
     let model_limit = model.context_limit
@@ -845,10 +884,18 @@ pub fn embed_run_bridge(
     ready.push("load_seconds", std.json.Value.from_f64(load_seconds))
     bridge_send(ready.finish())?
 
+    let line_reader = std.io.StdinLineReader.new(std.io.Options {
+        max_line_bytes: bridge_MAX_LINE_BYTES,
+        buffer_bytes: 8192u64,
+    })
     loop {
         let line_opt: Option<str> = try {
-            std.sys.Stdio.read_line(bridge_MAX_LINE_BYTES)?
+            line_reader.next_line()?
         } catch {
+            std.io.TooLong { .. } => {
+                emb_emit_error(.None, "request line exceeds maximum length", true)?
+                break
+            }
             std.Malformed { .. } => {
                 emb_emit_error(.None, "request line is not valid UTF-8", true)?
                 continue
@@ -883,11 +930,11 @@ pub fn embed_run_bridge(
                         .None => true,
                     }
                     let .Some(inp) = request.get_view("input") else {
-                        emb_emit_error(move rid, "input must be an array of texts", true)?
+                        emb_emit_error(rid.clone(), "input must be an array of texts", true)?
                         continue
                     }
                     if !inp.is_array() || inp.len() == 0u64 {
-                        emb_emit_error(move rid, "input must be an array of texts", true)?
+                        emb_emit_error(rid.clone(), "input must be an array of texts", true)?
                         continue
                     }
                     let batch: Vec<Vec<u32>> = Vec.with_capacity(inp.len())
@@ -929,7 +976,7 @@ pub fn embed_run_bridge(
                         batch.push(ids)
                     }
                     if tok_err is .Some(msg) {
-                        emb_emit_error(move rid, msg, true)?
+                        emb_emit_error(rid.clone(), msg, true)?
                         continue
                     }
                     let vectors = std.buf.new<std.json.Value>()
@@ -968,7 +1015,7 @@ pub fn embed_run_bridge(
                         }
                         bridge_send(c.finish())?
                     } else if run_err is .Some(msg) {
-                        emb_emit_error(move rid, msg, false)?
+                        emb_emit_error(rid.clone(), msg, false)?
                     } else {
                         let ev = std.json.object()
                         ev.push("type", bridge_json_str("embeddings"))
@@ -981,10 +1028,10 @@ pub fn embed_run_bridge(
                         bridge_send(ev.finish())?
                     }
                 } else {
-                    emb_emit_error(move rid, "this model makes embeddings only", true)?
+                    emb_emit_error(rid.clone(), "this model makes embeddings only", true)?
                 }
             }
-            .None => emb_emit_error(move rid, "missing request type", true)?,
+            .None => emb_emit_error(rid.clone(), "missing request type", true)?,
         }
     }
     0u8

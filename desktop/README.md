@@ -43,11 +43,11 @@ identifier `com.0xzknw.trellis-blood` are for local use. The build leaves
 - Select a local checkpoint on the Models page or set `TRELLIS_BLOOD_MODEL`.
   LFM3 1.7B EXL3 MCG (5 bpw v2 or 8 bpw) can use a LiquidAI BF16 draft
   via `TRELLIS_BLOOD_DFLASH2`. LFM3 takes priority during initial discovery.
-  Muse-Glimmer 1.5 30B EXL3 Mul1 3.0 bpw supports text chat on the Agent page
+  Muse-Glimmer 1.5 30B EXL3 Mul1 3.0 bpw supports text and image chat on the Agent page
   up to **32,768** tokens with FP16 KV, 2,048-slot sliding ring buffers,
-  cross-turn prefix reuse, `reasoning_effort` and `Mul1Mpp`. Select its local
-  folder on the Models page. Vision, project tools, MCP and DFlash remain
-  unavailable for Muse.
+  cross-turn prefix reuse, `reasoning_effort`, `Mul1Mpp` and native Metal EXL3
+  vision (50 layers streamed). Select its local folder on the Models page.
+  Project tools, MCP and DFlash remain unavailable for Muse.
   Mistral 5 Nano (NemoChonk turboderp or WynnD QAD), Qwen4 35B-A3B and
   Cyber-Frost 35B use sharded EXL3 Mul1 weights. The desktop does not hard-cap
   a family at 2,048 tokens: it passes the requested context to the engine,
@@ -60,10 +60,11 @@ identifier `com.0xzknw.trellis-blood` are for local use. The build leaves
   exposes an opt-in MTP toggle in **Réglages › Modèles & DFlash** (live
   `set_mtp` RPC).
   The native Blood **Agent** (zero Pi runtime) supports zero-sandbox `bash`
-  (inherits user `PATH`/`HOME`, timeout 60 s default / 600 s max, head+tail
-  truncation saving full logs to `/tmp/trellis-bash-*.log`), session approval
-  modes (`ask`, `auto_edit`, `yolo`), mixed multi-call batches with
-  before/after checkpoints, automatic `AGENTS.md`/`CLAUDE.md`/`.trellis/rules.md`
+  (inherits user `PATH`/`HOME`, timeout 60 s default / 600 s max, real-time
+  nonblocking stdout/stderr streaming with immediate process-group kill on
+  Stop/unload, head+tail truncation saving full logs to `/tmp/trellis-bash-*.log`),
+  session approval modes (`ask`, `auto_edit`, `yolo`), mixed multi-call batches
+  with before/after checkpoints, automatic `AGENTS.md`/`CLAUDE.md`/`.trellis/rules.md`
   discovery, `@file` mention expansion and a 3-strike RepeatGuard.
   The MoE CLI accepts an optional `--context-length N` to reserve a larger
   context for the same input. Full-length quality, peak memory and latency

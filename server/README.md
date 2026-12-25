@@ -127,15 +127,16 @@ curl -sN http://127.0.0.1:8787/v1/chat/completions \
     sur `qwen4_moe` et `nemochonk`.
   - `mtp` lorsque le serveur est lancé avec `--mtp` (`--mtp-depth 1..3`) sur
     Qwen4 / Cyber-Frost.
-  - Les images HTTP (`image_url`), `logit_bias`, `multiple_choices` (`n > 1`)
-    et les embeddings restent actuellement à `false` (la vision Qwen4/Cyber-Frost
-    est disponible directement dans `lfm3_blood bridge`).
+  - `images` / `text_only` : activés dynamiquement lorsque le moteur expose `images_supported: true` (Qwen4 / Cyber-Frost BF16, NemoChonk Pixtral EXL3, Muse-Glimmer 1.5 ViT-G/14 EXL3). Supporte OpenAI `content` en tableau (`image_url` data URLs, max 8 par message) et Ollama `images[]`.
+  - `logit_bias: true` : jusqu'à 1 024 entrées `{token_id: bias}` dans `[-100, 100]` (désactive DFlash2/MTP/sortie compacte Muse ; compatible `temperature: 0`).
+  - `multiple_choices: true` : `n` dans `1..=4` en mode non-streaming (`stream: true` + `n > 1` refusé), exécution séquentielle avec cumul `usage`.
+  - Les embeddings restent actuellement à `false`.
 
 ### Limites par défaut
 
 | Limite | Valeur |
 | --- | --- |
-| Corps de requête | 16 777 216 octets (inclus) ; ligne moteur limitée à 8 000 000 octets |
+| Corps de requête | 8 388 608 octets (défaut `llm_api` ; ligne moteur limitée à 8 000 000 octets) |
 | Messages | 128 |
 | Octets par message aplati | 8 000 000, puis contrôle de la ligne entière |
 | `max_tokens` par défaut | Contexte restant, dans la limite de 327 680 |
@@ -147,8 +148,10 @@ curl -sN http://127.0.0.1:8787/v1/chat/completions \
 
 Le parseur `llm_api` applique aussi ses contrôles stricts (JSON, clés inconnues
 ou dupliquées, types, profondeur, `n`, etc.). Le serveur ajoute les contraintes
-du bridge : `n=1`, `frequency_penalty=0`, rôle `developer` refusé,
-`system` uniquement en premier, dernier message `user` obligatoire. Les alias du client sont admis ; la réponse nomme toujours le modèle chargé.
+du bridge : `n` dans `1..=4` (non-streaming), rôle `developer` refusé,
+`system` uniquement en premier, dernier message `user` obligatoire (ou réponse
+d'outil sur Qwen4/NemoChonk). Les alias du client sont admis ; la réponse nomme
+toujours le modèle chargé.
 Température par défaut : 0. `n_predict` est un alias de `max_tokens`, `-1`
 sélectionne le contexte restant. Les valeurs négatives de `seed` conservent
 leurs 64 bits. Un corps trop grand donne `413 request_too_large`.
@@ -204,8 +207,7 @@ dérive de protocole, `request_id` inattendu ou événement inconnu donne
   enfant n'est récolté qu'à l'arrêt du serveur.
 - Le streaming interroge le tube du bridge par pas de 5 ms pendant un tour actif
   (pas de thread par connexion ; le tube n'est pas enregistré dans le reactor).
-- Pas de TLS, pas d'accès réseau externe, pas d'outils, pas d'images, pas de
-  mode raisonnement, pas de `n > 1`, pas de `frequency_penalty` non nul.
+- Pas de TLS, pas d'accès réseau externe, pas d'embeddings.
 - La boucle HTTP reste disponible pendant les calculs. `/health` indique
   `busy` et `waiting`. Les réponses générées ferment la connexion après
   écriture. Pour différer le statut HTTP avec le reactor Blood 0.0.22, le

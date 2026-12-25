@@ -30,9 +30,9 @@ For **Muse-Glimmer 1.5 30B**, use the 3.0 bpw EXL3 Mul1 export
 [`Honkware/Muse-Glimmer-1.5-30B-exl3-3.0bpw`](https://huggingface.co/Honkware/Muse-Glimmer-1.5-30B-exl3-3.0bpw/tree/43024710a25b9aafbe4f226686bf0855ae89421f),
 including `config.json`, `generation_config.json` and `tokenizer.json`.
 Supports direct text replies, chat history, `reasoning_effort`, FP16 KV cache,
-2,048-slot sliding ring buffers, cross-turn prefix reuse and `Mul1Mpp` prefill
-up to **32,768** tokens. Vision (`model.vision_tower`), tool calls and MCP remain
-unavailable on Muse.
+2,048-slot sliding ring buffers, cross-turn prefix reuse, `Mul1Mpp` prefill
+up to **32,768** tokens, and native Metal EXL3 vision (`lfm3/muse_vision.blood`,
+50 layers streamed). Tool calls and MCP remain unavailable on Muse.
 
 Keep the index and all its shards together. The engine validates headers,
 keeps the active expert weights in reusable Metal buffers and reads the
@@ -46,9 +46,9 @@ and answer share this budget. Request a smaller allocation with
 | Model | Maximum requested context | Attention above 2,048 tokens | Multimodal / Tools / JSON |
 | --- | ---: | --- | --- |
 | LFM3 1.7B (5/8 bpw) | 262,144 | hybrid | DFlash2 (`--dflash2`), stdio MCP (`set_mcp`) |
-| Mistral 5 Nano (`turboderp` / `WynnD QAD`) | 327,680 | DSA + prefix cache | `reasoning_effort`, `tool_calls`, `json_schema`, stdio MCP (`set_mcp`); EXL3 vision not yet ported (0 audio tensors in local exports) |
-| Qwen4 and Cyber-Frost 35B | 262,144 | QSA (40/40 resident on 24 GiB Macs via 18 GiB auto budget) | opt-in MTP (`--mtp`, `set_mtp`), `reasoning_effort`, `tool_calls`, `json_schema`, stdio MCP (`set_mcp`), native BF16 Metal vision + interleaved M-RoPE in `lfm3_blood bridge` |
-| Muse-Glimmer 1.5 30B | 32,768 | 2,048-slot sliding ring; global every 4th layer; FP16 KV | `reasoning_effort`, prefix reuse, `Mul1Mpp`; EXL3 vision not yet ported |
+| Mistral 5 Nano (`turboderp` / `WynnD QAD`) | 327,680 | DSA + prefix cache | `reasoning_effort`, `tool_calls`, `json_schema`, stdio MCP (`set_mcp`), native Metal EXL3 Pixtral vision (`lfm3/nano_vision.blood`, 30 layers streamed; 0 audio tensors in local exports) |
+| Qwen4 and Cyber-Frost 35B | 262,144 | QSA (40/40 resident on 24 GiB Macs via 18 GiB auto budget) | opt-in MTP (`--mtp`, `set_mtp`), `reasoning_effort`, `tool_calls`, `json_schema`, stdio MCP (`set_mcp`), native BF16 Metal vision + interleaved M-RoPE (`lfm3/q4_vision.blood`) |
+| Muse-Glimmer 1.5 30B | 32,768 | 2,048-slot sliding ring; global every 4th layer; FP16 KV | `reasoning_effort`, prefix reuse, `Mul1Mpp`, native Metal EXL3 vision (`lfm3/muse_vision.blood`, 50 layers streamed) |
 | Unlimited-SVG 8 bpw | — | DeepEncoder SAM + CLIP-L + DeepSeek-V2 MoE | Image-to-SVG byte-for-byte identical to Rust (`test_rgba.png`: 8.87 s cold M5) |
 
 These limits describe allocation and admission. Full-window `262k`/`327k` quality

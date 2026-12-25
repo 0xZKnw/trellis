@@ -10,7 +10,7 @@ namespace llm_api
 /// Bounds applied to untrusted Chat Completions request bodies.
 pub struct Limits {
     /// Maximum request body size in bytes. Larger bodies fail with HTTP 413.
-    pub max_body_bytes: u64 = 1_048_576
+    pub max_body_bytes: u64 = 8_388_608
     /// Maximum messages in one `messages` array.
     pub max_messages: u64 = 128
     /// Maximum text content parts in one message's array content.
@@ -43,6 +43,7 @@ pub fn Limits.default() -> Limits {
 pub struct Message {
     pub role: Role
     pub content: str
+    pub image_urls: Vec<str> = []
     pub tool_calls_json: Option<str> = .None
     pub tool_call_id: Option<str> = .None
     pub name: Option<str> = .None
@@ -50,7 +51,7 @@ pub struct Message {
 
 /// Construct a validated message value for tests or local server code.
 pub fn Message.new(role: Role, move content: str) -> Message {
-    Message { role, content, tool_calls_json: .None, tool_call_id: .None, name: .None }
+    Message { role, content, image_urls: [], tool_calls_json: .None, tool_call_id: .None, name: .None }
 }
 
 /// The roles accepted by the Chat Completions surface.
@@ -139,6 +140,7 @@ pub struct ChatRequest {
     pub tools_json: Option<str> = .None
     pub tool_choice_json: Option<str> = .None
     pub response_format_json: Option<str> = .None
+    pub logit_bias_json: Option<str> = .None
 }
 
 /// The token cap the server should use: the request's explicit value or the
@@ -552,6 +554,7 @@ pub fn parse_for_model(body: [u8], limits: Limits, served: Option<str>) -> ChatR
     let tools_json: Option<str> = .None
     let tool_choice_json: Option<str> = .None
     let response_format_json: Option<str> = .None
+    let logit_bias_json: Option<str> = .None
 
     let fields = root.fields()
     loop {
@@ -742,8 +745,26 @@ pub fn parse_for_model(body: [u8], limits: Limits, served: Option<str>) -> ChatR
             if value.is_null() {
                 // neutral
             } else if value.is_object() {
-                if value.len() != 0 {
-                    fail unsupported_feature("logit_bias", "logit_bias is not supported by this engine")
+                if value.len() > 1024u64 {
+                    fail invalid_value("logit_bias", "must contain at most 1024 entries")
+                }
+                let bf = value.fields()
+                loop {
+                    let f = bf.next(value) ?? break
+                    let bk = f.key_str()
+                    let _ = try { std.num.parse_u64(bk)? } catch {
+                        std.Malformed { .. } => fail invalid_value("logit_bias", "keys must be integer token IDs"),
+                        std.Overflow { .. } => fail invalid_value("logit_bias", "token ID out of range"),
+                    }
+                    let .Some(num) = f.value.as_f64() else {
+                        fail invalid_type("logit_bias", "values must be numeric")
+                    }
+                    if !num.is_finite() || num < -100.0 || num > 100.0 {
+                        fail invalid_value("logit_bias", "values must be in [-100, 100]")
+                    }
+                }
+                if value.len() != 0u64 {
+                    logit_bias_json = .Some(doc_to_json(value))
                 }
             } else {
                 fail invalid_type("logit_bias", "must be an object")
@@ -886,6 +907,7 @@ pub fn parse_for_model(body: [u8], limits: Limits, served: Option<str>) -> ChatR
         tools_json,
         tool_choice_json,
         response_format_json,
+        logit_bias_json,
     }
 }
 
@@ -965,6 +987,7 @@ priv fn parse_messages(node: std.json.DocNode, limits: Limits) -> Vec<Message> f
         let role: Option<Role> = .None
         let role_seen = false
         let content = ""
+        let image_urls: Vec<str> = []
         let content_seen = false
         let content_is_null = false
         let tool_calls_json: Option<str> = .None
@@ -1003,7 +1026,9 @@ priv fn parse_messages(node: std.json.DocNode, limits: Limits) -> Vec<Message> f
                 if value.is_null() {
                     content_is_null = true
                 } else {
-                    content = parse_content(value, at_field(path, "content"), limits)?
+                    let (ctext, cimgs) = parse_content_with_images(value, at_field(path, "content"), limits)?
+                    content = ctext
+                    image_urls = cimgs
                 }
             } else if key == "tool_calls" {
                 if !value.is_null() {
@@ -1043,21 +1068,21 @@ priv fn parse_messages(node: std.json.DocNode, limits: Limits) -> Vec<Message> f
             if content_is_null { fail invalid_type(at_field(path, "content"), "must be a string or an array of text parts") }
             if name is .Some(_) { fail unknown_parameter(at_field(path, "name")) }
         }
-        out.push(Message { role: role_value, content, tool_calls_json, tool_call_id, name })
+        out.push(Message { role: role_value, content, image_urls, tool_calls_json, tool_call_id, name })
         index += 1
     }
     out
 }
 
-priv fn parse_content(
+priv fn parse_content_with_images(
     node: std.json.DocNode,
     path: str,
     limits: Limits,
-) -> str fails { Error } {
+) -> (str, Vec<str>) fails { Error } {
     if node.is_str() {
         let text = match node.as_str() {
             .Some(v) => v,
-            .None => fail invalid_type(path, "must be a string or an array of text parts"),
+            .None => fail invalid_type(path, "must be a string or an array of content parts"),
         }
         if text.len() == 0 {
             fail invalid_value(path, "must not be empty")
@@ -1065,10 +1090,10 @@ priv fn parse_content(
         if text.len() > limits.max_message_bytes {
             fail invalid_value(path, "exceeds the configured message byte limit")
         }
-        return text
+        return (text, [])
     }
     if !node.is_array() {
-        fail invalid_type(path, "must be a string or an array of text parts")
+        fail invalid_type(path, "must be a string or an array of content parts")
     }
     let count = node.len()
     if count == 0 {
@@ -1078,6 +1103,7 @@ priv fn parse_content(
         fail invalid_value(path, "contains more content parts than the configured limit")
     }
     let out = ""
+    let imgs: Vec<str> = []
     let total: u64 = 0
     let elems = node.elems()
     let index: u64 = 0
@@ -1089,67 +1115,70 @@ priv fn parse_content(
         }
         let type_seen = false
         let text_seen = false
+        let img_seen = false
         let part_type = ""
         let part_text = ""
+        let part_img = ""
         let fields = part.fields()
         loop {
             let field = fields.next(part) ?? break
             let key = field.key_str()
             let value = field.value
             if key == "type" {
-                if type_seen {
-                    fail duplicate_parameter(at_field(part_path, "type"))
-                }
+                if type_seen { fail duplicate_parameter(at_field(part_path, "type")) }
                 type_seen = true
                 let p = at_field(part_path, "type")
-                if !value.is_str() {
-                    fail invalid_type(p, "must be a string")
-                }
-                part_type = match value.as_str() {
-                    .Some(v) => v,
-                    .None => fail invalid_type(p, "must be a string"),
-                }
+                let .Some(v) = value.as_str() else { fail invalid_type(p, "must be a string") }
+                part_type = v
             } else if key == "text" {
-                if text_seen {
-                    fail duplicate_parameter(at_field(part_path, "text"))
-                }
+                if text_seen { fail duplicate_parameter(at_field(part_path, "text")) }
                 text_seen = true
                 let p = at_field(part_path, "text")
-                if !value.is_str() {
-                    fail invalid_type(p, "must be a string")
-                }
-                part_text = match value.as_str() {
-                    .Some(v) => v,
-                    .None => fail invalid_type(p, "must be a string"),
+                let .Some(v) = value.as_str() else { fail invalid_type(p, "must be a string") }
+                part_text = v
+            } else if key == "image_url" {
+                if img_seen { fail duplicate_parameter(at_field(part_path, "image_url")) }
+                img_seen = true
+                let p = at_field(part_path, "image_url")
+                if value.is_str() {
+                    part_img = value.as_str() ?? ""
+                } else if value.is_object() {
+                    let iuf = value.fields()
+                    loop {
+                        let f2 = iuf.next(value) ?? break
+                        if f2.key_str() == "url" { part_img = f2.value.as_str() ?? "" }
+                    }
+                } else {
+                    fail invalid_type(p, "must be an object with url or a string")
                 }
             } else {
                 let bad = at_field(part_path, safe_key(key))
                 fail unknown_parameter(bad)
             }
         }
-        if !type_seen {
-            fail missing_parameter(at_field(part_path, "type"))
+        if !type_seen { fail missing_parameter(at_field(part_path, "type")) }
+        if part_type == "text" {
+            if img_seen { fail unknown_parameter(at_field(part_path, "image_url")) }
+            if !text_seen { fail missing_parameter(at_field(part_path, "text")) }
+            if part_text.len() == 0 { fail invalid_value(at_field(part_path, "text"), "must not be empty") }
+            total = std.u64.saturating_add(total, part_text.len())
+            if total > limits.max_message_bytes { fail invalid_value(path, "exceeds the configured message byte limit") }
+            out.push(part_text)
+        } else if part_type == "image_url" {
+            if text_seen { fail unknown_parameter(at_field(part_path, "text")) }
+            if !img_seen || !part_img.starts_with("data:image/") {
+                fail invalid_value(at_field(part_path, "image_url"), "image_url requires a base64 data:image/ URL")
+            }
+            if imgs.len() >= 8u64 {
+                fail invalid_value(path, "at most 8 images are allowed per message")
+            }
+            imgs.push(part_img)
+        } else {
+            fail invalid_value(at_field(part_path, "type"), "content part type must be \"text\" or \"image_url\"")
         }
-        if !text_seen {
-            fail missing_parameter(at_field(part_path, "text"))
-        }
-        if part_type != "text" {
-            fail invalid_value(
-                at_field(part_path, "type"),
-                "only text content parts are supported (type must be \"text\")",
-            )
-        }
-        if part_text.len() == 0 {
-            fail invalid_value(at_field(part_path, "text"), "must not be empty")
-        }
-        total = std.u64.saturating_add(total, part_text.len())
-        if total > limits.max_message_bytes {
-            fail invalid_value(path, "exceeds the configured message byte limit")
-        }
-        out.push(part_text)
         index += 1
     }
-    out
+    (out, imgs)
 }
 
 priv fn parse_model(node: std.json.DocNode, limits: Limits) -> str fails { Error } {

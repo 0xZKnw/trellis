@@ -20,6 +20,7 @@ struct Waiting {
     include_usage: bool
     expect_think: bool
     line: str
+    extra_lines: Vec<(str, str)>
     expires_ms: u64
     date: Vec<u8>
     cors: str
@@ -122,6 +123,10 @@ pub struct Api<E: Engine> {
     priv cancel_requested: bool
     priv wire: WireFormat
     priv cors_header: str
+    priv multi_extra: Vec<(str, str)>
+    priv multi_choices: Vec<llm_api.Choice>
+    priv multi_prompt_tok: u64
+    priv multi_comp_tok: u64
 }
 
 /// Model creation uses server start time. Completion timestamps advance
@@ -151,6 +156,10 @@ pub fn Api.new<E: Engine + ?Discard>(move engine: E, token: str, model_id: str, 
         cancel_requested: false,
         wire: WireFormat.OpenAi,
         cors_header: "Vary: Origin\r\n",
+        multi_extra: [],
+        multi_choices: [],
+        multi_prompt_tok: 0u64,
+        multi_comp_tok: 0u64,
     }
 }
 
@@ -313,6 +322,10 @@ priv fn Api.clear_inflight<E: Engine + ?Discard>(mut a: Api<E>) {
     a.has_inflight = false
     a.streaming = false
     a.conn_alive = false
+    a.multi_extra = []
+    a.multi_choices = []
+    a.multi_prompt_tok = 0u64
+    a.multi_comp_tok = 0u64
 }
 
 priv fn Api.finish_with_error_tail<E: Engine + ?Discard>(mut a: Api<E>, error: llm_api.Error) {
@@ -331,8 +344,42 @@ priv fn Api.finish_with_error_tail<E: Engine + ?Discard>(mut a: Api<E>, error: l
 }
 
 priv fn Api.finish_complete_stream<E: Engine + ?Discard>(mut a: Api<E>) {
+    if !a.streaming && a.conn_alive && !a.multi_extra.is_empty() {
+        let single = Turn.completion(a.turn)
+        let c = single.choices[0].clone()
+        c.index = a.multi_choices.len()
+        a.multi_choices.push(c)
+        a.multi_prompt_tok += single.usage.prompt_tokens
+        a.multi_comp_tok += single.usage.completion_tokens
+        let next_pair = a.multi_extra.remove(0u64) ?? return
+        let next_rid = next_pair.0
+        let next_line = next_pair.1
+        if !a.engine.submit(next_line) {
+            a.engine_failed = true
+            a.finish_with_error_tail(engine_error("could not write the next choice request to the local engine"))
+            return
+        }
+        let cid = a.turn.completion_id.clone()
+        let created = a.turn.created
+        let model = a.turn.model.clone()
+        let expect_think = a.turn.expect_think
+        a.turn = Turn.new(next_rid, cid, model, created, false)
+        a.turn.expect_think = expect_think
+        a.deadline_ms = event_deadline(perf_ms(), a.turn_end_ms, a.cfg.event_timeout_ms)
+        return
+    }
     if !a.streaming && a.conn_alive {
-        let body = completion_body(a.wire, Turn.completion(a.turn), a.turn.stop_sequence.clone(), a.turn.times, std.perf.now_ns() - a.started_ns)
+        let comp = if !a.multi_choices.is_empty() {
+            let single = Turn.completion(a.turn)
+            let c = single.choices[0].clone()
+            c.index = a.multi_choices.len()
+            a.multi_choices.push(c)
+            let usage = llm_api.Usage.new(a.multi_prompt_tok + single.usage.prompt_tokens, a.multi_comp_tok + single.usage.completion_tokens)
+            llm_api.Completion.new(a.turn.completion_id.clone(), a.turn.created, a.turn.model.clone(), a.multi_choices.clone(), usage)
+        } else {
+            Turn.completion(a.turn)
+        }
+        let body = completion_body(a.wire, comp, a.turn.stop_sequence.clone(), a.turn.times, std.perf.now_ns() - a.started_ns)
         a.finish_json(200u16, body)
     } else if a.streaming && a.conn_alive {
         let finish = llm_api.FinishReason.Stop
@@ -471,7 +518,7 @@ pub fn Api.pump<E: Engine + ?Discard>(mut a: Api<E>) {
 }
 
 priv fn Api.setup_turn<E: Engine + ?Discard>(mut a: Api<E>, move wait: Waiting) {
-    let Waiting { conn, request_id, completion_id, wire, stream, include_usage, expect_think, date, cors, .. } = move wait
+    let Waiting { conn, request_id, completion_id, wire, stream, include_usage, expect_think, extra_lines, date, cors, .. } = move wait
     let start = perf_ms()
     let created = a.created + (start - a.origin_ms) / 1000u64
     a.has_inflight = true
@@ -485,6 +532,10 @@ priv fn Api.setup_turn<E: Engine + ?Discard>(mut a: Api<E>, move wait: Waiting) 
     a.wire = wire
     a.active_date = move date
     a.active_cors = move cors
+    a.multi_extra = move extra_lines
+    a.multi_choices = []
+    a.multi_prompt_tok = 0u64
+    a.multi_comp_tok = 0u64
     if stream {
         let first = stream_start(wire, completion_id, created, a.model_id.clone())
         if first.len() > 0u64 { a.push_frame(move first, false) }
@@ -614,7 +665,19 @@ priv fn Api.handle_chat<E: Engine + ?Discard>(
     }
     let request_id = a.next_request_id()
     let completion_id = a.next_completion_id(wire)
-    let line = generate_line(parsed, request_id.clone(), a.cfg)
+    let base_seed: u64 = match parsed.seed {
+        .Some(v) => if v < 0i64 { 18446744073709551615u64 - (-(v + 1i64)).to_u64() } else { v.to_u64() },
+        .None => 0u64,
+    }
+    let line = generate_line_seed(parsed, request_id.clone(), a.cfg, if parsed.n > 1u64 { .Some(base_seed) } else { .None })
+    let extra_lines: Vec<(str, str)> = []
+    if parsed.n > 1u64 {
+        for ci in 1..parsed.n {
+            let erid = a.next_request_id()
+            let eline = generate_line_seed(parsed, erid.clone(), a.cfg, .Some(base_seed.wrapping_add(ci)))
+            extra_lines.push((erid, eline))
+        }
+    }
     if line.len + 1u64 > MAX_BRIDGE_LINE_BYTES {
         let err = api_error(413, "invalid_request_error", "request_too_large", "The rendered request exceeds the engine line limit", Option.Some("messages"))
         send_error(mut tx, wire, err, date, close, a.cors_header.clone(), false)
@@ -623,7 +686,7 @@ priv fn Api.handle_chat<E: Engine + ?Discard>(
     let expect_think = request_expects_thinking(parsed.reasoning_effort, parsed.enable_thinking)
     let wait = Waiting {
         conn: id, request_id, completion_id, wire, stream: parsed.stream, include_usage: parsed.include_usage,
-        expect_think, line, expires_ms: std.u64.saturating_add(perf_ms(), a.cfg.queue_timeout_ms),
+        expect_think, line, extra_lines, expires_ms: std.u64.saturating_add(perf_ms(), a.cfg.queue_timeout_ms),
         date: std.slice.to_vec(date), cors: a.cors_header.clone(),
     }
     if a.active() {

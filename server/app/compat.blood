@@ -321,10 +321,16 @@ pub fn anthropic_to_chat(bytes: [u8], model: str, limits: llm_api.Limits) -> str
     }
     if root.get_view("thinking") is .Some(v) && !v.is_null() {
         if v.is_object() {
-            if v.get_view("type") is .Some(t) && t.as_str() is .Some(kind) && kind == "disabled" {
-                // disabled thinking is a no-op on the text-only Blood engine
+            if v.get_view("type") is .Some(t) && t.as_str() is .Some(kind) {
+                if kind == "disabled" {
+                    body.push(",\"reasoning_effort\":\"none\"")
+                } else if kind == "enabled" {
+                    body.push(",\"reasoning_effort\":\"high\"")
+                } else {
+                    fail bad_request("invalid_value", Option.Some("thinking.type"), "thinking.type must be enabled or disabled")
+                }
             } else {
-                fail unsupported("thinking", "thinking mode is not supported by this text-only engine")
+                fail bad_request("invalid_value", Option.Some("thinking.type"), "thinking.type must be enabled or disabled")
             }
         } else {
             fail bad_request("invalid_type", Option.Some("thinking"), "thinking must be an object")
@@ -424,12 +430,17 @@ priv fn apply_ollama_common(root: std.json.Value, mut out: str) -> bool fails { 
         }
     }
     if root.get_view("think") is .Some(v) && !v.is_null() {
-        if v.is_str() {
-            fail unsupported("think", "thinking levels are not supported by this text-only engine")
-        }
-        if v.as_bool() is .Some(true) { fail unsupported("think", "thinking is unavailable") }
-        if v.as_bool() is .None {
-            fail bad_request("invalid_type", Option.Some("think"), "think must be a boolean")
+        if v.as_str() is .Some(level) {
+            if level != "none" && level != "off" && level != "low" && level != "medium" && level != "high" && level != "xhigh" && level != "max" {
+                fail bad_request("invalid_value", Option.Some("think"), "unsupported think level")
+            }
+            out.push(",\"reasoning_effort\":")
+            out.push(jstr(level))
+        } else if v.as_bool() is .Some(flag) {
+            if flag { out.push(",\"reasoning_effort\":\"high\"") }
+            else { out.push(",\"reasoning_effort\":\"none\"") }
+        } else {
+            fail bad_request("invalid_type", Option.Some("think"), "think must be a boolean or level string")
         }
     }
     if root.get_view("options") is .Some(v) {
@@ -735,12 +746,69 @@ pub fn stream_error(w: WireFormat, status: u16, message: str) -> str {
     }
 }
 
+/// True when a request explicitly asks the model to emit reasoning/thinking.
+pub fn request_expects_thinking(effort: Option<str>, enable: Option<bool>) -> bool {
+    if enable is .Some(false) { return false }
+    if effort is .Some(e) {
+        return e != "none" && e != "off"
+    }
+    enable == .Some(true)
+}
+
+priv fn find_sub_opt(s: str, pat: str) -> Option<u64> {
+    try {
+        .Some(s.find(pat)?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+}
+
+/// Separate Qwen4 `<think>...</think>` or NemoChonk `[THINK]...[/THINK]` blocks
+/// from visible assistant content. When `expect_think` is true, generated text
+/// may start directly inside the thinking block because the chat template opened it.
+pub fn split_thinking(text: str, expect_think: bool) -> (Option<str>, str) {
+    if text.starts_with("<think>") {
+        let rest = text[7u64..].clone()
+        if find_sub_opt(rest, "</think>") is .Some(end) {
+            let r = rest[0u64..end].trim().clone()
+            let a = rest[end + 8u64..].trim().clone()
+            return (if r.len() > 0u64 { .Some(r) } else { .None }, a)
+        }
+    }
+    if text.starts_with("[THINK]") {
+        let rest = text[7u64..].clone()
+        if find_sub_opt(rest, "[/THINK]") is .Some(end) {
+            let r = rest[0u64..end].trim().clone()
+            let a = rest[end + 8u64..].trim().clone()
+            return (if r.len() > 0u64 { .Some(r) } else { .None }, a)
+        }
+    }
+    if expect_think {
+        if find_sub_opt(text, "</think>") is .Some(end) {
+            let r = text[0u64..end].trim().clone()
+            let a = text[end + 8u64..].trim().clone()
+            return (if r.len() > 0u64 { .Some(r) } else { .None }, a)
+        }
+        if find_sub_opt(text, "[/THINK]") is .Some(end) {
+            let r = text[0u64..end].trim().clone()
+            let a = text[end + 8u64..].trim().clone()
+            return (if r.len() > 0u64 { .Some(r) } else { .None }, a)
+        }
+        let r = text.trim().clone()
+        if r.len() > 0u64 {
+            return (.Some(r), "")
+        }
+    }
+    (.None, text.clone())
+}
+
 /// Non-streamed response body for the requested wire format.
 pub fn completion_body(w: WireFormat, completion: llm_api.Completion, stop_sequence: Option<str>, times: EvalTimes, elapsed: u64) -> str {
     match w {
         WireFormat.OpenAi => completion.json(),
         WireFormat.Anthropic => {
             let text = if completion.choices.len() > 0u64 { completion.choices[0u64].content.clone() } else { "" }
+            let reasoning: Option<str> = if completion.choices.len() > 0u64 { completion.choices[0u64].reasoning_content.clone() } else { .None }
             let finish = if completion.choices.len() > 0u64 { completion.choices[0u64].finish_reason } else { llm_api.FinishReason.Stop }
             let reason = match finish {
                 llm_api.FinishReason.Length => "max_tokens",
@@ -750,7 +818,13 @@ pub fn completion_body(w: WireFormat, completion: llm_api.Completion, stop_seque
             out.push(jstr(completion.id))
             out.push(",\"type\":\"message\",\"role\":\"assistant\",\"model\":")
             out.push(jstr(completion.model))
-            out.push(",\"content\":[{\"type\":\"text\",\"text\":")
+            out.push(",\"content\":[")
+            if reasoning is .Some(rc) && rc.len() > 0u64 {
+                out.push("{\"type\":\"thinking\",\"thinking\":")
+                out.push(jstr(rc))
+                out.push("},")
+            }
+            out.push("{\"type\":\"text\",\"text\":")
             out.push(jstr(text))
             out.push("}],\"stop_reason\":")
             out.push(jstr(reason))
@@ -768,6 +842,7 @@ pub fn completion_body(w: WireFormat, completion: llm_api.Completion, stop_seque
         }
         WireFormat.OllamaChat | WireFormat.OllamaGenerate => {
             let text = if completion.choices.len() > 0u64 { completion.choices[0u64].content.clone() } else { "" }
+            let reasoning: Option<str> = if completion.choices.len() > 0u64 { completion.choices[0u64].reasoning_content.clone() } else { .None }
             let finish = if completion.choices.len() > 0u64 { completion.choices[0u64].finish_reason } else { llm_api.FinishReason.Stop }
             let reason = match finish {
                 llm_api.FinishReason.Length => "length",
@@ -780,6 +855,10 @@ pub fn completion_body(w: WireFormat, completion: llm_api.Completion, stop_seque
             if w is WireFormat.OllamaChat {
                 out.push(",\"message\":{\"role\":\"assistant\",\"content\":")
                 out.push(jstr(text))
+                if reasoning is .Some(rc) && rc.len() > 0u64 {
+                    out.push(",\"thinking\":")
+                    out.push(jstr(rc))
+                }
                 out.push("}")
             } else {
                 out.push(",\"response\":")
@@ -806,12 +885,13 @@ pub fn ollama_loaded_body(model: str, created: u64) -> str {
 /// Subset of ready fields published as bridge capabilities (Rust bridge_capabilities).
 pub fn bridge_info_json(ready_json: str) -> str {
     let doc = try { std.json.decode_value_bytes(std.bytes.of_str(ready_json), 32)? } catch { std.json.Bad { .. } => return "{}" }
-    let bool_keys: [str; 18] = [
+    let bool_keys: [str; 19] = [
         "chat_supported", "chat_enabled", "dflash_active", "dflash_supported", "dflash2_supported",
         "dflash_sampling_supported", "dflash_configure_supported", "images_supported",
         "memory_saver_supported", "agent_loop_supported", "tool_rounds_supported",
         "workspace_features", "metal_enabled", "mlx_enabled", "rendered_prompt_supported",
         "mtp_supported", "mtp_sampling_supported", "embeddings_supported",
+        "reasoning_effort_supported",
     ]
     let num_keys: [str; 7] = ["bridge_protocol", "context_limit", "model_context_limit", "dflash_context_limit", "mcp_servers", "mcp_tools", "lfm3_fixed_width"]
     let str_keys: [str; 5] = ["backend", "runtime_version", "version", "model_arch", "dflash_family"]
@@ -876,7 +956,10 @@ pub fn capabilities_body(model: str, ready_json: str, queue_depth: u64) -> str {
     if mtp { out.push("true") } else { out.push("false") }
     out.push(",\"dflash\":")
     if dflash { out.push("true") } else { out.push("false") }
-    out.push(",\"chat_template_kwargs\":[],\"reasoning_effort\":false,\"anthropic_messages\":true,\"ollama\":true,\"queue_depth\":")
+    let reasoning = ready_bool(ready_json, "reasoning_effort_supported")
+    out.push(",\"chat_template_kwargs\":[],\"reasoning_effort\":")
+    if reasoning { out.push("true") } else { out.push("false") }
+    out.push(",\"anthropic_messages\":true,\"ollama\":true,\"queue_depth\":")
     std.text.push_u64(mut out, queue_depth)
     out.push(",\"embeddings\":false,\"chat\":true},\"bridge\":")
     out.push(bridge)

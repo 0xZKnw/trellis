@@ -7083,11 +7083,14 @@ fn bridge_generate_round(
                         .unwrap_or(prefix)
                         .contains("</think>")
             });
+    #[cfg(feature = "mlx")]
     let mut splitter = if matches!(&*model, NativeChatModel::MuseGlimmer(_)) {
         ThinkingSplitter::new_muse(&rendered)
     } else {
         ThinkingSplitter::new(&rendered)
     };
+    #[cfg(not(feature = "mlx"))]
+    let mut splitter = ThinkingSplitter::new(&rendered);
     if !continuation.is_empty() {
         splitter.resume_answer();
     }
@@ -9492,11 +9495,14 @@ fn native_chat(
         let mut logits = model.prefill(&tokens)?;
         let prefill = started.elapsed();
         let mut decoder = tokenizer.tokenizer().decode_stream(false);
+        #[cfg(feature = "mlx")]
         let mut split = if matches!(&model, NativeChatModel::MuseGlimmer(_)) {
             ThinkingSplitter::new_muse(&rendered)
         } else {
             ThinkingSplitter::new(&rendered)
         };
+        #[cfg(not(feature = "mlx"))]
+        let mut split = ThinkingSplitter::new(&rendered);
         let mut raw_text = String::new();
         let mut generated = Vec::new();
         let mut count = 0usize;

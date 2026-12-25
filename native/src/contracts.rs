@@ -3029,7 +3029,11 @@ pub(crate) fn dense_shared_rows(rows: i32, lane: bool, enabled: bool) -> bool {
 /// Five to eight rows as two consecutive chunks of two to four rows, each decoded once.
 #[cfg(any(feature = "mlx", test, kani))]
 pub(crate) fn dense_shared_chunks(rows: i32, lane: bool, enabled: bool) -> Option<(i32, i32)> {
-    (enabled && lane && (5..=8).contains(&rows)).then_some(((rows + 1) / 2, rows / 2))
+    if enabled && lane && (5..=8).contains(&rows) {
+        Some(((rows + 1) / 2, rows / 2))
+    } else {
+        None
+    }
 }
 
 /// Dense MLP rows batched through the shared-decode layouts (three to eight rows).

@@ -96,6 +96,84 @@ kernel void svg_gemm_f32(device const float *x [[buffer(0)]],
     }
 }
 
+// Same 32x32 tile as svg_gemm_f32, but reads raw BF16 weights (ushort) directly
+// without CPU unpacking or 2x upload traffic. Bit-exact FP32 accumulation.
+kernel void svg_gemm_bf16(device const float *x [[buffer(0)]],
+                          device const ushort *w [[buffer(1)]],
+                          device const float *b [[buffer(2)]],
+                          device float *y [[buffer(3)]],
+                          constant uint4 &cfg [[buffer(4)]],
+                          uint tid [[thread_index_in_threadgroup]],
+                          uint sg [[simdgroup_index_in_threadgroup]],
+                          uint2 g [[threadgroup_position_in_grid]]) {
+    uint M = cfg.x, K = cfg.y, N = cfg.z, mode = cfg.w;
+    uint m0 = g.y * 32u, n0 = g.x * 32u;
+    uint sgm = (sg >> 1u) * 16u;
+    uint sgn = (sg & 1u) * 16u;
+
+    threadgroup float As[32][16];
+    threadgroup float Bs[32][16];
+    threadgroup float Cs[32][32];
+
+    simdgroup_float8x8 acc00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    for (uint k0 = 0u; k0 < K; k0 += 16u) {
+        for (uint idx = tid; idx < 512u; idx += 128u) {
+            uint r = idx >> 4u;
+            uint c = idx & 15u;
+            uint gr = m0 + r;
+            As[r][c] = (gr < M) ? x[gr * K + k0 + c] : 0.0f;
+            Bs[r][c] = as_type<float>(uint(w[(n0 + r) * K + k0 + c]) << 16u);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        simdgroup_float8x8 a0, a1, b0, b1;
+        simdgroup_load(a0, &As[sgm][0], 16);
+        simdgroup_load(a1, &As[sgm + 8u][0], 16);
+        simdgroup_load(b0, &Bs[sgn][0], 16, ulong2(0, 0), true);
+        simdgroup_load(b1, &Bs[sgn + 8u][0], 16, ulong2(0, 0), true);
+        simdgroup_multiply_accumulate(acc00, a0, b0, acc00);
+        simdgroup_multiply_accumulate(acc01, a0, b1, acc01);
+        simdgroup_multiply_accumulate(acc10, a1, b0, acc10);
+        simdgroup_multiply_accumulate(acc11, a1, b1, acc11);
+
+        simdgroup_load(a0, &As[sgm][8], 16);
+        simdgroup_load(a1, &As[sgm + 8u][8], 16);
+        simdgroup_load(b0, &Bs[sgn][8], 16, ulong2(0, 0), true);
+        simdgroup_load(b1, &Bs[sgn + 8u][8], 16, ulong2(0, 0), true);
+        simdgroup_multiply_accumulate(acc00, a0, b0, acc00);
+        simdgroup_multiply_accumulate(acc01, a0, b1, acc01);
+        simdgroup_multiply_accumulate(acc10, a1, b0, acc10);
+        simdgroup_multiply_accumulate(acc11, a1, b1, acc11);
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    simdgroup_store(acc00, &Cs[sgm][sgn], 32);
+    simdgroup_store(acc01, &Cs[sgm][sgn + 8u], 32);
+    simdgroup_store(acc10, &Cs[sgm + 8u][sgn], 32);
+    simdgroup_store(acc11, &Cs[sgm + 8u][sgn + 8u], 32);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint idx = tid; idx < 1024u; idx += 128u) {
+        uint r = idx >> 5u;
+        uint c = idx & 31u;
+        uint gr = m0 + r;
+        if (gr >= M) continue;
+        uint gc = n0 + c;
+        uint at = gr * N + gc;
+        float val = Cs[r][c];
+        if (mode != 4u) val += b[gc];
+        if (mode == 1u) val += y[at];
+        else if (mode == 2u) val = 0.5f * val * (1.0f + svg_vis_erf(val * 0.7071067811865475f));
+        else if (mode == 3u) val *= 1.0f / (1.0f + exp(-1.702f * val));
+        y[at] = val;
+    }
+}
+
 // Rearrange [grid*16, grid*16, 3] into [grid*grid, 16*16*3] patch matrix (ky, kx, c).
 kernel void svg_patchify_f32(device const float *pixel [[buffer(0)]],
                              device float *out [[buffer(1)]],
@@ -157,15 +235,17 @@ kernel void svg_sam_rel_attn_d64(device const float2 *q [[buffer(0)]],
         uint d0 = lane * 2u;
         uint d1 = d0 + 1u;
 
+        const float log2e = 1.4426950408889634f;
+        float2 qv_s = qv * (scale * log2e);
         for (uint ky = 0u; ky < h; ++ky) {
             float s = qv.x * rh_t[(qy * 64u + d0) * h + ky] + qv.y * rh_t[(qy * 64u + d1) * h + ky];
             float total_s = simd_sum(s);
-            if (lane == 0u) bh[ky] = total_s;
+            if (lane == 0u) bh[ky] = total_s * log2e;
         }
         for (uint kx = 0u; kx < w; ++kx) {
             float s = qv.x * rw_t[(qx * 64u + d0) * w + kx] + qv.y * rw_t[(qx * 64u + d1) * w + kx];
             float total_s = simd_sum(s);
-            if (lane == 0u) bw[kx] = total_s;
+            if (lane == 0u) bw[kx] = total_s * log2e;
         }
         simdgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -177,13 +257,17 @@ kernel void svg_sam_rel_attn_d64(device const float2 *q [[buffer(0)]],
             uint row_off = base2 + ky * w * 32u;
             for (uint kx = 0u; kx < w; ++kx) {
                 uint koff2 = row_off + kx * 32u;
-                float s = simd_sum(dot(qv, k[koff2 + lane])) * scale + bhy + bw[kx];
-                float next = max(s, m);
-                float corr = (m == -INFINITY) ? 0.0f : exp(m - next);
-                float p = exp(s - next);
-                acc = acc * corr + p * v[koff2 + lane];
-                l = l * corr + p;
-                m = next;
+                float s = simd_sum(dot(qv_s, k[koff2 + lane])) + bhy + bw[kx];
+                if (s > m) {
+                    float corr = (m == -INFINITY) ? 0.0f : exp2(m - s);
+                    acc = acc * corr + v[koff2 + lane];
+                    l = l * corr + 1.0f;
+                    m = s;
+                } else {
+                    float p = exp2(s - m);
+                    acc += p * v[koff2 + lane];
+                    l += p;
+                }
             }
         }
         out[qoff2 + lane] = acc / l;
@@ -249,11 +333,11 @@ kernel void svg_sam_rel_attn_d64_global128(device const float *q [[buffer(0)]],
     uint d0 = lane * 2u;
     uint d1 = d0 + 1u;
     float2 qv[8];
+    simdgroup_float8x8 om[8];
     for (uint r = 0u; r < 8u; ++r) {
         uint qr = sg * 8u + r;
         qv[r] = float2(float(Ks[qr][d0]), float(Ks[qr][d1]));
-        Os[sg][r][lane] = 0.0f;
-        Os[sg][r][lane + 32u] = 0.0f;
+        om[r] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     }
     float row_m[8];
     float row_l[8];
@@ -319,6 +403,8 @@ kernel void svg_sam_rel_attn_d64_global128(device const float *q [[buffer(0)]],
 
             float r0 = rh_t[(qy * 64u + d0) * 128u + ky] * log2e;
             float r1 = rh_t[(qy * 64u + d1) * 128u + ky] * log2e;
+            float corr_r[8];
+            bool any_scale = false;
             for (uint r = 0u; r < 8u; ++r) {
                 float bhy = simd_sum(qv[r].x * r0 + qv[r].y * r1);
                 float score = Ss[sg][r][lane] * s_log2 + bhy + bw[sg * 8u + r][lane];
@@ -328,10 +414,28 @@ kernel void svg_sam_rel_attn_d64_global128(device const float *q [[buffer(0)]],
                 Ps[sg][r][lane] = half(p);
                 row_l[r] = row_l[r] * corr + simd_sum(p);
                 row_m[r] = next_m;
-                Os[sg][r][lane] *= corr;
-                Os[sg][r][lane + 32u] *= corr;
+                corr_r[r] = corr;
+                if (corr != 1.0f && corr != 0.0f) any_scale = true;
             }
-            simdgroup_barrier(mem_flags::mem_threadgroup);
+            if (any_scale) {
+                for (uint nc = 0u; nc < 8u; ++nc) {
+                    simdgroup_store(om[nc], &Os[sg][0][nc * 8u], 64);
+                }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                for (uint r = 0u; r < 8u; ++r) {
+                    float c = corr_r[r];
+                    if (c != 1.0f) {
+                        Os[sg][r][lane] *= c;
+                        Os[sg][r][lane + 32u] *= c;
+                    }
+                }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                for (uint nc = 0u; nc < 8u; ++nc) {
+                    simdgroup_load(om[nc], &Os[sg][0][nc * 8u], 64);
+                }
+            } else {
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+            }
 
             simdgroup_half8x8 pm[4];
             simdgroup_load(pm[0], &Ps[sg][0][0], 32);
@@ -339,19 +443,20 @@ kernel void svg_sam_rel_attn_d64_global128(device const float *q [[buffer(0)]],
             simdgroup_load(pm[2], &Ps[sg][0][16], 32);
             simdgroup_load(pm[3], &Ps[sg][0][24], 32);
             for (uint nc = 0u; nc < 8u; ++nc) {
-                simdgroup_float8x8 om;
-                simdgroup_load(om, &Os[sg][0][nc * 8u], 64);
                 for (uint kc = 0u; kc < 4u; ++kc) {
                     simdgroup_half8x8 vm;
                     simdgroup_load(vm, &Vs[kc * 8u][nc * 8u], 64);
-                    simdgroup_multiply_accumulate(om, pm[kc], vm, om);
+                    simdgroup_multiply_accumulate(om[nc], pm[kc], vm, om[nc]);
                 }
-                simdgroup_store(om, &Os[sg][0][nc * 8u], 64);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
     }
 
+    for (uint nc = 0u; nc < 8u; ++nc) {
+        simdgroup_store(om[nc], &Os[sg][0][nc * 8u], 64);
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
     device float *op = out + base + q0 * 64u;
     for (uint r = 0u; r < 8u; ++r) {
         float inv_l = 1.0f / row_l[r];
@@ -462,6 +567,7 @@ priv fn svg_write_i32s(buf: metal.Buffer, vals: [i32]) needs { metal.MetalSys } 
 pub struct SvgVisionGpu {
     queue: metal.Queue,
     gemm: metal.Pipeline,
+    gemm_bf16: metal.Pipeline,
     patchify: metal.Pipeline,
     add_inplace: metal.Pipeline,
     norm: metal.Pipeline,
@@ -524,6 +630,8 @@ pub fn SvgVisionGpu.new(d: metal.Device) -> SvgVisionGpu needs { metal.MetalSys 
 
     let gemm = q4_ops_pipeline(d, lfast, "svg_gemm_f32", 128)?
     errdefer gemm.close()
+    let gemm_bf16 = q4_ops_pipeline(d, lfast, "svg_gemm_bf16", 128)?
+    errdefer gemm_bf16.close()
     let patchify = q4_ops_pipeline(d, lfast, "svg_patchify_f32", 256)?
     errdefer patchify.close()
     let add_inplace = q4_ops_pipeline(d, lfast, "svg_add_inplace_f32", 256)?
@@ -613,7 +721,7 @@ pub fn SvgVisionGpu.new(d: metal.Device) -> SvgVisionGpu needs { metal.MetalSys 
     zero_bias.write_f32(0, zeros.view_of())?
 
     SvgVisionGpu {
-        queue, gemm, patchify, add_inplace, norm, sam_rel_d64, sam_rel_d64_g128,
+        queue, gemm, gemm_bf16, patchify, add_inplace, norm, sam_rel_d64, sam_rel_d64_g128,
         pack_qkv, merge_heads, part_win, unpart_add, conv3x3,
         clip_attend, assemble, resize_h, resize_v, pad_comp, norm_bf16,
         pixel, state, normed, work, qkv, q, k, v, att, proj, wide,
@@ -661,8 +769,34 @@ pub fn SvgVisionGpu.close(move g: SvgVisionGpu) needs { metal.MetalSys } {
     g.norm.close()
     g.add_inplace.close()
     g.patchify.close()
+    g.gemm_bf16.close()
     g.gemm.close()
     g.queue.close()
+}
+
+fn SvgVisionGpu.run_gemm_bf16(g: SvgVisionGpu, x: metal.Buffer, y: metal.Buffer,
+                                    w: [u8], b: [f32], m: u64, k_dim: u64, n: u64, mode: u32)
+    needs { metal.MetalSys } fails { metal.Error } {
+    if m == 0 || k_dim % 32 != 0 || n % 32 != 0 || w.len() != k_dim * n * 2 {
+        fail metal.Error { message: "Invalid svg_gemm_bf16 shape" }
+    }
+    if mode != 4u32 && b.len() != n {
+        fail metal.Error { message: "Invalid svg_gemm_bf16 bias length" }
+    }
+    g.weight.write(0, w)?
+    if mode != 4u32 { g.bias.write_f32(0, b)? }
+    let cb = g.queue.new_command_buffer()?
+    defer cb.close()
+    let e = cb.compute_encoder()?
+    defer e.close()
+    e.set_pipeline(g.gemm_bf16)?
+    e.set_buffer(0, x, 0)?
+    e.set_buffer(1, g.weight, 0)?
+    e.set_buffer(2, if mode == 4u32 { g.zero_bias } else { g.bias }, 0)?
+    e.set_buffer(3, y, 0)?
+    e.set_u32s(4, [m.to_u32(), k_dim.to_u32(), n.to_u32(), mode])?
+    e.dispatch(n / 32u64, (m + 31u64) / 32u64, 1, 128, 1, 1)?
+    svg_vis_commit(e, cb)?
 }
 
 fn SvgVisionGpu.run_gemm(g: SvgVisionGpu, x: metal.Buffer, y: metal.Buffer,
@@ -821,6 +955,187 @@ pub fn SvgVisionGpu.preprocess_rgb(g: SvgVisionGpu, d: metal.Device, rgb: [u8], 
     e2.set_u32s(2, [count.to_u32()])?
     e2.dispatch((count + 255u64) / 256u64, 1, 1, 256, 1, 1)?
     svg_vis_commit(e2, cb2)?
+}
+
+priv fn SvgVisionGpu.sam_block_fast(g: SvgVisionGpu, mut s: NanoShards, i: u64) needs { std.sys.Fs, std.os.Libc, metal.MetalSys } fails { metal.Error } {
+    let side = SVG_GRID // 128
+    let c = SVG_SAM_WIDTH // 768
+    let heads = SVG_SAM_HEADS // 12
+    let dim = c / heads // 64
+    let grid_tokens = side * side // 16384
+    let is_global = false
+    for layer in SVG_SAM_GLOBAL { if i == layer { is_global = true } }
+    let p = "model.sam_model.blocks.$i"
+    let window = if is_global { 0u64 } else { SVG_SAM_WINDOW }
+    let count = if is_global { 0u64 } else { (side + window - 1u64) / window }
+    let tile = if is_global { side } else { window }
+    let batch = if is_global { 1u64 } else { count * count }
+    let work_tokens = if is_global { grid_tokens } else { batch * tile * tile }
+    let stored = if is_global { 127u64 } else { 27u64 }
+
+    let n1w = s.svg_weight("$p.norm1.weight", [c])?
+    let n1b = s.svg_weight("$p.norm1.bias", [c])?
+    g.run_norm(g.state, g.normed, n1w.view_of(), n1b.view_of(), grid_tokens, c, SVG_SAM_EPS)?
+    let qkv_w = s.svg_raw_bf16("$p.attn.qkv.weight", [3u64 * c, c])?
+    let qkv_b = s.svg_weight("$p.attn.qkv.bias", [3u64 * c])?
+    if is_global {
+        g.run_gemm_bf16(g.normed, g.qkv, qkv_w.view_of(), qkv_b.view_of(), work_tokens, c, 3u64 * c, 0u32)?
+    } else {
+        let total_p = work_tokens * c
+        let cb = g.queue.new_command_buffer()?
+        defer cb.close()
+        let e = cb.compute_encoder()?
+        defer e.close()
+        e.set_pipeline(g.part_win)?
+        e.set_buffer(0, g.normed, 0)?
+        e.set_buffer(1, g.work, 0)?
+        e.set_u32s(2, [side.to_u32()])?
+        e.set_u32s(3, [count.to_u32()])?
+        e.set_u32s(4, [window.to_u32()])?
+        e.set_u32s(5, [c.to_u32()])?
+        e.set_u32s(6, [total_p.to_u32()])?
+        e.dispatch((total_p + 255u64) / 256u64, 1, 1, 256, 1, 1)?
+        svg_vis_commit(e, cb)?
+        g.run_gemm_bf16(g.work, g.qkv, qkv_w.view_of(), qkv_b.view_of(), work_tokens, c, 3u64 * c, 0u32)?
+    }
+
+    let total_c = work_tokens * c
+    let rh_raw = s.svg_weight("$p.attn.rel_pos_h", [stored, dim])?
+    let rw_raw = s.svg_weight("$p.attn.rel_pos_w", [stored, dim])?
+    let rh_t = svg_sam_rel_table(rh_raw.view_of(), stored, dim, tile)
+    let rw_t = svg_sam_rel_table(rw_raw.view_of(), stored, dim, tile)
+    g.rh.write_f32(0, rh_t.view_of())?
+    g.rw.write_f32(0, rw_t.view_of())?
+    {
+        let total_q = batch * heads * tile * tile
+        let scale = std.f32.pow(dim.to_f32(), -0.5f32)
+        let cb = g.queue.new_command_buffer()?
+        defer cb.close()
+        let e = cb.compute_encoder()?
+        defer e.close()
+        e.set_pipeline(g.pack_qkv)?
+        e.set_buffer(0, g.qkv, 0)?
+        e.set_buffer(1, g.q, 0)?
+        e.set_buffer(2, g.k, 0)?
+        e.set_buffer(3, g.v, 0)?
+        e.set_u32s(4, [heads.to_u32()])?
+        e.set_u32s(5, [(tile * tile).to_u32()])?
+        e.set_u32s(6, [dim.to_u32()])?
+        e.set_u32s(7, [c.to_u32()])?
+        e.set_u32s(8, [batch.to_u32()])?
+        e.dispatch((total_c + 255u64) / 256u64, 1, 1, 256, 1, 1)?
+        e.memory_barrier(.Buffers)?
+        if is_global {
+            e.set_pipeline(g.sam_rel_d64_g128)?
+            e.set_buffer(0, g.q, 0)?
+            e.set_buffer(1, g.k, 0)?
+            e.set_buffer(2, g.v, 0)?
+            e.set_buffer(3, g.rh, 0)?
+            e.set_buffer(4, g.rw, 0)?
+            e.set_buffer(5, g.att, 0)?
+            e.set_u32s(6, [batch.to_u32()])?
+            e.set_u32s(7, [heads.to_u32()])?
+            e.set_u32s(8, [tile.to_u32()])?
+            e.set_u32s(9, [tile.to_u32()])?
+            e.set_u32s(10, [scale.to_bits()])?
+            e.dispatch(batch * heads * ((tile * tile) / 32u64), 1, 1, 128, 1, 1)?
+        } else {
+            e.set_pipeline(g.sam_rel_d64)?
+            e.set_buffer(0, g.q, 0)?
+            e.set_buffer(1, g.k, 0)?
+            e.set_buffer(2, g.v, 0)?
+            e.set_buffer(3, g.rh, 0)?
+            e.set_buffer(4, g.rw, 0)?
+            e.set_buffer(5, g.att, 0)?
+            e.set_u32s(6, [batch.to_u32()])?
+            e.set_u32s(7, [heads.to_u32()])?
+            e.set_u32s(8, [tile.to_u32()])?
+            e.set_u32s(9, [tile.to_u32()])?
+            e.set_u32s(10, [scale.to_bits()])?
+            e.dispatch((total_q + 3u64) / 4u64, 1, 1, 128, 1, 1)?
+        }
+        e.memory_barrier(.Buffers)?
+        e.set_pipeline(g.merge_heads)?
+        e.set_buffer(0, g.att, 0)?
+        e.set_buffer(1, g.proj, 0)?
+        e.set_u32s(2, [heads.to_u32()])?
+        e.set_u32s(3, [(tile * tile).to_u32()])?
+        e.set_u32s(4, [dim.to_u32()])?
+        e.set_u32s(5, [c.to_u32()])?
+        e.set_u32s(6, [batch.to_u32()])?
+        e.dispatch((total_c + 255u64) / 256u64, 1, 1, 256, 1, 1)?
+        svg_vis_commit(e, cb)?
+    }
+
+    let proj_w = s.svg_raw_bf16("$p.attn.proj.weight", [c, c])?
+    let proj_b = s.svg_weight("$p.attn.proj.bias", [c])?
+    if is_global {
+        g.run_gemm_bf16(g.proj, g.state, proj_w.view_of(), proj_b.view_of(), grid_tokens, c, c, 1u32)?
+    } else {
+        g.run_gemm_bf16(g.proj, g.work, proj_w.view_of(), proj_b.view_of(), work_tokens, c, c, 0u32)?
+        let total_g = grid_tokens * c
+        let cb = g.queue.new_command_buffer()?
+        defer cb.close()
+        let e = cb.compute_encoder()?
+        defer e.close()
+        e.set_pipeline(g.unpart_add)?
+        e.set_buffer(0, g.work, 0)?
+        e.set_buffer(1, g.state, 0)?
+        e.set_buffer(2, g.state, 0)?
+        e.set_u32s(3, [side.to_u32()])?
+        e.set_u32s(4, [count.to_u32()])?
+        e.set_u32s(5, [window.to_u32()])?
+        e.set_u32s(6, [c.to_u32()])?
+        e.set_u32s(7, [total_g.to_u32()])?
+        e.dispatch((total_g + 255u64) / 256u64, 1, 1, 256, 1, 1)?
+        svg_vis_commit(e, cb)?
+    }
+
+    let n2w = s.svg_weight("$p.norm2.weight", [c])?
+    let n2b = s.svg_weight("$p.norm2.bias", [c])?
+    g.run_norm(g.state, g.normed, n2w.view_of(), n2b.view_of(), grid_tokens, c, SVG_SAM_EPS)?
+    let l1w = s.svg_raw_bf16("$p.mlp.lin1.weight", [4u64 * c, c])?
+    let l1b = s.svg_weight("$p.mlp.lin1.bias", [4u64 * c])?
+    g.run_gemm_bf16(g.normed, g.wide, l1w.view_of(), l1b.view_of(), grid_tokens, c, 4u64 * c, 2u32)?
+    let l2w = s.svg_raw_bf16("$p.mlp.lin2.weight", [c, 4u64 * c])?
+    let l2b = s.svg_weight("$p.mlp.lin2.bias", [c])?
+    g.run_gemm_bf16(g.wide, g.state, l2w.view_of(), l2b.view_of(), grid_tokens, 4u64 * c, c, 1u32)?
+}
+
+priv fn SvgVisionGpu.clip_layer_fast(g: SvgVisionGpu, mut s: NanoShards, i: u64, count: u64)
+    needs { std.sys.Fs, std.os.Libc, metal.MetalSys } fails { metal.Error } {
+    let p = "model.vision_model.transformer.layers.$i"
+    let c = SVG_CLIP_WIDTH // 1024
+    let n1w = s.svg_weight("$p.layer_norm1.weight", [c])?
+    let n1b = s.svg_weight("$p.layer_norm1.bias", [c])?
+    g.run_norm(g.clip_state, g.clip_scratch, n1w.view_of(), n1b.view_of(), count, c, SVG_CLIP_EPS)?
+    let qkv_w = s.svg_raw_bf16("$p.self_attn.qkv_proj.weight", [3u64 * c, c])?
+    let qkv_b = s.svg_weight("$p.self_attn.qkv_proj.bias", [3u64 * c])?
+    g.run_gemm_bf16(g.clip_scratch, g.clip_wide, qkv_w.view_of(), qkv_b.view_of(), count, c, 3u64 * c, 0u32)?
+    {
+        let cb = g.queue.new_command_buffer()?
+        defer cb.close()
+        let e = cb.compute_encoder()?
+        defer e.close()
+        e.set_pipeline(g.clip_attend)?
+        e.set_buffer(0, g.clip_wide, 0)?
+        e.set_buffer(1, g.clip_scratch, 0)?
+        e.set_u32s(2, [count.to_u32()])?
+        e.dispatch(count * 16u64, 1, 1, 32, 1, 1)?
+        svg_vis_commit(e, cb)?
+    }
+    let out_w = s.svg_raw_bf16("$p.self_attn.out_proj.weight", [c, c])?
+    let out_b = s.svg_weight("$p.self_attn.out_proj.bias", [c])?
+    g.run_gemm_bf16(g.clip_scratch, g.clip_state, out_w.view_of(), out_b.view_of(), count, c, c, 1u32)?
+    let n2w = s.svg_weight("$p.layer_norm2.weight", [c])?
+    let n2b = s.svg_weight("$p.layer_norm2.bias", [c])?
+    g.run_norm(g.clip_state, g.clip_scratch, n2w.view_of(), n2b.view_of(), count, c, SVG_CLIP_EPS)?
+    let fc1_w = s.svg_raw_bf16("$p.mlp.fc1.weight", [4u64 * c, c])?
+    let fc1_b = s.svg_weight("$p.mlp.fc1.bias", [4u64 * c])?
+    g.run_gemm_bf16(g.clip_scratch, g.clip_wide, fc1_w.view_of(), fc1_b.view_of(), count, c, 4u64 * c, 3u32)?
+    let fc2_w = s.svg_raw_bf16("$p.mlp.fc2.weight", [c, 4u64 * c])?
+    let fc2_b = s.svg_weight("$p.mlp.fc2.bias", [c])?
+    g.run_gemm_bf16(g.clip_wide, g.clip_state, fc2_w.view_of(), fc2_b.view_of(), count, 4u64 * c, c, 1u32)?
 }
 
 priv fn SvgVisionGpu.sam_block(g: SvgVisionGpu, b: SvgRefSamBlock) needs { metal.MetalSys } fails { metal.Error } {
@@ -1045,12 +1360,12 @@ pub fn SvgVisionGpu.encode_current_pixel(g: SvgVisionGpu, mut s: NanoShards) -> 
     let t_patch = std.perf.now_ns()
     let sam_win_ns = 0u64
     let sam_glob_ns = 0u64
-    // 3. All 12 SAM ViT-B blocks.
+    // 3. All 12 SAM ViT-B blocks (raw BF16 weights, zero CPU unpack).
     for i in 0..SVG_SAM_LAYERS {
         let tb = std.perf.now_ns()
-        let blk = s.svg_sam_block(i)?
-        let is_g = blk.window == 0u64
-        g.sam_block(blk)?
+        let is_g = false
+        for layer in SVG_SAM_GLOBAL { if i == layer { is_g = true } }
+        g.sam_block_fast(mut s, i)?
         let dt = std.perf.now_ns() - tb
         if is_g { sam_glob_ns += dt } else { sam_win_ns += dt }
     }
@@ -1085,8 +1400,7 @@ pub fn SvgVisionGpu.encode_current_pixel(g: SvgVisionGpu, mut s: NanoShards) -> 
     let clip_count = fcount + 1u64 // 1025
     g.clip_state.write_f32(0, clip_in.view_of())?
     for i in 0..SVG_CLIP_LAYERS {
-        let layer = s.svg_clip_layer(i)?
-        g.clip_layer(layer, clip_count)?
+        g.clip_layer_fast(mut s, i, clip_count)?
     }
     let clip_out = Vec.filled<f32>(clip_count * SVG_CLIP_WIDTH, 0.0f32)
     let clip_dst = clip_out.slice_mut(0, clip_out.len())

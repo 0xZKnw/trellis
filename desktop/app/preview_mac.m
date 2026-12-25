@@ -304,9 +304,20 @@ uint32_t trellis_mac_notify_post(const uint8_t *title, uint64_t titleLen,
 @interface TrellisMenuTarget : NSObject
 @property(nonatomic, weak) NSWindow *window;
 - (void)showApp:(id)sender;
+- (void)openLauncher:(id)sender;
 - (void)hideApp:(id)sender;
 - (void)quitApp:(id)sender;
+- (void)handleGetURL:(NSAppleEventDescriptor *)event withReplyEvent:(NSAppleEventDescriptor *)reply;
 @end
+
+static NSLock *gEventLock;
+static NSString *gPendingDeepLink = nil;
+static int32_t gPendingLauncher = 0;
+
+static void trellis_event_init_lock(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ gEventLock = [NSLock new]; });
+}
 
 @implementation TrellisMenuTarget
 - (void)showApp:(id)sender {
@@ -316,6 +327,14 @@ uint32_t trellis_mac_notify_post(const uint8_t *title, uint64_t titleLen,
     }
     [NSApp activateIgnoringOtherApps:YES];
 }
+- (void)openLauncher:(id)sender {
+    (void)sender;
+    trellis_event_init_lock();
+    [gEventLock lock];
+    gPendingLauncher = 1;
+    [gEventLock unlock];
+    [self showApp:nil];
+}
 - (void)hideApp:(id)sender {
     (void)sender;
     if (self.window) [self.window orderOut:nil];
@@ -323,6 +342,16 @@ uint32_t trellis_mac_notify_post(const uint8_t *title, uint64_t titleLen,
 - (void)quitApp:(id)sender {
     (void)sender;
     [NSApp terminate:nil];
+}
+- (void)handleGetURL:(NSAppleEventDescriptor *)event withReplyEvent:(NSAppleEventDescriptor *)reply {
+    (void)reply;
+    NSString *urlStr = [[event paramDescriptorForKeyword:keyDirectObject] stringValue];
+    if (!urlStr.length || urlStr.length > 512) return;
+    trellis_event_init_lock();
+    [gEventLock lock];
+    gPendingDeepLink = [urlStr copy];
+    [gEventLock unlock];
+    [self showApp:nil];
 }
 @end
 
@@ -336,25 +365,47 @@ static OSStatus trellis_hotkey_handler(EventHandlerCallRef next, EventRef event,
     (void)data;
     if (!gMenuTarget || !gMenuTarget.window) return noErr;
     dispatch_async(dispatch_get_main_queue(), ^{
-        NSWindow *w = gMenuTarget.window;
-        if (!w) return;
-        if (w.isVisible && [NSApp isActive]) {
-            [w orderOut:nil];
-        } else {
-            [w makeKeyAndOrderFront:nil];
-            [NSApp activateIgnoringOtherApps:YES];
-        }
+        [gMenuTarget openLauncher:nil];
     });
     return noErr;
+}
+
+uint32_t trellis_mac_poll_launcher(void) {
+    trellis_event_init_lock();
+    [gEventLock lock];
+    uint32_t val = gPendingLauncher ? 1u : 0u;
+    gPendingLauncher = 0;
+    [gEventLock unlock];
+    return val;
+}
+
+uint64_t trellis_mac_poll_deeplink(uint8_t *outBuf, uint64_t outCap) {
+    trellis_event_init_lock();
+    if (!outBuf || outCap == 0) return 0;
+    [gEventLock lock];
+    NSString *url = gPendingDeepLink;
+    gPendingDeepLink = nil;
+    [gEventLock unlock];
+    if (!url.length) return 0;
+    NSData *utf8 = [url dataUsingEncoding:NSUTF8StringEncoding];
+    if (!utf8.length || utf8.length > outCap) return 0;
+    memcpy(outBuf, utf8.bytes, (size_t)utf8.length);
+    return (uint64_t)utf8.length;
 }
 
 void trellis_mac_menubar_install(uint64_t host) {
     @autoreleasepool {
         if (gStatusItem || !host) return;
+        trellis_event_init_lock();
         NSWindow *window = (__bridge NSWindow *)blood_mac_nswindow(host);
         if (!window) return;
         gMenuTarget = [TrellisMenuTarget new];
         gMenuTarget.window = window;
+        // Handle trellis:// deep links via AppleEvent kAEGetURL (no auto-download).
+        [[NSAppleEventManager sharedAppleEventManager] setEventHandler:gMenuTarget
+                                                           andSelector:@selector(handleGetURL:withReplyEvent:)
+                                                         forEventClass:kInternetEventClass
+                                                            andEventID:kAEGetURL];
         gStatusItem = [[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength];
         NSImage *img = [NSImage imageWithSystemSymbolName:@"sparkles" accessibilityDescription:@"Trellis Blood"];
         if (img) {
@@ -364,19 +415,22 @@ void trellis_mac_menubar_install(uint64_t host) {
             gStatusItem.button.title = @"T";
         }
         NSMenu *menu = [[NSMenu alloc] initWithTitle:@"Trellis Blood"];
+        NSMenuItem *launchItem = [[NSMenuItem alloc] initWithTitle:@"Palette rapide…" action:@selector(openLauncher:) keyEquivalent:@""];
+        launchItem.target = gMenuTarget;
         NSMenuItem *showItem = [[NSMenuItem alloc] initWithTitle:@"Afficher Trellis Blood" action:@selector(showApp:) keyEquivalent:@""];
         showItem.target = gMenuTarget;
         NSMenuItem *hideItem = [[NSMenuItem alloc] initWithTitle:@"Masquer" action:@selector(hideApp:) keyEquivalent:@""];
         hideItem.target = gMenuTarget;
         NSMenuItem *quitItem = [[NSMenuItem alloc] initWithTitle:@"Quitter" action:@selector(quitApp:) keyEquivalent:@"q"];
         quitItem.target = gMenuTarget;
+        [menu addItem:launchItem];
         [menu addItem:showItem];
         [menu addItem:hideItem];
         [menu addItem:[NSMenuItem separatorItem]];
         [menu addItem:quitItem];
         gStatusItem.menu = menu;
 
-        // Global ⌥⇧Space hotkey (Carbon HIToolbox; no Accessibility prompt).
+        // Global ⌥⇧Space hotkey (Carbon HIToolbox; opens mini-launcher palette).
         EventTypeSpec spec = { kEventClassKeyboard, kEventHotKeyPressed };
         InstallApplicationEventHandler(&trellis_hotkey_handler, 1, &spec, NULL, NULL);
         EventHotKeyID hkID = { 'TRBL', 1u };

@@ -1268,6 +1268,7 @@ priv fn nb_generate_once(
     capacity: u64,
     watcher: std.sys.SignalWatcher,
     emit_complete: bool,
+    call_id_prefix: str,
 ) -> (Vec<ParsedToolCall>, str)
     needs { std.sys.Stdio, std.sys.Env, metal.MetalSys, std.sys.Signals, std.sys.Fs, std.os.Libc }
     fails { CliError, metal.Error, sampling.Error, std.sys.IoError } {
@@ -1276,22 +1277,13 @@ priv fn nb_generate_once(
     if rid.len() == 0 || rid.len() > 512 {
         fail CliError { message: "expected a nonempty request_id up to 512 bytes" }
     }
-    let has_tools = false
-    if request.get_view("tools") is .Some(tools) && !tools.is_null() {
-        if !tools.is_array() {
-            fail CliError { message: "tools must be an array" }
-        }
-        if tools.len() != 0u64 {
-            if arch != "qwen4_moe" && arch != "nemochonk" {
-                fail CliError { message: "tool calling is unavailable on this model architecture" }
-            }
-            has_tools = true
-        }
-    }
+    let tool_policy = validate_tool_policy(request, arch == "qwen4_moe" || arch == "nemochonk" || arch == "muse_glimmer")?
+    let has_tools = tool_policy.active
+    let prompt_req = tp_prepare_prompt_request(request, tool_policy)
     let owner = if arch == "nemochonk" || arch == "muse_glimmer" { nb_cache_owner(request)? } else { "".clone() }
     let stops = turn_stops(request)?
-    nb_validate_request(request)?
-    let ids = text.prompt(request)?
+    nb_validate_request(prompt_req)?
+    let ids = text.prompt(prompt_req)?
     if ids.len() == 0 {
         fail CliError { message: "input encodes to zero tokens" }
     }
@@ -1415,7 +1407,9 @@ priv fn nb_generate_once(
     for token in ids {
         history.push(token)
     }
-    let answer = ""
+    let raw_answer = ""
+    let emitted_answer = ""
+    let tsf = ToolStreamFilter.new(has_tools, arch)
     let previous = ""
     let usage = turn_event("context_usage", rid)
     usage.push("used_tokens", std.json.Value.from_u64(ids.len()))
@@ -1453,6 +1447,7 @@ priv fn nb_generate_once(
     let greedy_hint: Option<u32> = .None
     let prefill_start = std.perf.now_ns()
     if bridge_cancelled(watcher)? {
+        let _ = try { model.reset("")? } catch { metal.Error { .. } => () }
         bridge_send(turn_event("cancelled", rid).finish())?
         return (Vec.new<ParsedToolCall>(), "".clone())
     }
@@ -1541,6 +1536,7 @@ priv fn nb_generate_once(
             }
             if bridge_cancelled(watcher)? {
                 budget.cancel()
+                let _ = try { model.reset("")? } catch { metal.Error { .. } => () }
                 bridge_send(turn_event("cancelled", rid).finish())?
                 return (Vec.new<ParsedToolCall>(), "".clone())
             }
@@ -1564,6 +1560,7 @@ priv fn nb_generate_once(
     let prefill_end = std.perf.now_ns()
     if bridge_cancelled(watcher)? {
         budget.cancel()
+        let _ = try { model.reset("")? } catch { metal.Error { .. } => () }
         bridge_send(turn_event("cancelled", rid).finish())?
         return (Vec.new<ParsedToolCall>(), "".clone())
     }
@@ -1578,6 +1575,7 @@ priv fn nb_generate_once(
     while !budget.done() {
         if bridge_cancelled(watcher)? {
             budget.cancel()
+            let _ = try { model.reset("")? } catch { metal.Error { .. } => () }
             bridge_send(turn_event("cancelled", rid).finish())?
             return (Vec.new<ParsedToolCall>(), "".clone())
         }
@@ -1587,7 +1585,7 @@ priv fn nb_generate_once(
             tok
         } else if json_constrained {
             if !logit_bias.is_empty() { apply_logit_bias(mut logits, logit_bias.view_of()) }
-            json_pick_constrained_token(logits.view_of(), mut text, arch, answer, json_require_obj, json_schema.clone(), nb_primary_eos(arch))
+            json_pick_constrained_token(logits.view_of(), mut text, arch, raw_answer, json_require_obj, json_schema.clone(), nb_primary_eos(arch))
         } else if compact_muse { model.muse_sample(settings.sampling_options, mut rng)? }
             else {
                 if !logit_bias.is_empty() { apply_logit_bias(mut logits, logit_bias.view_of()) }
@@ -1609,7 +1607,9 @@ priv fn nb_generate_once(
                 .Some(full) => {
                     let delta = nb_decode_delta(previous, full)
                     previous = full
-                    send_delta(rid, stops.feed(delta), mut answer)?
+                    let piece = stops.feed(delta)
+                    raw_answer.push(piece)
+                    send_delta(rid, tsf.feed(piece), mut emitted_answer)?
                 }
                 .None => {}
             }
@@ -1641,8 +1641,13 @@ priv fn nb_generate_once(
             if !compact_muse { nb_require_logits_checked(arch, logits.view_of())? }
         }
     }
-    send_delta(rid, stops.feed(""), mut answer)?
-    send_delta(rid, stops.finish(), mut answer)?
+    let tail1 = stops.feed("")
+    raw_answer.push(tail1)
+    send_delta(rid, tsf.feed(tail1), mut emitted_answer)?
+    let tail2 = stops.finish()
+    raw_answer.push(tail2)
+    send_delta(rid, tsf.feed(tail2), mut emitted_answer)?
+    send_delta(rid, tsf.finish(), mut emitted_answer)?
 
     let n = budget.count()
     let elapsed = std.perf.now_ns() - begin
@@ -1653,7 +1658,7 @@ priv fn nb_generate_once(
         0.0
     }
     let prefill_ns = if prefill_end > prefill_start { prefill_end - prefill_start } else { 1u64 }
-    let reused = match model { .Nano(a) => a.reused_tokens, .Qwen(_) => 0u64, .Muse(_) => 0u64 }
+    let reused = match model { .Nano(a) => a.reused_tokens, .Qwen(_) => 0u64, .Muse(_) => prefill_ids_start }
     let evaluated = ids.len() - reused
     let prefill = evaluated.to_f64() * 1_000_000_000.0 / prefill_ns.to_f64()
     let stats = std.json.object()
@@ -1689,12 +1694,17 @@ priv fn nb_generate_once(
     stats.push("mtp_accepted", std.json.Value.from_u64(mtp_a))
     stats.push("mtp_proposed_tokens", std.json.Value.from_u64(mtp_p))
     stats.push("mtp_accepted_tokens", std.json.Value.from_u64(mtp_a))
-    let parsed_calls = if has_tools {
-        parse_tool_calls_for_arch(arch, answer)
+    let parsed_raw = if has_tools {
+        parse_tool_calls_for_arch(arch, raw_answer)
     } else {
-        (Vec.new<ParsedToolCall>(), answer.clone())
+        (Vec.new<ParsedToolCall>(), raw_answer.clone())
     }
-    let has_parsed_calls = parsed_calls.0.len() > 0u64
+    let filtered_calls = if has_tools {
+        apply_tool_policy(parsed_raw.0, tool_policy, call_id_prefix)?
+    } else {
+        Vec.new<ParsedToolCall>()
+    }
+    let has_parsed_calls = filtered_calls.len() > 0u64
     if emit_complete || !has_parsed_calls {
         let complete = turn_event("complete", rid)
         complete.push("stats", stats.finish())
@@ -1702,16 +1712,16 @@ priv fn nb_generate_once(
         if stops.matched() is .Some(seq) { complete.push("stop_sequence", js_text(seq)) }
         let stop_str = if has_parsed_calls { "tool_calls" } else if stops.stopped() { "stop" } else { budget.reason() }
         complete.push("stop_reason", js_text(stop_str))
-        complete.push("assistant_context", js_text(answer))
-        complete.push("cache_context", js_text(answer))
+        complete.push("assistant_context", js_text(emitted_answer))
+        complete.push("cache_context", js_text(raw_answer))
         if has_parsed_calls {
-            complete.push("tool_calls", tool_calls_to_json(parsed_calls.0.view_of()))
-            complete.push("visible_content", js_text(parsed_calls.1))
+            complete.push("tool_calls", tool_calls_to_json(filtered_calls.view_of()))
+            complete.push("visible_content", js_text(parsed_raw.1))
         }
         complete.push("context_full", std.json.Value.Bool { value: ids.len() + n >= capacity })
         bridge_send(complete.finish())?
     }
-    (parsed_calls.0, answer)
+    (filtered_calls, raw_answer)
 }
 
 priv fn nb_allowed_tools_list(request: std.json.Value) -> Vec<str> {
@@ -1799,11 +1809,12 @@ priv fn nano_bridge_generate_mcp(
     let mcp_on = match request.get_view("mcp_enabled") { .Some(v) => v.as_bool() == .Some(true), .None => false }
     let has_rendered = request.get_view("rendered_prompt").is_some()
     let has_explicit_tools = match request.get_view("tools") { .Some(tv) => tv.is_array() && tv.len() > 0u64, .None => false }
-    let can_loop = mcp_on && mcp_hub.enabled && !has_rendered && !has_explicit_tools && (arch == "qwen4_moe" || arch == "nemochonk" || arch == "muse_glimmer")
+    let tc_is_none = match request.get_view("tool_choice") { .Some(cv) => cv.as_str() == .Some("none"), .None => false }
+    let can_loop = mcp_on && mcp_hub.enabled && !has_rendered && !has_explicit_tools && !tc_is_none && (arch == "qwen4_moe" || arch == "nemochonk" || arch == "muse_glimmer")
     let allowed = nb_allowed_tools_list(request)
     let tool_defs = if can_loop { mcp_hub_tool_defs(mcp_hub, allowed) } else { std.json.Value.List { items: std.buf.new<std.json.Value>() } }
     if !can_loop || tool_defs.len() == 0u64 {
-        let _ = nb_generate_once(mut model, mut q4_mtp, mut q4_vis, mut nv_vis, mut mv_vis, dir, mtp_enabled, mut text, arch, request, capacity, watcher, true)?
+        let _ = nb_generate_once(mut model, mut q4_mtp, mut q4_vis, mut nv_vis, mut mv_vis, dir, mtp_enabled, mut text, arch, request, capacity, watcher, true, "call")?
         return
     }
     let rounds = match request.get_view("tool_rounds") {
@@ -1818,7 +1829,7 @@ priv fn nano_bridge_generate_mcp(
     for round in 0..rounds {
         let is_last = round + 1u64 >= rounds
         let req_i = nb_clone_req_with(request.clone(), msgs.clone(), if is_last { std.json.Value.List { items: std.buf.new<std.json.Value>() } } else { tool_defs.clone() })
-        let (calls, answer) = nb_generate_once(mut model, mut q4_mtp, mut q4_vis, mut nv_vis, mut mv_vis, dir, mtp_enabled, mut text, arch, req_i, capacity, watcher, is_last)?
+        let (calls, answer) = nb_generate_once(mut model, mut q4_mtp, mut q4_vis, mut nv_vis, mut mv_vis, dir, mtp_enabled, mut text, arch, req_i, capacity, watcher, is_last, "call_r$round")?
         if is_last || calls.is_empty() {
             return
         }
@@ -1955,7 +1966,10 @@ pub fn nano_run_bridge(
                         std.sys.IoError { .. } => .Some("i/o error"),
                     }
                     match failure {
-                        .Some(message) => bridge_emit_error(move request_id, message)?,
+                        .Some(message) => {
+                            let _ = try { model.reset("")? } catch { metal.Error { .. } => () }
+                            bridge_emit_error(move request_id, message)?
+                        }
                         .None => {}
                     }
                 } else if kind == "ping" {

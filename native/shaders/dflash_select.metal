@@ -1,4 +1,85 @@
+#ifndef DFLASH_FLOAT_IO
+#define DFLASH_FLOAT_IO 0
+#endif
 #if DFLASH_STAGE == 1
+#if DFLASH_FLOAT_IO
+constexpr uint K = 16, Shards = 8;
+uint group = threadgroup_position_in_grid.x;
+uint position = group / Shards;
+uint shard = group % Shards;
+ulong row_start = ulong(position) * DFLASH_VOCABULARY;
+uint shard_tokens = (DFLASH_VOCABULARY + Shards - 1) / Shards;
+uint begin = min(shard * shard_tokens, DFLASH_VOCABULARY);
+uint end = min(begin + shard_tokens, DFLASH_VOCABULARY);
+device const float *row = logits + row_start;
+float values[K];
+uint ids[K];
+for (uint i = 0; i < K; ++i) {
+  values[i] = -INFINITY;
+  ids[i] = 0xffffffffu;
+}
+uint head = uint((4u - (row_start + ulong(begin)) % 4u) % 4u);
+head = min(head, end - begin);
+uint vector_begin = begin + head;
+uint vectors = (end - begin - head) / 4u;
+uint tail_begin = vector_begin + vectors * 4u;
+device const float4 *vector_row =
+    reinterpret_cast<device const float4 *>(row + vector_begin);
+if (thread_position_in_threadgroup.x < head) {
+  uint token = begin + thread_position_in_threadgroup.x;
+  float value = row[token];
+  if (dflash_top_beats(value, token, values[K - 1], ids[K - 1]))
+    dflash_top16_insert(values, ids, value, token);
+}
+for (uint index = thread_position_in_threadgroup.x; index < vectors;
+     index += 256u) {
+  float4 loaded = vector_row[index];
+  uint token = vector_begin + index * 4u;
+#pragma clang loop unroll(full)
+  for (uint lane = 0; lane < 4; ++lane) {
+    float value = loaded[lane];
+    if (dflash_top_beats(value, token + lane, values[K - 1], ids[K - 1]))
+      dflash_top16_insert(values, ids, value, token + lane);
+  }
+}
+if (thread_position_in_threadgroup.x < end - tail_begin) {
+  uint token = tail_begin + thread_position_in_threadgroup.x;
+  float value = row[token];
+  if (dflash_top_beats(value, token, values[K - 1], ids[K - 1]))
+    dflash_top16_insert(values, ids, value, token);
+}
+threadgroup float round_values[2][8];
+threadgroup uint round_ids[2][8];
+for (uint rank = 0; rank < K; ++rank) {
+  float head_value = values[0];
+  uint head_id = ids[0];
+  float best;
+  uint best_id;
+  dflash_simd_best(head_value, head_id, best, best_id);
+  uint slot = rank & 1;
+  if (thread_index_in_simdgroup == 0) {
+    round_values[slot][simdgroup_index_in_threadgroup] = best;
+    round_ids[slot][simdgroup_index_in_threadgroup] = best_id;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  best = round_values[slot][0];
+  best_id = round_ids[slot][0];
+  for (uint other = 1; other < 8; ++other) {
+    float value = round_values[slot][other];
+    uint token = round_ids[slot][other];
+    if (dflash_top_beats(value, token, best, best_id)) {
+      best = value;
+      best_id = token;
+    }
+  }
+  if (thread_position_in_threadgroup.x == rank) {
+    partial_ids[group * K + rank] = best_id;
+    partial_values[group * K + rank] = best;
+  }
+  if (head_value == best && head_id == best_id)
+    dflash_top_pop<K>(values, ids);
+}
+#else
 #if DFLASH_MASS
 // 6144 BF16 tokens per shard: exactly three aligned uint4s per lane.
 static_assert(DFLASH_VOCABULARY == 49152u);
@@ -135,6 +216,7 @@ for (uint rank = 0; rank < K; ++rank) {
   if (head_value == best && head_id == best_id)
     dflash_top_pop<K>(values, ids);
 }
+#endif
 #elif DFLASH_STAGE == 2
 constexpr uint Candidates = 16, Rank = 256;
 uint position = threadgroup_position_in_grid.x;
@@ -160,7 +242,11 @@ if (simdgroup_index_in_threadgroup == 0) {
 #endif
   if (thread_index_in_simdgroup < Candidates) {
     candidates[position * Candidates + thread_index_in_simdgroup] = token;
+#if DFLASH_FLOAT_IO
+    unary[position * Candidates + thread_index_in_simdgroup] = value;
+#else
     unary[position * Candidates + thread_index_in_simdgroup] = bfloat(value);
+#endif
     successors[thread_index_in_simdgroup] = token;
   }
 } else if (simdgroup_index_in_threadgroup == 1) {
@@ -178,7 +264,11 @@ threadgroup_barrier(mem_flags::mem_threadgroup);
 constexpr uint TaskCandidates = 8, Dims = Rank / 32;
 uint tasks = (position > 0 ? Candidates : 1) *
              (Candidates / TaskCandidates);
+#if DFLASH_FLOAT_IO
+device const float *row_hidden = selector + ulong(position) * Rank;
+#else
 device const bfloat *row_hidden = selector + ulong(position) * Rank;
+#endif
 for (uint task = simdgroup_index_in_threadgroup; task < tasks; task += 8) {
   uint predecessor_index = task / (Candidates / TaskCandidates);
   uint first_candidate = task % (Candidates / TaskCandidates) * TaskCandidates;

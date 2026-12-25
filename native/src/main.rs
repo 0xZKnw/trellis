@@ -2322,11 +2322,39 @@ fn run(cli: Cli) -> Result<()> {
         }
         Command::DflashDraft { inspect, target } => {
             use mlxl3_native::dflash::{Family, ManagedDraft};
-            let expected = target
-                .as_deref()
-                .map(ManagedDraft::from_target)
-                .transpose()?;
-            let path = if let Some(path) = inspect {
+            let muse_target = match target.as_deref() {
+                Some(path) => {
+                    let path = registry::expand_home(path)?;
+                    std::fs::File::open(path.join("config.json"))
+                        .ok()
+                        .and_then(|file| serde_json::from_reader::<_, serde_json::Value>(file).ok())
+                        .and_then(|config| config.get("model_type")?.as_str().map(str::to_owned))
+                        .is_some_and(|kind| kind == "muse_glimmer")
+                }
+                None => false,
+            };
+            let expected = if muse_target {
+                None
+            } else {
+                target
+                    .as_deref()
+                    .map(ManagedDraft::from_target)
+                    .transpose()?
+            };
+            let path = if muse_target {
+                if let Some(path) = inspect {
+                    let path = registry::expand_home(&path)?;
+                    anyhow::ensure!(
+                        path.join("config.json").is_file()
+                            && path.join("model.safetensors").is_file(),
+                        "missing Muse Glimmer DFlash2 assistant at {}",
+                        path.display()
+                    );
+                    path
+                } else {
+                    default_muse_dflash_dir()?
+                }
+            } else if let Some(path) = inspect {
                 if let Some(expected) = expected {
                     expected.inspect(&path)?
                 } else {
@@ -2478,6 +2506,7 @@ fn model_payload(name: &str, entry: &registry::ModelEntry) -> Result<Value> {
 enum NativeChatModel {
     Llama(Box<mlxl3_native::Llama>),
     Gemma4(mlxl3_native::gemma4::Gemma4),
+    MuseGlimmer(mlxl3_native::muse_glimmer::MuseGlimmer),
     /// Inkling 2 Mini, its DSpark drafter when loaded, and the checkpoint directory of a drafter that can
     /// be loaded on demand (`mtp.safetensors` present and DSpark not disabled).
     Inkling(
@@ -2680,6 +2709,9 @@ impl NativeChatModel {
             "gemma4" => Ok(Self::Gemma4(mlxl3_native::gemma4::Gemma4::from_checkpoint(
                 checkpoint,
             )?)),
+            "muse_glimmer" => Ok(Self::MuseGlimmer(
+                mlxl3_native::muse_glimmer::MuseGlimmer::from_checkpoint(checkpoint)?,
+            )),
             "bailing_hybrid" => Ok(Self::Ling(mlxl3_native::ling::Ling::from_checkpoint(
                 checkpoint,
             )?)),
@@ -2724,6 +2756,7 @@ impl NativeChatModel {
         match self {
             Self::Llama(model) => model.forward_tokens(&[token]),
             Self::Gemma4(model) => model.forward(token),
+            Self::MuseGlimmer(model) => model.forward(token),
             Self::Inkling(model, ..) => model.forward(token),
             Self::Lfm2(model) => model.forward(&[token]),
             Self::Lfm3(model) => model.forward(&[token]),
@@ -2763,6 +2796,7 @@ impl NativeChatModel {
                 Self::Gemma4(model) if model.can_batch(tokens.len()) => {
                     model.forward_tokens(tokens)
                 }
+                Self::MuseGlimmer(model) => model.forward_tokens(tokens),
                 Self::Lfm2(model) if model.supports_batched_prefill() => model.forward(tokens),
                 Self::Lfm3(model) => model.forward(tokens),
                 Self::Inkling(model, ..) => model.forward_tokens(tokens),
@@ -2781,6 +2815,7 @@ impl NativeChatModel {
     fn forward_many_serial(&mut self, tokens: &[u32]) -> Result<mlxl3_native::array::Array> {
         match self {
             Self::Llama(model) => return model.forward_tokens(tokens),
+            Self::MuseGlimmer(model) => return model.forward_tokens(tokens),
             Self::Qwen(model) => return model.prefill_serial(tokens),
             Self::Flash(model) => return model.forward_tokens(tokens),
             Self::FlashStreaming(model) => return model.forward_tokens(tokens),
@@ -2877,6 +2912,7 @@ impl NativeChatModel {
     fn prefill_chunk_size(&self) -> usize {
         match self {
             Self::Llama(_) | Self::Gemma4(_) | Self::Lfm3(_) => 256,
+            Self::MuseGlimmer(model) => model.prefill_chunk_size(),
             Self::Inkling(..) => 128,
             Self::Lfm2(model) if model.supports_batched_prefill() => 256,
             Self::Lfm2(model) if model.uses_moe_exact_prefill() => 8,
@@ -2894,6 +2930,7 @@ impl NativeChatModel {
         match self {
             Self::Llama(model) => model.context_limit(),
             Self::Gemma4(model) => model.context_limit(),
+            Self::MuseGlimmer(model) => model.context_limit(),
             Self::Inkling(model, ..) => model.context_limit(),
             Self::Lfm2(model) => model.context_limit(),
             Self::Lfm3(model) => model.context_limit(),
@@ -2910,6 +2947,7 @@ impl NativeChatModel {
         match self {
             Self::Llama(model) => model.reset(),
             Self::Gemma4(model) => model.reset(),
+            Self::MuseGlimmer(model) => model.reset(),
             Self::Inkling(model, draft, _) => {
                 model.reset();
                 if let Some(draft) = draft {
@@ -2986,6 +3024,7 @@ impl NativeChatModel {
                 }
             }
             Self::Inkling(model, ..) => model.eval_state()?,
+            Self::MuseGlimmer(model) => model.eval_state()?,
             Self::Llama(_)
             | Self::Gemma4(_)
             | Self::Ling(_)
@@ -3053,6 +3092,7 @@ impl NativeChatModel {
         match self {
             Self::Llama(model) => model.name(),
             Self::Gemma4(_) => "Gemma 4",
+            Self::MuseGlimmer(_) => "Muse Glimmer 1.5",
             Self::Inkling(..) => "Inkling 2 Mini",
             Self::Lfm2(_) => "LFM2",
             Self::Lfm3(model) => model.name(),
@@ -7043,6 +7083,13 @@ fn bridge_generate_round(
                         .unwrap_or(prefix)
                         .contains("</think>")
             });
+    #[cfg(feature = "mlx")]
+    let mut splitter = if matches!(&*model, NativeChatModel::MuseGlimmer(_)) {
+        ThinkingSplitter::new_muse(&rendered)
+    } else {
+        ThinkingSplitter::new(&rendered)
+    };
+    #[cfg(not(feature = "mlx"))]
     let mut splitter = ThinkingSplitter::new(&rendered);
     if !continuation.is_empty() {
         splitter.resume_answer();
@@ -7467,6 +7514,12 @@ fn bridge_generate_round(
                         );
                     }
                     dflash_next = Some(step.id);
+                } else if let NativeChatModel::MuseGlimmer(target) = &mut *model
+                    && target.dflash2_active()
+                    && sampler.is_greedy()
+                {
+                    dflash_next =
+                        Some(target.advance_dflash2_greedy(next, budget - generated.len())?);
                 } else if inkling_decode.is_none() {
                     logits = model.forward(next)?;
                 }
@@ -7784,6 +7837,19 @@ fn bridge_generate_round(
         stats.dflash_accepted_tokens = Some(accepted);
         stats.dflash_blocks = Some(blocks);
         stats.dflash_block_seconds = seconds;
+    }
+    #[cfg(feature = "mlx")]
+    if let NativeChatModel::MuseGlimmer(target) = &*model
+        && target.dflash2_active()
+    {
+        let (proposed, accepted, blocks, seconds) = target.draft_stats();
+        if blocks > 0 {
+            stats.dflash_proposed_tokens = Some(proposed as usize);
+            stats.dflash_accepted_tokens = Some(accepted as usize);
+            stats.dflash_blocks = Some(blocks as usize);
+            stats.dflash_lookup_blocks = Some(0);
+            stats.dflash_block_seconds = seconds;
+        }
     }
     #[cfg(feature = "mlx")]
     if let NativeChatModel::Flash(target) = &*model
@@ -8481,6 +8547,18 @@ fn embedding_bridge(path: &std::path::Path, name: &str, requested: i32) -> Resul
     Ok(())
 }
 
+fn default_muse_dflash_dir() -> Result<std::path::PathBuf> {
+    let path = registry::expand_home(std::path::Path::new(
+        "~/Library/Application Support/io.mlxl3.desktop/Drafts/Muse-Glimmer-1.5-30B-assistant-exl3-3.0bpw",
+    ))?;
+    anyhow::ensure!(
+        path.join("config.json").is_file() && path.join("model.safetensors").is_file(),
+        "missing Muse Glimmer DFlash2 assistant at {}",
+        path.display()
+    );
+    Ok(path)
+}
+
 #[cfg(all(feature = "mlx", feature = "chat"))]
 fn native_bridge(
     registry_path: Option<&std::path::Path>,
@@ -8551,9 +8629,11 @@ fn native_bridge(
     let flash_speculative =
         matches!(&model, NativeChatModel::Flash(target) if target.request_memory_limit().is_none());
     let qwen4_mtp = matches!(&model, NativeChatModel::Qwen4(target) if target.has_mtp_head());
+    let muse_dflash_supported = matches!(&model, NativeChatModel::MuseGlimmer(_));
     let dflash_supported = (dflash_family.is_some()
         && mlxl3_native::array::supports_packed_dflash_q4()?)
-        || flash_speculative;
+        || flash_speculative
+        || muse_dflash_supported;
     let mtp_auto_download_supported = matches!(&model, NativeChatModel::Qwen(_))
         && mlxl3_native::mtp::target_layout(&path)
             .is_ok_and(|(layout, layers)| layout.managed_head(layers).is_some());
@@ -8628,6 +8708,14 @@ fn native_bridge(
         ready["dflash_sampling_supported"] = json!(true);
         ready["dflash_draft_path"] = json!(path);
         ready["dflash_family"] = json!("lfm3");
+    }
+    if muse_dflash_supported {
+        ready["dflash_supported"] = json!(true);
+        ready["dflash_sampling_supported"] = json!(false);
+        ready["dflash_family"] = json!("muse_glimmer_dflash2");
+        if let Ok(path) = default_muse_dflash_dir() {
+            ready["dflash_draft_path"] = json!(path);
+        }
     }
     // Of `reasoning_effort_levels`, the ones a probe of this model's chat template does not
     // reject.
@@ -8762,6 +8850,35 @@ fn native_bridge(
                             None
                         };
                         target.configure_dflash2(path, request.dflash_mode)?;
+                        return emit_event(
+                            json!({"type":"dflash_status","request_id":request.request_id,
+                            "dflash_active":target.dflash2_active(), "memory":mlxl3_native::array::memory_stats(false)?}),
+                        );
+                    }
+                    if let NativeChatModel::MuseGlimmer(target) = &mut model {
+                        anyhow::ensure!(
+                            request.kind == "set_dflash",
+                            "Set the Muse Glimmer DFlash2 drafter on or off"
+                        );
+                        if request.enabled {
+                            let path = if request.dflash_draft_path.trim().is_empty() {
+                                default_muse_dflash_dir()?
+                            } else {
+                                let path = registry::expand_home(std::path::Path::new(
+                                    request.dflash_draft_path.trim(),
+                                ))?;
+                                anyhow::ensure!(
+                                    path.join("config.json").is_file()
+                                        && path.join("model.safetensors").is_file(),
+                                    "missing Muse Glimmer DFlash2 assistant at {}",
+                                    path.display()
+                                );
+                                path
+                            };
+                            target.configure_dflash2(Some(&path))?;
+                        } else {
+                            target.configure_dflash2(None)?;
+                        }
                         return emit_event(
                             json!({"type":"dflash_status","request_id":request.request_id,
                             "dflash_active":target.dflash2_active(), "memory":mlxl3_native::array::memory_stats(false)?}),
@@ -9000,7 +9117,37 @@ fn native_bridge(
                     } else {
                         false
                     };
-                    if request.dflash2 && !lfm3_dflash {
+                    let muse_dflash = if let NativeChatModel::MuseGlimmer(target) = &mut model {
+                        if request.dflash2 {
+                            anyhow::ensure!(
+                                request.greedy_unpenalized(),
+                                "Muse Glimmer DFlash2 requires greedy sampling and repetition penalty 1.0"
+                            );
+                            let path = if request.dflash_draft_path.trim().is_empty() {
+                                default_muse_dflash_dir()?
+                            } else {
+                                let path = registry::expand_home(std::path::Path::new(
+                                    request.dflash_draft_path.trim(),
+                                ))?;
+                                anyhow::ensure!(
+                                    path.join("config.json").is_file()
+                                        && path.join("model.safetensors").is_file(),
+                                    "missing Muse Glimmer DFlash2 assistant at {}",
+                                    path.display()
+                                );
+                                path
+                            };
+                            let started = Instant::now();
+                            target.configure_dflash2(Some(&path))?;
+                            draft_load_seconds += started.elapsed().as_secs_f64();
+                        } else if target.dflash2_active() {
+                            target.configure_dflash2(None)?;
+                        }
+                        target.dflash2_active()
+                    } else {
+                        false
+                    };
+                    if request.dflash2 && !lfm3_dflash && !muse_dflash {
                         anyhow::ensure!(
                             (1..=3).contains(&request.dflash_mode),
                             "DFlash mode must be 1, 2 or 3"
@@ -9039,9 +9186,16 @@ fn native_bridge(
                     }
                     let flash_dflash =
                         matches!(&model, NativeChatModel::Flash(target) if target.dflash2_active());
-                    let dflash_active = dflash_weights.is_some() || flash_dflash || lfm3_dflash;
+                    let dflash_active =
+                        dflash_weights.is_some() || flash_dflash || lfm3_dflash || muse_dflash;
                     let proposals = if lfm3_dflash {
                         request.dflash_mode
+                    } else if muse_dflash {
+                        let NativeChatModel::MuseGlimmer(target) = &model else {
+                            unreachable!()
+                        };
+                        let _ = target;
+                        15
                     } else if let NativeChatModel::Flash(target) = &model {
                         target.dflash2_proposals().unwrap_or(0)
                     } else if dflash_active {
@@ -9055,6 +9209,14 @@ fn native_bridge(
                     };
                     let draft_path = if lfm3_dflash {
                         lfm3_draft.as_ref().map(|p| p.display().to_string())
+                    } else if muse_dflash {
+                        if request.dflash_draft_path.trim().is_empty() {
+                            default_muse_dflash_dir()
+                                .ok()
+                                .map(|p| p.display().to_string())
+                        } else {
+                            Some(request.dflash_draft_path.clone())
+                        }
                     } else if flash_dflash {
                         Some(request.dflash_draft_path.clone())
                     } else {
@@ -9333,6 +9495,13 @@ fn native_chat(
         let mut logits = model.prefill(&tokens)?;
         let prefill = started.elapsed();
         let mut decoder = tokenizer.tokenizer().decode_stream(false);
+        #[cfg(feature = "mlx")]
+        let mut split = if matches!(&model, NativeChatModel::MuseGlimmer(_)) {
+            ThinkingSplitter::new_muse(&rendered)
+        } else {
+            ThinkingSplitter::new(&rendered)
+        };
+        #[cfg(not(feature = "mlx"))]
         let mut split = ThinkingSplitter::new(&rendered);
         let mut raw_text = String::new();
         let mut generated = Vec::new();

@@ -720,6 +720,41 @@ impl Projection {
         }
     }
 
+    /// TensorOps QMM projection for batches where `forward` would select a slower
+    /// row-at-a-time path (draft blocks, target verification, long prefill). Dense
+    /// and non-EXL3 projections keep their normal path.
+    pub(crate) fn forward_tensor_ops(&self, x: &Array) -> Result<Array> {
+        let ProjectionWeights::Exl3(linear) = &self.weights else {
+            return self.forward(x);
+        };
+        ensure!(
+            x.shape().last() == Some(&self.logical_input),
+            "projection expects {} logical inputs",
+            self.logical_input
+        );
+        let padded = if linear.input_dims() == self.logical_input {
+            x.try_clone()?
+        } else {
+            let mut shape = x.shape().to_vec();
+            *shape
+                .last_mut()
+                .context("projection input must have rank")? =
+                linear.input_dims() - self.logical_input;
+            let zeros = Array::zeros_dtype(&shape, x.dtype())?;
+            Array::concatenate(&[x, &zeros], x.shape().len() as i32 - 1)?
+        };
+        let value = linear.forward_tensor_ops(&padded)?;
+        let value = if linear.output_dims() == self.logical_output {
+            value
+        } else {
+            value.slice(value.shape().len() as i32 - 1, 0, self.logical_output)?
+        };
+        match &self.bias {
+            Some(bias) => value.add(bias),
+            None => Ok(value),
+        }
+    }
+
     /// Qwen4 dense HC, down+activation and up+stream mix on a pair of verification rows.
     pub(crate) fn hc_pair_mix(
         &self,

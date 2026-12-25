@@ -7,6 +7,12 @@
 #ifndef MLXL3_REFERENCE_MTP_BATCH
 #define MLXL3_REFERENCE_MTP_BATCH 0
 #endif
+#ifndef MLXL3_K_HALF
+#define MLXL3_K_HALF 0
+#endif
+#ifndef MLXL3_K_PAIR
+#define MLXL3_K_PAIR 1
+#endif
 
             uint tid = thread_position_in_threadgroup.x;
             uint lane = thread_index_in_simdgroup;
@@ -48,7 +54,13 @@
             uint shifts[2];
             for (uint group = 0u; group < 2u; ++group) {
                 uint first = lane * 8u + group * 4u;
+#if MLXL3_K_HALF
+                // Half-integer rate: the group's odd last position first + 3
+                // ends at pair (first + 4) / 2; a pair carries MLXL3_K_PAIR bits.
+                int end = int((first + 4u) / 2u) * MLXL3_K_PAIR + 128 * MLXL3_K_PAIR;
+#else
                 int end = int(first + 4u) * K + 256 * K;
+#endif
                 int last_word = (end - 1) / 32;
                 word1[group] = uint(last_word) % uint(PACKED_U32);
                 word0[group] = uint(last_word - 1) % uint(PACKED_U32);
@@ -195,11 +207,18 @@
                         uint shift = shifts[group];
                         uint window = uint(merged >> shift);
                         cw3 = window & 0xffffu;
+#if MLXL3_K_HALF
+                        // Even positions carry K bits and odd positions K + 1.
+                        cw2 = (window >> (MLXL3_K_BITS + 1u)) & 0xffffu;
+                        cw1 = (window >> (2u * MLXL3_K_BITS + 1u)) & 0xffffu;
+                        cw0 = (window >> (3u * MLXL3_K_BITS + 2u)) & 0xffffu;
+#else
                         cw2 = (window >> MLXL3_K_BITS) & 0xffffu;
                         cw1 = (window >> (2u * MLXL3_K_BITS)) & 0xffffu;
                         cw0 = MLXL3_K_BITS <= 5u
                             ? (window >> (3u * MLXL3_K_BITS)) & 0xffffu
                             : uint(merged >> (shift + 3u * MLXL3_K_BITS)) & 0xffffu;
+#endif
                         }
                         uint j = group * 4u;
                         float weight0 = float(mlxl3_decode_codeword(cw0, CB));

@@ -25,6 +25,20 @@ pub struct ThinkingSplitter {
     /// answer text starts a paragraph (a tool call header must not stick to that text).
     answer_written: bool,
     separator_pending: bool,
+    muse: Option<MuseState>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MuseRecipient {
+    Reasoning,
+    Answer,
+    Tool,
+}
+
+struct MuseState {
+    header: String,
+    recipient: MuseRecipient,
+    in_header: bool,
 }
 
 impl ThinkingSplitter {
@@ -46,6 +60,65 @@ impl ThinkingSplitter {
             channel_header: None,
             answer_written: false,
             separator_pending: false,
+            muse: None,
+        }
+    }
+
+    /// Muse Glimmer: the prompt ends in `<|start|>assistant`; the model writes
+    /// `to=RECIPIENT<|message|>body<|eom|>` segments. `<|start|>` and `<|message|>`
+    /// are structure, `self` is private reasoning, `commentary`/`user` are visible
+    /// answers and other recipients carry `<atem:function_calls>` tool calls.
+    pub fn new_muse(prompt: &str) -> Self {
+        let prompt = prompt.trim_end();
+        let mut splitter = Self::new(prompt);
+        splitter.muse = Some(MuseState {
+            header: String::new(),
+            recipient: MuseRecipient::Answer,
+            in_header: true,
+        });
+        splitter
+    }
+
+    fn feed_muse(muse: &mut MuseState, text: &str, control: Option<&str>, out: &mut Vec<Fragment>) {
+        let literal = match control {
+            Some(marker) if text.ends_with(marker) => &text[..text.len() - marker.len()],
+            _ => text,
+        };
+        if muse.in_header {
+            muse.header.push_str(literal);
+            if control == Some("<|message|>") {
+                let header = muse.header.trim();
+                let recipient = header.rsplit_once("to=").map_or("user", |(_, r)| r.trim());
+                muse.recipient = match recipient {
+                    "self" => MuseRecipient::Reasoning,
+                    "commentary" | "user" => MuseRecipient::Answer,
+                    _ => MuseRecipient::Tool,
+                };
+                muse.in_header = false;
+                muse.header.clear();
+            } else if matches!(control, Some("<|eot|>") | Some("<|end_of_text|>")) {
+                muse.header.clear();
+            }
+            return;
+        }
+        if !literal.is_empty() {
+            let channel = if muse.recipient == MuseRecipient::Reasoning {
+                Channel::Thinking
+            } else {
+                Channel::Answer
+            };
+            out.push(Fragment {
+                channel,
+                text: literal.to_owned(),
+            });
+        }
+        if matches!(
+            control,
+            Some("<|eom|>") | Some("<|eot|>") | Some("<|end_of_text|>") | Some("<|start|>")
+        ) {
+            muse.in_header = true;
+            muse.header.clear();
+            muse.recipient = MuseRecipient::Answer;
         }
     }
 
@@ -87,11 +160,17 @@ impl ThinkingSplitter {
 
     /// The marker that would close the thinking block in progress; `None` in the answer.
     pub fn thinking_close(&self) -> Option<&'static str> {
+        if self.muse.is_some() {
+            return None;
+        }
         (self.mode == Channel::Thinking).then_some(self.close)
     }
 
     /// The prompt was extended past a forced end of thinking: what follows is the answer.
     pub fn resume_answer(&mut self) {
+        if self.muse.is_some() {
+            return;
+        }
         self.mode = Channel::Answer;
         self.drop_newline = false;
         self.channel_header = None;
@@ -103,6 +182,11 @@ impl ThinkingSplitter {
         let Some(control) = control.filter(|marker| text.ends_with(marker)) else {
             return self.feed_literal(text);
         };
+        if let Some(muse) = self.muse.as_mut() {
+            let mut out = Vec::new();
+            Self::feed_muse(muse, text, Some(control), &mut out);
+            return out;
+        }
         let mut out = self.feed_literal(&text[..text.len() - control.len()]);
         if let Some(header) = self.channel_header.take() {
             self.fragment(format!("<|channel>{header}"), &mut out);
@@ -143,6 +227,10 @@ impl ThinkingSplitter {
 
     pub fn feed_literal(&mut self, text: &str) -> Vec<Fragment> {
         let mut out = Vec::new();
+        if let Some(muse) = self.muse.as_mut() {
+            Self::feed_muse(muse, text, None, &mut out);
+            return out;
+        }
         let combined;
         let text = if !self.buffer.is_empty() {
             combined = std::mem::take(&mut self.buffer) + text;
@@ -229,6 +317,9 @@ impl ThinkingSplitter {
 
     pub fn finish(&mut self) -> Vec<Fragment> {
         let mut out = Vec::new();
+        if self.muse.is_some() {
+            return out;
+        }
         if let Some(header) = self.channel_header.take() {
             self.fragment(format!("<|channel>{header}"), &mut out);
         }

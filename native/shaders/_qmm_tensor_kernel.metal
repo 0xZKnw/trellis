@@ -1,3 +1,15 @@
+#ifndef MLXL3_K_HALF
+#define MLXL3_K_HALF 0
+#endif
+#ifndef MLXL3_K_PAIR
+#define MLXL3_K_PAIR 1
+#endif
+#if MLXL3_K_HALF
+#define MLXL3_EVEN_SHIFT (K_BITS + 1u)
+#else
+#define MLXL3_EVEN_SHIFT K_BITS
+#endif
+
 uint column_block = threadgroup_position_in_grid.x;
 uint row_block = threadgroup_position_in_grid.y;
 device half* activation = const_cast<device half*>(xhat);
@@ -41,13 +53,18 @@ if (right.get_capacity() <= ADDRESS_CAPACITY) {
         uint local = (input_row & 15u) * 16u + (output_column & 15u);
         uint source = uint(mlxl3_perm_inv[local]);
         uint position = source >> 1u;
+#if MLXL3_K_HALF
+        int end = int((position + 1u) * MLXL3_K_PAIR + 128u * MLXL3_K_PAIR);
+        int begin = end - int(K_BITS + 1u) - 16;
+#else
         int begin = int(position * 2u * K_BITS + K_BITS)
             - 16 + int(256u * K_BITS);
         int end = begin + int(K_BITS) + 16;
+#endif
         uint word0 = uint(begin / 32) % PACKED_U32;
         uint word1 = uint((end - 1) / 32) % PACKED_U32;
         uint shift = uint(((end - 1) / 32 + 1) * 32 - end)
-            + ((source & 1u) ? 0u : K_BITS);
+            + ((source & 1u) ? 0u : MLXL3_EVEN_SHIFT);
         offset0[index] = (tile_k * TILES_N + tile_n) * PACKED_U32 + word0;
         offset1[index] = (tile_k * TILES_N + tile_n) * PACKED_U32 + word1;
         shifts[index] = shift;
@@ -73,13 +90,18 @@ for (uint depth = 0u; depth < INPUT_DIMS; depth += BK) {
             uint local = (input_row & 15u) * 16u + (output_column & 15u);
             uint source = uint(mlxl3_perm_inv[local]);
             uint position = source >> 1u;
+#if MLXL3_K_HALF
+            int end = int((position + 1u) * MLXL3_K_PAIR + 128u * MLXL3_K_PAIR);
+            int begin = end - int(K_BITS + 1u) - 16;
+#else
             int begin = int(position * 2u * K_BITS + K_BITS)
                 - 16 + int(256u * K_BITS);
             int end = begin + int(K_BITS) + 16;
+#endif
             word0 = uint(begin / 32) % PACKED_U32;
             word1 = uint((end - 1) / 32) % PACKED_U32;
             shift = uint(((end - 1) / 32 + 1) * 32 - end)
-                + ((source & 1u) ? 0u : K_BITS);
+                + ((source & 1u) ? 0u : MLXL3_EVEN_SHIFT);
             words = trellis + ulong(tile_k * TILES_N + tile_n) * PACKED_U32;
         }
         ulong merged = (ulong(words[word0]) << 32) | ulong(words[word1]);

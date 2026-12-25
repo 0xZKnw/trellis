@@ -654,6 +654,18 @@ pub(crate) fn with_qmv_fused_glue<T>(value: bool, run: impl FnOnce() -> T) -> T 
     run()
 }
 
+fn qmv_reader8_enabled() -> bool {
+    static VALUE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *VALUE.get_or_init(|| std::env::var("MLXL3_QMV_READER8").as_deref() == Ok("1"))
+}
+
+fn ar20_reader8_header(header: &mut String, half: bool) {
+    if !half && qmv_reader8_enabled() {
+        header.push_str("\n#define MLXL3_AR20_READER8 1\n");
+        header.push_str(include_str!("../shaders/ar20_trellis.metal"));
+    }
+}
+
 fn lane_order_input(
     xhat: Array,
     indices: Option<&Array>,
@@ -1273,6 +1285,10 @@ impl Exl3Linear {
     }
 
     fn splits(&self, input_tiles: i32, output_tiles: i32) -> i32 {
+        #[cfg(test)]
+        if let Some(splits) = QMV_SPLITS_TEST.with(std::cell::Cell::get) {
+            return splits;
+        }
         if self.reference_accumulation {
             crate::flash_support::reference_splits(input_tiles as u32, output_tiles as u32) as i32
         } else {
@@ -1399,7 +1415,35 @@ impl Exl3Linear {
             !self.mtp_hidden_batch || matrix_rows == 4,
             "MTP hidden projection requires four streams"
         );
-        if self.fractional() || (self.k == 7 && self.mtp_hidden_batch) {
+        if self.fractional() {
+            if matrix_rows >= 24 && array::supports_exl3_tensor_ops()? {
+                return self.forward_qmm_tensor(x);
+            }
+            if let Some(mb) = qmv_force_mb()
+                && matrix_rows % mb == 0
+                && (2..24).contains(&matrix_rows)
+            {
+                return self.forward_qmv_batch(x, matrix_rows);
+            }
+            let matrix = x.reshape(&[matrix_rows, self.rows])?;
+            let mut rows = Vec::new();
+            let mut start = 0;
+            while start < matrix_rows {
+                let take = (matrix_rows - start).min(8);
+                let batch = matrix.slice(0, start, start + take)?;
+                rows.push(if take == 1 {
+                    self.forward_vector(&batch, VectorOutput::Standard)?
+                } else {
+                    self.forward_qmv_batch(&batch, take)?
+                });
+                start += take;
+            }
+            let joined = Array::concatenate(&rows.iter().collect::<Vec<_>>(), 0)?;
+            let mut shape = x.shape().to_vec();
+            *shape.last_mut().context("empty EXL3 input shape")? = self.cols;
+            return joined.reshape(&shape);
+        }
+        if self.k == 7 && self.mtp_hidden_batch {
             let input = x.reshape(&[matrix_rows, self.rows])?;
             let table = packed::uniform(&self.trellis, 1, self.cb)?;
             let routes = Array::zeros_dtype(&[matrix_rows], Dtype::UInt32)?;
@@ -1590,6 +1634,7 @@ impl Exl3Linear {
     }
 
     fn forward_vector(&self, x: &Array, epilogue: VectorOutput) -> Result<Array> {
+        let half = self.fractional();
         let fused = matches!(epilogue, VectorOutput::Standard) && self.fused_glue(x.dtype());
         let (xhat, lane_order) = if fused {
             let lane = lane_order_selected(self.lane_indices.as_ref(), 1);
@@ -1670,48 +1715,62 @@ impl Exl3Linear {
                 .filter(|value| !self.reference_accumulation && output_tiles % value == 0)
                 .unwrap_or(nt);
             let nt = lfm3_ar_tile(nt, output_tiles, self.k, self.cb, self.simdgroups, false);
+            let packed_u32 = if half {
+                4 * (2 * self.k as i32 + 1)
+            } else {
+                self.k as i32 * 8
+            };
             header += &format!(
-                "\n#define MLXL3_QMV_NT {nt}u\n#define MLXL3_QMV_MB 1u\n#define MLXL3_MATRIX_ROWS 1u\n#define MLXL3_QMV_SG {}u\n#define MLXL3_K_BITS {}u\n#define MLXL3_FUSE_OUTPUT 0\n#define K {}\n#define CB {}\n#define PACKED_U32 {}\n#define INPUT_DIMS {}\n#define TILES_K {input_tiles}\n#define TILES_N {output_tiles}\n#define N_SPLITS {splits}\n#define OUTPUT_DIMS {}\n",
+                "\n#define MLXL3_QMV_NT {nt}u\n#define MLXL3_QMV_MB 1u\n#define MLXL3_MATRIX_ROWS 1u\n#define MLXL3_QMV_SG {}u\n#define MLXL3_K_BITS {}u\n#define MLXL3_FUSE_OUTPUT 0\n#define MLXL3_K_HALF {}\n#define MLXL3_K_PAIR {}u\n#define K {}\n#define CB {}\n#define PACKED_U32 {packed_u32}\n#define INPUT_DIMS {}\n#define TILES_K {input_tiles}\n#define TILES_N {output_tiles}\n#define N_SPLITS {splits}\n#define OUTPUT_DIMS {}\n",
                 self.simdgroups,
                 self.k,
+                u8::from(half),
+                2 * self.k + 1,
                 self.k,
                 self.cb as u32,
-                self.k * 8,
                 self.rows,
                 self.cols
             );
+            ar20_reader8_header(&mut header, half);
             let words = self.trellis.reshape(&[-1])?.view(Dtype::UInt32)?;
             if let Some(output) = self.try_dec_one(x, &xhat, &words, 1, &header)? {
                 return Ok(output);
             }
-            let partials = if let Some(raw) =
-                self.mia_hc_up(&xhat, &words, 1, splits, lane_order)?
-            {
-                raw.reshape(&[splits, self.cols])?
-            } else {
-                array::metal_kernel(
-                    &format!(
-                        "mlxl3_rs_tile_{}_{}_{}_{}_{}_{}_{}",
-                        self.rows, self.cols, self.k, self.cb as u32, nt, self.simdgroups, splits
-                    ),
-                    &["xhat", "trellis", "svh"],
-                    &["yhat"],
-                    &header,
-                    include_str!("../shaders/_qmv_tile_kernel.metal"),
-                    &[&xhat, &words, &self.svh],
-                    &[vec![splits, self.cols]],
-                    &[Dtype::Float32],
-                    [
-                        (output_tiles / nt)
-                            .checked_mul(self.simdgroups * 32)
-                            .context("QMV grid overflow")?,
-                        1,
-                        splits,
-                    ],
-                    [self.simdgroups * 32, 1, 1],
-                )?
-                .remove(0)
-            };
+            let partials =
+                if let Some(raw) = self.mia_hc_up(&xhat, &words, 1, splits, lane_order)? {
+                    raw.reshape(&[splits, self.cols])?
+                } else {
+                    array::metal_kernel(
+                        &format!(
+                            "mlxl3_rs_tile_{}_{}_{}_{}_{}_{}_{}_{}{}",
+                            self.rows,
+                            self.cols,
+                            self.k,
+                            self.cb as u32,
+                            nt,
+                            self.simdgroups,
+                            splits,
+                            u8::from(half),
+                            if lane_order { "_lane" } else { "" }
+                        ),
+                        &["xhat", "trellis", "svh"],
+                        &["yhat"],
+                        &header,
+                        include_str!("../shaders/_qmv_tile_kernel.metal"),
+                        &[&xhat, &words, &self.svh],
+                        &[vec![splits, self.cols]],
+                        &[Dtype::Float32],
+                        [
+                            (output_tiles / nt)
+                                .checked_mul(self.simdgroups * 32)
+                                .context("QMV grid overflow")?,
+                            1,
+                            splits,
+                        ],
+                        [self.simdgroups * 32, 1, 1],
+                    )?
+                    .remove(0)
+                };
             if let Some(output) = self.try_dense_epilogue(x, &partials, 1, splits)? {
                 return Ok(output);
             }
@@ -1806,6 +1865,7 @@ impl Exl3Linear {
             self.splits(input_tiles, output_tiles)
         };
         let head_lane = self.q36_head_lane_layout(matrix_rows, splits);
+        let half = self.fractional();
         let fused = head_lane.is_none() && self.fused_glue(x.dtype());
         let (xhat, lane_order) = if fused {
             let lane = lane_order_selected(self.lane_indices.as_ref(), matrix_rows);
@@ -1841,7 +1901,7 @@ impl Exl3Linear {
         } else {
             1
         };
-        let (mb, batch_groups) = if self.mtp_hidden_batch {
+        let (mut mb, mut batch_groups) = if self.mtp_hidden_batch {
             ensure!(
                 matrix_rows == 4,
                 "MTP hidden projection requires four streams"
@@ -1871,6 +1931,13 @@ impl Exl3Linear {
                     .context("invalid batch QMV rows")?;
             small_mb_override(matrix_rows).unwrap_or(stock)
         };
+        if let Some(forced) = qmv_force_mb()
+            && matrix_rows % forced == 0
+            && matrix_rows / forced <= 64
+        {
+            mb = forced;
+            batch_groups = matrix_rows / forced;
+        }
         if mb == 2 {
             nt = nt.min(2);
         }
@@ -1907,7 +1974,12 @@ impl Exl3Linear {
         } else {
             None
         };
-        let header = codebook_header(self.cb)
+        let packed_u32 = if half {
+            4 * (2 * self.k as i32 + 1)
+        } else {
+            self.k as i32 * 8
+        };
+        let mut header = codebook_header(self.cb)
             + reference_reduction_header(self.reference_accumulation)
             + &format!(
                 "\n#define MLXL3_REFERENCE_MTP_BATCH {}\n",
@@ -1918,15 +1990,17 @@ impl Exl3Linear {
                 u8::from(lane_order || pack.is_some())
             )
             + &format!(
-                "\n#define MLXL3_QMV_NT {nt}u\n#define MLXL3_QMV_MB {mb}u\n#define MLXL3_MATRIX_ROWS {matrix_rows}u\n#define MLXL3_QMV_SG {}u\n#define MLXL3_K_BITS {}u\n#define MLXL3_FUSE_OUTPUT 0\n#define K {}\n#define CB {}\n#define PACKED_U32 {}\n#define INPUT_DIMS {input}\n#define TILES_K {input_tiles}\n#define TILES_N {output_tiles}\n#define N_SPLITS {splits}\n#define OUTPUT_DIMS {output}\n",
+                "\n#define MLXL3_QMV_NT {nt}u\n#define MLXL3_QMV_MB {mb}u\n#define MLXL3_MATRIX_ROWS {matrix_rows}u\n#define MLXL3_QMV_SG {}u\n#define MLXL3_K_BITS {}u\n#define MLXL3_FUSE_OUTPUT 0\n#define MLXL3_K_HALF {}\n#define MLXL3_K_PAIR {}u\n#define K {}\n#define CB {}\n#define PACKED_U32 {packed_u32}\n#define INPUT_DIMS {input}\n#define TILES_K {input_tiles}\n#define TILES_N {output_tiles}\n#define N_SPLITS {splits}\n#define OUTPUT_DIMS {output}\n",
                 self.simdgroups,
                 self.k,
+                u8::from(half),
+                2 * self.k + 1,
                 self.k,
                 self.cb as u32,
-                self.k * 8,
                 input = self.rows,
                 output = self.cols,
             );
+        ar20_reader8_header(&mut header, half);
         let words = self.trellis.reshape(&[-1])?.view(Dtype::UInt32)?;
         if let Some(output) = self.try_dec_one(x, &xhat, &words, matrix_rows, &header)? {
             return Ok(output);
@@ -1946,7 +2020,7 @@ impl Exl3Linear {
         } else {
             array::metal_kernel(
                 &format!(
-                    "mlxl3_rs_tile_batch_{}_{}_{}_{}_{}_{}_{}_{}_{}{}",
+                    "mlxl3_rs_tile_batch_{}_{}_{}_{}_{}_{}_{}_{}_{}_{}{}",
                     self.rows,
                     self.cols,
                     self.k,
@@ -1956,13 +2030,20 @@ impl Exl3Linear {
                     mb,
                     self.simdgroups,
                     splits,
-                    // MLX caches libraries by name; the lane header must not reuse a stock one.
-                    if head_lane.is_some() {
-                        "_q36lane"
-                    } else if shared {
-                        "_shared"
-                    } else {
-                        ""
+                    u8::from(half),
+                    // MLX caches libraries by name; each header variant needs its own tag.
+                    {
+                        let mut tag = String::new();
+                        if lane_order {
+                            tag.push_str("_lane");
+                        }
+                        if head_lane.is_some() {
+                            tag.push_str("_q36lane");
+                        }
+                        if shared {
+                            tag.push_str("_shared");
+                        }
+                        tag
                     }
                 ),
                 &["xhat", "trellis", "svh"],
@@ -2037,11 +2118,32 @@ impl Exl3Linear {
             self.cb,
             self.cols / 16,
             0,
+            self.fractional(),
         )?;
         match &self.bias {
             Some(bias) => output.add(bias),
             None => Ok(output),
         }
+    }
+
+    /// Explicit TensorOps QMM projection for batched rows (draft blocks, verification,
+    /// prefill) bypassing the decode/batch heuristics of [`Self::forward`].
+    pub(crate) fn forward_tensor_ops(&self, x: &Array) -> Result<Array> {
+        let elements = x
+            .shape()
+            .iter()
+            .try_fold(1i64, |count, &dimension| {
+                count.checked_mul(i64::from(dimension))
+            })
+            .context("linear input size overflow")?;
+        ensure!(
+            x.shape().last() == Some(&self.rows)
+                && elements % i64::from(self.rows) == 0
+                && elements > 0,
+            "invalid TensorOps QMM input for {} inputs",
+            self.rows
+        );
+        self.forward_qmm_tensor(x)
     }
 }
 
@@ -2724,25 +2826,21 @@ fn qmm_tensor(
     cb: Codebook,
     weight_tiles_n: i32,
     weight_tile_offset: i32,
+    half: bool,
 ) -> Result<Array> {
     ensure!(
         array::supports_exl3_tensor_ops()?,
         "TensorOps QMM requires Apple M5 and macOS 26.3 or newer"
+    );
+    ensure!(
+        !half || (cb == Codebook::Mul1 && (1..=3).contains(&k)),
+        "fractional TensorOps QMM requires mul1 and K in 1..=3"
     );
     // Q27P-04 lab: tile shape of the shared prefill kernel (tests only).
     #[cfg(test)]
     let tile = PREFILL_TILE_TEST.with(std::cell::Cell::get);
     #[cfg(not(test))]
     let tile: Option<(i32, i32)> = None;
-    let block_columns = tile.map_or(32, |(_, columns)| columns);
-    let block_depth = 16;
-    ensure!(
-        input_dims % block_depth == 0
-            && output_dims % block_columns == 0
-            && weight_tile_offset >= 0
-            && weight_tile_offset + output_dims / 16 <= weight_tiles_n,
-        "TensorOps QMM dimensions are not tiled"
-    );
     let elements = x
         .shape()
         .iter()
@@ -2759,11 +2857,36 @@ fn qmm_tensor(
     static DENSE_PREFILL_M64: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let enabled = *DENSE_PREFILL_M64
         .get_or_init(|| std::env::var("MLXL3_DENSE_PREFILL_M64").as_deref() != Ok("0"));
+    let small = tile.is_none() && matrix_rows <= 16 && dense_small_rows_group() == 0;
+    let (small_bn, small_bm, small_bk) = if small {
+        small_qmm_variant()
+    } else {
+        (32, 16, 16)
+    };
+    let block_columns = if let Some((_, columns)) = tile {
+        columns
+    } else {
+        small_bn
+    };
+    let block_depth = if tile.is_some() {
+        16
+    } else if small {
+        small_bk
+    } else {
+        16
+    };
+    ensure!(
+        input_dims % block_depth == 0
+            && output_dims % block_columns == 0
+            && weight_tile_offset >= 0
+            && weight_tile_offset + output_dims / 16 <= weight_tiles_n,
+        "TensorOps QMM dimensions are not tiled"
+    );
     // Q27D-15: one 16-row tile below the production threshold (verification rows).
     let block_rows = if let Some((rows, _)) = tile {
         rows
     } else if matrix_rows <= 16 {
-        16
+        small_bm
     } else {
         crate::contracts::dense_qmm_block_rows(
             matrix_rows,
@@ -2774,8 +2897,8 @@ fn qmm_tensor(
     };
     let padded_rows = ((matrix_rows + block_rows - 1) / block_rows) * block_rows;
     // Q27P-11: one dispatch for the prologue and one for the epilogue (same values).
+    // Small batches use the same bit-exact glue when opted in (verification / drafter).
     let fused = dense_prefill_fused()
-        && matrix_rows > 16
         && input_dims % 128 == 0
         && output_dims % 128 == 0
         && matches!(x.dtype(), Dtype::Float16 | Dtype::BFloat16 | Dtype::Float32);
@@ -2828,18 +2951,35 @@ fn qmm_tensor(
     let inverse = codec::permutation_inverse()
         .map(|value| value.to_string())
         .join(",");
+    let packed_u32 = if half {
+        4 * (2 * k as i32 + 1)
+    } else {
+        k as i32 * 8
+    };
+    let half_defines = if half {
+        format!(
+            "#define MLXL3_K_HALF 1\n#define MLXL3_K_PAIR {}u\n",
+            2 * k + 1
+        )
+    } else {
+        String::new()
+    };
     let header = format!(
-        "#include <metal_tensor>\n#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\nusing namespace metal;\nusing namespace mpp;\n{}constant ushort mlxl3_perm_inv[256] = {{{inverse}}};\n#define BM {block_rows}u\n#define BN {block_columns}u\n#define BK {block_depth}u\n#define K_BITS {k}u\n#define PACKED_U32 {}u\n#define INPUT_DIMS {input_dims}u\n#define OUTPUT_DIMS {output_dims}u\n#define TILES_N {weight_tiles_n}u\n#define WEIGHT_TILE_OFFSET {weight_tile_offset}u\n",
+        "#include <metal_tensor>\n#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\nusing namespace metal;\nusing namespace mpp;\n{}constant ushort mlxl3_perm_inv[256] = {{{inverse}}};\n#define BM {block_rows}u\n#define BN {block_columns}u\n#define BK {block_depth}u\n#define K_BITS {k}u\n{half_defines}#define PACKED_U32 {packed_u32}u\n#define INPUT_DIMS {input_dims}u\n#define OUTPUT_DIMS {output_dims}u\n#define TILES_N {weight_tiles_n}u\n#define WEIGHT_TILE_OFFSET {weight_tile_offset}u\n",
         codebook_header(cb),
-        k * 8,
     );
     let words = trellis.reshape(&[-1])?.view(Dtype::UInt32)?;
     let row_blocks = padded_rows / block_rows;
-    if let Some(group) = dense_prefill_shared_group(row_blocks) {
+    let group = dense_prefill_shared_group(row_blocks).or_else(|| {
+        (row_blocks == 1 && matrix_rows <= 16 && block_rows == 16)
+            .then(dense_small_rows_group)
+            .filter(|group| *group > 0)
+    });
+    if let Some(group) = group {
         // Q27P-03 (opt-in, no gain): 32-deep operations.
         let depth = dense_prefill_depth(input_dims);
         // Q27P-07: window decode and a threadgroup-memory right operand (same operations).
-        let window = depth == 16 && k != 7 && dense_prefill_window();
+        let window = depth == 16 && k != 7 && !half && dense_prefill_window();
         let header = if depth == 32 {
             header.replace("#define BK 16u\n", "#define BK 32u\n")
         } else {
@@ -2864,7 +3004,7 @@ fn qmm_tensor(
         );
         let raw = array::metal_kernel(
             &format!(
-                "mlxl3_rs_qmm_tensor_{}_{input_dims}_{output_dims}_{k}_{}_s{weight_tiles_n}_o{weight_tile_offset}_bm{block_rows}_bn{block_columns}_g{group}_d{depth}_t{step_tiles}",
+                "mlxl3_rs_qmm_tensor_{}_{input_dims}_{output_dims}_{k}_{}_s{weight_tiles_n}_o{weight_tile_offset}_bm{block_rows}_bn{block_columns}_g{group}_d{depth}_t{step_tiles}{}",
                 if skip_decode {
                     "window_nodecode"
                 } else if window {
@@ -2872,7 +3012,8 @@ fn qmm_tensor(
                 } else {
                     "shared"
                 },
-                cb as u32
+                cb as u32,
+                if half { "_half" } else { "" }
             ),
             &["xhat", "trellis"],
             &["yhat"],
@@ -2897,26 +3038,51 @@ fn qmm_tensor(
         .remove(0);
         return finish(raw);
     }
+    let fast_small = small_qmm_fast_enabled(cb, input_dims, output_dims)
+        && small
+        && k <= 6
+        && (small_bn, small_bm, small_bk) == (32, 16, 16);
+    let splitk = if fast_small {
+        small_qmm_splitk(cb, input_dims, output_dims)
+    } else {
+        0
+    };
+    let header = if splitk > 0 {
+        format!("{header}#define MLXL3_SMALL_SK {splitk}u\n")
+    } else {
+        header
+    };
+    let threads_per_group = 32 * if splitk > 0 { splitk as i32 } else { 1 };
+    let column_blocks = output_dims / block_columns;
     let raw = array::metal_kernel(
             &format!(
-                "mlxl3_rs_qmm_tensor_{input_dims}_{output_dims}_{k}_{}_s{weight_tiles_n}_o{weight_tile_offset}_bm{block_rows}",
-                cb as u32
+                "mlxl3_rs_qmm_tensor_{input_dims}_{output_dims}_{k}_{}_s{weight_tiles_n}_o{weight_tile_offset}_bm{block_rows}{}{}{}",
+                cb as u32,
+                if half { "_half" } else { "" },
+                if fast_small { "_smallstatic" } else { "" },
+                if splitk > 0 { format!("_splitk{splitk}") } else { String::new() }
             ),
             &["xhat", "trellis"],
             &["yhat"],
             &header,
-            include_str!("../shaders/_qmm_tensor_kernel.metal"),
+            if splitk > 0 {
+                include_str!("../shaders/_qmm_tensor_splitk_kernel.metal")
+            } else if fast_small {
+                include_str!("../shaders/_qmm_tensor_small_kernel.metal")
+            } else {
+                include_str!("../shaders/_qmm_tensor_kernel.metal")
+            },
             &[&xhat, &words],
             &[vec![padded_rows, output_dims]],
             &[Dtype::Float16],
             [
-                (output_dims / block_columns)
-                    .checked_mul(32)
+                column_blocks
+                    .checked_mul(threads_per_group)
                     .context("QMM grid overflow")?,
                 padded_rows / block_rows,
                 1,
             ],
-            [32, 1, 1],
+            [threads_per_group, 1, 1],
         )?
         .remove(0);
     finish(raw)
@@ -2950,9 +3116,164 @@ pub(crate) fn with_dense_prefill_fused<T>(value: bool, run: impl FnOnce() -> T) 
     run()
 }
 
-/// Q27P-02: up to `MLXL3_DENSE_PREFILL_SHARED` = 2, 4 (default) or 8 row blocks share each
+/// Q27P-02: up to `MLXL3_DENSE_PREFILL_SHARED` = 2, 4, 8 (default) or 16 row blocks share each
 /// decoded weight tile in the prefill TensorOps kernel (same operations per row block, so the
 /// same values bit for bit); `0` keeps one row block per threadgroup.
+fn qmv_force_mb() -> Option<i32> {
+    static VALUE: std::sync::OnceLock<Option<i32>> = std::sync::OnceLock::new();
+    *VALUE.get_or_init(|| {
+        std::env::var("MLXL3_QMV_FORCE_MB")
+            .ok()
+            .and_then(|value| value.parse::<i32>().ok())
+            .filter(|value| matches!(value, 2 | 4 | 8 | 16))
+    })
+}
+
+fn small_qmm_variant() -> (i32, i32, i32) {
+    static VALUE: std::sync::OnceLock<(i32, i32, i32)> = std::sync::OnceLock::new();
+    *VALUE.get_or_init(|| {
+        let read = |name: &str, default: i32| -> i32 {
+            match std::env::var(name)
+                .ok()
+                .and_then(|value| value.parse::<i32>().ok())
+            {
+                Some(value) if matches!(value, 16 | 32 | 64) => value,
+                _ => default,
+            }
+        };
+        (
+            read("MLXL3_SMALL_QMM_BN", 32),
+            read("MLXL3_SMALL_QMM_BM", 16),
+            read("MLXL3_SMALL_QMM_BK", 16),
+        )
+    })
+}
+
+/// Static small-M QMM decode kernel for qualified Muse shapes (`MLXL3_SMALL_QMM_FAST=1/0`
+/// forces it on/off; default only `Codebook::Mul1` Muse shapes). The single-simdgroup variant
+/// is bit-exact with `_qmm_tensor_kernel.metal` for the stock BM16/BN32/BK16 geometry.
+fn small_qmm_fast_enabled(cb: Codebook, input_dims: i32, output_dims: i32) -> bool {
+    #[cfg(test)]
+    if let Some(value) = SMALL_QMM_FAST_TEST.with(std::cell::Cell::get) {
+        return value;
+    }
+    static VALUE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let setting = *VALUE.get_or_init(|| match std::env::var("MLXL3_SMALL_QMM_FAST").as_deref() {
+        Ok("0") | Ok("off") | Ok("false") => Some(false),
+        Ok("1") | Ok("on") | Ok("true") => Some(true),
+        _ => None,
+    });
+    match setting {
+        Some(value) => value,
+        None if cfg!(test) => false,
+        None => cb == Codebook::Mul1 && muse_small_qmm_shape(input_dims, output_dims),
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static SMALL_QMM_FAST_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_small_qmm_fast<T>(value: bool, run: impl FnOnce() -> T) -> T {
+    struct Restore(Option<bool>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SMALL_QMM_FAST_TEST.with(|cell| cell.set(self.0));
+        }
+    }
+    let _restore = Restore(SMALL_QMM_FAST_TEST.with(|cell| cell.replace(Some(value))));
+    run()
+}
+
+/// Muse-Glimmer target and drafter EXL3 projection shapes (input, padded output).
+fn muse_small_qmm_shape(input_dims: i32, output_dims: i32) -> bool {
+    matches!(
+        (input_dims, output_dims),
+        (6656, 4096)
+            | (6656, 256)
+            | (4096, 6656)
+            | (6656, 19968)
+            | (19968, 6656)
+            | (6656, 202112)
+            | (6656, 1024)
+            | (33280, 6656)
+    )
+}
+
+/// SK-simdgroup split-K small-M QMM: default 8 for Muse shapes in production (fixed
+/// reduction order, deterministic tolerance; matches AR greedy parity on the tested
+/// reasoning prompts). `MLXL3_QMM_SMALL_SPLITK=0` restores the bit-exact single-simdgroup
+/// kernel, `2/4/8` select another split globally. Unit tests default to 0 unless they use
+/// `with_small_qmm_splitk`.
+fn small_qmm_splitk_setting(raw: Option<&str>, muse_shape: bool) -> u32 {
+    match raw {
+        None => u32::from(muse_shape) * 8,
+        Some("0") | Some("off") | Some("scalar") => 0,
+        Some("2") => 2,
+        Some("4") => 4,
+        Some("8") => 8,
+        Some(_) => 0,
+    }
+}
+
+fn small_qmm_splitk(cb: Codebook, input_dims: i32, output_dims: i32) -> u32 {
+    #[cfg(test)]
+    {
+        let _ = (cb, input_dims, output_dims);
+        if let Some(value) = SMALL_QMM_SPLITK_TEST.with(std::cell::Cell::get) {
+            return value;
+        }
+        0
+    }
+    #[cfg(not(test))]
+    {
+        if cb != Codebook::Mul1 {
+            return 0;
+        }
+        static VALUE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+        let raw = VALUE
+            .get_or_init(|| std::env::var("MLXL3_QMM_SMALL_SPLITK").ok())
+            .as_deref();
+        small_qmm_splitk_setting(raw, muse_small_qmm_shape(input_dims, output_dims))
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static SMALL_QMM_SPLITK_TEST: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_small_qmm_splitk<T>(value: u32, run: impl FnOnce() -> T) -> T {
+    struct Restore(Option<u32>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SMALL_QMM_SPLITK_TEST.with(|cell| cell.set(self.0));
+        }
+    }
+    let _restore = Restore(SMALL_QMM_SPLITK_TEST.with(|cell| cell.replace(Some(value))));
+    run()
+}
+
+/// Number of simdgroups sharing one decoded tile for a single 16-row block (verification
+/// and drafter batches): only one simdgroup runs TensorOps, the others help decode.
+fn dense_small_rows_group() -> i32 {
+    static VALUE: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    *VALUE.get_or_init(
+        || match std::env::var("MLXL3_DENSE_SMALL_GROUP").as_deref() {
+            Ok("0") => 0,
+            Ok("1") => 1,
+            Ok("2") => 2,
+            Ok("4") => 4,
+            Ok("8") => 8,
+            Ok("16") => 16,
+            _ => 0,
+        },
+    )
+}
+
 fn dense_prefill_shared_group(row_blocks: i32) -> Option<i32> {
     let limit = {
         #[cfg(test)]
@@ -2966,9 +3287,10 @@ fn dense_prefill_shared_group(row_blocks: i32) -> Option<i32> {
                 match std::env::var("MLXL3_DENSE_PREFILL_SHARED").as_deref() {
                     Ok("0") => 0,
                     Ok("2") => 2,
+                    Ok("4") => 4,
                     Ok("8") => 8,
                     Ok("16") => 16,
-                    _ => 4,
+                    _ => 8,
                 }
             }),
         }
@@ -3444,6 +3766,7 @@ impl Exl3Group {
                     self.cb,
                     self.cols / 16,
                     tile_cursor,
+                    false,
                 )?;
                 outputs.push(match bias {
                     Some(value) => output.add(value)?,
@@ -3536,8 +3859,9 @@ impl Exl3Group {
                 cols = self.cols
             );
         let words = self.trellis.reshape(&[-1])?.view(Dtype::UInt32)?;
+        let kernel_name = format!("mlxl3_rs_grouped{}", if lane_order { "_lane" } else { "" });
         let partials = array::metal_kernel(
-            "mlxl3_rs_grouped",
+            &kernel_name,
             &["xhat", "trellis", "tile_map", "tile_sub"],
             &["yhat"],
             &header,
@@ -3758,7 +4082,16 @@ impl Exl3Group {
                     self.simdgroups,
                     splits,
                     // MLX caches libraries by name; the lane header must not reuse a stock one.
-                    if shared { "_shared" } else { "" },
+                    {
+                        let mut tag = String::new();
+                        if lane_order {
+                            tag.push_str("_lane");
+                        }
+                        if shared {
+                            tag.push_str("_shared");
+                        }
+                        tag
+                    }
                 ),
                 &["xhat", "trellis", "tile_map", "tile_sub"],
                 &["yhat"],
@@ -4301,6 +4634,7 @@ struct GroupedRoutes {
 thread_local! {
     /// SPEED-2026-12-06-QWEN4-MIA-HC-NT bench: forces NT of the single-row tile kernel.
     static QMV_NT_TEST: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
+    static QMV_SPLITS_TEST: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
     static AR9_TILES: std::cell::Cell<(usize,[usize;2])> = const { std::cell::Cell::new((0,[0;2])) };
 }
 
@@ -4356,6 +4690,18 @@ pub(crate) fn with_qmv_nt<T>(nt: Option<i32>, run: impl FnOnce() -> T) -> T {
         }
     }
     let _restore = Restore(QMV_NT_TEST.with(|cell| cell.replace(nt)));
+    run()
+}
+
+#[cfg(test)]
+pub(crate) fn with_qmv_splits<T>(splits: Option<i32>, run: impl FnOnce() -> T) -> T {
+    struct Restore(Option<i32>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            QMV_SPLITS_TEST.with(|cell| cell.set(self.0));
+        }
+    }
+    let _restore = Restore(QMV_SPLITS_TEST.with(|cell| cell.replace(splits)));
     run()
 }
 
@@ -5279,6 +5625,9 @@ pub(crate) fn codebook_header(cb: Codebook) -> String {
 #[cfg(test)]
 #[path = "linear/dense_epilogue_tests.rs"]
 mod dense_epilogue_tests;
+#[cfg(test)]
+#[path = "linear/muse_tests.rs"]
+mod muse_tests;
 
 #[cfg(test)]
 #[path = "linear/prepared_tests.rs"]

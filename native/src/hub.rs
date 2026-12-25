@@ -320,6 +320,7 @@ pub(crate) fn model_type_supported(model_type: Option<&str>) -> bool {
                 | "lfm3_vl"
                 | "lfm3_omni"
                 | "gemma4"
+                | "muse_glimmer"
                 | "bailing_hybrid"
                 | "inkling2_loop"
                 | "minicpm5_moe"

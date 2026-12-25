@@ -422,6 +422,99 @@ fn MuseModel.prefill(mut m: MuseModel, ids: [u32], want: bool) -> Vec<f32> needs
     m.chunk(ids[at..], want)?
 }
 
+/// Prefill a prompt containing expanded `<|patch|>` tokens, injecting
+/// scaleless-RMSNormed vision rows directly into FP32 `state` after `muse_norm(mode=0)`.
+fn MuseModel.prefill_vision(
+    mut m: MuseModel,
+    ids: [u32],
+    vis_rows: [f32],
+    vis_pos: [u64],
+    inject_pipe: metal.Pipeline,
+    want: bool,
+) -> Vec<f32> needs { std.sys.Fs, std.os.Libc, metal.MetalSys } fails { metal.Error } {
+    if ids.is_empty() || ids.len() > m.limit { fail metal.Error { message: "Invalid Muse vision prompt length" } }
+    m.pos = 0u64
+    m.history.clear()
+    m.owner = "".clone()
+    m.keep_prefix = false
+    let img_buf = m.bank.dev.new_buffer(if vis_rows.len() > 0u64 { vis_rows.len() * 4u64 } else { 4u64 })?
+    defer img_buf.close()
+    if vis_rows.len() > 0u64 {
+        img_buf.write_f32(0u64, vis_rows)?
+    }
+    let at = 0u64
+    while at < ids.len() {
+        let rem = ids.len() - at
+        let count = if rem > MUSE_BATCH { MUSE_BATCH } else { rem }
+        let is_last = at + count == ids.len()
+        let chunk_ids = ids[at..(at + count)]
+        let row = std.bytes.Bytes.new()
+        let table = m.bank.get("embedding")?
+        for i in 0..count {
+            let token = chunk_ids[i].to_u64()
+            if token >= MUSE_VOCAB { fail metal.Error { message: "Muse token out of range" } }
+            let _ = m.bank.shards.read_span_into(m.embed.shard, m.embed.file_off + token * 13312, 13312, mut row)?
+            table.write(i * 13312, row.view_of())?
+        }
+        let cb = m.bank.queue.new_command_buffer()?
+        let e = cb.compute_encoder()?
+        let inj_tmp: Option<(metal.Buffer, metal.Buffer)> = .None
+        let enc_err: Option<str> = try {
+            m.normalize(e, "embedding", 0, count)?
+            inj_tmp = mv_inject_chunk(m.bank.dev, e, inject_pipe, img_buf, m.bank.get("state")?, vis_pos, at, count)?
+            for i in 0..52u64 { m.block(e, i, count)? }
+            if want && is_last {
+                m.normalize(e, "$MUSE_ROOT.norm.weight", 3, count)?
+                m.linear(e, "lm_head", "norm", "logits", 1)?
+                e.set_pipeline(m.cap)?
+                e.set_buffer(0, m.bank.get("logits")?, 0)?
+                e.dispatch(790, 1, 1, 256, 1, 1)?
+                e.memory_barrier(.Buffers)?
+                if m.output == .Greedy {
+                    m.selector.encode(e, m.bank.get("logits")?, MUSE_VOCAB)?
+                }
+                if m.output is .Ranked { k, repetition, presence } {
+                    let recent: [u32; 20] = [0; 20]
+                    let end = m.pos + count
+                    let start = if end > 20 { end - 20 } else { 0u64 }
+                    for i in start..end {
+                        recent[i - start] = if i < m.pos { m.history[i] } else { chunk_ids[i - m.pos] }
+                    }
+                    m.ranker.encode(e, m.bank.get("logits")?, MUSE_VOCAB, k, recent[0..end - start], repetition, presence)?
+                }
+            }
+            .None
+        } catch {
+            metal.Error { message } => .Some(message),
+        }
+        e.end()?
+        e.close()
+        match enc_err {
+            .Some(message) => {
+                match move inj_tmp { .Some((a, b)) => { a.close(); b.close() }, .None => {} }
+                cb.close()
+                fail metal.Error { message }
+            }
+            .None => {}
+        }
+        cb.commit()?
+        cb.wait()?
+        cb.close()
+        match move inj_tmp { .Some((a, b)) => { a.close(); b.close() }, .None => {} }
+        m.pos += count
+        for id in chunk_ids { m.history.push(id) }
+        at += count
+    }
+    if !want || m.output != .Logits { return [] }
+    let out = std.Vec.filled<f32>(MUSE_VOCAB, 0.0f32)
+    let dst: [f32] = out.slice_mut(0, MUSE_VOCAB)
+    m.bank.get("logits")?.read_f32(0, mut dst)?
+    for i in 0..MUSE_VOCAB {
+        if !out[i].is_finite() { fail metal.Error { message: "Non-finite Muse logit at $i" } }
+    }
+    out
+}
+
 /// Muse returns a compact Metal result in greedy and bounded top-k modes.
 /// Raw logits remain available for diagnostics and full-distribution draws.
 fn NbModel.muse_output(mut m: NbModel, mode: Output) {

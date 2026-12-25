@@ -1,0 +1,1401 @@
+/// Native Metal Qwen-Image-2.1 DiT denoiser (`QwenImage21Transformer2DModel`).
+/// Supports:
+///   - Turbo EXL3 4-bit (`quantization.json`, default affine codebook `mcg=false`,
+///     fixed 8-step `Qwen21TurboScheduler` sigma schedule, no CFG).
+///   - Base EXL3 (`manifest.json`, MCG codebook `mcg=true`, 2..50 steps).
+///
+/// Uses Metal 4 MPP TensorOps (`matmul2d`) for EXL3 projections with shared
+/// threadgroup weight-tile decoding (`BM=64, BN=32, ROW_GROUP=4` for image
+/// tokens, `BM=32, BN=32, ROW_GROUP=1` for text tokens), FWHT-128 Hadamard
+/// prologue/epilogue, barrier-free `simd_sum` FlashAttention (`float4` per lane,
+/// 1 simdgroup per `(head, row)`), and a cached `t=0` text-prefix K/V stream
+/// across all 32 blocks.
+namespace lfm3
+
+pub const QD_DIM: u64 = 4096u64
+pub const QD_MLP: u64 = 12288u64
+pub const QD_HEADS: u64 = 32u64
+pub const QD_HD: u64 = 128u64
+pub const QD_LAYERS: u64 = 32u64
+pub const QD_LATENT_CH: u64 = 64u64
+pub const QD_T_EMBED_IN: u64 = 256u64
+pub const QD_MOD_DIM: u64 = 16384u64
+pub const QD_EPS: f32 = 0.000001f32
+pub const QD_ROPE_THETA: f32 = 10_000.0f32
+
+const QD_MSL: str = r#"
+#include <metal_stdlib>
+#include <metal_simdgroup_matrix>
+using namespace metal;
+
+static inline float qd_bf16(ushort bits) {
+    return as_type<float>(uint(bits) << 16u);
+}
+
+static inline float qd_silu(float x) {
+    return x / (1.0f + exp(-x));
+}
+
+static inline float qd_gelu_tanh(float x) {
+    const float kRoot = 0.7978845608028654f;
+    return 0.5f * x * (1.0f + precise::tanh(kRoot * (x + 0.044715f * x * x * x)));
+}
+
+// Fast in-register FWHT-128 (4 elements per lane across 32 lanes), matching
+// mlxl3/mlx `hadamard_transform` normalized by 1/sqrt(128).
+// Wait: use threadgroup float[128] per simdgroup for crystal-clear exact order.
+static inline void qd_fwht128(threadgroup float *buf, uint lane) {
+    for (uint s = 1u; s < 128u; s <<= 1u) {
+        for (uint i = lane; i < 64u; i += 32u) {
+            uint blk = i / s;
+            uint off = i % s;
+            uint a = blk * (2u * s) + off;
+            uint b = a + s;
+            float u = buf[a];
+            float v = buf[b];
+            buf[a] = u + v;
+            buf[b] = u - v;
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    const float kScale = 0.08838834764831845f; // 1 / sqrt(128)
+    for (uint i = lane; i < 128u; i += 32u) {
+        buf[i] *= kScale;
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+// Prologue: x_rot[r, k] = half(FWHT128(half(x[r, k]) * suh[k])), padding r >= M with 0.
+// Grid: (K/128, M_pad, 1), threadgroup: (32, 1, 1).
+kernel void qd_had_in(
+    device const float *x [[buffer(0)]],
+    device const half *suh [[buffer(1)]],
+    device half *xhat [[buffer(2)]],
+    constant uint3 &cfg [[buffer(3)]], // [M, M_pad, K]
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 tid2 [[thread_position_in_threadgroup]]
+) {
+    uint lane = tid2.x;
+    uint M = cfg.x, K = cfg.z;
+    uint row = tgid.y;
+    uint k0 = tgid.x * 128u;
+    ulong base = ulong(row) * K + k0;
+    if (row >= M) {
+        for (uint i = lane; i < 128u; i += 32u) xhat[base + i] = half(0.0f);
+        return;
+    }
+    threadgroup float tmp[128];
+    for (uint i = lane; i < 128u; i += 32u) {
+        tmp[i] = float(half(x[base + i]) * suh[k0 + i]);
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    qd_fwht128(tmp, lane);
+    for (uint i = lane; i < 128u; i += 32u) {
+        xhat[base + i] = half(tmp[i]);
+    }
+}
+
+// Epilogue: out[r, n] = float(FWHT128(yhat[r, n]) * svh[n]).
+// Grid: (N/128, M, 1), threadgroup: (32, 1, 1).
+kernel void qd_had_out(
+    device const half *yhat [[buffer(0)]],
+    device const half *svh [[buffer(1)]],
+    device float *out [[buffer(2)]],
+    constant uint2 &cfg [[buffer(3)]], // [M, N]
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 tid2 [[thread_position_in_threadgroup]]
+) {
+    uint lane = tid2.x;
+    uint N = cfg.y;
+    uint row = tgid.y;
+    uint n0 = tgid.x * 128u;
+    ulong base = ulong(row) * N + n0;
+    threadgroup float tmp[128];
+    for (uint i = lane; i < 128u; i += 32u) {
+        tmp[i] = float(yhat[base + i]);
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    qd_fwht128(tmp, lane);
+    for (uint i = lane; i < 128u; i += 32u) {
+        out[base + i] = float(half(tmp[i]) * svh[n0 + i]);
+    }
+}
+
+// Bounds-checked 32x32 tiled BF16 GEMM: Y[M, N] = X[M, K] * W[N, K]^T.
+// mode: 0 = overwrite, 1 = gelu_tanh, 2 = silu.
+kernel void qd_gemm_bf16(
+    device const float *x [[buffer(0)]],
+    device const ushort *w [[buffer(1)]],
+    device float *y [[buffer(2)]],
+    constant uint4 &cfg [[buffer(3)]], // [M, K, N, mode]
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint2 g [[threadgroup_position_in_grid]]
+) {
+    uint M = cfg.x, K = cfg.y, N = cfg.z, mode = cfg.w;
+    uint m0 = g.y * 32u, n0 = g.x * 32u;
+    uint sgm = (sg >> 1u) * 16u;
+    uint sgn = (sg & 1u) * 16u;
+    threadgroup float As[32][16];
+    threadgroup float Bs[32][16];
+    threadgroup float Cs[32][32];
+    simdgroup_float8x8 acc00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    for (uint k0 = 0u; k0 < K; k0 += 16u) {
+        for (uint idx = tid; idx < 512u; idx += 128u) {
+            uint r = idx >> 4u, c = idx & 15u;
+            uint gr = m0 + r, gn = n0 + r, gk = k0 + c;
+            As[r][c] = (gr < M && gk < K) ? x[ulong(gr) * K + gk] : 0.0f;
+            Bs[r][c] = (gn < N && gk < K) ? qd_bf16(w[ulong(gn) * K + gk]) : 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        simdgroup_float8x8 a0, a1, b0, b1;
+        simdgroup_load(a0, &As[sgm][0], 16);
+        simdgroup_load(a1, &As[sgm + 8u][0], 16);
+        simdgroup_load(b0, &Bs[sgn][0], 16, ulong2(0, 0), true);
+        simdgroup_load(b1, &Bs[sgn + 8u][0], 16, ulong2(0, 0), true);
+        simdgroup_multiply_accumulate(acc00, a0, b0, acc00);
+        simdgroup_multiply_accumulate(acc01, a0, b1, acc01);
+        simdgroup_multiply_accumulate(acc10, a1, b0, acc10);
+        simdgroup_multiply_accumulate(acc11, a1, b1, acc11);
+        simdgroup_load(a0, &As[sgm][8], 16);
+        simdgroup_load(a1, &As[sgm + 8u][8], 16);
+        simdgroup_load(b0, &Bs[sgn][8], 16, ulong2(0, 0), true);
+        simdgroup_load(b1, &Bs[sgn + 8u][8], 16, ulong2(0, 0), true);
+        simdgroup_multiply_accumulate(acc00, a0, b0, acc00);
+        simdgroup_multiply_accumulate(acc01, a0, b1, acc01);
+        simdgroup_multiply_accumulate(acc10, a1, b0, acc10);
+        simdgroup_multiply_accumulate(acc11, a1, b1, acc11);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    simdgroup_store(acc00, &Cs[sgm][sgn], 32);
+    simdgroup_store(acc01, &Cs[sgm][sgn + 8u], 32);
+    simdgroup_store(acc10, &Cs[sgm + 8u][sgn], 32);
+    simdgroup_store(acc11, &Cs[sgm + 8u][sgn + 8u], 32);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint idx = tid; idx < 1024u; idx += 128u) {
+        uint r = idx >> 5u, c = idx & 31u;
+        uint gr = m0 + r, gc = n0 + c;
+        if (gr >= M || gc >= N) continue;
+        float v = Cs[r][c];
+        if (mode == 1u) v = qd_gelu_tanh(v);
+        else if (mode == 2u) v = qd_silu(v);
+        y[ulong(gr) * N + gc] = v;
+    }
+}
+
+// Qwen21ZeroCenterRMSNorm: effective weight = bf16(w) + 1.0f.
+kernel void qd_rms_zero_center(
+    device const float *x [[buffer(0)]],
+    device const ushort *w [[buffer(1)]],
+    device float *y [[buffer(2)]],
+    constant uint2 &cfg [[buffer(3)]], // [dim, eps_bits]
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]]
+) {
+    uint dim = cfg.x;
+    float eps = as_type<float>(cfg.y);
+    device const float *xr = x + ulong(tgid) * dim;
+    device float *yr = y + ulong(tgid) * dim;
+    threadgroup float red[64];
+    float acc = 0.0f;
+    for (uint i = tid; i < dim; i += 64u) {
+        float v = xr[i];
+        acc += v * v;
+    }
+    red[tid] = acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint s = 32u; s > 0u; s >>= 1u) {
+        if (tid < s) red[tid] += red[tid + s];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    float inv = rsqrt(red[0] / float(dim) + eps);
+    for (uint i = tid; i < dim; i += 64u) {
+        yr[i] = xr[i] * inv * (qd_bf16(w[i]) + 1.0f);
+    }
+}
+
+// Non-affine LayerNorm(dim, eps) * (1 + scale[c]).
+// Grid: (rows, 1, 1), threadgroup: (64, 1, 1).
+kernel void qd_layernorm_mod(
+    device const float *x [[buffer(0)]],
+    device const float *mod [[buffer(1)]],
+    device float *y [[buffer(2)]],
+    constant uint4 &cfg [[buffer(3)]], // [dim, scale_off, eps_bits, 0]
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]]
+) {
+    uint dim = cfg.x;
+    uint scale_off = cfg.y;
+    float eps = as_type<float>(cfg.z);
+    device const float *xr = x + ulong(tgid) * dim;
+    device float *yr = y + ulong(tgid) * dim;
+    device const float *sc = mod + scale_off;
+    threadgroup float red[64];
+    float sum = 0.0f;
+    for (uint i = tid; i < dim; i += 64u) sum += xr[i];
+    red[tid] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint s = 32u; s > 0u; s >>= 1u) {
+        if (tid < s) red[tid] += red[tid + s];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    float mean = red[0] / float(dim);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float var = 0.0f;
+    for (uint i = tid; i < dim; i += 64u) {
+        float d = xr[i] - mean;
+        var += d * d;
+    }
+    red[tid] = var;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint s = 32u; s > 0u; s >>= 1u) {
+        if (tid < s) red[tid] += red[tid + s];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    float inv = rsqrt(red[0] / float(dim) + eps);
+    for (uint i = tid; i < dim; i += 64u) {
+        yr[i] = (xr[i] - mean) * inv * (1.0f + sc[i]);
+    }
+}
+
+// Per-head RMSNorm(128, eps) * bf16(w) followed by 3-axis interleaved RoPE [16,56,56].
+// For text tokens: is_img = 0, pos = (r, r, r).
+// For image tokens: is_img = 1, frame = text_len, h = ih - (H_lat - H_lat/2), w = iw - (W_lat - W_lat/2).
+// Grid: (heads, rows, 1), threadgroup: (128, 1, 1).
+kernel void qd_qknorm_rope(
+    device float *x [[buffer(0)]],
+    device const ushort *norm_w [[buffer(1)]],
+    constant uint *cfg [[buffer(2)]], // [rows, heads, text_len, H_lat, W_lat, is_img, eps_bits, theta_bits]
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 tid2 [[thread_position_in_threadgroup]]
+) {
+    uint tid = tid2.x;
+    uint heads = cfg[1];
+    uint text_len = cfg[2];
+    uint H_lat = cfg[3];
+    uint W_lat = cfg[4];
+    uint is_img = cfg[5];
+    float eps = as_type<float>(cfg[6]);
+    float theta = as_type<float>(cfg[7]);
+    uint h = tgid.x;
+    uint r = tgid.y;
+    ulong base = (ulong(r) * heads + h) * 128u;
+    float v = x[base + tid];
+    threadgroup float buf[128];
+    buf[tid] = v * v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint s = 64u; s > 0u; s >>= 1u) {
+        if (tid < s) buf[tid] += buf[tid + s];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    float inv = rsqrt(buf[0] * (1.0f / 128.0f) + eps);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    buf[tid] = v * inv * qd_bf16(norm_w[tid]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid < 64u) {
+        float pos_val;
+        float omega;
+        if (is_img == 0u) {
+            pos_val = float(r);
+        }
+        if (tid < 8u) {
+            if (is_img != 0u) pos_val = float(text_len);
+            omega = 1.0f / pow(theta, float(2u * tid) / 16.0f);
+        } else if (tid < 36u) {
+            uint ih = r / W_lat;
+            int h_off = int(ih) - int(H_lat - H_lat / 2u);
+            if (is_img != 0u) pos_val = float(h_off);
+            omega = 1.0f / pow(theta, float(2u * (tid - 8u)) / 56.0f);
+        } else {
+            uint iw = r % W_lat;
+            int w_off = int(iw) - int(W_lat - W_lat / 2u);
+            if (is_img != 0u) pos_val = float(w_off);
+            omega = 1.0f / pow(theta, float(2u * (tid - 36u)) / 56.0f);
+        }
+        float ang = pos_val * omega;
+        float cs = cos(ang);
+        float sn = sin(ang);
+        float xr = buf[2u * tid];
+        float xi = buf[2u * tid + 1u];
+        x[base + 2u * tid] = xr * cs - xi * sn;
+        x[base + 2u * tid + 1u] = xr * sn + xi * cs;
+    }
+}
+
+kernel void qd_copy_f32_to_f16(
+    device const float *src [[buffer(0)]],
+    device half *dst [[buffer(1)]],
+    constant uint &n [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= n) return;
+    dst[gid] = half(src[gid]);
+}
+
+// Barrier-free causal text FlashAttention (1 simdgroup per (head, row), float4 per lane).
+// Grid: (heads, T_text, 1), threadgroup: (32, 1, 1).
+kernel void qd_text_attn(
+    device const float *q [[buffer(0)]],
+    device const half *k [[buffer(1)]],
+    device const half *v [[buffer(2)]],
+    device float *out [[buffer(3)]],
+    constant uint2 &cfg [[buffer(4)]], // [T_text, heads]
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 tid2 [[thread_position_in_threadgroup]]
+) {
+    uint lane = tid2.x;
+    uint heads = cfg.y;
+    uint h = tgid.x;
+    uint row = tgid.y;
+    ulong qb = (ulong(row) * heads + h) * 128u + lane * 4u;
+    float4 qv = float4(q[qb], q[qb + 1u], q[qb + 2u], q[qb + 3u]);
+    const float scale = 0.08838834764831845f; // 1 / sqrt(128)
+    float m = -INFINITY;
+    float l = 0.0f;
+    float4 acc = float4(0.0f);
+    for (uint t = 0u; t <= row; ++t) {
+        ulong kb = (ulong(t) * heads + h) * 128u + lane * 4u;
+        float4 kv = float4(float(k[kb]), float(k[kb + 1u]), float(k[kb + 2u]), float(k[kb + 3u]));
+        float score = simd_sum(dot(qv, kv)) * scale;
+        float mn = max(m, score);
+        float alpha = (l == 0.0f) ? 0.0f : exp(m - mn);
+        float p = exp(score - mn);
+        l = l * alpha + p;
+        float4 vv = float4(float(v[kb]), float(v[kb + 1u]), float(v[kb + 2u]), float(v[kb + 3u]));
+        acc = acc * alpha + p * vv;
+        m = mn;
+    }
+    float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+    out[qb] = acc.x * inv_l;
+    out[qb + 1u] = acc.y * inv_l;
+    out[qb + 2u] = acc.z * inv_l;
+    out[qb + 3u] = acc.w * inv_l;
+}
+
+// Barrier-free image FlashAttention over [cached text K/V (half) | image K/V (float)].
+// 1 simdgroup per (head, row), float4 per lane, zero threadgroup_barrier!
+// Grid: (heads, N_img, 1), threadgroup: (32, 1, 1).
+kernel void qd_img_attn(
+    device const float *q [[buffer(0)]],
+    device const half *kt [[buffer(1)]],
+    device const half *vt [[buffer(2)]],
+    device const float *ki [[buffer(3)]],
+    device const float *vi [[buffer(4)]],
+    device float *out [[buffer(5)]],
+    constant uint3 &cfg [[buffer(6)]], // [T_text, N_img, heads]
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 tid2 [[thread_position_in_threadgroup]]
+) {
+    uint lane = tid2.x;
+    uint T_text = cfg.x, N_img = cfg.y, heads = cfg.z;
+    uint h = tgid.x;
+    uint row = tgid.y;
+    ulong qb = (ulong(row) * heads + h) * 128u + lane * 4u;
+    float4 qv = float4(q[qb], q[qb + 1u], q[qb + 2u], q[qb + 3u]);
+    const float scale = 0.08838834764831845f;
+    float m = -INFINITY;
+    float l = 0.0f;
+    float4 acc = float4(0.0f);
+    for (uint t = 0u; t < T_text; ++t) {
+        ulong kb = (ulong(t) * heads + h) * 128u + lane * 4u;
+        float4 kv = float4(float(kt[kb]), float(kt[kb + 1u]), float(kt[kb + 2u]), float(kt[kb + 3u]));
+        float score = simd_sum(dot(qv, kv)) * scale;
+        float mn = max(m, score);
+        float alpha = (l == 0.0f) ? 0.0f : exp(m - mn);
+        float p = exp(score - mn);
+        l = l * alpha + p;
+        float4 vv = float4(float(vt[kb]), float(vt[kb + 1u]), float(vt[kb + 2u]), float(vt[kb + 3u]));
+        acc = acc * alpha + p * vv;
+        m = mn;
+    }
+    for (uint t = 0u; t < N_img; ++t) {
+        ulong kb = (ulong(t) * heads + h) * 128u + lane * 4u;
+        float4 kv = float4(ki[kb], ki[kb + 1u], ki[kb + 2u], ki[kb + 3u]);
+        float score = simd_sum(dot(qv, kv)) * scale;
+        float mn = max(m, score);
+        float alpha = (l == 0.0f) ? 0.0f : exp(m - mn);
+        float p = exp(score - mn);
+        l = l * alpha + p;
+        float4 vv = float4(vi[kb], vi[kb + 1u], vi[kb + 2u], vi[kb + 3u]);
+        acc = acc * alpha + p * vv;
+        m = mn;
+    }
+    float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+    out[qb] = acc.x * inv_l;
+    out[qb + 1u] = acc.y * inv_l;
+    out[qb + 2u] = acc.z * inv_l;
+    out[qb + 3u] = acc.w * inv_l;
+}
+
+kernel void qd_silu_mul(
+    device const float *gate [[buffer(0)]],
+    device const float *proj [[buffer(1)]],
+    device float *out [[buffer(2)]],
+    constant uint &n [[buffer(3)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= n) return;
+    out[gid] = qd_silu(gate[gid]) * proj[gid];
+}
+
+kernel void qd_silu_inplace(
+    device float *x [[buffer(0)]],
+    constant uint &n [[buffer(1)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= n) return;
+    x[gid] = qd_silu(x[gid]);
+}
+
+// x[row, c] += tanh(mod[gate_off + c]) * delta[row, c]
+kernel void qd_gated_res(
+    device float *x [[buffer(0)]],
+    device const float *delta [[buffer(1)]],
+    device const float *mod [[buffer(2)]],
+    constant uint3 &cfg [[buffer(3)]], // [rows, dim, gate_off]
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint c = gid.x, r = gid.y;
+    uint rows = cfg.x, dim = cfg.y, gate_off = cfg.z;
+    if (r >= rows || c >= dim) return;
+    ulong idx = ulong(r) * dim + c;
+    x[idx] += precise::tanh(mod[gate_off + c]) * delta[idx];
+}
+
+// Euler step in FP32, rounded to BF16 stream precision.
+kernel void qd_euler_step(
+    device float *latents [[buffer(0)]],
+    device const float *noise [[buffer(1)]],
+    constant uint2 &cfg [[buffer(2)]], // [total, dt_bits]
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= cfg.x) return;
+    float dt = as_type<float>(cfg.y);
+    float v = latents[gid] + noise[gid] * dt;
+    bfloat bv = bfloat(v);
+    latents[gid] = float(bv);
+}
+"#
+
+const QD_MPP_MSL: str = r#"
+#include <metal_stdlib>
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+using namespace metal;
+using namespace mpp;
+
+inline float qd_decode_cw(uint state, uint mcg) {
+    uint word = mcg ? state * 0xCBAC1FEDu : state * 89226354u + 64248484u;
+    uint bits = (word & 0x8FFF8FFFu) ^ 0x3B603B60u;
+    half2 pair = as_type<half2>(bits);
+    return float(pair.x + pair.y);
+}
+
+template<uint BM, uint ROW_GROUP, uint K_BITS>
+static inline void qd_exl3_qmm_impl(
+    device const half *xhat,
+    device const uint *trellis,
+    device half *yhat,
+    constant uint4 &cfg, // [M_pad, K, N, mcg]
+    threadgroup half *shared_buf,
+    uint2 tgpos,
+    uint simdgroup,
+    uint group_thread
+) {
+    constexpr uint BN = 32u;
+    constexpr uint BK = 16u;
+    constexpr uint OP_K = 16u;
+    constexpr uint STEP_TILES = 2u;
+    constexpr uint PACKED_U32 = 8u * K_BITS;
+    constexpr uint TILE_WINDOWS = 64u * (BN / 16u);
+    constexpr uint WINDOWS = TILE_WINDOWS * STEP_TILES;
+    constexpr uint THREADS = 32u * ROW_GROUP;
+    constexpr uint PER_THREAD = (WINDOWS + THREADS - 1u) / THREADS;
+
+    uint M_pad = cfg.x, K = cfg.y, N = cfg.z, mcg = cfg.w;
+    uint depth_tiles = K / 16u;
+    uint tiles_n = N / 16u;
+    uint row_blocks = M_pad / BM;
+    uint column_block = tgpos.x;
+    uint row_block = tgpos.y * ROW_GROUP + simdgroup;
+    bool active = row_block < row_blocks;
+
+    constexpr auto descriptor = tensor_ops::matmul2d_descriptor(
+        int(BM), int(BN), int(OP_K), false, false, false,
+        tensor_ops::matmul2d_descriptor::mode::multiply_accumulate
+    );
+    tensor_ops::matmul2d<descriptor, execution_simdgroup> operation;
+    using left_type = tensor<device half, dextents<int, 2>, tensor_inline>;
+    using right_type = tensor<threadgroup half, dextents<int, 2>, tensor_inline>;
+    auto accumulator = operation.template get_destination_cooperative_tensor<left_type, right_type, float>();
+    for (ushort i = 0; i < accumulator.get_capacity(); ++i) {
+        if (accumulator.is_valid_element(i)) accumulator[i] = 0.0f;
+    }
+
+    uint word0[PER_THREAD], word1[PER_THREAD], shifts[PER_THREAD], slots[PER_THREAD], depth_tile[PER_THREAD];
+    bool decodes[PER_THREAD];
+    #pragma unroll
+    for (uint n = 0u; n < PER_THREAD; ++n) {
+        uint window = group_thread + n * THREADS;
+        decodes[n] = window < WINDOWS;
+        uint k_tile = (window / TILE_WINDOWS) % STEP_TILES;
+        uint column_tile = (window >> 6u) % (BN / 16u);
+        uint lane = (window >> 1u) & 31u;
+        uint group = window & 1u;
+        uint first = lane * 8u + group * 4u;
+        int end = int(first + 4u) * int(K_BITS) + 256 * int(K_BITS);
+        int last_word = (end - 1) / 32;
+        uint tile_n = column_block * (BN / 16u) + column_tile;
+        word1[n] = (k_tile * tiles_n + tile_n) * PACKED_U32 + uint(last_word) % PACKED_U32;
+        word0[n] = (k_tile * tiles_n + tile_n) * PACKED_U32 + uint(last_word - 1) % PACKED_U32;
+        shifts[n] = uint((last_word + 1) * 32 - end);
+        depth_tile[n] = k_tile;
+        slots[n] = (k_tile * 16u + 2u * (lane & 3u)) * BN + column_tile * 16u + (lane >> 2u) + 8u * group;
+    }
+
+    uint step = 0u;
+    for (uint tile_k = 0u; tile_k < depth_tiles; tile_k += STEP_TILES, ++step) {
+        threadgroup half *tile = shared_buf + (step & 1u) * (STEP_TILES * BK * BN);
+        const device uint *words = trellis + ulong(tile_k) * tiles_n * PACKED_U32;
+        #pragma unroll
+        for (uint n = 0u; n < PER_THREAD; ++n) {
+            if (decodes[n] && tile_k + depth_tile[n] < depth_tiles) {
+                ulong merged = (ulong(words[word0[n]]) << 32) | ulong(words[word1[n]]);
+                uint shift = shifts[n];
+                uint bits = uint(merged >> shift);
+                uint cw3 = bits & 0xffffu;
+                uint cw2 = (bits >> K_BITS) & 0xffffu;
+                uint cw1 = (bits >> (2u * K_BITS)) & 0xffffu;
+                uint cw0 = (K_BITS <= 5u)
+                    ? (bits >> (3u * K_BITS)) & 0xffffu
+                    : uint(merged >> (shift + 3u * K_BITS)) & 0xffffu;
+                uint slot = slots[n];
+                tile[slot] = half(qd_decode_cw(cw0, mcg));
+                tile[slot + BN] = half(qd_decode_cw(cw1, mcg));
+                tile[slot + 8u * BN] = half(qd_decode_cw(cw2, mcg));
+                tile[slot + 9u * BN] = half(qd_decode_cw(cw3, mcg));
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (active) {
+            #pragma unroll
+            for (uint part = 0u; part < STEP_TILES; ++part) {
+                if (tile_k + part < depth_tiles) {
+                    auto left = tensor(
+                        const_cast<device half *>(xhat) + ulong(row_block * BM) * K + (tile_k + part) * 16u,
+                        dextents<int, 2>{int(OP_K), int(BM)},
+                        array<int, 2>{1, int(K)}
+                    );
+                    auto right = tensor(
+                        tile + part * 16u * BN,
+                        dextents<int, 2>{int(BN), int(OP_K)},
+                        array<int, 2>{1, int(BN)}
+                    );
+                    operation.run(left, right, accumulator);
+                }
+            }
+        }
+    }
+
+    if (active) {
+        for (ushort i = 0; i < accumulator.get_capacity(); ++i) {
+            if (!accumulator.is_valid_element(i)) continue;
+            auto coord = accumulator.get_multidimensional_index(i);
+            uint out_r = row_block * BM + uint(coord[1]);
+            uint out_c = column_block * BN + uint(coord[0]);
+            yhat[ulong(out_r) * N + out_c] = half(accumulator[i]);
+        }
+    }
+}
+
+kernel void qd_exl3_qmm_w4(
+    device const half *xhat [[buffer(0)]],
+    device const uint *trellis [[buffer(1)]],
+    device half *yhat [[buffer(2)]],
+    constant uint4 &cfg [[buffer(3)]],
+    uint2 tgpos [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    threadgroup half shared_buf[2u * 2u * 16u * 32u];
+    qd_exl3_qmm_impl<64u, 4u, 4u>(xhat, trellis, yhat, cfg, shared_buf, tgpos, sg, tid);
+}
+
+kernel void qd_exl3_qmm_s4(
+    device const half *xhat [[buffer(0)]],
+    device const uint *trellis [[buffer(1)]],
+    device half *yhat [[buffer(2)]],
+    constant uint4 &cfg [[buffer(3)]],
+    uint2 tgpos [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    threadgroup half shared_buf[2u * 2u * 16u * 32u];
+    qd_exl3_qmm_impl<32u, 1u, 4u>(xhat, trellis, yhat, cfg, shared_buf, tgpos, sg, tid);
+}
+"#
+
+struct QdExl3Layer {
+    suh: metal.Buffer,
+    svh: metal.Buffer,
+    trellis: metal.Buffer,
+    in_dim: u64,
+    out_dim: u64,
+    mcg: u32,
+}
+
+struct QdBlock {
+    norm_q: metal.Buffer,
+    norm_k: metal.Buffer,
+    to_q: QdExl3Layer,
+    to_k: QdExl3Layer,
+    to_v: QdExl3Layer,
+    to_out: QdExl3Layer,
+    mlp_gate: QdExl3Layer,
+    mlp_proj: QdExl3Layer,
+    mlp_out: QdExl3Layer,
+}
+
+priv fn QdExl3Layer.close(move l: QdExl3Layer) needs { metal.MetalSys } {
+    l.suh.close(); l.svh.close(); l.trellis.close()
+}
+
+priv fn QdBlock.close(move b: QdBlock) needs { metal.MetalSys } {
+    b.norm_q.close(); b.norm_k.close()
+    b.to_q.close(); b.to_k.close(); b.to_v.close(); b.to_out.close()
+    b.mlp_gate.close(); b.mlp_proj.close(); b.mlp_out.close()
+}
+
+/// SplitMix64 PRNG for deterministic Gaussian initial latent noise.
+priv fn qd_sm64(mut st: u64) -> u64 {
+    st = st.wrapping_add(0x9E37_79B9_7F4A_7C15u64)
+    let z = st
+    z = (z ^ (z >> 30u64)).wrapping_mul(0xBF58_476D_1CE4_E5B9u64)
+    z = (z ^ (z >> 27u64)).wrapping_mul(0x94D0_49BB_1331_11EBu64)
+    z ^ (z >> 31u64)
+}
+
+priv fn qd_u01(mut st: u64) -> f64 {
+    let r = qd_sm64(mut st) >> 11u64
+    let u = r.to_f64() / 9007199254740992.0f64
+    if u < 0.000000000001f64 { 0.000000000001f64 } else { u }
+}
+
+priv fn qd_round_bf16(x: f32) -> f32 {
+    let bits = x.to_bits()
+    let lsb = (bits >> 16u32) & 1u32
+    let rounded = bits.wrapping_add(0x7FFFu32.wrapping_add(lsb))
+    f32.from_bits(rounded & 0xFFFF_0000u32)
+}
+
+pub fn qimg_initial_noise(seed: u64, n_img: u64) -> Vec<f32> {
+    let total = n_img * QD_LATENT_CH
+    let out = Vec.with_capacity<f32>(total)
+    let st = seed ^ 0xD1B5_4A32_D192_ED03u64
+    let tau = 6.283185307179586f64
+    while out.len() < total {
+        let u1 = qd_u01(mut st)
+        let u2 = qd_u01(mut st)
+        let r = std.f64.sqrt(-2.0f64 * std.f64.ln(u1))
+        let z0 = qd_round_bf16((r * std.f64.cos(tau * u2)).to_f32())
+        out.push(z0)
+        if out.len() < total {
+            let z1 = qd_round_bf16((r * std.f64.sin(tau * u2)).to_f32())
+            out.push(z1)
+        }
+    }
+    out
+}
+
+pub fn qimg_turbo_sigmas() -> Vec<f32> {
+    [1.0f32, 0.978453f32, 0.95418f32, 0.926626f32, 0.89508f32, 0.845148f32, 0.704534f32, 0.414568f32, 0.0f32]
+}
+
+priv fn qd_pipe(dev: metal.Device, lib: metal.Library, name: str) -> metal.Pipeline needs { metal.MetalSys } fails { CliError } {
+    let f = try { lib.new_function(name)? } catch {
+        metal.Error { message } => fail CliError { message: "qimg_dit: missing kernel $name: $message" },
+    }
+    defer f.close()
+    try { dev.new_pipeline(f)? } catch {
+        metal.Error { message } => fail CliError { message: "qimg_dit: pipeline $name failed: $message" },
+    }
+}
+
+struct QdStFile {
+    fd_raw: i32,
+    header_end: u64,
+    entries: std.Map<str, (u64, u64)>, // (data_offset_from_base, byte_len)
+}
+
+fn qd_open_st(path: str) -> QdStFile needs { std.sys.Fs } fails { CliError } {
+    let fd = try { std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlock)? } catch {
+        std.sys.IoError { .. } => fail CliError { message: "qimg_dit: cannot open $path" },
+    }
+    let prefix = try { std.sys.Fs.read_exact_at(fd, 0u64, 8u64)? } catch {
+        std.sys.IoError { .. } => { std.sys.close_quiet(move fd); fail CliError { message: "qimg_dit: short header in $path" } },
+    }
+    if prefix.len() != 8u64 {
+        std.sys.close_quiet(move fd)
+        fail CliError { message: "qimg_dit: short header in $path" }
+    }
+    let hlen = std.bytes.load_u64_le(prefix, 0u64)
+    if hlen == 0u64 || hlen > 64u64 * 1024u64 * 1024u64 {
+        std.sys.close_quiet(move fd)
+        fail CliError { message: "qimg_dit: invalid safetensors header length in $path" }
+    }
+    let hdr_bytes = try { std.sys.Fs.read_exact_at(fd, 8u64, hlen)? } catch {
+        std.sys.IoError { .. } => { std.sys.close_quiet(move fd); fail CliError { message: "qimg_dit: cannot read header of $path" } },
+    }
+    let doc = try { std.json.Doc.parse_bytes(hdr_bytes.view_of())? } catch {
+        std.json.Bad { .. } => { std.sys.close_quiet(move fd); fail CliError { message: "qimg_dit: invalid header JSON in $path" } },
+    }
+    let entries = std.Map.new<str, (u64, u64)>()
+    let root = doc.root()
+    let fields = root.fields()
+    loop {
+        let f = fields.next(root) ?? break
+        if f.key_eq("__metadata__") || !f.value.is_object() { continue }
+        let offs_ok = false
+        let start = 0u64; let end = 0u64
+        let vf = f.value.fields()
+        loop {
+            let e = vf.next(f.value) ?? break
+            if e.key_eq("data_offsets") && e.value.is_array() {
+                let elems = e.value.elems()
+                let a_opt: Option<u64> = .None
+                let b_opt: Option<u64> = .None
+                if elems.next(e.value) is .Some(n0) { a_opt = n0.as_u64() }
+                if elems.next(e.value) is .Some(n1) { b_opt = n1.as_u64() }
+                if a_opt is .Some(a) && b_opt is .Some(b) && b >= a {
+                    start = a; end = b; offs_ok = true
+                }
+            }
+        }
+        if offs_ok { entries.insert(f.key_str(), (start, end - start)) }
+    }
+    let fd_raw = std.os.into_raw(move fd)
+    QdStFile { fd_raw, header_end: 8u64 + hlen, entries }
+}
+
+fn QdStFile.close(move s: QdStFile) needs { std.sys.Fs } {
+    ns_close_raw(s.fd_raw)
+}
+
+fn qd_load_buf(dev: metal.Device, st: QdStFile, name: str, expect_bytes: u64) -> metal.Buffer needs { metal.MetalSys } fails { CliError } {
+    let (off, n) = try { st.entries.get(name)? } catch {
+        std.NotFound { .. } => fail CliError { message: "qimg_dit: missing tensor $name" },
+    }
+    if n != expect_bytes {
+        fail CliError { message: "qimg_dit: tensor $name size $n != expected $expect_bytes" }
+    }
+    let buf = try { dev.new_buffer(n)? } catch { metal.Error { message } => fail CliError { message } }
+    try { buf.read_file_at(0u64, st.fd_raw, st.header_end + off, n)? } catch {
+        metal.Error { message } => { buf.close(); fail CliError { message: "qimg_dit: read $name failed: $message" } },
+    }
+    buf
+}
+
+priv struct QdLayerRec {
+    file: str,
+    in_features: u64,
+    out_features: u64,
+    bits: u64,
+    mcg: u32,
+}
+
+priv fn qd_load_turbo_exl3(dev: metal.Device, dir: str, rec: QdLayerRec) -> QdExl3Layer needs { std.sys.Fs, metal.MetalSys } fails { CliError } {
+    let path = std.path.join(dir, rec.file)
+    let st = qd_open_st(path)?
+    defer st.close()
+    let suh = qd_load_buf(dev, st, "suh", rec.in_features * 2u64)?; errdefer suh.close()
+    let svh = qd_load_buf(dev, st, "svh", rec.out_features * 2u64)?; errdefer svh.close()
+    let trellis_bytes = (rec.in_features / 16u64) * (rec.out_features / 16u64) * 16u64 * rec.bits * 2u64
+    let trellis = qd_load_buf(dev, st, "trellis", trellis_bytes)?; errdefer trellis.close()
+    QdExl3Layer { suh, svh, trellis, in_dim: rec.in_features, out_dim: rec.out_features, mcg: rec.mcg }
+}
+
+priv fn qd_parse_turbo_manifest(dir: str) -> std.Map<str, QdLayerRec> needs { std.sys.Fs } fails { CliError } {
+    let raw = try { std.sys.Fs.read_regular_bounded(std.path.join(dir, "quantization.json"), 16u64 * 1024u64 * 1024u64)? } catch {
+        std.sys.IoError { .. } => fail CliError { message: "qimg_dit: cannot read quantization.json in $dir" },
+    }
+    let doc = try { std.json.Doc.parse_bytes(raw.view_of())? } catch {
+        std.json.Bad { .. } => fail CliError { message: "qimg_dit: invalid quantization.json" },
+    }
+    let out = std.Map.new<str, QdLayerRec>()
+    let root = doc.root()
+    let rf = root.fields()
+    loop {
+        let f = rf.next(root) ?? break
+        if !f.key_eq("layers") || !f.value.is_object() { continue }
+        let lf = f.value.fields()
+        loop {
+            let le = lf.next(f.value) ?? break
+            let file = ""
+            let inf = 0u64; let outf = 0u64; let bits = 4u64; let mcg = 0u32
+            let ef = le.value.fields()
+            loop {
+                let e = ef.next(le.value) ?? break
+                if e.key_eq("file") { if e.value.as_str() is .Some(s) { file = s.clone() } }
+                else if e.key_eq("in_features") { if e.value.as_u64() is .Some(n) { inf = n } }
+                else if e.key_eq("out_features") { if e.value.as_u64() is .Some(n) { outf = n } }
+                else if e.key_eq("bits") { if e.value.as_u64() is .Some(n) { bits = n } }
+                else if e.key_eq("mcg") { if e.value.as_bool() == .Some(true) { mcg = 1u32 } }
+            }
+            if file.is_empty() || inf == 0u64 || outf == 0u64 || bits != 4u64 {
+                fail CliError { message: "qimg_dit: unsupported layer record for ${le.key_str()} (only 4-bit EXL3 supported)" }
+            }
+            out.insert(le.key_str(), QdLayerRec { file, in_features: inf, out_features: outf, bits, mcg })
+        }
+    }
+    if out.len() != QD_LAYERS * 7u64 {
+        fail CliError { message: "qimg_dit: expected 224 layers in quantization.json, got ${out.len()}" }
+    }
+    out
+}
+
+priv fn qd_timestep_sinusoid(t: f32) -> Vec<f32> {
+    let half = 128u64
+    let out = Vec.with_capacity<f32>(256u64)
+    let log_max = std.f64.ln(10000.0f64)
+    let tf = t.to_f64() * 1000.0f64
+    for j in 0..half {
+        let freq = std.f64.exp(-log_max * j.to_f64() / half.to_f64())
+        out.push(qd_round_bf16(std.f64.cos(tf * freq).to_f32()))
+    }
+    for j in 0..half {
+        let freq = std.f64.exp(-log_max * j.to_f64() / half.to_f64())
+        out.push(qd_round_bf16(std.f64.sin(tf * freq).to_f32()))
+    }
+    out
+}
+
+priv struct QdKernels {
+    p_had_in: metal.Pipeline,
+    p_had_out: metal.Pipeline,
+    p_qmm_w: metal.Pipeline,
+    p_qmm_s: metal.Pipeline,
+    p_bf16: metal.Pipeline,
+    p_rms_zc: metal.Pipeline,
+    p_ln_mod: metal.Pipeline,
+    p_qknorm_rope: metal.Pipeline,
+    p_copy_h: metal.Pipeline,
+    p_t_attn: metal.Pipeline,
+    p_i_attn: metal.Pipeline,
+    p_silu_mul: metal.Pipeline,
+    p_silu: metal.Pipeline,
+    p_gated_res: metal.Pipeline,
+    p_euler: metal.Pipeline,
+}
+
+priv fn QdKernels.close(move k: QdKernels) needs { metal.MetalSys } {
+    k.p_had_in.close(); k.p_had_out.close(); k.p_qmm_w.close(); k.p_qmm_s.close()
+    k.p_bf16.close(); k.p_rms_zc.close(); k.p_ln_mod.close(); k.p_qknorm_rope.close()
+    k.p_copy_h.close(); k.p_t_attn.close(); k.p_i_attn.close()
+    k.p_silu_mul.close(); k.p_silu.close(); k.p_gated_res.close(); k.p_euler.close()
+}
+
+priv fn qd_exl3_proj(
+    k: QdKernels, enc: metal.Encoder, layer: QdExl3Layer,
+    x: metal.Buffer, xhat: metal.Buffer, yhat: metal.Buffer, out: metal.Buffer,
+    m: u64, wide: bool,
+) needs { metal.MetalSys } fails { metal.Error } {
+    let bm: u64 = if wide { 64u64 } else { 32u64 }
+    let rg: u64 = if wide { 4u64 } else { 1u64 }
+    let m_pad = ((m + bm - 1u64) / bm) * bm
+    let in_cfg: [u32; 3] = [m.to_u32(), m_pad.to_u32(), layer.in_dim.to_u32()]
+    enc.set_pipeline(k.p_had_in)?
+    enc.set_buffer(0, x, 0)?; enc.set_buffer(1, layer.suh, 0)?; enc.set_buffer(2, xhat, 0)?
+    enc.set_u32s(3u64, in_cfg)?
+    enc.dispatch(layer.in_dim / 128u64, m_pad, 1u64, 32u64, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+
+    let q_cfg: [u32; 4] = [m_pad.to_u32(), layer.in_dim.to_u32(), layer.out_dim.to_u32(), layer.mcg]
+    let row_blocks = m_pad / bm
+    let row_groups = (row_blocks + rg - 1u64) / rg
+    enc.set_pipeline(if wide { k.p_qmm_w } else { k.p_qmm_s })?
+    enc.set_buffer(0, xhat, 0)?; enc.set_buffer(1, layer.trellis, 0)?; enc.set_buffer(2, yhat, 0)?
+    enc.set_u32s(3u64, q_cfg)?
+    enc.dispatch(layer.out_dim / 32u64, row_groups, 1u64, 32u64 * rg, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+
+    let out_cfg: [u32; 2] = [m.to_u32(), layer.out_dim.to_u32()]
+    enc.set_pipeline(k.p_had_out)?
+    enc.set_buffer(0, yhat, 0)?; enc.set_buffer(1, layer.svh, 0)?; enc.set_buffer(2, out, 0)?
+    enc.set_u32s(3u64, out_cfg)?
+    enc.dispatch(layer.out_dim / 128u64, m, 1u64, 32u64, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+}
+
+priv fn qd_bf16_mm(
+    k: QdKernels, enc: metal.Encoder, x: metal.Buffer, w: metal.Buffer, y: metal.Buffer,
+    m: u64, in_d: u64, out_d: u64, mode: u32,
+) needs { metal.MetalSys } fails { metal.Error } {
+    let cfg: [u32; 4] = [m.to_u32(), in_d.to_u32(), out_d.to_u32(), mode]
+    enc.set_pipeline(k.p_bf16)?
+    enc.set_buffer(0, x, 0)?
+    enc.set_buffer(1, w, 0)?
+    enc.set_buffer(2, y, 0)?
+    enc.set_u32s(3u64, cfg)?
+    enc.dispatch((out_d + 31u64) / 32u64, (m + 31u64) / 32u64, 1u64, 128u64, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+}
+
+priv fn qd_ln_mod(
+    k: QdKernels, enc: metal.Encoder, x: metal.Buffer, mod_b: metal.Buffer, y: metal.Buffer,
+    rows: u64, dim: u64, scale_off: u64,
+) needs { metal.MetalSys } fails { metal.Error } {
+    let cfg: [u32; 4] = [dim.to_u32(), scale_off.to_u32(), QD_EPS.to_bits(), 0u32]
+    enc.set_pipeline(k.p_ln_mod)?
+    enc.set_buffer(0, x, 0)?
+    enc.set_buffer(1, mod_b, 0)?
+    enc.set_buffer(2, y, 0)?
+    enc.set_u32s(3u64, cfg)?
+    enc.dispatch(rows, 1u64, 1u64, 64u64, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+}
+
+priv fn qd_qknorm_rope(
+    k: QdKernels, enc: metal.Encoder, x: metal.Buffer, w: metal.Buffer,
+    rows: u64, text_len: u64, h_lat: u64, w_lat: u64, is_img: u32,
+) needs { metal.MetalSys } fails { metal.Error } {
+    let cfg: [u32; 8] = [
+        rows.to_u32(), QD_HEADS.to_u32(), text_len.to_u32(),
+        h_lat.to_u32(), w_lat.to_u32(), is_img, QD_EPS.to_bits(), QD_ROPE_THETA.to_bits(),
+    ]
+    enc.set_pipeline(k.p_qknorm_rope)?
+    enc.set_buffer(0, x, 0)?
+    enc.set_buffer(1, w, 0)?
+    enc.set_u32s(2u64, cfg)?
+    enc.dispatch(QD_HEADS, rows, 1u64, QD_HD, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+}
+
+priv fn qd_get_rec(layer_map: std.Map<str, QdLayerRec>, key: str) -> QdLayerRec fails { CliError } {
+    try { layer_map.get(key)? } catch {
+        std.NotFound { .. } => fail CliError { message: "qimg_dit: missing layer record $key" },
+    }
+}
+
+priv fn qd_load_block(dev: metal.Device, unq: QdStFile, model_dir: str, layer_map: std.Map<str, QdLayerRec>, li: u64) -> QdBlock needs { std.sys.Fs, metal.MetalSys } fails { CliError } {
+    let p = "transformer_blocks.$li"
+    QdBlock {
+        norm_q: qd_load_buf(dev, unq, "$p.attn.norm_q.weight", QD_HD * 2u64)?,
+        norm_k: qd_load_buf(dev, unq, "$p.attn.norm_k.weight", QD_HD * 2u64)?,
+        to_q: qd_load_turbo_exl3(dev, model_dir, qd_get_rec(layer_map, "$p.attn.to_q")?)?,
+        to_k: qd_load_turbo_exl3(dev, model_dir, qd_get_rec(layer_map, "$p.attn.to_k")?)?,
+        to_v: qd_load_turbo_exl3(dev, model_dir, qd_get_rec(layer_map, "$p.attn.to_v")?)?,
+        to_out: qd_load_turbo_exl3(dev, model_dir, qd_get_rec(layer_map, "$p.attn.to_out.0")?)?,
+        mlp_gate: qd_load_turbo_exl3(dev, model_dir, qd_get_rec(layer_map, "$p.img_mlp.gate_layer")?)?,
+        mlp_proj: qd_load_turbo_exl3(dev, model_dir, qd_get_rec(layer_map, "$p.img_mlp.proj")?)?,
+        mlp_out: qd_load_turbo_exl3(dev, model_dir, qd_get_rec(layer_map, "$p.img_mlp.out")?)?,
+    }
+}
+
+priv fn qd_run_text_block(
+    kern: QdKernels, queue: metal.Queue, blk: QdBlock, li: u64,
+    text_len: u64, h_lat: u64, w_lat: u64,
+    b_tx: metal.Buffer, b_tx2: metal.Buffer, b_tq: metal.Buffer, b_tk: metal.Buffer, b_tv: metal.Buffer,
+    b_tgate: metal.Buffer, b_tproj: metal.Buffer, b_xhat: metal.Buffer, b_yhat: metal.Buffer,
+    b_mod: metal.Buffer, kc: metal.Buffer, vc: metal.Buffer,
+) needs { metal.MetalSys } fails { CliError } {
+    try {
+        let cb = queue.new_command_buffer()?; let enc = cb.compute_encoder()?
+        qd_ln_mod(kern, enc, b_tx, b_mod, b_tx2, text_len, QD_DIM, 0u64)?
+        qd_exl3_proj(kern, enc, blk.to_q, b_tx2, b_xhat, b_yhat, b_tq, text_len, false)?
+        qd_exl3_proj(kern, enc, blk.to_k, b_tx2, b_xhat, b_yhat, b_tk, text_len, false)?
+        qd_exl3_proj(kern, enc, blk.to_v, b_tx2, b_xhat, b_yhat, b_tv, text_len, false)?
+
+        qd_qknorm_rope(kern, enc, b_tq, blk.norm_q, text_len, text_len, h_lat, w_lat, 0u32)?
+        qd_qknorm_rope(kern, enc, b_tk, blk.norm_k, text_len, text_len, h_lat, w_lat, 0u32)?
+        let n_kv: [u32; 1] = [(text_len * QD_DIM).to_u32()]
+        enc.set_pipeline(kern.p_copy_h)?
+        enc.set_buffer(0, b_tk, 0)?; enc.set_buffer(1, kc, 0)?; enc.set_u32s(2u64, n_kv)?
+        enc.dispatch((text_len * QD_DIM + 255u64) / 256u64, 1u64, 1u64, 256u64, 1u64, 1u64)?
+        enc.set_buffer(0, b_tv, 0)?; enc.set_buffer(1, vc, 0)?; enc.set_u32s(2u64, n_kv)?
+        enc.dispatch((text_len * QD_DIM + 255u64) / 256u64, 1u64, 1u64, 256u64, 1u64, 1u64)?
+        enc.memory_barrier(.Buffers)?
+        let acfg: [u32; 2] = [text_len.to_u32(), QD_HEADS.to_u32()]
+        enc.set_pipeline(kern.p_t_attn)?
+        enc.set_buffer(0, b_tq, 0)?; enc.set_buffer(1, kc, 0)?; enc.set_buffer(2, vc, 0)?
+        enc.set_buffer(3, b_tx2, 0)?; enc.set_u32s(4u64, acfg)?
+        enc.dispatch(QD_HEADS, text_len, 1u64, 32u64, 1u64, 1u64)?
+        enc.memory_barrier(.Buffers)?
+
+        qd_exl3_proj(kern, enc, blk.to_out, b_tx2, b_xhat, b_yhat, b_tq, text_len, false)?
+        let g1: [u32; 3] = [text_len.to_u32(), QD_DIM.to_u32(), QD_DIM.to_u32()]
+        enc.set_pipeline(kern.p_gated_res)?
+        enc.set_buffer(0, b_tx, 0)?; enc.set_buffer(1, b_tq, 0)?; enc.set_buffer(2, b_mod, 0)?
+        enc.set_u32s(3u64, g1)?
+        enc.dispatch((QD_DIM + 15u64) / 16u64, (text_len + 15u64) / 16u64, 1u64, 16u64, 16u64, 1u64)?
+        enc.memory_barrier(.Buffers)?
+        qd_ln_mod(kern, enc, b_tx, b_mod, b_tx2, text_len, QD_DIM, 2u64 * QD_DIM)?
+
+        qd_exl3_proj(kern, enc, blk.mlp_gate, b_tx2, b_xhat, b_yhat, b_tgate, text_len, false)?
+        qd_exl3_proj(kern, enc, blk.mlp_proj, b_tx2, b_xhat, b_yhat, b_tproj, text_len, false)?
+        let n_m: [u32; 1] = [(text_len * QD_MLP).to_u32()]
+        enc.set_pipeline(kern.p_silu_mul)?
+        enc.set_buffer(0, b_tgate, 0)?; enc.set_buffer(1, b_tproj, 0)?; enc.set_buffer(2, b_tgate, 0)?; enc.set_u32s(3u64, n_m)?
+        enc.dispatch((text_len * QD_MLP + 255u64) / 256u64, 1u64, 1u64, 256u64, 1u64, 1u64)?
+        enc.memory_barrier(.Buffers)?
+
+        qd_exl3_proj(kern, enc, blk.mlp_out, b_tgate, b_xhat, b_yhat, b_tq, text_len, false)?
+        let g2: [u32; 3] = [text_len.to_u32(), QD_DIM.to_u32(), (3u64 * QD_DIM).to_u32()]
+        enc.set_pipeline(kern.p_gated_res)?
+        enc.set_buffer(0, b_tx, 0)?; enc.set_buffer(1, b_tq, 0)?; enc.set_buffer(2, b_mod, 0)?
+        enc.set_u32s(3u64, g2)?
+        enc.dispatch((QD_DIM + 15u64) / 16u64, (text_len + 15u64) / 16u64, 1u64, 16u64, 16u64, 1u64)?
+        enc.memory_barrier(.Buffers)?
+        enc.end()?; cb.commit()?; cb.wait()?; enc.close(); cb.close()
+    } catch { metal.Error { message } => fail CliError { message: "qimg_dit: text block $li failed: $message" } }
+}
+
+priv fn qd_run_img_block(
+    kern: QdKernels, queue: metal.Queue, blk: QdBlock, step: u64, li: u64,
+    text_len: u64, n_img: u64, h_lat: u64, w_lat: u64, use_wide: bool,
+    b_ix: metal.Buffer, b_ix2: metal.Buffer, b_iq: metal.Buffer, b_ik: metal.Buffer, b_iv: metal.Buffer,
+    b_igate: metal.Buffer, b_iproj: metal.Buffer, b_xhat: metal.Buffer, b_yhat: metal.Buffer,
+    b_mod: metal.Buffer, kc: metal.Buffer, vc: metal.Buffer,
+) needs { metal.MetalSys } fails { CliError } {
+    try {
+        let cb = queue.new_command_buffer()?; let enc = cb.compute_encoder()?
+        qd_ln_mod(kern, enc, b_ix, b_mod, b_ix2, n_img, QD_DIM, 0u64)?
+        qd_exl3_proj(kern, enc, blk.to_q, b_ix2, b_xhat, b_yhat, b_iq, n_img, use_wide)?
+        qd_exl3_proj(kern, enc, blk.to_k, b_ix2, b_xhat, b_yhat, b_ik, n_img, use_wide)?
+        qd_exl3_proj(kern, enc, blk.to_v, b_ix2, b_xhat, b_yhat, b_iv, n_img, use_wide)?
+
+        qd_qknorm_rope(kern, enc, b_iq, blk.norm_q, n_img, text_len, h_lat, w_lat, 1u32)?
+        qd_qknorm_rope(kern, enc, b_ik, blk.norm_k, n_img, text_len, h_lat, w_lat, 1u32)?
+
+        let acfg: [u32; 3] = [text_len.to_u32(), n_img.to_u32(), QD_HEADS.to_u32()]
+        enc.set_pipeline(kern.p_i_attn)?
+        enc.set_buffer(0, b_iq, 0)?
+        enc.set_buffer(1, kc, 0)?; enc.set_buffer(2, vc, 0)?
+        enc.set_buffer(3, b_ik, 0)?; enc.set_buffer(4, b_iv, 0)?
+        enc.set_buffer(5, b_ix2, 0)?
+        enc.set_u32s(6u64, acfg)?
+        enc.dispatch(QD_HEADS, n_img, 1u64, 32u64, 1u64, 1u64)?
+        enc.memory_barrier(.Buffers)?
+
+        qd_exl3_proj(kern, enc, blk.to_out, b_ix2, b_xhat, b_yhat, b_iq, n_img, use_wide)?
+        let g1: [u32; 3] = [n_img.to_u32(), QD_DIM.to_u32(), QD_DIM.to_u32()]
+        enc.set_pipeline(kern.p_gated_res)?
+        enc.set_buffer(0, b_ix, 0)?; enc.set_buffer(1, b_iq, 0)?; enc.set_buffer(2, b_mod, 0)?
+        enc.set_u32s(3u64, g1)?
+        enc.dispatch((QD_DIM + 15u64) / 16u64, (n_img + 15u64) / 16u64, 1u64, 16u64, 16u64, 1u64)?
+        enc.memory_barrier(.Buffers)?
+        qd_ln_mod(kern, enc, b_ix, b_mod, b_ix2, n_img, QD_DIM, 2u64 * QD_DIM)?
+
+        qd_exl3_proj(kern, enc, blk.mlp_gate, b_ix2, b_xhat, b_yhat, b_igate, n_img, use_wide)?
+        qd_exl3_proj(kern, enc, blk.mlp_proj, b_ix2, b_xhat, b_yhat, b_iproj, n_img, use_wide)?
+        let n_m: [u32; 1] = [(n_img * QD_MLP).to_u32()]
+        enc.set_pipeline(kern.p_silu_mul)?
+        enc.set_buffer(0, b_igate, 0)?; enc.set_buffer(1, b_iproj, 0)?; enc.set_buffer(2, b_igate, 0)?; enc.set_u32s(3u64, n_m)?
+        enc.dispatch((n_img * QD_MLP + 255u64) / 256u64, 1u64, 1u64, 256u64, 1u64, 1u64)?
+        enc.memory_barrier(.Buffers)?
+
+        qd_exl3_proj(kern, enc, blk.mlp_out, b_igate, b_xhat, b_yhat, b_iq, n_img, use_wide)?
+        let g2: [u32; 3] = [n_img.to_u32(), QD_DIM.to_u32(), (3u64 * QD_DIM).to_u32()]
+        enc.set_pipeline(kern.p_gated_res)?
+        enc.set_buffer(0, b_ix, 0)?; enc.set_buffer(1, b_iq, 0)?; enc.set_buffer(2, b_mod, 0)?
+        enc.set_u32s(3u64, g2)?
+        enc.dispatch((QD_DIM + 15u64) / 16u64, (n_img + 15u64) / 16u64, 1u64, 16u64, 16u64, 1u64)?
+        enc.memory_barrier(.Buffers)?
+        enc.end()?; cb.commit()?; cb.wait()?; enc.close(); cb.close()
+    } catch { metal.Error { message } => fail CliError { message: "qimg_dit: step $step block $li failed: $message" } }
+}
+
+/// Inspect Turbo EXL3 `quantization.json` + `transformer_config.json` metadata without GPU.
+pub fn qimg_dit_info(model_dir: str) -> (u64, str) needs { std.sys.Fs } fails { CliError } {
+    let layers = qd_parse_turbo_manifest(model_dir)?
+    (layers.len(), "turbo_exl3_4bit")
+}
+
+priv fn qd_load_all_blocks(dev: metal.Device, unq: QdStFile, model_dir: str, layer_map: std.Map<str, QdLayerRec>, low_memory: bool) -> Vec<QdBlock> needs { std.sys.Fs, metal.MetalSys } fails { CliError } {
+    let out: Vec<QdBlock> = Vec.new()
+    if !low_memory {
+        for li in 0..QD_LAYERS {
+            out.push(qd_load_block(dev, unq, model_dir, layer_map, li)?)
+        }
+    }
+    out
+}
+
+priv fn qd_alloc_bufs(dev: metal.Device, count: u64, bytes: u64) -> Vec<metal.Buffer> needs { metal.MetalSys } fails { CliError } {
+    let out: Vec<metal.Buffer> = Vec.with_capacity(count)
+    for _ in 0..count {
+        out.push(try { dev.new_buffer(bytes)? } catch { metal.Error { message } => fail CliError { message } })
+    }
+    out
+}
+
+/// Run the full 8-step Turbo denoising loop on Metal and return unpacked FP32
+/// latents `[H_lat * W_lat * 64]` (row-major `[h, w, c]`, ready for VAE decode).
+/// Releases all DiT weights and K/V caches before returning.
+pub fn qimg_dit_denoise(
+    model_dir: str,
+    text_len: u64,
+    text_embeds: [f32],
+    size: u64,
+    steps: u64,
+    seed: u64,
+    low_memory: bool,
+    dev: metal.Device,
+    queue: metal.Queue,
+    on_progress: bool,
+) -> Vec<f32> needs { std.sys.Fs, std.sys.Stdio, metal.MetalSys } fails { CliError } {
+    if steps != 8u64 {
+        fail CliError { message: "qimg_dit: Turbo currently supports exactly 8 steps (got $steps)" }
+    }
+    if size != 512u64 && size != 768u64 && size != 1024u64 && size != 2048u64 {
+        fail CliError { message: "qimg_dit: unsupported size $size" }
+    }
+    let h_lat = size / 16u64
+    let w_lat = size / 16u64
+    let n_img = h_lat * w_lat
+    let layer_map = qd_parse_turbo_manifest(model_dir)?
+
+    // Compile standard + Metal 4 MPP libraries.
+    let opts = metal.CompileOptions.new()
+    defer opts.close()
+    opts.set_fast_math(false)
+    let lib = try { dev.new_library_with_options(QD_MSL, opts)? } catch {
+        metal.Error { message } => fail CliError { message: "qimg_dit: MSL compile failed: $message" },
+    }
+    defer lib.close()
+
+    let mopts = metal.CompileOptions.new()
+    defer mopts.close()
+    try { mopts.set_language_version(.V4_0)? } catch {
+        metal.Error { message } => fail CliError { message: "qimg_dit: Metal 4 MPP unavailable: $message" },
+    }
+    mopts.set_fast_math(false)
+    let mlib = try { dev.new_library_with_options(QD_MPP_MSL, mopts)? } catch {
+        metal.Error { message } => fail CliError { message: "qimg_dit: MPP MSL compile failed: $message" },
+    }
+    defer mlib.close()
+
+    let kern = QdKernels {
+        p_had_in: qd_pipe(dev, lib, "qd_had_in")?,
+        p_had_out: qd_pipe(dev, lib, "qd_had_out")?,
+        p_qmm_w: qd_pipe(dev, mlib, "qd_exl3_qmm_w4")?,
+        p_qmm_s: qd_pipe(dev, mlib, "qd_exl3_qmm_s4")?,
+        p_bf16: qd_pipe(dev, lib, "qd_gemm_bf16")?,
+        p_rms_zc: qd_pipe(dev, lib, "qd_rms_zero_center")?,
+        p_ln_mod: qd_pipe(dev, lib, "qd_layernorm_mod")?,
+        p_qknorm_rope: qd_pipe(dev, lib, "qd_qknorm_rope")?,
+        p_copy_h: qd_pipe(dev, lib, "qd_copy_f32_to_f16")?,
+        p_t_attn: qd_pipe(dev, lib, "qd_text_attn")?,
+        p_i_attn: qd_pipe(dev, lib, "qd_img_attn")?,
+        p_silu_mul: qd_pipe(dev, lib, "qd_silu_mul")?,
+        p_silu: qd_pipe(dev, lib, "qd_silu_inplace")?,
+        p_gated_res: qd_pipe(dev, lib, "qd_gated_res")?,
+        p_euler: qd_pipe(dev, lib, "qd_euler_step")?,
+    }
+    defer kern.close()
+
+    // Load unquantized BF16 tensors once (~259 MiB).
+    let unq = qd_open_st(std.path.join(model_dir, "unquantized.safetensors"))?
+    let w_img_in = qd_load_buf(dev, unq, "img_in.weight", QD_DIM * QD_LATENT_CH * 2u64)?; defer w_img_in.close()
+    let w_txt_norm = qd_load_buf(dev, unq, "txt_in.text_norm.weight", QD_DIM * 2u64)?; defer w_txt_norm.close()
+    let w_txt_in = qd_load_buf(dev, unq, "txt_in.in_layer.weight", QD_DIM * QD_DIM * 2u64)?; defer w_txt_in.close()
+    let w_txt_out = qd_load_buf(dev, unq, "txt_in.out_layer.weight", QD_DIM * QD_DIM * 2u64)?; defer w_txt_out.close()
+    let w_t1 = qd_load_buf(dev, unq, "time_text_embed.timestep_embedder.linear_1.weight", QD_DIM * QD_T_EMBED_IN * 2u64)?; defer w_t1.close()
+    let w_t2 = qd_load_buf(dev, unq, "time_text_embed.timestep_embedder.linear_2.weight", QD_DIM * QD_DIM * 2u64)?; defer w_t2.close()
+    let w_mod = qd_load_buf(dev, unq, "modulation.1.weight", QD_MOD_DIM * QD_DIM * 2u64)?; defer w_mod.close()
+    let w_norm_out = qd_load_buf(dev, unq, "norm_out.linear.weight", QD_DIM * QD_DIM * 2u64)?; defer w_norm_out.close()
+    let w_proj_out = qd_load_buf(dev, unq, "proj_out.weight", QD_LATENT_CH * QD_DIM * 2u64)?; defer w_proj_out.close()
+
+    // Resident mode (~3.5 GiB) unless low_memory requested.
+    let blocks = qd_load_all_blocks(dev, unq, model_dir, layer_map, low_memory)?
+    defer { for b in move blocks { b.close() } }
+
+    // Small time-embedding & modulation buffers.
+    let b_tsin = try { dev.new_buffer(QD_T_EMBED_IN * 4u64)? } catch { metal.Error { message } => fail CliError { message } }
+    defer b_tsin.close()
+    let b_thid = try { dev.new_buffer(QD_DIM * 4u64)? } catch { metal.Error { message } => fail CliError { message } }
+    defer b_thid.close()
+    let b_temb = try { dev.new_buffer(QD_DIM * 4u64)? } catch { metal.Error { message } => fail CliError { message } }
+    defer b_temb.close()
+    let b_mod = try { dev.new_buffer(QD_MOD_DIM * 4u64)? } catch { metal.Error { message } => fail CliError { message } }
+    defer b_mod.close()
+    let b_scale_out = try { dev.new_buffer(QD_DIM * 4u64)? } catch { metal.Error { message } => fail CliError { message } }
+    defer b_scale_out.close()
+
+    // Allocate shared scratch sized to max(text_len_pad, n_img_pad).
+    let t_pad = ((text_len + 31u64) / 32u64) * 32u64
+    let i_pad = ((n_img + 63u64) / 64u64) * 64u64
+    let max_m = if i_pad > t_pad { i_pad } else { t_pad }
+    let b_xhat = try { dev.new_buffer(max_m * QD_MLP * 2u64)? } catch { metal.Error { message } => fail CliError { message } }
+    defer b_xhat.close()
+    let b_yhat = try { dev.new_buffer(max_m * QD_MLP * 2u64)? } catch { metal.Error { message } => fail CliError { message } }
+    defer b_yhat.close()
+
+    // Text buffers + per-layer cached FP16 K/V (only a few MiB total!).
+    let b_tx = try { dev.new_buffer(text_len * QD_DIM * 4u64)? } catch { metal.Error { message } => fail CliError { message } }
+    defer b_tx.close()
+    let b_tx2 = try { dev.new_buffer(text_len * QD_DIM * 4u64)? } catch { metal.Error { message } => fail CliError { message } }
+    defer b_tx2.close()
+    let b_tq = try { dev.new_buffer(text_len * QD_DIM * 4u64)? } catch { metal.Error { message } => fail CliError { message } }
+    defer b_tq.close()
+    let b_tk = try { dev.new_buffer(text_len * QD_DIM * 4u64)? } catch { metal.Error { message } => fail CliError { message } }
+    defer b_tk.close()
+    let b_tv = try { dev.new_buffer(text_len * QD_DIM * 4u64)? } catch { metal.Error { message } => fail CliError { message } }
+    defer b_tv.close()
+    let b_tgate = try { dev.new_buffer(text_len * QD_MLP * 4u64)? } catch { metal.Error { message } => fail CliError { message } }
+    defer b_tgate.close()
+    let b_tproj = try { dev.new_buffer(text_len * QD_MLP * 4u64)? } catch { metal.Error { message } => fail CliError { message } }
+    defer b_tproj.close()
+
+    let kv_t_bytes = text_len * QD_DIM * 2u64
+    let k_cache = qd_alloc_bufs(dev, QD_LAYERS, kv_t_bytes)?
+    defer { for b in move k_cache { b.close() } }
+    let v_cache = qd_alloc_bufs(dev, QD_LAYERS, kv_t_bytes)?
+    defer { for b in move v_cache { b.close() } }
+
+    // Upload text embeds and compute t=0 modulation row.
+    try { b_tx.write_f32(0u64, text_embeds)? } catch { metal.Error { message } => fail CliError { message } }
+    let t0_sin = qd_timestep_sinusoid(0.0f32)
+    try {
+        b_tsin.write_f32(0u64, t0_sin.view_of())?
+        let cb = queue.new_command_buffer()?
+        let enc = cb.compute_encoder()?
+        qd_bf16_mm(kern, enc, b_tsin, w_t1, b_thid, 1u64, QD_T_EMBED_IN, QD_DIM, 2u32)?
+        qd_bf16_mm(kern, enc, b_thid, w_t2, b_temb, 1u64, QD_DIM, QD_DIM, 2u32)?
+        qd_bf16_mm(kern, enc, b_temb, w_mod, b_mod, 1u64, QD_DIM, QD_MOD_DIM, 0u32)?
+        // txt_in: zero-center RMSNorm -> in_layer (gelu_tanh) -> out_layer
+        let rcfg: [u32; 2] = [QD_DIM.to_u32(), QD_EPS.to_bits()]
+        enc.set_pipeline(kern.p_rms_zc)?
+        enc.set_buffer(0, b_tx, 0)?
+        enc.set_buffer(1, w_txt_norm, 0)?
+        enc.set_buffer(2, b_tx2, 0)?
+        enc.set_u32s(3u64, rcfg)?
+        enc.dispatch(text_len, 1u64, 1u64, 64u64, 1u64, 1u64)?
+        enc.memory_barrier(.Buffers)?
+        qd_bf16_mm(kern, enc, b_tx2, w_txt_in, b_tq, text_len, QD_DIM, QD_DIM, 1u32)?
+        qd_bf16_mm(kern, enc, b_tq, w_txt_out, b_tx, text_len, QD_DIM, QD_DIM, 0u32)?
+        enc.end()?; cb.commit()?; cb.wait()?
+        enc.close(); cb.close()
+    } catch { metal.Error { message } => fail CliError { message: "qimg_dit: text init failed: $message" } }
+
+    // Text-prefix forward ONCE across all 32 blocks (causal, t=0 modulation).
+    for li in 0..QD_LAYERS {
+        if !low_memory {
+            qd_run_text_block(
+                kern, queue, blocks[li], li, text_len, h_lat, w_lat,
+                b_tx, b_tx2, b_tq, b_tk, b_tv, b_tgate, b_tproj, b_xhat, b_yhat,
+                b_mod, k_cache[li], v_cache[li],
+            )?
+        } else {
+            let loaded = qd_load_block(dev, unq, model_dir, layer_map, li)?
+            defer loaded.close()
+            qd_run_text_block(
+                kern, queue, loaded, li, text_len, h_lat, w_lat,
+                b_tx, b_tx2, b_tq, b_tk, b_tv, b_tgate, b_tproj, b_xhat, b_yhat,
+                b_mod, k_cache[li], v_cache[li],
+            )?
+        }
+    }
+
+    // Release text activations before allocating image buffers.
+    let _ = b_tx.length();
+    let b_lat = try { dev.new_buffer(n_img * QD_LATENT_CH * 4u64)? } catch { metal.Error { message } => fail CliError { message } }
+    defer b_lat.close()
+    let b_noise = try { dev.new_buffer(n_img * QD_LATENT_CH * 4u64)? } catch { metal.Error { message } => fail CliError { message } }
+    defer b_noise.close()
+    let init_noise = qimg_initial_noise(seed, n_img)
+    try { b_lat.write_f32(0u64, init_noise.view_of())? } catch { metal.Error { message } => fail CliError { message } }
+
+    let b_ix = try { dev.new_buffer(n_img * QD_DIM * 4u64)? } catch { metal.Error { message } => fail CliError { message } }
+    defer b_ix.close()
+    let b_ix2 = try { dev.new_buffer(n_img * QD_DIM * 4u64)? } catch { metal.Error { message } => fail CliError { message } }
+    defer b_ix2.close()
+    let b_iq = try { dev.new_buffer(n_img * QD_DIM * 4u64)? } catch { metal.Error { message } => fail CliError { message } }
+    defer b_iq.close()
+    let b_ik = try { dev.new_buffer(n_img * QD_DIM * 4u64)? } catch { metal.Error { message } => fail CliError { message } }
+    defer b_ik.close()
+    let b_iv = try { dev.new_buffer(n_img * QD_DIM * 4u64)? } catch { metal.Error { message } => fail CliError { message } }
+    defer b_iv.close()
+    let b_igate = try { dev.new_buffer(n_img * QD_MLP * 4u64)? } catch { metal.Error { message } => fail CliError { message } }
+    defer b_igate.close()
+    let b_iproj = try { dev.new_buffer(n_img * QD_MLP * 4u64)? } catch { metal.Error { message } => fail CliError { message } }
+    defer b_iproj.close()
+
+    let sigmas = qimg_turbo_sigmas()
+    let use_wide = n_img >= 256u64
+    for step in 0..steps {
+        let sigma = sigmas[step]
+        let dt = sigmas[step + 1u64] - sigma
+        let t_sin = qd_timestep_sinusoid(sigma)
+        try {
+            b_tsin.write_f32(0u64, t_sin.view_of())?
+            let cb = queue.new_command_buffer()?
+            let enc = cb.compute_encoder()?
+            qd_bf16_mm(kern, enc, b_tsin, w_t1, b_thid, 1u64, QD_T_EMBED_IN, QD_DIM, 2u32)?
+            qd_bf16_mm(kern, enc, b_thid, w_t2, b_temb, 1u64, QD_DIM, QD_DIM, 0u32)?
+            let n_d: [u32; 1] = [QD_DIM.to_u32()]
+            enc.set_pipeline(kern.p_silu)?
+            enc.set_buffer(0, b_temb, 0)?; enc.set_u32s(1u64, n_d)?
+            enc.dispatch(QD_DIM / 256u64, 1u64, 1u64, 256u64, 1u64, 1u64)?
+            enc.memory_barrier(.Buffers)?
+            qd_bf16_mm(kern, enc, b_temb, w_mod, b_mod, 1u64, QD_DIM, QD_MOD_DIM, 0u32)?
+            qd_bf16_mm(kern, enc, b_temb, w_norm_out, b_scale_out, 1u64, QD_DIM, QD_DIM, 0u32)?
+            qd_bf16_mm(kern, enc, b_lat, w_img_in, b_ix, n_img, QD_LATENT_CH, QD_DIM, 0u32)?
+            enc.end()?; cb.commit()?; cb.wait()?
+            enc.close(); cb.close()
+        } catch { metal.Error { message } => fail CliError { message: "qimg_dit: step $step init failed: $message" } }
+
+        for li in 0..QD_LAYERS {
+            if !low_memory {
+                qd_run_img_block(
+                    kern, queue, blocks[li], step, li, text_len, n_img, h_lat, w_lat, use_wide,
+                    b_ix, b_ix2, b_iq, b_ik, b_iv, b_igate, b_iproj, b_xhat, b_yhat,
+                    b_mod, k_cache[li], v_cache[li],
+                )?
+            } else {
+                let loaded = qd_load_block(dev, unq, model_dir, layer_map, li)?
+                defer loaded.close()
+                qd_run_img_block(
+                    kern, queue, loaded, step, li, text_len, n_img, h_lat, w_lat, use_wide,
+                    b_ix, b_ix2, b_iq, b_ik, b_iv, b_igate, b_iproj, b_xhat, b_yhat,
+                    b_mod, k_cache[li], v_cache[li],
+                )?
+            }
+        }
+
+        // norm_out -> proj_out -> Euler step
+        try {
+            let cb = queue.new_command_buffer()?
+            let enc = cb.compute_encoder()?
+            qd_ln_mod(kern, enc, b_ix, b_scale_out, b_ix2, n_img, QD_DIM, 0u64)?
+            qd_bf16_mm(kern, enc, b_ix2, w_proj_out, b_noise, n_img, QD_DIM, QD_LATENT_CH, 0u32)?
+            let ecfg: [u32; 2] = [(n_img * QD_LATENT_CH).to_u32(), dt.to_bits()]
+            enc.set_pipeline(kern.p_euler)?
+            enc.set_buffer(0, b_lat, 0)?; enc.set_buffer(1, b_noise, 0)?; enc.set_u32s(2u64, ecfg)?
+            enc.dispatch((n_img * QD_LATENT_CH + 255u64) / 256u64, 1u64, 1u64, 256u64, 1u64, 1u64)?
+            enc.memory_barrier(.Buffers)?
+            enc.end()?; cb.commit()?; cb.wait()?
+            enc.close(); cb.close()
+        } catch { metal.Error { message } => fail CliError { message: "qimg_dit: step $step finish failed: $message" } }
+
+        if on_progress {
+            let s1 = step + 1u64
+            qimg_println("{\"event\":\"progress\",\"step\":$s1,\"steps\":$steps}")
+        }
+    }
+
+    unq.close()
+    let total = n_img * QD_LATENT_CH
+    let out = Vec.filled<f32>(total, 0.0f32)
+    let dst = out.slice_mut(0u64, total)
+    try { b_lat.read_f32(0u64, mut dst)? } catch { metal.Error { message } => fail CliError { message } }
+    for i in 0..out.len() {
+        if !out[i].is_finite() {
+            fail CliError { message: "qimg_dit: non-finite latent at index $i" }
+        }
+    }
+    out
+}

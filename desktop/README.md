@@ -26,8 +26,8 @@ make audit
 codesign --verify --deep --strict "dist/Trellis Blood.app"
 ```
 
-`dist/Trellis Blood.app` contains `trellis` (5.1 MiB, 16 system deps),
-`lfm3_blood` (4.4 MiB, 7 system deps) and `trellis-server` (1.2 MiB, 1 system
+`dist/Trellis Blood.app` contains `trellis` (5.2 MiB, 16 system deps),
+`lfm3_blood` (4.8 MiB, 7 system deps) and `trellis-server` (1.2 MiB, 1 system
 dep) in `Contents/MacOS` (24 system-only dependencies total, zero Python, MLX,
 Rune or Pi runtime). The build uses Python, the macOS SDK, the
 Blood compiler and the Apple signing tools. The application uses native
@@ -171,7 +171,7 @@ identifier `com.0xzknw.trellis-blood` are for local use. The build leaves
   currently synchronous on the UI loop) and MCP preference;
   Privacy shows local processing and image autosave; Updates chooses the
   stable/beta channel and runs a strict HTTPS GitHub Releases check.
-  Quantization Studio and `Qwen-Image-2.1` generation remain unavailable.
+  Quantization Studio, `Qwen-Image-2.1 Base` and `--reference-image` editing remain unavailable.
 - Settings → Conversations imports missing tasks from native or Rune v1/v2
   snapshots and manages memories (stored atomically in
   `workspace.json.memories.json`, 64 entries / 4000 characters max). History
@@ -250,10 +250,15 @@ Open **Images** from the More menu or with Command-Shift-G. The app looks
 for local packages in the existing Trellis ImageModels directory. The History
 tab reads PNG records from Generated Images and exports to new PNG files.
 Opening the library does not migrate, delete or rewrite the original files.
-Reference and SVG source checks validate file type and size. On the **Image
-to SVG** tab, selecting an installed `Unlimited-SVG-EXL3-8bpw` checkpoint and
+Reference and SVG source checks validate file type and size. On **Generate an image**, selecting an installed
+`Qwen-Image-2.1-Turbo-EXL3-4bit` checkpoint (with local `text_encoder`, `vae`
+and `processor` weights in the Hugging Face cache) launches `lfm3_blood image`
+through the shared local transport with live step progress (`step/steps`),
+`SIGUSR1` cancellation and automatic History saving (when **Save generated
+images** is enabled). `Base` and reference-image editing remain gated until
+ported natively. The engine command `image-info MODEL_DIR` checks checkpoint
+metadata without running inference. On the **Image to SVG** tab, selecting an installed `Unlimited-SVG-EXL3-8bpw` checkpoint and
 a validated source image launches `lfm3_blood svg` through the shared local
 transport with live token progress, `SIGUSR1` cancellation, code toggle and
-atomic SVG export. **Generate an image** (Qwen-Image-2.1 diffusion) remains
-unavailable without Python/MLX. The engine command `svg-info MODEL_DIR` checks
+atomic SVG export. The engine command `svg-info MODEL_DIR` checks
 checkpoint headers without running inference.

@@ -5,8 +5,10 @@
 #import <Foundation/Foundation.h>
 #import <ImageIO/ImageIO.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 typedef struct {
     uint32_t width;
@@ -168,4 +170,55 @@ void bm_image_close(uint64_t handle) {
     BmDecodedImage *box = (BmDecodedImage *)(uintptr_t)handle;
     if (box->rgb) free(box->rgb);
     free(box);
+}
+
+// Write straight RGBA8 pixels atomically as a PNG via macOS ImageIO.
+// Returns 0 on success, negative on invalid input or write failure.
+int32_t bm_image_write_png_rgba(const uint8_t *path_ptr, size_t path_len,
+                                uint64_t width, uint64_t height,
+                                const uint8_t *rgba_ptr, size_t rgba_len) {
+    if (!path_ptr || path_len == 0 || !rgba_ptr || width == 0 || height == 0) return -1;
+    if (width > 16384 || height > 16384) return -2;
+    uint64_t expected = width * height * 4ULL;
+    if ((uint64_t)rgba_len != expected) return -1;
+    @autoreleasepool {
+        NSString *path = [[NSString alloc] initWithBytes:path_ptr length:path_len encoding:NSUTF8StringEncoding];
+        if (!path.length) return -1;
+        NSString *tmpPath = [path stringByAppendingString:@".part"];
+        CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+        if (!cs) return -3;
+        CGDataProviderRef dp = CGDataProviderCreateWithData(NULL, rgba_ptr, rgba_len, NULL);
+        if (!dp) {
+            CGColorSpaceRelease(cs);
+            return -3;
+        }
+        // Straight (un-premultiplied) RGBA8 matching PIL Image.fromarray("RGBA").
+        CGImageRef img = CGImageCreate(
+            (size_t)width, (size_t)height, 8, 32, (size_t)(width * 4ULL),
+            cs, kCGBitmapByteOrderDefault | kCGImageAlphaLast,
+            dp, NULL, false, kCGRenderingIntentDefault);
+        CGDataProviderRelease(dp);
+        CGColorSpaceRelease(cs);
+        if (!img) return -3;
+        NSURL *tmpUrl = [NSURL fileURLWithPath:tmpPath];
+        CGImageDestinationRef dst = CGImageDestinationCreateWithURL(
+            (__bridge CFURLRef)tmpUrl, CFSTR("public.png"), 1, NULL);
+        if (!dst) {
+            CGImageRelease(img);
+            return -3;
+        }
+        CGImageDestinationAddImage(dst, img, NULL);
+        BOOL ok = CGImageDestinationFinalize(dst);
+        CFRelease(dst);
+        CGImageRelease(img);
+        if (!ok) {
+            unlink(tmpPath.fileSystemRepresentation);
+            return -4;
+        }
+        if (rename(tmpPath.fileSystemRepresentation, path.fileSystemRepresentation) != 0) {
+            unlink(tmpPath.fileSystemRepresentation);
+            return -4;
+        }
+        return 0;
+    }
 }

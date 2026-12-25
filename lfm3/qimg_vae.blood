@@ -1,0 +1,639 @@
+/// Native Metal Qwen-Image-2.1 RGBA VAE decoder (`QwenImage21VAE`).
+/// Matches `mflux` `qwen21_vae/{vae,blocks,qwen21_dup_up,qwen21_vae_config}.py`:
+///   - `LATENTS_MEAN` / `LATENTS_STD` denormalization (64 channels)
+///   - `post_quant_conv` (1x1), `decoder.conv_in` (3x3, pad 1)
+///   - `decoder.mid_block`: resnet0 -> single-head FP32 online FlashAttention -> resnet1
+///   - `decoder.up_blocks.0..4`: 3 resnets each (L2 `ChannelNorm` * sqrt(C) * gamma, SiLU,
+///     3x3 Conv2d), nearest-2x `Resample` + 3x3 Conv2d + `Qwen21DupUp` shortcut (`ft=[2,2,2,1]`)
+///   - Row-strip decoding for Pass 2 (`up_blocks.2..4 + head`, halo=16) on sizes >= 1024
+///   - Non-finite checks on latents and output pixels, atomic PNG write via ImageIO.
+namespace lfm3
+
+const QV_MSL: str = r#"
+#include <metal_stdlib>
+#include <metal_simdgroup_matrix>
+using namespace metal;
+
+static inline float qv_silu(float x) {
+    return x / (1.0f + exp(-x));
+}
+
+// Denormalize latent [H_lat * W_lat, 64]: x = x * std + mean.
+kernel void qv_denorm(
+    device float *x [[buffer(0)]],
+    device const float *mean_b [[buffer(1)]],
+    device const float *std_b [[buffer(2)]],
+    constant uint2 &cfg [[buffer(3)]], // [pixels, channels]
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint c = gid.x, p = gid.y;
+    if (p >= cfg.x || c >= cfg.y) return;
+    ulong idx = ulong(p) * cfg.y + c;
+    x[idx] = x[idx] * std_b[c] + mean_b[c];
+}
+
+// ChannelNorm: (x / max(L2(x), 1e-12)) * sqrt(C) * gamma, with optional SiLU.
+// Grid: (pixels, 1, 1), threadgroup: (64, 1, 1).
+kernel void qv_channel_norm(
+    device const float *x [[buffer(0)]],
+    device const float *gamma [[buffer(1)]],
+    device float *y [[buffer(2)]],
+    constant uint2 &cfg [[buffer(3)]], // [C, apply_silu]
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]]
+) {
+    uint C = cfg.x;
+    uint do_silu = cfg.y;
+    device const float *xr = x + ulong(tgid) * C;
+    device float *yr = y + ulong(tgid) * C;
+    threadgroup float red[64];
+    float acc = 0.0f;
+    for (uint i = tid; i < C; i += 64u) {
+        float v = xr[i];
+        acc += v * v;
+    }
+    red[tid] = acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint s = 32u; s > 0u; s >>= 1u) {
+        if (tid < s) red[tid] += red[tid + s];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    float norm = max(sqrt(red[0]), 1e-12f);
+    float scale = sqrt(float(C)) / norm;
+    for (uint i = tid; i < C; i += 64u) {
+        float v = xr[i] * scale * gamma[i];
+        yr[i] = do_silu ? qv_silu(v) : v;
+    }
+}
+
+// Implicit im2col 3x3 (stride 1, pad 1) or 1x1 NHWC Conv2d via simdgroup_float8x8.
+// Weight layout: [out_c, ksize, ksize, in_c] (exact mflux/MLX NHWC layout).
+// cfg = [H, W, in_c, out_c, ksize, add_residual]
+kernel void qv_conv2d(
+    device const float *x [[buffer(0)]],
+    device const float *w [[buffer(1)]],
+    device const float *b [[buffer(2)]],
+    device float *y [[buffer(3)]],
+    constant uint *cfg [[buffer(4)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint2 g [[threadgroup_position_in_grid]]
+) {
+    uint H = cfg[0], W = cfg[1], C_in = cfg[2], C_out = cfg[3];
+    uint ksize = cfg[4], add_res = cfg[5];
+    uint pixels = H * W;
+    uint m0 = g.y * 32u, n0 = g.x * 32u;
+    uint sgm = (sg >> 1u) * 16u;
+    uint sgn = (sg & 1u) * 16u;
+
+    threadgroup float As[32][16];
+    threadgroup float Bs[32][16];
+    threadgroup float Cs[32][32];
+
+    simdgroup_float8x8 acc00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    uint kk = ksize * ksize;
+    int pad = (ksize == 3u) ? 1 : 0;
+
+    for (uint ky = 0u; ky < ksize; ++ky) {
+        for (uint kx = 0u; kx < ksize; ++kx) {
+            uint w_tap_off = (ky * ksize + kx) * C_in;
+            for (uint k0 = 0u; k0 < C_in; k0 += 16u) {
+                for (uint idx = tid; idx < 512u; idx += 128u) {
+                    uint r = idx >> 4u, c = idx & 15u;
+                    uint gc = k0 + c;
+                    uint p = m0 + r;
+                    float av = 0.0f;
+                    if (p < pixels && gc < C_in) {
+                        int iy = int(p / W) + int(ky) - pad;
+                        int ix = int(p % W) + int(kx) - pad;
+                        if (iy >= 0 && iy < int(H) && ix >= 0 && ix < int(W)) {
+                            av = x[(ulong(iy) * W + uint(ix)) * C_in + gc];
+                        }
+                    }
+                    As[r][c] = av;
+                    uint gn = n0 + r;
+                    Bs[r][c] = (gn < C_out && gc < C_in)
+                        ? w[ulong(gn) * kk * C_in + w_tap_off + gc]
+                        : 0.0f;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                simdgroup_float8x8 a0, a1, b0, b1;
+                simdgroup_load(a0, &As[sgm][0], 16);
+                simdgroup_load(a1, &As[sgm + 8u][0], 16);
+                simdgroup_load(b0, &Bs[sgn][0], 16, ulong2(0, 0), true);
+                simdgroup_load(b1, &Bs[sgn + 8u][0], 16, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(acc00, a0, b0, acc00);
+                simdgroup_multiply_accumulate(acc01, a0, b1, acc01);
+                simdgroup_multiply_accumulate(acc10, a1, b0, acc10);
+                simdgroup_multiply_accumulate(acc11, a1, b1, acc11);
+
+                simdgroup_load(a0, &As[sgm][8], 16);
+                simdgroup_load(a1, &As[sgm + 8u][8], 16);
+                simdgroup_load(b0, &Bs[sgn][8], 16, ulong2(0, 0), true);
+                simdgroup_load(b1, &Bs[sgn + 8u][8], 16, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(acc00, a0, b0, acc00);
+                simdgroup_multiply_accumulate(acc01, a0, b1, acc01);
+                simdgroup_multiply_accumulate(acc10, a1, b0, acc10);
+                simdgroup_multiply_accumulate(acc11, a1, b1, acc11);
+
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+    }
+
+    simdgroup_store(acc00, &Cs[sgm][sgn], 32);
+    simdgroup_store(acc01, &Cs[sgm][sgn + 8u], 32);
+    simdgroup_store(acc10, &Cs[sgm + 8u][sgn], 32);
+    simdgroup_store(acc11, &Cs[sgm + 8u][sgn + 8u], 32);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint idx = tid; idx < 1024u; idx += 128u) {
+        uint r = idx >> 5u, c = idx & 31u;
+        uint p = m0 + r, gc = n0 + c;
+        if (p >= pixels || gc >= C_out) continue;
+        ulong dst = ulong(p) * C_out + gc;
+        float val = Cs[r][c] + b[gc];
+        if (add_res != 0u) y[dst] += val;
+        else y[dst] = val;
+    }
+}
+
+// Single-head full attention over mid_block feature map [pixels, C] from to_qkv [pixels, 3*C].
+// Grid: (pixels, 1, 1), threadgroup: (128, 1, 1).
+kernel void qv_mid_attn(
+    device const float *qkv [[buffer(0)]],
+    device float *out [[buffer(1)]],
+    constant uint2 &cfg [[buffer(2)]], // [pixels, C]
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]]
+) {
+    uint N = cfg.x, C = cfg.y;
+    uint row = tgid;
+    float scale = rsqrt(float(C));
+    device const float *qr = qkv + ulong(row) * 3u * C;
+    threadgroup float red[128];
+    float m = -INFINITY;
+    float l = 0.0f;
+    // Online softmax pass per token (C=1152 -> 9 elements per thread in registers!).
+    float acc[10];
+    uint cnt = (C + 127u) / 128u;
+    for (uint j = 0u; j < cnt; ++j) acc[j] = 0.0f;
+    for (uint t = 0u; t < N; ++t) {
+        device const float *kr = qkv + ulong(t) * 3u * C + C;
+        device const float *vr = kr + C;
+        float part = 0.0f;
+        for (uint c = tid; c < C; c += 128u) part += qr[c] * kr[c];
+        red[tid] = part;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint s = 64u; s > 0u; s >>= 1u) {
+            if (tid < s) red[tid] += red[tid + s];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        float score = red[0] * scale;
+        float mn = max(m, score);
+        float alpha = (l == 0.0f) ? 0.0f : exp(m - mn);
+        float p = exp(score - mn);
+        l = l * alpha + p;
+        for (uint j = 0u; j < cnt; ++j) {
+            uint c = tid + j * 128u;
+            if (c < C) acc[j] = acc[j] * alpha + p * vr[c];
+        }
+        m = mn;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+    device float *orow = out + ulong(row) * C;
+    for (uint j = 0u; j < cnt; ++j) {
+        uint c = tid + j * 128u;
+        if (c < C) orow[c] = acc[j] * inv_l;
+    }
+}
+
+// Nearest-neighbor 2x spatial upsample: [H, W, C] -> [2*H, 2*W, C].
+kernel void qv_upsample2x(
+    device const float *x [[buffer(0)]],
+    device float *y [[buffer(1)]],
+    constant uint3 &cfg [[buffer(2)]], // [H_in, W_in, C]
+    uint3 gid [[thread_position_in_grid]]
+) {
+    uint c = gid.x, ow = gid.y, oh = gid.z;
+    uint H_in = cfg.x, W_in = cfg.y, C = cfg.z;
+    if (c >= C || ow >= W_in * 2u || oh >= H_in * 2u) return;
+    ulong src = (ulong(oh >> 1u) * W_in + (ow >> 1u)) * C + c;
+    ulong dst = (ulong(oh) * (W_in * 2u) + ow) * C + c;
+    y[dst] = x[src];
+}
+
+// Add Qwen21DupUp parameterless shortcut to upsampled output buffer `y`.
+// Verified formula: flat = (((oc * ft + (ft - 1)) * 2) + fh) * 2 + fw; ic = flat / rep.
+kernel void qv_dup_up_add(
+    device const float *orig [[buffer(0)]],
+    device float *y [[buffer(1)]],
+    constant uint *cfg [[buffer(2)]], // [H_in, W_in, in_c, out_c, ft]
+    uint3 gid [[thread_position_in_grid]]
+) {
+    uint oc = gid.x, ow = gid.y, oh = gid.z;
+    uint H_in = cfg[0], W_in = cfg[1], in_c = cfg[2], out_c = cfg[3], ft = cfg[4];
+    if (oc >= out_c || ow >= W_in * 2u || oh >= H_in * 2u) return;
+    uint rep = (out_c * ft * 4u) / in_c;
+    uint fh = oh & 1u, fw = ow & 1u;
+    uint flat = (((oc * ft + (ft - 1u)) * 2u) + fh) * 2u + fw;
+    uint ic = flat / rep;
+    ulong src = (ulong(oh >> 1u) * W_in + (ow >> 1u)) * in_c + ic;
+    ulong dst = (ulong(oh) * (W_in * 2u) + ow) * out_c + oc;
+    y[dst] += orig[src];
+}
+
+kernel void qv_add_inplace(
+    device float *a [[buffer(0)]],
+    device const float *b [[buffer(1)]],
+    constant uint &n [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= n) return;
+    a[gid] += b[gid];
+}
+"#
+
+const QV_MEAN: [f32; 64] = [
+    0.5126f32, 0.7721f32, -0.0631f32, 1.3506f32, -0.7855f32, -2.1025f32, -0.3458f32, 1.3722f32,
+    1.8873f32, -1.7177f32, -0.651f32, 0.2732f32, 0.7562f32, -0.6163f32, -1.0277f32, 3.8363f32,
+    2.021f32, 0.0472f32, 0.932f32, 2.0087f32, 2.4954f32, -0.1391f32, -1.4249f32, 1.8464f32,
+    -0.5236f32, 1.2826f32, 3.7046f32, -1.3035f32, 2.7286f32, -1.4518f32, -1.9036f32, -1.9955f32,
+    -0.0342f32, -1.0265f32, -0.7636f32, 3.0555f32, 0.0746f32, -3.0751f32, -0.107f32, 1.7376f32,
+    -1.0914f32, -1.9435f32, -0.2784f32, -1.368f32, 0.4809f32, -0.4433f32, 0.3764f32, 0.5729f32,
+    -2.0595f32, 1.096f32, -1.326f32, -2.0211f32, -5.0179f32, 0.5275f32, 4.0162f32, 1.8505f32,
+    0.3026f32, 1.9373f32, 1.4937f32, 0.2632f32, 0.5547f32, -1.7121f32, -0.1566f32, 0.0304f32,
+]
+
+const QV_STD: [f32; 64] = [
+    3.2001f32, 3.2936f32, 3.4321f32, 3.0091f32, 3.106f32, 4.0379f32, 4.0705f32, 3.791f32,
+    3.0785f32, 3.65f32, 3.9308f32, 3.0904f32, 2.8778f32, 3.7675f32, 3.732f32, 5.0756f32,
+    3.2864f32, 4.0397f32, 3.1317f32, 4.0443f32, 2.9249f32, 3.9454f32, 3.0988f32, 4.2489f32,
+    3.4896f32, 3.8513f32, 3.9323f32, 3.4719f32, 3.7498f32, 4.283f32, 3.5694f32, 4.2467f32,
+    3.9037f32, 3.2947f32, 5.077f32, 3.5075f32, 3.27f32, 3.4767f32, 2.8063f32, 5.1125f32,
+    3.532f32, 4.7833f32, 3.1284f32, 4.181f32, 3.8527f32, 3.8317f32, 3.5603f32, 4.3867f32,
+    3.9624f32, 4.0168f32, 3.5643f32, 4.055f32, 5.5614f32, 4.2963f32, 4.44f32, 3.4957f32,
+    3.8747f32, 3.7608f32, 3.5735f32, 3.149f32, 3.7662f32, 3.6746f32, 3.4563f32, 3.8161f32,
+]
+
+priv struct QvKernels {
+    p_denorm: metal.Pipeline,
+    p_cnorm: metal.Pipeline,
+    p_conv: metal.Pipeline,
+    p_attn: metal.Pipeline,
+    p_up2: metal.Pipeline,
+    p_dup: metal.Pipeline,
+    p_add: metal.Pipeline,
+}
+
+priv fn QvKernels.close(move k: QvKernels) needs { metal.MetalSys } {
+    k.p_denorm.close(); k.p_cnorm.close(); k.p_conv.close()
+    k.p_attn.close(); k.p_up2.close(); k.p_dup.close(); k.p_add.close()
+}
+
+priv fn qv_pipe(dev: metal.Device, lib: metal.Library, name: str) -> metal.Pipeline needs { metal.MetalSys } fails { CliError } {
+    let f = try { lib.new_function(name)? } catch { metal.Error { message } => fail CliError { message: "qimg_vae: missing kernel $name: $message" } }
+    defer f.close()
+    try { dev.new_pipeline(f)? } catch { metal.Error { message } => fail CliError { message: "qimg_vae: pipeline $name failed: $message" } }
+}
+
+priv fn qv_cnorm(
+    k: QvKernels, queue: metal.Queue, x: metal.Buffer, g: metal.Buffer, y: metal.Buffer,
+    pixels: u64, ch: u64, do_silu: u32,
+) needs { metal.MetalSys } fails { CliError } {
+    try {
+        let cb = queue.new_command_buffer()?
+        let enc = cb.compute_encoder()?
+        let cfg: [u32; 2] = [ch.to_u32(), do_silu]
+        enc.set_pipeline(k.p_cnorm)?
+        enc.set_buffer(0, x, 0)?; enc.set_buffer(1, g, 0)?; enc.set_buffer(2, y, 0)?
+        enc.set_u32s(3u64, cfg)?
+        enc.dispatch(pixels, 1u64, 1u64, 64u64, 1u64, 1u64)?
+        enc.end()?; cb.commit()?; cb.wait()?
+        enc.close(); cb.close()
+    } catch { metal.Error { message } => fail CliError { message: "qimg_vae: channel norm failed: $message" } }
+}
+
+priv fn qv_conv(
+    k: QvKernels, queue: metal.Queue, x: metal.Buffer, w: metal.Buffer, b: metal.Buffer, y: metal.Buffer,
+    h: u64, width: u64, c_in: u64, c_out: u64, ksize: u64, add_res: u32,
+) needs { metal.MetalSys } fails { CliError } {
+    try {
+        let cb = queue.new_command_buffer()?
+        let enc = cb.compute_encoder()?
+        let cfg: [u32; 6] = [h.to_u32(), width.to_u32(), c_in.to_u32(), c_out.to_u32(), ksize.to_u32(), add_res]
+        let pixels = h * width
+        enc.set_pipeline(k.p_conv)?
+        enc.set_buffer(0, x, 0)?; enc.set_buffer(1, w, 0)?; enc.set_buffer(2, b, 0)?; enc.set_buffer(3, y, 0)?
+        enc.set_u32s(4u64, cfg)?
+        enc.dispatch((c_out + 31u64) / 32u64, (pixels + 31u64) / 32u64, 1u64, 128u64, 1u64, 1u64)?
+        enc.end()?; cb.commit()?; cb.wait()?
+        enc.close(); cb.close()
+    } catch { metal.Error { message } => fail CliError { message: "qimg_vae: conv2d failed: $message" } }
+}
+
+priv fn qv_resnet(
+    dev: metal.Device, kern: QvKernels, queue: metal.Queue, st: QdStFile,
+    prefix: str, x: metal.Buffer, h: u64, width: u64, c_in: u64, c_out: u64,
+) -> metal.Buffer needs { metal.MetalSys } fails { CliError } {
+    let pixels = h * width
+    let norm_in_w = qd_load_buf(dev, st, "$prefix.norm1.weight", c_in * 4u64)?; defer norm_in_w.close()
+    let c1_w = qd_load_buf(dev, st, "$prefix.conv1.conv.weight", c_out * 9u64 * c_in * 4u64)?; defer c1_w.close()
+    let c1_b = qd_load_buf(dev, st, "$prefix.conv1.conv.bias", c_out * 4u64)?; defer c1_b.close()
+    let norm_out_w = qd_load_buf(dev, st, "$prefix.norm2.weight", c_out * 4u64)?; defer norm_out_w.close()
+    let c2_w = qd_load_buf(dev, st, "$prefix.conv2.conv.weight", c_out * 9u64 * c_out * 4u64)?; defer c2_w.close()
+    let c2_b = qd_load_buf(dev, st, "$prefix.conv2.conv.bias", c_out * 4u64)?; defer c2_b.close()
+
+    let b_tmp1 = try { dev.new_buffer(pixels * c_in * 4u64)? } catch { metal.Error { message } => fail CliError { message } }
+    defer b_tmp1.close()
+    let b_h = try { dev.new_buffer(pixels * c_out * 4u64)? } catch { metal.Error { message } => fail CliError { message } }
+    defer b_h.close()
+    let b_out = try { dev.new_buffer(pixels * c_out * 4u64)? } catch { metal.Error { message } => fail CliError { message } }
+    errdefer b_out.close()
+
+    qv_cnorm(kern, queue, x, norm_in_w, b_tmp1, pixels, c_in, 1u32)?
+    qv_conv(kern, queue, b_tmp1, c1_w, c1_b, b_h, h, width, c_in, c_out, 3u64, 0u32)?
+    qv_cnorm(kern, queue, b_h, norm_out_w, b_h, pixels, c_out, 1u32)?
+    if c_in != c_out {
+        let sc_w = qd_load_buf(dev, st, "$prefix.conv_shortcut.conv.weight", c_out * c_in * 4u64)?; defer sc_w.close()
+        let sc_b = qd_load_buf(dev, st, "$prefix.conv_shortcut.conv.bias", c_out * 4u64)?; defer sc_b.close()
+        qv_conv(kern, queue, x, sc_w, sc_b, b_out, h, width, c_in, c_out, 1u64, 0u32)?
+        qv_conv(kern, queue, b_h, c2_w, c2_b, b_out, h, width, c_out, c_out, 3u64, 1u32)?
+    } else {
+        qv_conv(kern, queue, b_h, c2_w, c2_b, b_out, h, width, c_out, c_out, 3u64, 0u32)?
+        try {
+            let cb = queue.new_command_buffer()?
+            let enc = cb.compute_encoder()?
+            let total: [u32; 1] = [(pixels * c_out).to_u32()]
+            enc.set_pipeline(kern.p_add)?
+            enc.set_buffer(0, b_out, 0)?; enc.set_buffer(1, x, 0)?; enc.set_u32s(2u64, total)?
+            enc.dispatch((pixels * c_out + 255u64) / 256u64, 1u64, 1u64, 256u64, 1u64, 1u64)?
+            enc.end()?; cb.commit()?; cb.wait()?
+            enc.close(); cb.close()
+        } catch { metal.Error { message } => fail CliError { message } }
+    }
+    b_out
+}
+
+priv fn qv_run_up_block(
+    dev: metal.Device, kern: QvKernels, queue: metal.Queue, st: QdStFile,
+    bi: u64, x_in: metal.Buffer, h: u64, width: u64, c_in: u64, c_out: u64, has_up: bool, ft: u64,
+) -> (metal.Buffer, u64, u64) needs { metal.MetalSys } fails { CliError } {
+    let bp = "decoder.up_blocks.$bi"
+    let cur = qv_resnet(dev, kern, queue, st, "$bp.resnets.0", x_in, h, width, c_in, c_out)?
+    let r1 = qv_resnet(dev, kern, queue, st, "$bp.resnets.1", cur, h, width, c_out, c_out)?
+    cur.close()
+    let r2 = qv_resnet(dev, kern, queue, st, "$bp.resnets.2", r1, h, width, c_out, c_out)?
+    r1.close()
+    if !has_up {
+        return (r2, h, width)
+    }
+    let h2 = h * 2u64
+    let w2 = width * 2u64
+    let up_tmp = try { dev.new_buffer(h2 * w2 * c_out * 4u64)? } catch { metal.Error { message } => { r2.close(); fail CliError { message } } }
+    defer up_tmp.close()
+    let out = try { dev.new_buffer(h2 * w2 * c_out * 4u64)? } catch { metal.Error { message } => { r2.close(); fail CliError { message } } }
+    errdefer out.close()
+    try {
+        let cb = queue.new_command_buffer()?
+        let enc = cb.compute_encoder()?
+        let ucfg: [u32; 3] = [h.to_u32(), width.to_u32(), c_out.to_u32()]
+        enc.set_pipeline(kern.p_up2)?
+        enc.set_buffer(0, r2, 0)?; enc.set_buffer(1, up_tmp, 0)?; enc.set_u32s(2u64, ucfg)?
+        enc.dispatch((c_out + 15u64) / 16u64, (w2 + 15u64) / 16u64, h2, 16u64, 16u64, 1u64)?
+        enc.end()?; cb.commit()?; cb.wait()?
+        enc.close(); cb.close()
+    } catch { metal.Error { message } => { r2.close(); fail CliError { message } } }
+    r2.close()
+
+    let uw = qd_load_buf(dev, st, "$bp.upsampler.conv.weight", c_out * 9u64 * c_out * 4u64)?; defer uw.close()
+    let ub = qd_load_buf(dev, st, "$bp.upsampler.conv.bias", c_out * 4u64)?; defer ub.close()
+    qv_conv(kern, queue, up_tmp, uw, ub, out, h2, w2, c_out, c_out, 3u64, 0u32)?
+    try {
+        let cb = queue.new_command_buffer()?
+        let enc = cb.compute_encoder()?
+        let dcfg: [u32; 5] = [h.to_u32(), width.to_u32(), c_in.to_u32(), c_out.to_u32(), ft.to_u32()]
+        enc.set_pipeline(kern.p_dup)?
+        enc.set_buffer(0, x_in, 0)?; enc.set_buffer(1, out, 0)?; enc.set_u32s(2u64, dcfg)?
+        enc.dispatch((c_out + 15u64) / 16u64, (w2 + 15u64) / 16u64, h2, 16u64, 16u64, 1u64)?
+        enc.end()?; cb.commit()?; cb.wait()?
+        enc.close(); cb.close()
+    } catch { metal.Error { message } => fail CliError { message } }
+    (out, h2, w2)
+}
+
+priv fn qv_run_tail(
+    dev: metal.Device, kern: QvKernels, queue: metal.Queue, st: QdStFile,
+    x_in: metal.Buffer, h: u64, width: u64,
+) -> (metal.Buffer, u64, u64) needs { metal.MetalSys } fails { CliError } {
+    let (b2, h2, w2) = qv_run_up_block(dev, kern, queue, st, 2u64, x_in, h, width, 1152u64, 576u64, true, 2u64)?
+    let (b3, h3, w3) = qv_run_up_block(dev, kern, queue, st, 3u64, b2, h2, w2, 576u64, 288u64, true, 1u64)?
+    b2.close()
+    let (b4, h4, w4) = qv_run_up_block(dev, kern, queue, st, 4u64, b3, h3, w3, 288u64, 144u64, false, 1u64)?
+    b3.close()
+    let pixels = h4 * w4
+    let no_w = qd_load_buf(dev, st, "decoder.norm_out.weight", 144u64 * 4u64)?; defer no_w.close()
+    let co_w = qd_load_buf(dev, st, "decoder.conv_out.conv.weight", 4u64 * 9u64 * 144u64 * 4u64)?; defer co_w.close()
+    let co_b = qd_load_buf(dev, st, "decoder.conv_out.conv.bias", 4u64 * 4u64)?; defer co_b.close()
+    qv_cnorm(kern, queue, b4, no_w, b4, pixels, 144u64, 1u32)?
+    let out = try { dev.new_buffer(pixels * 4u64 * 4u64)? } catch { metal.Error { message } => { b4.close(); fail CliError { message } } }
+    errdefer out.close()
+    qv_conv(kern, queue, b4, co_w, co_b, out, h4, w4, 144u64, 4u64, 3u64, 0u32)?
+    b4.close()
+    (out, h4, w4)
+}
+
+priv fn qv_pixel_u8(v: f32) -> u8 {
+    let u = v * 0.5f32 + 0.5f32
+    let c = if u <= 0.0f32 { 0.0f32 } else if u >= 1.0f32 { 1.0f32 } else { u }
+    (c * 255.0f32).round().to_u8()
+}
+
+/// Decode unpacked FP32 latents `[H_lat * W_lat * 64]` on Metal and atomically
+/// write an RGBA8 PNG to `output_path`.
+pub fn qimg_vae_decode_png(
+    aux_dir: str,
+    latents: [f32],
+    size: u64,
+    output_path: str,
+    dev: metal.Device,
+    queue: metal.Queue,
+) needs { std.sys.Fs, metal.MetalSys } fails { CliError } {
+    let h_lat = size / 16u64
+    let w_lat = size / 16u64
+    let lat_pix = h_lat * w_lat
+    if latents.len() != lat_pix * 64u64 {
+        fail CliError { message: "qimg_vae: latent length mismatch" }
+    }
+    for i in 0..latents.len() {
+        if !latents[i].is_finite() {
+            fail CliError { message: "qimg_vae: non-finite latent at index $i" }
+        }
+    }
+
+    let vae_path = std.path.join(std.path.join(aux_dir, "vae"), "0.safetensors")
+    let st = qd_open_st(vae_path)?
+    defer st.close()
+
+    let opts = metal.CompileOptions.new()
+    defer opts.close()
+    opts.set_fast_math(false)
+    let lib = try { dev.new_library_with_options(QV_MSL, opts)? } catch {
+        metal.Error { message } => fail CliError { message: "qimg_vae: MSL compile failed: $message" },
+    }
+    defer lib.close()
+    let kern = QvKernels {
+        p_denorm: qv_pipe(dev, lib, "qv_denorm")?,
+        p_cnorm: qv_pipe(dev, lib, "qv_channel_norm")?,
+        p_conv: qv_pipe(dev, lib, "qv_conv2d")?,
+        p_attn: qv_pipe(dev, lib, "qv_mid_attn")?,
+        p_up2: qv_pipe(dev, lib, "qv_upsample2x")?,
+        p_dup: qv_pipe(dev, lib, "qv_dup_up_add")?,
+        p_add: qv_pipe(dev, lib, "qv_add_inplace")?,
+    }
+    defer kern.close()
+
+    let b_mean = try { dev.new_buffer(64u64 * 4u64)? } catch { metal.Error { message } => fail CliError { message } }
+    defer b_mean.close()
+    let b_std = try { dev.new_buffer(64u64 * 4u64)? } catch { metal.Error { message } => fail CliError { message } }
+    defer b_std.close()
+    let b_lat = try { dev.new_buffer(lat_pix * 64u64 * 4u64)? } catch { metal.Error { message } => fail CliError { message } }
+    defer b_lat.close()
+    try {
+        b_mean.write_f32(0u64, QV_MEAN)?
+        b_std.write_f32(0u64, QV_STD)?
+        b_lat.write_f32(0u64, latents)?
+        let cb = queue.new_command_buffer()?
+        let enc = cb.compute_encoder()?
+        let dcfg: [u32; 2] = [lat_pix.to_u32(), 64u32]
+        enc.set_pipeline(kern.p_denorm)?
+        enc.set_buffer(0, b_lat, 0)?; enc.set_buffer(1, b_mean, 0)?; enc.set_buffer(2, b_std, 0)?
+        enc.set_u32s(3u64, dcfg)?
+        enc.dispatch(4u64, (lat_pix + 15u64) / 16u64, 1u64, 16u64, 16u64, 1u64)?
+        enc.end()?; cb.commit()?; cb.wait()?
+        enc.close(); cb.close()
+    } catch { metal.Error { message } => fail CliError { message } }
+
+    // post_quant_conv (1x1) -> conv_in (3x3)
+    let pq_w = qd_load_buf(dev, st, "post_quant_conv.conv.weight", 64u64 * 64u64 * 4u64)?; defer pq_w.close()
+    let pq_b = qd_load_buf(dev, st, "post_quant_conv.conv.bias", 64u64 * 4u64)?; defer pq_b.close()
+    let b_pq = try { dev.new_buffer(lat_pix * 64u64 * 4u64)? } catch { metal.Error { message } => fail CliError { message } }
+    defer b_pq.close()
+    qv_conv(kern, queue, b_lat, pq_w, pq_b, b_pq, h_lat, w_lat, 64u64, 64u64, 1u64, 0u32)?
+
+    let ci_w = qd_load_buf(dev, st, "decoder.conv_in.conv.weight", 1152u64 * 9u64 * 64u64 * 4u64)?; defer ci_w.close()
+    let ci_b = qd_load_buf(dev, st, "decoder.conv_in.conv.bias", 1152u64 * 4u64)?; defer ci_b.close()
+    let b_mid0 = try { dev.new_buffer(lat_pix * 1152u64 * 4u64)? } catch { metal.Error { message } => fail CliError { message } }
+    qv_conv(kern, queue, b_pq, ci_w, ci_b, b_mid0, h_lat, w_lat, 64u64, 1152u64, 3u64, 0u32)?
+
+    // mid_block: resnet0 -> attention -> resnet1
+    let m0 = qv_resnet(dev, kern, queue, st, "decoder.mid_block.resnets.0", b_mid0, h_lat, w_lat, 1152u64, 1152u64)?
+    b_mid0.close()
+    let ma_norm_w = qd_load_buf(dev, st, "decoder.mid_block.attentions.0.norm.weight", 1152u64 * 4u64)?; defer ma_norm_w.close()
+    let ma_qkv_w = qd_load_buf(dev, st, "decoder.mid_block.attentions.0.to_qkv.weight", 3456u64 * 1152u64 * 4u64)?; defer ma_qkv_w.close()
+    let ma_qkv_b = qd_load_buf(dev, st, "decoder.mid_block.attentions.0.to_qkv.bias", 3456u64 * 4u64)?; defer ma_qkv_b.close()
+    let ma_proj_w = qd_load_buf(dev, st, "decoder.mid_block.attentions.0.proj.weight", 1152u64 * 1152u64 * 4u64)?; defer ma_proj_w.close()
+    let ma_proj_b = qd_load_buf(dev, st, "decoder.mid_block.attentions.0.proj.bias", 1152u64 * 4u64)?; defer ma_proj_b.close()
+    let b_an = try { dev.new_buffer(lat_pix * 1152u64 * 4u64)? } catch { metal.Error { message } => { m0.close(); fail CliError { message } } }
+    let b_qkv = try { dev.new_buffer(lat_pix * 3456u64 * 4u64)? } catch { metal.Error { message } => { m0.close(); b_an.close(); fail CliError { message } } }
+    qv_cnorm(kern, queue, m0, ma_norm_w, b_an, lat_pix, 1152u64, 0u32)?
+    qv_conv(kern, queue, b_an, ma_qkv_w, ma_qkv_b, b_qkv, h_lat, w_lat, 1152u64, 3456u64, 1u64, 0u32)?
+    try {
+        let cb = queue.new_command_buffer()?
+        let enc = cb.compute_encoder()?
+        let acfg: [u32; 2] = [lat_pix.to_u32(), 1152u32]
+        enc.set_pipeline(kern.p_attn)?
+        enc.set_buffer(0, b_qkv, 0)?; enc.set_buffer(1, b_an, 0)?; enc.set_u32s(2u64, acfg)?
+        enc.dispatch(lat_pix, 1u64, 1u64, 128u64, 1u64, 1u64)?
+        enc.end()?; cb.commit()?; cb.wait()?
+        enc.close(); cb.close()
+    } catch { metal.Error { message } => { m0.close(); b_an.close(); b_qkv.close(); fail CliError { message } } }
+    b_qkv.close()
+    qv_conv(kern, queue, b_an, ma_proj_w, ma_proj_b, m0, h_lat, w_lat, 1152u64, 1152u64, 1u64, 1u32)?
+    b_an.close()
+    let m1 = qv_resnet(dev, kern, queue, st, "decoder.mid_block.resnets.1", m0, h_lat, w_lat, 1152u64, 1152u64)?
+    m0.close()
+
+    // Up blocks 0 and 1 (low resolution, high channels).
+    let (u0, h0, w0) = qv_run_up_block(dev, kern, queue, st, 0u64, m1, h_lat, w_lat, 1152u64, 1152u64, true, 2u64)?
+    m1.close()
+    let (u1, h1, w1) = qv_run_up_block(dev, kern, queue, st, 1u64, u0, h0, w0, 1152u64, 1152u64, true, 2u64)?
+    u0.close()
+
+    // Pass 2: direct at 512/768, exact row-strip decoding (halo=16) for >= 1024.
+    let rgba = Vec.filled<u8>(size * size * 4u64, 255u8)
+    if size < 1024u64 {
+        let (out_b, oh, ow) = qv_run_tail(dev, kern, queue, st, u1, h1, w1)?
+        u1.close()
+        if oh != size || ow != size {
+            out_b.close()
+            fail CliError { message: "qimg_vae: unexpected decoded shape ${ow}x${oh}" }
+        }
+        let n_f = oh * ow * 4u64
+        let px_f = Vec.filled<f32>(n_f, 0.0f32)
+        try { out_b.read_f32(0u64, mut px_f.slice_mut(0u64, n_f))? } catch {
+            metal.Error { message } => { out_b.close(); fail CliError { message } },
+        }
+        out_b.close()
+        for i in 0..n_f {
+            if !px_f[i].is_finite() {
+                fail CliError { message: "qimg_vae: non-finite decoded pixel at index $i" }
+            }
+            rgba[i] = qv_pixel_u8(px_f[i])
+        }
+    } else {
+        let strip_h: u64 = if size >= 2048u64 { 32u64 } else { 64u64 }
+        let halo: u64 = 16u64
+        let scale: u64 = 4u64 // up_blocks 2 & 3 each double resolution
+        let u1_row_f = w1 * 1152u64
+        let u1_cpu = Vec.filled<f32>(h1 * u1_row_f, 0.0f32)
+        try { u1.read_f32(0u64, mut u1_cpu.slice_mut(0u64, h1 * u1_row_f))? } catch {
+            metal.Error { message } => { u1.close(); fail CliError { message } },
+        }
+        u1.close()
+        let top = 0u64
+        while top < h1 {
+            let bot = if top + strip_h < h1 { top + strip_h } else { h1 }
+            let a = if top > halo { top - halo } else { 0u64 }
+            let b = if bot + halo < h1 { bot + halo } else { h1 }
+            let sh = b - a
+            let strip_len = sh * u1_row_f
+            let b_in = try { dev.new_buffer(strip_len * 4u64)? } catch { metal.Error { message } => fail CliError { message } }
+            try { b_in.write_f32(0u64, u1_cpu.slice(a * u1_row_f, strip_len))? } catch {
+                metal.Error { message } => { b_in.close(); fail CliError { message } },
+            }
+            let (out_s, osh, osw) = qv_run_tail(dev, kern, queue, st, b_in, sh, w1)?
+            b_in.close()
+            if osw != size || osh != sh * scale {
+                out_s.close()
+                fail CliError { message: "qimg_vae: unexpected strip shape ${osw}x${osh}" }
+            }
+            let skip_rows = (top - a) * scale
+            let keep_rows = (bot - top) * scale
+            let keep_f = keep_rows * size * 4u64
+            let px_s = Vec.filled<f32>(keep_f, 0.0f32)
+            try { out_s.read_f32(skip_rows * size * 4u64, mut px_s.slice_mut(0u64, keep_f))? } catch {
+                metal.Error { message } => { out_s.close(); fail CliError { message } },
+            }
+            out_s.close()
+            let dst_off = top * scale * size * 4u64
+            for i in 0..keep_f {
+                if !px_s[i].is_finite() {
+                    fail CliError { message: "qimg_vae: non-finite decoded pixel in strip at $i" }
+                }
+                rgba[dst_off + i] = qv_pixel_u8(px_s[i])
+            }
+            top = bot
+        }
+    }
+
+    try { metal.write_png_rgba(output_path, size, size, rgba.view_of())? } catch {
+        metal.Error { message } => fail CliError { message: "qimg_vae: PNG write failed: $message" },
+    }
+}

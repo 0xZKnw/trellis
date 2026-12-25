@@ -1,0 +1,204 @@
+/// Non-blocking child-process driver for `lfm3_blood image` (pure Blood + Metal
+/// Qwen-Image-2.1 Turbo text-to-image). Mirrors `svg_driver.blood`: reuses the
+/// single shared desktop `Transport` (unloading any idle Agent engine first),
+/// parses JSONL events via `image_decode_event`, updates progress (`step/steps`),
+/// persists results via `image_store_result`, and supports SIGUSR1 cancellation.
+namespace trellis
+
+priv fn image_new_uuid(mut s: App) -> str needs { std.sys.Random } {
+    let id = decision_server_key()
+    if image_uuid_valid(id.clone()) { return id }
+    s.image.next_id += 1u64
+    let seed = s.image.seed ^ (s.image.next_id.wrapping_mul(0x9E37_79B9_7F4A_7C15u64))
+    let hex = "0123456789abcdef"
+    let out = ""
+    for i in 0..16u64 {
+        if i == 4u64 || i == 6u64 || i == 8u64 || i == 10u64 { out.push("-") }
+        let b = ((seed >> ((i % 8u64) * 8u64)) ^ i.wrapping_mul(37u64)).to_u8()
+        let hi = (b >> 4u8).to_u64()
+        let lo = (b & 15u8).to_u64()
+        out.push(hex[hi..hi + 1u64])
+        out.push(hex[lo..lo + 1u64])
+    }
+    out
+}
+
+priv fn image_now_apple_secs() -> f64 needs { std.sys.Clock } {
+    (std.sys.Clock.wall().ns.to_f64() / 1_000_000_000.0) - 978_307_200.0
+}
+
+priv fn image_cleanup_pending(mut s: App) needs { std.sys.Fs } {
+    if !s.image.pending_path.is_empty() {
+        let _ = try { std.sys.Fs.remove(s.image.pending_path.clone())? } catch { std.sys.IoError { .. } => () }
+    }
+    s.image.pending_path = ""
+    s.image.pending_id = ""
+}
+
+/// Apply one JSONL line from `lfm3_blood image` to `s.image`.
+/// Returns `"continue"`, `"done"`, `"error"`, or `"invalid"`.
+pub fn image_driver_event(mut s: App, line: str, created_at: f64) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let (ev, err) = image_decode_event(line)
+    if !err.is_empty() {
+        s.image.error = err
+        return "invalid"
+    }
+    if ev.event == "loaded" {
+        s.image.status = tr(s, "Encodage du prompt…", "Encoding prompt…")
+        return "continue"
+    }
+    if ev.event == "progress" {
+        if ev.has_step { s.image.completed = ev.step }
+        if ev.has_steps { s.image.total = ev.steps }
+        let k = s.image.completed
+        let n = s.image.total
+        s.image.status = if n > 0u64 {
+            tr(s, "Débruitage… ${k}/${n}", "Denoising… ${k}/${n}")
+        } else {
+            tr(s, "Débruitage…", "Denoising…")
+        }
+        return "continue"
+    }
+    if ev.event == "done" {
+        let path = if ev.has_path && !ev.path.is_empty() { ev.path.clone() } else { s.image.pending_path.clone() }
+        if path.is_empty() {
+            s.image.error = tr(s, "Le moteur image n’a renvoyé aucun fichier.", "The image engine returned no output file.")
+            s.image.status = ""
+            return "error"
+        }
+        let id = s.image.pending_id.clone()
+        s.image.finalizing = true
+        let store_err = if !id.is_empty() && image_uuid_valid(id.clone()) {
+            image_store_result(mut s, path.clone(), id, created_at)
+        } else {
+            s.image.result_path = path.clone()
+            s.image.result_saved = ""
+            s.image.result_seed = if ev.has_seed { ev.seed } else { s.image.seed }
+            s.image.result_is_edit = image_editing(s)
+            ""
+        }
+        s.image.finalizing = false
+        s.image.pending_path = ""
+        s.image.pending_id = ""
+        if !store_err.is_empty() {
+            s.image.error = store_err
+            s.image.status = ""
+            return "error"
+        }
+        let final_path = if !s.image.result_saved.is_empty() { s.image.result_saved.clone() } else { s.image.result_path.clone() }
+        let name = img_basename(final_path)
+        s.image.error = ""
+        s.image.status = tr(s, "Image prête : ${name}", "Image ready: ${name}")
+        return "done"
+    }
+    if ev.event == "error" {
+        let msg = if ev.has_message && !ev.message.is_empty() {
+            ev.message.clone()
+        } else {
+            tr(s, "Le moteur image a échoué.", "The image engine failed.")
+        }
+        s.image.error = msg
+        s.image.status = ""
+        return "error"
+    }
+    s.image.error = tr(s, "Événement image inattendu.", "Unexpected image event.")
+    "invalid"
+}
+
+fn image_driver_begin(mut s: App, mut t: Transport) -> bool needs { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+    if s.readonly || s.busy || s.serving || s.image.running || s.svg.running { return false }
+    if !image_can_start(s) { return false }
+    if !s.image_supported {
+        s.image.error = image_requirement(s.prefs.french)
+        return false
+    }
+    if !image_backend_available(s) {
+        s.image.error = image_backend_requirement(s.prefs.french)
+        return false
+    }
+    if s.image.folder.is_empty() {
+        s.image.error = tr(s, "Modèle Qwen-Image-2.1 Turbo introuvable.", "Qwen-Image-2.1 Turbo model not found.")
+        return false
+    }
+    let out_dir = s.image_history_dir.clone()
+    if out_dir.is_empty() {
+        s.image.error = tr(s, "Dossier d’historique image non configuré.", "Image history directory is not configured.")
+        return false
+    }
+    let mk_ok = try { std.sys.Fs.make_dir_all(out_dir.clone())?; true } catch { std.sys.IoError { .. } => false }
+    if !mk_ok {
+        s.image.error = tr(s, "Dossier d’historique image inaccessible.", "Image history directory is inaccessible.")
+        return false
+    }
+    unload(mut s, mut t)
+    let id = image_new_uuid(mut s)
+    let output = img_join(out_dir, ".pending-${id}.png")
+    let raw_args = image_engine_arguments(s, s.image.folder.clone(), output.clone())
+    let argv = Vec.with_capacity<str>(raw_args.len() + 1u64)
+    argv.push(s.engine_path.clone())
+    for a in raw_args { argv.push(a.clone()) }
+    s.image.pending_id = id
+    s.image.pending_path = output
+    s.image.result_saved = ""
+    s.image.result_path = ""
+    s.image.completed = 0u64
+    s.image.total = image_steps(s)
+    s.image.error = ""
+    s.image.status = tr(s, "Chargement de Qwen-Image-2.1 Turbo…", "Loading Qwen-Image-2.1 Turbo…")
+    if !transport_svg_open(mut t, s.engine_path.clone(), argv) {
+        image_cleanup_pending(mut s)
+        s.image.running = false
+        s.image.status = ""
+        s.image.error = if t.error.is_empty() {
+            tr(s, "Impossible de lancer le moteur image.", "Could not start the image engine.")
+        } else {
+            t.error.clone()
+        }
+        return false
+    }
+    s.image.running = true
+    true
+}
+
+fn image_driver_abort(mut s: App, mut t: Transport) needs { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+    if !s.image.running { return }
+    s.image.running = false
+    s.image.finalizing = false
+    s.image.status = tr(s, "Génération annulée.", "Generation cancelled.")
+    transport_cancel(mut t)
+    transport_close(mut t)
+    image_cleanup_pending(mut s)
+}
+
+fn image_driver_pump(mut s: App, mut t: Transport) needs { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+    if !s.image.running { return }
+    let terminal = false
+    let now_s = image_now_apple_secs()
+    for _ in 0..128 {
+        let .Some(line) = transport_poll(mut t) else { break }
+        let outcome = image_driver_event(mut s, line, now_s)
+        if outcome != "continue" {
+            terminal = true
+            break
+        }
+    }
+    if terminal {
+        s.image.running = false
+        image_cleanup_pending(mut s)
+        transport_close(mut t)
+        return
+    }
+    if !t.running {
+        s.image.running = false
+        if s.image.error.is_empty() {
+            s.image.error = if !t.error.is_empty() {
+                t.error.clone()
+            } else {
+                tr(s, "Le moteur image s’est arrêté avant la fin.", "The image engine exited before finishing.")
+            }
+        }
+        s.image.status = ""
+        image_cleanup_pending(mut s)
+        transport_close(mut t)
+    }
+}

@@ -130,7 +130,7 @@ curl -sN http://127.0.0.1:8787/v1/chat/completions \
   - `images` / `text_only` : activés dynamiquement lorsque le moteur expose `images_supported: true` (Qwen4 / Cyber-Frost BF16, NemoChonk Pixtral EXL3, Muse-Glimmer 1.5 ViT-G/14 EXL3). Supporte OpenAI `content` en tableau (`image_url` data URLs, max 8 par message) et Ollama `images[]`.
   - `logit_bias: true` : jusqu'à 1 024 entrées `{token_id: bias}` dans `[-100, 100]` (désactive DFlash2/MTP/sortie compacte Muse ; compatible `temperature: 0`).
   - `multiple_choices: true` : `n` dans `1..=4` en mode non-streaming (`stream: true` + `n > 1` refusé), exécution séquentielle avec cumul `usage`.
-  - Les embeddings restent actuellement à `false`.
+  - `embeddings` / `chat` : lorsque le serveur charge `LFM2.5-Embedding-350M` (`BF16`, Metal 4 MPP `matmul2d`), il expose `POST /v1/embeddings` (sortie `float` ou `base64` f32 LE, paramètre `dimensions`), `POST /api/embed`, `POST /api/embeddings` et `/api/show` (`["embedding"]`), et refuse les routes de chat en `400 unsupported_feature`. Sur les modèles de chat, les routes d’embedding renvoient `400 unsupported_feature`.
 
 ### Limites par défaut
 
@@ -207,7 +207,7 @@ dérive de protocole, `request_id` inattendu ou événement inconnu donne
   enfant n'est récolté qu'à l'arrêt du serveur.
 - Le streaming interroge le tube du bridge par pas de 5 ms pendant un tour actif
   (pas de thread par connexion ; le tube n'est pas enregistré dans le reactor).
-- Pas de TLS, pas d'accès réseau externe, pas d'embeddings.
+- Pas de TLS, pas d'accès réseau externe.
 - La boucle HTTP reste disponible pendant les calculs. `/health` indique
   `busy` et `waiting`. Les réponses générées ferment la connexion après
   écriture. Pour différer le statut HTTP avec le reactor Blood 0.0.22, le

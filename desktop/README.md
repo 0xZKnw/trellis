@@ -26,8 +26,10 @@ make audit
 codesign --verify --deep --strict "dist/Trellis Blood.app"
 ```
 
-`dist/Trellis Blood.app` contains `trellis`, `lfm3_blood` and
-`trellis-server` in `Contents/MacOS`. The build uses Python, the macOS SDK, the
+`dist/Trellis Blood.app` contains `trellis` (5.1 MiB, 16 system deps),
+`lfm3_blood` (4.4 MiB, 7 system deps) and `trellis-server` (1.2 MiB, 1 system
+dep) in `Contents/MacOS` (24 system-only dependencies total, zero Python, MLX,
+Rune or Pi runtime). The build uses Python, the macOS SDK, the
 Blood compiler and the Apple signing tools. The application uses native
 Blood executables and macOS system frameworks. The audit checks linked
 libraries, runtime search paths and unexpected Mach-O files. It does not
@@ -77,7 +79,11 @@ identifier `com.0xzknw.trellis-blood` are for local use. The build leaves
   Targets and drafts have separate lists. Weights are not included.
   With **Load model on startup** enabled, the bridge starts once the window
   opens. You can also load a model from the library, apply a context limit
-  from the inspector, or send a message to load the selected model. The
+  from the inspector, or send a message to load the selected model.
+  Vision-capable engines accept PNG/JPEG/WebP attachments in the composer
+  (up to 5 MiB raw each, max 8 per message) via `images[]`, and
+  `reasoning_effort` (`off`/`low`/`medium`/`high`/`xhigh`) is configurable
+  in Settings. The
   bridge uses one JSON line per request or event. The UI rejects an
   incompatible handshake. Idle unloading applies to a ready desktop engine.
   Generation, tool approval and local server activity suspend the timer.
@@ -155,11 +161,17 @@ identifier `com.0xzknw.trellis-blood` are for local use. The build leaves
   width. Models & memory adds Battery, Balanced and Performance presets
   (context 4096/8192/32768 clamped to the model capacity, 1m/5m/15m idle unload
   and memory saving for Battery), startup model, idle unload and memory saving.
-  General holds language and resume-last-task settings. macOS notification
-  delivery, automatic calibration and the floating palette are unavailable.
-  Connections holds the session Hugging Face token field and MCP preference;
+  General holds language, resume-last-task, native macOS background
+  notifications (`UNUserNotificationCenter`), the native `NSStatusItem`
+  menu bar item and the global `⌥⇧Space` show/hide hotkey (`Carbon`
+  HIToolbox, no Accessibility permission prompt). Automatic MTP
+  calibration remains unavailable.
+  Connections holds the session Hugging Face token field, the direct
+  HTTPS Hugging Face repo downloader (`NSURLSession`, strict HTTPS-only,
+  currently synchronous on the UI loop) and MCP preference;
   Privacy shows local processing and image autosave; Updates chooses the
-  stable/beta channel. Online updates and model downloads are unavailable.
+  stable/beta channel and runs a strict HTTPS GitHub Releases check.
+  Quantization Studio and `Qwen-Image-2.1` generation remain unavailable.
 - Settings → Conversations imports missing tasks from native or Rune v1/v2
   snapshots and manages memories (stored atomically in
   `workspace.json.memories.json`, 64 entries / 4000 characters max). History

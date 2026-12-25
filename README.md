@@ -49,6 +49,7 @@ and answer share this budget. Request a smaller allocation with
 | Mistral 5 Nano (`turboderp` / `WynnD QAD`) | 327,680 | DSA + prefix cache | `reasoning_effort`, `tool_calls`, `json_schema`, stdio MCP (`set_mcp`), native Metal EXL3 Pixtral vision (`lfm3/nano_vision.blood`, 30 layers streamed; 0 audio tensors in local exports) |
 | Qwen4 and Cyber-Frost 35B | 262,144 | QSA (40/40 resident on 24 GiB Macs via 18 GiB auto budget) | opt-in MTP (`--mtp`, `set_mtp`), `reasoning_effort`, `tool_calls`, `json_schema`, stdio MCP (`set_mcp`), native BF16 Metal vision + interleaved M-RoPE (`lfm3/q4_vision.blood`) |
 | Muse-Glimmer 1.5 30B | 32,768 | 2,048-slot sliding ring; global every 4th layer; FP16 KV | `reasoning_effort`, prefix reuse, `Mul1Mpp`, native Metal EXL3 vision (`lfm3/muse_vision.blood`, 50 layers streamed) |
+| LFM2.5-Embedding-350M | — | Bidirectional BF16, Metal 4 MPP `matmul2d` `32×64` | Native embeddings (`/v1/embeddings` float & base64, `/api/embed`, `/api/embeddings`) |
 | Unlimited-SVG 8 bpw | — | DeepEncoder SAM + CLIP-L + DeepSeek-V2 MoE | Image-to-SVG byte-for-byte identical to Rust (`test_rgba.png`: 8.87 s cold M5) |
 
 These limits describe allocation and admission. Full-window `262k`/`327k` quality
@@ -652,6 +653,34 @@ To reproduce with the Round-5 executable saved as `PREVIOUS_BINARY`:
   --compare "$PREVIOUS_BINARY" \
   --dflash2 "$DRAFT_DIR" --include-target --runs 6 --desktop --power AC
 ```
+
+### Speed parity vs Rust (`mlxl3-rs`), 2026-12-25 (`7c8d013`)
+
+Apple M5, 24 GiB, AC power, `lowpowermode=0`, `--context-length 4096`. Paired run via
+`bench_rust_vs_blood.py` (`exit 0`). Blood uses Metal 4 MPP `bfloat` `matmul2d`
+(`32×64`) for `LFM2.5-Embedding-350M`, fused `Q4Ple.prepare_step`/`encode` and
+`q4_accumulate_8`, GPU checked argmax (`lfm3/gpu_argmax.blood`) for greedy
+Qwen4/Nemo decode, and cached 1-phase 3-span loading (`pool_load_nano_3span_fast`)
+for WynnD QAD.
+
+| Model | Decode Blood / Rust (tok/s) | Prefill Blood / Rust (tok/s) | Load Blood / Rust (s) | Verdict |
+| --- | ---: | ---: | ---: | :---: |
+| LFM3-1.7B-5bpw | 99.80 / 83.43 (119.6%) | 2070.0 / 1379.8 (150.0%) | 0.50 / 0.36 | VALIDÉ |
+| LFM3-1.7B-8bpw | 65.62 / 63.75 (102.9%) | 2028.6 / 1065.2 (190.4%) | 0.54 / 0.43 | VALIDÉ |
+| Qwen4-35B-v3 | 36.00 / 35.98 (100.1%) | 281.3 / 144.4 (194.8%) | 2.30 / 2.87 | VALIDÉ |
+| Cyber-Frost-35B-v2 | 36.31 / 35.90 (101.1%) | 281.9 / 229.3 (123.0%) | 2.36 / 2.98 | VALIDÉ |
+| Nemo-turboderp | 23.14 / 21.70 (106.6%) | 88.1 / 26.2 (336.2%) | 0.71 / 2.83 | VALIDÉ |
+| Nemo-WynnD-QAD | 22.43 / 21.66 (103.5%) | 86.7 / 25.7 (337.3%) | 0.72 / 0.98 | VALIDÉ |
+| LFM2.5-Embed-350M (8×3) | 36.0 ms / 63.1 ms | 4671.2 / 2662.8 (175.4%) | 0.21 / 0.19 | VALIDÉ |
+| Muse-Glimmer-1.5 | 3.97 / — | 31.7 / — | 1.82 / — | *Blood only* |
+
+`mlxl3-rs` reports `native chat does not support model type "muse_glimmer"`.
+On Cyber-Frost prefill, `mlxl3-rs` reused a prefix cache hit (`pre_ptok: 83`)
+while Blood evaluated all 596 tokens cold. Post-optimization parity checks:
+`lfm3` 206/206 PASS, Qwen4 `top1=8482, kl=8.19e-6`, Cyber-Frost `top1=8482,
+top5=5/5, kl=2.55e-5, rms=0.035`, Nemo turboderp & WynnD QAD exact 10/10
+greedy IDs, and `LFM2.5-Embedding-350M` cosine similarity vs Rust
+`0.9999925`–`0.9999936`.
 
 ## Layout
 

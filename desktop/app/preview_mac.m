@@ -1,6 +1,7 @@
 // Native host for the single preview surface declared by Blood. All routing,
 // source selection and layout are owned by the conversation view.
 #import <AppKit/AppKit.h>
+#import <Carbon/Carbon.h>
 #import <Foundation/Foundation.h>
 #import <UserNotifications/UserNotifications.h>
 #import <WebKit/WebKit.h>
@@ -232,6 +233,25 @@ uint32_t trellis_mac_notify_post(const uint8_t *title, uint64_t titleLen,
 
 static NSStatusItem *gStatusItem;
 static TrellisMenuTarget *gMenuTarget;
+static EventHotKeyRef gHotKeyRef;
+
+static OSStatus trellis_hotkey_handler(EventHandlerCallRef next, EventRef event, void *data) {
+    (void)next;
+    (void)event;
+    (void)data;
+    if (!gMenuTarget || !gMenuTarget.window) return noErr;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        NSWindow *w = gMenuTarget.window;
+        if (!w) return;
+        if (w.isVisible && [NSApp isActive]) {
+            [w orderOut:nil];
+        } else {
+            [w makeKeyAndOrderFront:nil];
+            [NSApp activateIgnoringOtherApps:YES];
+        }
+    });
+    return noErr;
+}
 
 void trellis_mac_menubar_install(uint64_t host) {
     @autoreleasepool {
@@ -260,6 +280,12 @@ void trellis_mac_menubar_install(uint64_t host) {
         [menu addItem:[NSMenuItem separatorItem]];
         [menu addItem:quitItem];
         gStatusItem.menu = menu;
+
+        // Global ⌥⇧Space hotkey (Carbon HIToolbox; no Accessibility prompt).
+        EventTypeSpec spec = { kEventClassKeyboard, kEventHotKeyPressed };
+        InstallApplicationEventHandler(&trellis_hotkey_handler, 1, &spec, NULL, NULL);
+        EventHotKeyID hkID = { 'TRBL', 1u };
+        RegisterEventHotKey(kVK_Space, optionKey | shiftKey, hkID, GetApplicationEventTarget(), 0, &gHotKeyRef);
     }
 }
 

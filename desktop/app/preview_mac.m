@@ -1,8 +1,12 @@
 // Native host for the single preview surface declared by Blood. All routing,
 // source selection and layout are owned by the conversation view.
 #import <AppKit/AppKit.h>
+#import <Foundation/Foundation.h>
+#import <UserNotifications/UserNotifications.h>
 #import <WebKit/WebKit.h>
+#include <fcntl.h>
 #include <stdint.h>
+#include <unistd.h>
 
 extern void *blood_mac_nswindow(uint64_t host);
 
@@ -160,5 +164,225 @@ void trellis_code_present(uint64_t host, const uint8_t *key, uint64_t keyLen,
         activePreview.frame = frame;
         activePreview.web.frame = NSOffsetRect(rect, -NSMinX(mask), -NSMinY(mask));
         if (fresh) [activePreview loadPage:source];
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Native macOS system hooks (UserNotifications, NSStatusItem, NSURLSession)
+// ---------------------------------------------------------------------------
+
+uint32_t trellis_mac_notify_request(void) {
+    @autoreleasepool {
+        if (![[NSBundle mainBundle] bundleIdentifier]) return 0u;
+        UNUserNotificationCenter *center = [UNUserNotificationCenter currentNotificationCenter];
+        [center requestAuthorizationWithOptions:(UNAuthorizationOptionAlert | UNAuthorizationOptionSound)
+                            completionHandler:^(BOOL granted, NSError * _Nullable error) {
+            (void)granted;
+            (void)error;
+        }];
+        return 1u;
+    }
+}
+
+uint32_t trellis_mac_notify_post(const uint8_t *title, uint64_t titleLen,
+                                 const uint8_t *body, uint64_t bodyLen,
+                                 const uint8_t *ident, uint64_t identLen) {
+    @autoreleasepool {
+        if (![[NSBundle mainBundle] bundleIdentifier]) return 0u;
+        if ([NSApp isActive]) return 0u;
+        NSString *t = [[NSString alloc] initWithBytes:title length:titleLen encoding:NSUTF8StringEncoding] ?: @"Trellis Blood";
+        NSString *b = [[NSString alloc] initWithBytes:body length:bodyLen encoding:NSUTF8StringEncoding] ?: @"";
+        NSString *i = [[NSString alloc] initWithBytes:ident length:identLen encoding:NSUTF8StringEncoding] ?: [[NSUUID UUID] UUIDString];
+        UNMutableNotificationContent *content = [UNMutableNotificationContent new];
+        content.title = t;
+        content.body = b;
+        content.sound = [UNNotificationSound defaultSound];
+        UNNotificationRequest *req = [UNNotificationRequest requestWithIdentifier:i content:content trigger:nil];
+        [[UNUserNotificationCenter currentNotificationCenter] addNotificationRequest:req withCompletionHandler:^(NSError * _Nullable error) {
+            (void)error;
+        }];
+        return 1u;
+    }
+}
+
+@interface TrellisMenuTarget : NSObject
+@property(nonatomic, weak) NSWindow *window;
+- (void)showApp:(id)sender;
+- (void)hideApp:(id)sender;
+- (void)quitApp:(id)sender;
+@end
+
+@implementation TrellisMenuTarget
+- (void)showApp:(id)sender {
+    (void)sender;
+    if (self.window) {
+        [self.window makeKeyAndOrderFront:nil];
+    }
+    [NSApp activateIgnoringOtherApps:YES];
+}
+- (void)hideApp:(id)sender {
+    (void)sender;
+    if (self.window) [self.window orderOut:nil];
+}
+- (void)quitApp:(id)sender {
+    (void)sender;
+    [NSApp terminate:nil];
+}
+@end
+
+static NSStatusItem *gStatusItem;
+static TrellisMenuTarget *gMenuTarget;
+
+void trellis_mac_menubar_install(uint64_t host) {
+    @autoreleasepool {
+        if (gStatusItem || !host) return;
+        NSWindow *window = (__bridge NSWindow *)blood_mac_nswindow(host);
+        if (!window) return;
+        gMenuTarget = [TrellisMenuTarget new];
+        gMenuTarget.window = window;
+        gStatusItem = [[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength];
+        NSImage *img = [NSImage imageWithSystemSymbolName:@"sparkles" accessibilityDescription:@"Trellis Blood"];
+        if (img) {
+            img.template = YES;
+            gStatusItem.button.image = img;
+        } else {
+            gStatusItem.button.title = @"T";
+        }
+        NSMenu *menu = [[NSMenu alloc] initWithTitle:@"Trellis Blood"];
+        NSMenuItem *showItem = [[NSMenuItem alloc] initWithTitle:@"Afficher Trellis Blood" action:@selector(showApp:) keyEquivalent:@""];
+        showItem.target = gMenuTarget;
+        NSMenuItem *hideItem = [[NSMenuItem alloc] initWithTitle:@"Masquer" action:@selector(hideApp:) keyEquivalent:@""];
+        hideItem.target = gMenuTarget;
+        NSMenuItem *quitItem = [[NSMenuItem alloc] initWithTitle:@"Quitter" action:@selector(quitApp:) keyEquivalent:@"q"];
+        quitItem.target = gMenuTarget;
+        [menu addItem:showItem];
+        [menu addItem:hideItem];
+        [menu addItem:[NSMenuItem separatorItem]];
+        [menu addItem:quitItem];
+        gStatusItem.menu = menu;
+    }
+}
+
+@interface TrellisHttpsDelegate : NSObject <NSURLSessionDataDelegate, NSURLSessionTaskDelegate>
+@property(nonatomic) int fd;
+@property(nonatomic) uint64_t received;
+@property(nonatomic) uint64_t maxBytes;
+@property(nonatomic) int32_t statusCode;
+@property(nonatomic) int32_t failCode;
+@property(nonatomic, strong) dispatch_semaphore_t done;
+@end
+
+@implementation TrellisHttpsDelegate
+- (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task
+willPerformHTTPRedirection:(NSHTTPURLResponse *)response
+        newRequest:(NSURLRequest *)request
+ completionHandler:(void (^)(NSURLRequest * _Nullable))completionHandler {
+    (void)session;
+    (void)task;
+    (void)response;
+    // Refuse downgrading HTTPS redirects to plain HTTP.
+    if ([request.URL.scheme.lowercaseString isEqualToString:@"https"]) {
+        completionHandler(request);
+    } else {
+        self.failCode = -1;
+        completionHandler(nil);
+    }
+}
+- (void)URLSession:(NSURLSession *)session dataTask:(NSURLSessionDataTask *)dataTask
+didReceiveResponse:(NSURLResponse *)response
+ completionHandler:(void (^)(NSURLSessionResponseDisposition))completionHandler {
+    (void)session;
+    (void)dataTask;
+    if ([response isKindOfClass:NSHTTPURLResponse.class]) {
+        self.statusCode = (int32_t)((NSHTTPURLResponse *)response).statusCode;
+    }
+    completionHandler(NSURLSessionResponseAllow);
+}
+- (void)URLSession:(NSURLSession *)session dataTask:(NSURLSessionDataTask *)dataTask
+    didReceiveData:(NSData *)data {
+    (void)session;
+    if (self.failCode != 0) {
+        [dataTask cancel];
+        return;
+    }
+    if (data.length > self.maxBytes - self.received) {
+        self.failCode = -2;
+        [dataTask cancel];
+        return;
+    }
+    const uint8_t *ptr = (const uint8_t *)data.bytes;
+    size_t left = (size_t)data.length;
+    while (left > 0) {
+        ssize_t w = write(self.fd, ptr, left);
+        if (w <= 0) {
+            self.failCode = -3;
+            [dataTask cancel];
+            return;
+        }
+        ptr += w;
+        left -= (size_t)w;
+        self.received += (uint64_t)w;
+    }
+}
+- (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task
+didCompleteWithError:(NSError *)error {
+    (void)session;
+    (void)task;
+    if (error && self.failCode == 0) {
+        self.failCode = -4;
+    }
+    dispatch_semaphore_signal(self.done);
+}
+@end
+
+// Strict HTTPS-only bounded atomic GET into outPath.
+// Returns HTTP status (>0) or negative error: -1 bad URL/redirect, -2 too large, -3 I/O, -4 network/timeout.
+int32_t trellis_mac_https_get(const uint8_t *urlBytes, uint64_t urlLen,
+                              const uint8_t *tokBytes, uint64_t tokLen,
+                              const uint8_t *outBytes, uint64_t outLen,
+                              uint64_t maxBytes) {
+    @autoreleasepool {
+        if (!urlBytes || !urlLen || !outBytes || !outLen || maxBytes == 0) return -1;
+        NSString *urlStr = [[NSString alloc] initWithBytes:urlBytes length:urlLen encoding:NSUTF8StringEncoding];
+        NSURL *url = urlStr ? [NSURL URLWithString:urlStr] : nil;
+        if (!url || ![url.scheme.lowercaseString isEqualToString:@"https"] || !url.host.length) return -1;
+        NSString *outPath = [[NSString alloc] initWithBytes:outBytes length:outLen encoding:NSUTF8StringEncoding];
+        if (!outPath.length) return -1;
+        NSString *tmpPath = [outPath stringByAppendingString:@".part"];
+        int fd = open(tmpPath.fileSystemRepresentation, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
+        if (fd < 0) return -3;
+
+        TrellisHttpsDelegate *del = [TrellisHttpsDelegate new];
+        del.fd = fd;
+        del.maxBytes = maxBytes;
+        del.done = dispatch_semaphore_create(0);
+
+        NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+        cfg.timeoutIntervalForRequest = 30.0;
+        cfg.timeoutIntervalForResource = 1800.0;
+        NSURLSession *session = [NSURLSession sessionWithConfiguration:cfg delegate:del delegateQueue:nil];
+        NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
+        [req setValue:@"Trellis-Blood/0.1.0" forHTTPHeaderField:@"User-Agent"];
+        if (tokBytes && tokLen > 0) {
+            NSString *tok = [[NSString alloc] initWithBytes:tokBytes length:tokLen encoding:NSUTF8StringEncoding];
+            if (tok.length > 0 && ![tok containsString:@"\r"] && ![tok containsString:@"\n"]) {
+                [req setValue:[@"Bearer " stringByAppendingString:tok] forHTTPHeaderField:@"Authorization"];
+            }
+        }
+        NSURLSessionDataTask *task = [session dataTaskWithRequest:req];
+        [task resume];
+        dispatch_semaphore_wait(del.done, DISPATCH_TIME_FOREVER);
+        [session finishTasksAndInvalidate];
+        close(fd);
+
+        if (del.failCode != 0) {
+            unlink(tmpPath.fileSystemRepresentation);
+            return del.failCode;
+        }
+        if (rename(tmpPath.fileSystemRepresentation, outPath.fileSystemRepresentation) != 0) {
+            unlink(tmpPath.fileSystemRepresentation);
+            return -3;
+        }
+        return del.statusCode > 0 ? del.statusCode : -4;
     }
 }

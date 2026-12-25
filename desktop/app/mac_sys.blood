@@ -1,0 +1,184 @@
+/// Native macOS system service bindings (UserNotifications, NSStatusItem,
+/// strict HTTPS-only NSURLSession). Linked against Apple system frameworks
+/// only via `preview_mac.m`; never invoked inside pure CPU unit tests.
+namespace trellis
+
+extern service MacSys {
+    fn notify_request() -> u32 = "trellis_mac_notify_request"
+    fn notify_post(title: [u8], body: [u8], ident: [u8]) -> u32 = "trellis_mac_notify_post"
+    fn menubar_install(host: u64) = "trellis_mac_menubar_install"
+    fn https_get(url: [u8], token: [u8], out_path: [u8], max_bytes: u64) -> i32 = "trellis_mac_https_get"
+}
+
+const MAC_UPDATER_JSON_MAX: u64 = 2_000_000u64
+const MAC_HF_API_MAX: u64 = 8_000_000u64
+const MAC_HF_FILE_MAX: u64 = 16_000_000_000u64
+
+priv fn mac_hf_char_ok(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        || b == '.' || b == '_' || b == '-'
+}
+
+pub fn mac_hf_repo_valid(repo: str) -> bool {
+    let parts = repo.split("/")
+    if parts.len() != 2u64 { return false }
+    let owner = parts[0]
+    let name = parts[1]
+    if owner.is_empty() || name.is_empty() || owner == "." || owner == ".." || name == "." || name == ".." {
+        return false
+    }
+    if owner.len() > 96u64 || name.len() > 160u64 { return false }
+    for i in 0..owner.len() { if !mac_hf_char_ok(owner.byte(i)) { return false } }
+    for i in 0..name.len() { if !mac_hf_char_ok(name.byte(i)) { return false } }
+    true
+}
+
+pub fn mac_hf_filename_allowed(rel: str) -> bool {
+    if rel.is_empty() || rel.len() > 240u64 || rel.starts_with("/") || rel.starts_with(".") { return false }
+    if rel.contains("..") || rel.contains("\\") || rel.contains("\r") || rel.contains("\n") { return false }
+    let parts = rel.split("/")
+    if parts.len() > 4u64 { return false }
+    for i in 0..parts.len() {
+        let seg = parts[i]
+        if seg.is_empty() || seg == "." || seg == ".." { return false }
+        for j in 0..seg.len() {
+            if !mac_hf_char_ok(seg.byte(j)) { return false }
+        }
+    }
+    let low = std.text.lower(rel.clone())
+    low.ends_with(".json") || low.ends_with(".safetensors") || low.ends_with(".jinja")
+        || low.ends_with(".txt") || low.ends_with(".md")
+}
+
+priv fn mac_read_bounded_str(path: str, max_bytes: u64) -> Option<str> needs { std.sys.Fs } {
+    let raw = try { std.sys.Fs.read_regular_bounded(path, max_bytes)? } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    try { .Some(std.text.from_utf8_slice(raw.view_of())?) } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+fn mac_check_updates(mut s: App) needs { MacSys, std.sys.Fs, std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.is_empty() { return }
+    let tmp_dir = "$home/Library/Application Support/io.trellis.blood"
+    let _ = try { std.sys.Fs.make_dir_all(tmp_dir)?; true } catch { std.sys.IoError { .. } => false }
+    let out_path = "$tmp_dir/releases-check.json"
+    let url = "https://api.github.com/repos/0xZKnw/trellis-blood/releases"
+    let code = MacSys.https_get(url, "", out_path, MAC_UPDATER_JSON_MAX)
+    if code == 404i32 {
+        code = MacSys.https_get("https://api.github.com/repos/$UPDATER_REPO/releases", "", out_path, MAC_UPDATER_JSON_MAX)
+    }
+    if code != 200i32 {
+        s.update_status = if code > 0i32 {
+            tr(s, "Vérification impossible (HTTP $code).", "Update check failed (HTTP $code).")
+        } else {
+            tr(s, "Vérification impossible (réseau ou délai dépassé).", "Update check failed (network or timeout).")
+        }
+        s.dirty = true
+        return
+    }
+    let .Some(body) = mac_read_bounded_str(out_path, MAC_UPDATER_JSON_MAX) else {
+        s.update_status = tr(s, "Réponse de mise à jour illisible.", "Unreadable update response.")
+        s.dirty = true
+        return
+    }
+    let _ = try { std.sys.Fs.remove(out_path)?; true } catch { std.sys.IoError { .. } => false }
+    let found = updater_apply_check(mut s, body)
+    if !found && s.update_status.is_empty() {
+        s.update_status = tr(s, "Trellis Blood est à jour.", "Trellis Blood is up to date.")
+    }
+    s.dirty = true
+}
+
+priv fn mac_parent_dir(path: str) -> str {
+    let i = path.len()
+    while i > 0u64 {
+        i -= 1u64
+        if path.byte(i) == 47u8 { return path[0..i].clone() }
+    }
+    ""
+}
+
+fn mac_hf_download_repo(mut s: App, repo_raw: str) needs { MacSys, std.sys.Fs, std.sys.Env } {
+    let repo = repo_raw.trim().clone()
+    if !mac_hf_repo_valid(repo) {
+        s.hf_download_status = tr(s, "Identifiant Hugging Face invalide (attendu : auteur/modèle).", "Invalid Hugging Face repo ID (expected: owner/model).")
+        return
+    }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.is_empty() { return }
+    let parts = repo.split("/")
+    let folder = parts[1].clone()
+    let models_root = "$home/Library/Application Support/io.mlxl3.desktop/Models"
+    let stage = "$models_root/$folder.part"
+    let target = "$models_root/$folder"
+    let exists = try { std.sys.Fs.exists(target)? } catch { std.sys.IoError { .. } => false }
+    if exists {
+        s.hf_download_status = tr(s, "Le dossier $folder existe déjà dans Modèles.", "Folder $folder already exists in Models.")
+        return
+    }
+    let _ = try { std.sys.Fs.make_dir_all(stage)?; true } catch { std.sys.IoError { .. } => false }
+    let api_path = "$stage/.hf-meta.json"
+    let api_url = "https://huggingface.co/api/models/$repo"
+    let code = MacSys.https_get(api_url, s.hf_token, api_path, MAC_HF_API_MAX)
+    if code != 200i32 {
+        s.hf_download_status = if code > 0i32 {
+            tr(s, "Téléchargement refusé par Hugging Face (HTTP $code).", "Hugging Face request failed (HTTP $code).")
+        } else {
+            tr(s, "Erreur réseau lors de la lecture du dépôt Hugging Face.", "Network error while reading Hugging Face repository.")
+        }
+        return
+    }
+    let .Some(meta_text) = mac_read_bounded_str(api_path, MAC_HF_API_MAX) else {
+        s.hf_download_status = tr(s, "Métadonnées Hugging Face illisibles.", "Unreadable Hugging Face metadata.")
+        return
+    }
+    let _ = try { std.sys.Fs.remove(api_path)?; true } catch { std.sys.IoError { .. } => false }
+    let doc = try { std.json.decode_value_bytes(meta_text, 32)? } catch {
+        std.json.Bad { .. } => {
+            s.hf_download_status = tr(s, "JSON Hugging Face invalide.", "Invalid Hugging Face JSON.")
+            return
+        }
+    }
+    let files: Vec<str> = []
+    if doc.get_view("siblings") is .Some(sibs) && sibs.is_array() {
+        for i in 0..sibs.len() {
+            if sibs.at_view(i) is .Some(item) && item.get_view("rfilename") is .Some(rv) {
+                if rv.as_str() is .Some(rel) && mac_hf_filename_allowed(rel) {
+                    files.push(rel.clone())
+                }
+            }
+        }
+    }
+    if files.is_empty() {
+        s.hf_download_status = tr(s, "Aucun fichier compatible trouvé dans $repo.", "No compatible files found in $repo.")
+        return
+    }
+    let downloaded: u64 = 0u64
+    for i in 0..files.len() {
+        let rel = files[i].clone()
+        let dst = "$stage/$rel"
+        let parent = mac_parent_dir(dst)
+        if !parent.is_empty() {
+            let _ = try { std.sys.Fs.make_dir_all(parent)?; true } catch { std.sys.IoError { .. } => false }
+        }
+        let url = "https://huggingface.co/$repo/resolve/main/$rel"
+        let fcode = MacSys.https_get(url, s.hf_token, dst, MAC_HF_FILE_MAX)
+        if fcode != 200i32 {
+            s.hf_download_status = tr(s, "Échec sur $rel (HTTP $fcode).", "Failed downloading $rel (HTTP $fcode).")
+            return
+        }
+        downloaded += 1u64
+    }
+    let renamed = try { std.sys.Fs.rename(stage, target)?; true } catch { std.sys.IoError { .. } => false }
+    if !renamed {
+        s.hf_download_status = tr(s, "Impossible de finaliser $folder.", "Could not finalize $folder.")
+        return
+    }
+    discover(mut s, home)
+    s.hf_repo_input = ""
+    s.hf_download_status = tr(s, "Modèle $folder téléchargé ($downloaded fichier(s)).", "Downloaded $folder ($downloaded file(s)).")
+    s.dirty = true
+}

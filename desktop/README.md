@@ -167,11 +167,11 @@ identifier `com.0xzknw.trellis-blood` are for local use. The build leaves
   HIToolbox, no Accessibility permission prompt). Automatic MTP
   calibration remains unavailable.
   Connections holds the session Hugging Face token field, the direct
-  HTTPS Hugging Face repo downloader (`NSURLSession`, strict HTTPS-only,
-  currently synchronous on the UI loop) and MCP preference;
+  asynchronous HTTPS Hugging Face repo downloader (`NSURLSession`, strict
+  HTTPS-only, live file/byte progress and Cancel) and MCP preference;
   Privacy shows local processing and image autosave; Updates chooses the
-  stable/beta channel and runs a strict HTTPS GitHub Releases check.
-  Quantization Studio, `Qwen-Image-2.1 Base` and `--reference-image` editing remain unavailable.
+  stable/beta channel and runs a strict HTTPS asynchronous GitHub Releases check.
+  Quantization Studio and `--reference-image` editing remain unavailable.
 - Settings → Conversations imports missing tasks from native or Rune v1/v2
   snapshots and manages memories (stored atomically in
   `workspace.json.memories.json`, 64 entries / 4000 characters max). History
@@ -250,12 +250,14 @@ Open **Images** from the More menu or with Command-Shift-G. The app looks
 for local packages in the existing Trellis ImageModels directory. The History
 tab reads PNG records from Generated Images and exports to new PNG files.
 Opening the library does not migrate, delete or rewrite the original files.
-Reference and SVG source checks validate file type and size. On **Generate an image**, selecting an installed
+Reference and SVG source checks validate file type and size. On **Generate an image** (Turbo-only), selecting an installed
 `Qwen-Image-2.1-Turbo-EXL3-4bit` checkpoint (with local `text_encoder`, `vae`
 and `processor` weights in the Hugging Face cache) launches `lfm3_blood image`
 through the shared local transport with live step progress (`step/steps`),
 `SIGUSR1` cancellation and automatic History saving (when **Save generated
-images** is enabled). `Base` and reference-image editing remain gated until
+images** is enabled). Missing Turbo or Unlimited-SVG packages download
+asynchronously via strict HTTPS-only `NSURLSession` with live progress,
+SHA-256 verification and Cancel. Reference-image editing remains gated until
 ported natively. The engine command `image-info MODEL_DIR` checks checkpoint
 metadata without running inference. On the **Image to SVG** tab, selecting an installed `Unlimited-SVG-EXL3-8bpw` checkpoint and
 a validated source image launches `lfm3_blood svg` through the shared local

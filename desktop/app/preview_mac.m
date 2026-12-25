@@ -412,3 +412,269 @@ int32_t trellis_mac_https_get(const uint8_t *urlBytes, uint64_t urlLen,
         return del.statusCode > 0 ? del.statusCode : -4;
     }
 }
+
+// ---------------------------------------------------------------------------
+// Async strict HTTPS-only bounded atomic GET pool (non-blocking for UI loop).
+// ---------------------------------------------------------------------------
+
+@interface TrellisHttpsJob : NSObject <NSURLSessionDataDelegate, NSURLSessionTaskDelegate>
+@property(nonatomic) int fd;
+@property(nonatomic) uint64_t received;
+@property(nonatomic) uint64_t expected;
+@property(nonatomic) uint64_t maxBytes;
+@property(nonatomic) int32_t statusCode;
+@property(nonatomic) int32_t failCode;
+@property(nonatomic) BOOL done;
+@property(nonatomic) BOOL cancelled;
+@property(nonatomic, copy) NSString *tmpPath;
+@property(nonatomic, copy) NSString *outPath;
+@property(nonatomic, strong) NSURLSession *session;
+@property(nonatomic, strong) NSURLSessionDataTask *task;
+@end
+
+static NSLock *trellis_https_lock(void) {
+    static NSLock *lock = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ lock = [NSLock new]; });
+    return lock;
+}
+
+static NSMutableDictionary<NSNumber *, TrellisHttpsJob *> *trellis_https_jobs(void) {
+    static NSMutableDictionary<NSNumber *, TrellisHttpsJob *> *jobs = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ jobs = [NSMutableDictionary new]; });
+    return jobs;
+}
+
+static uint32_t gTrellisHttpsNextId = 1;
+
+@implementation TrellisHttpsJob
+- (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task
+willPerformHTTPRedirection:(NSHTTPURLResponse *)response
+        newRequest:(NSURLRequest *)request
+ completionHandler:(void (^)(NSURLRequest * _Nullable))completionHandler {
+    (void)session;
+    (void)task;
+    (void)response;
+    NSLock *lock = trellis_https_lock();
+    [lock lock];
+    BOOL aborted = self.cancelled || self.failCode != 0;
+    if (!aborted && ![request.URL.scheme.lowercaseString isEqualToString:@"https"]) {
+        self.failCode = -1;
+        aborted = YES;
+    }
+    [lock unlock];
+    completionHandler(aborted ? nil : request);
+}
+
+- (void)URLSession:(NSURLSession *)session dataTask:(NSURLSessionDataTask *)dataTask
+didReceiveResponse:(NSURLResponse *)response
+ completionHandler:(void (^)(NSURLSessionResponseDisposition))completionHandler {
+    (void)session;
+    (void)dataTask;
+    NSLock *lock = trellis_https_lock();
+    [lock lock];
+    if (self.cancelled) {
+        [lock unlock];
+        completionHandler(NSURLSessionResponseCancel);
+        return;
+    }
+    if ([response isKindOfClass:NSHTTPURLResponse.class]) {
+        self.statusCode = (int32_t)((NSHTTPURLResponse *)response).statusCode;
+    }
+    int64_t exp = response.expectedContentLength;
+    self.expected = exp > 0 ? (uint64_t)exp : 0;
+    [lock unlock];
+    completionHandler(NSURLSessionResponseAllow);
+}
+
+- (void)URLSession:(NSURLSession *)session dataTask:(NSURLSessionDataTask *)dataTask
+    didReceiveData:(NSData *)data {
+    (void)session;
+    NSLock *lock = trellis_https_lock();
+    [lock lock];
+    if (self.cancelled || self.failCode != 0 || self.fd < 0) {
+        [lock unlock];
+        [dataTask cancel];
+        return;
+    }
+    if (data.length > self.maxBytes - self.received) {
+        self.failCode = -2;
+        [lock unlock];
+        [dataTask cancel];
+        return;
+    }
+    const uint8_t *ptr = (const uint8_t *)data.bytes;
+    size_t left = (size_t)data.length;
+    int fd = self.fd;
+    while (left > 0) {
+        ssize_t w = write(fd, ptr, left);
+        if (w <= 0) {
+            self.failCode = -3;
+            [lock unlock];
+            [dataTask cancel];
+            return;
+        }
+        ptr += w;
+        left -= (size_t)w;
+        self.received += (uint64_t)w;
+    }
+    [lock unlock];
+}
+
+- (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task
+didCompleteWithError:(NSError *)error {
+    (void)task;
+    NSLock *lock = trellis_https_lock();
+    [lock lock];
+    int fd = self.fd;
+    self.fd = -1;
+    BOOL cancelled = self.cancelled;
+    int32_t fail = self.failCode;
+    if (error && fail == 0) {
+        fail = cancelled ? -5 : -4;
+        self.failCode = fail;
+    }
+    NSString *tmpPath = self.tmpPath;
+    NSString *outPath = self.outPath;
+    if (fd >= 0) close(fd);
+    if (!cancelled && fail == 0) {
+        if (rename(tmpPath.fileSystemRepresentation, outPath.fileSystemRepresentation) != 0) {
+            unlink(tmpPath.fileSystemRepresentation);
+            self.failCode = -3;
+        }
+    } else if (tmpPath.length) {
+        unlink(tmpPath.fileSystemRepresentation);
+    }
+    self.done = YES;
+    self.task = nil;
+    self.session = nil;
+    [lock unlock];
+    [session finishTasksAndInvalidate];
+}
+@end
+
+// Starts an async strict HTTPS-only bounded atomic GET.
+// Returns handle (> 0) or 0 on immediate validation/I/O error.
+uint32_t trellis_mac_https_start(const uint8_t *urlBytes, uint64_t urlLen,
+                                 const uint8_t *tokBytes, uint64_t tokLen,
+                                 const uint8_t *outBytes, uint64_t outLen,
+                                 uint64_t maxBytes) {
+    @autoreleasepool {
+        if (!urlBytes || !urlLen || !outBytes || !outLen || maxBytes == 0) return 0;
+        NSString *urlStr = [[NSString alloc] initWithBytes:urlBytes length:urlLen encoding:NSUTF8StringEncoding];
+        NSURL *url = urlStr ? [NSURL URLWithString:urlStr] : nil;
+        if (!url || ![url.scheme.lowercaseString isEqualToString:@"https"] || !url.host.length) return 0;
+        NSString *outPath = [[NSString alloc] initWithBytes:outBytes length:outLen encoding:NSUTF8StringEncoding];
+        if (!outPath.length) return 0;
+        NSString *tmpPath = [outPath stringByAppendingString:@".part"];
+        int fd = open(tmpPath.fileSystemRepresentation, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
+        if (fd < 0) return 0;
+
+        TrellisHttpsJob *job = [TrellisHttpsJob new];
+        job.fd = fd;
+        job.maxBytes = maxBytes;
+        job.tmpPath = tmpPath;
+        job.outPath = outPath;
+
+        NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+        cfg.timeoutIntervalForRequest = 30.0;
+        cfg.timeoutIntervalForResource = 1800.0;
+        NSURLSession *session = [NSURLSession sessionWithConfiguration:cfg delegate:job delegateQueue:nil];
+        NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
+        [req setValue:@"Trellis-Blood/0.1.0" forHTTPHeaderField:@"User-Agent"];
+        if (tokBytes && tokLen > 0) {
+            NSString *tok = [[NSString alloc] initWithBytes:tokBytes length:tokLen encoding:NSUTF8StringEncoding];
+            if (tok.length > 0 && ![tok containsString:@"\r"] && ![tok containsString:@"\n"]) {
+                [req setValue:[@"Bearer " stringByAppendingString:tok] forHTTPHeaderField:@"Authorization"];
+            }
+        }
+        NSURLSessionDataTask *task = [session dataTaskWithRequest:req];
+        job.session = session;
+        job.task = task;
+
+        NSLock *lock = trellis_https_lock();
+        [lock lock];
+        uint32_t handle = gTrellisHttpsNextId++;
+        if (gTrellisHttpsNextId == 0) gTrellisHttpsNextId = 1;
+        trellis_https_jobs()[@(handle)] = job;
+        [lock unlock];
+
+        [task resume];
+        return handle;
+    }
+}
+
+// 0 = running, >0 = HTTP status done, -1 bad URL/redirect, -2 too large, -3 I/O, -4 network, -5 cancelled, -6 unknown handle.
+int32_t trellis_mac_https_poll(uint32_t handle) {
+    if (handle == 0) return -6;
+    NSLock *lock = trellis_https_lock();
+    [lock lock];
+    TrellisHttpsJob *job = trellis_https_jobs()[@(handle)];
+    int32_t res = -6;
+    if (job) {
+        if (!job.done) res = 0;
+        else if (job.failCode != 0) res = job.failCode;
+        else res = job.statusCode > 0 ? job.statusCode : -4;
+    }
+    [lock unlock];
+    return res;
+}
+
+uint64_t trellis_mac_https_received(uint32_t handle) {
+    if (handle == 0) return 0;
+    NSLock *lock = trellis_https_lock();
+    [lock lock];
+    TrellisHttpsJob *job = trellis_https_jobs()[@(handle)];
+    uint64_t n = job ? job.received : 0;
+    [lock unlock];
+    return n;
+}
+
+uint64_t trellis_mac_https_expected(uint32_t handle) {
+    if (handle == 0) return 0;
+    NSLock *lock = trellis_https_lock();
+    [lock lock];
+    TrellisHttpsJob *job = trellis_https_jobs()[@(handle)];
+    uint64_t n = job ? job.expected : 0;
+    [lock unlock];
+    return n;
+}
+
+void trellis_mac_https_cancel(uint32_t handle) {
+    if (handle == 0) return;
+    NSURLSession *session = nil;
+    NSURLSessionDataTask *task = nil;
+    NSLock *lock = trellis_https_lock();
+    [lock lock];
+    NSMutableDictionary<NSNumber *, TrellisHttpsJob *> *jobs = trellis_https_jobs();
+    TrellisHttpsJob *job = jobs[@(handle)];
+    if (job) {
+        job.cancelled = YES;
+        if (job.failCode == 0) job.failCode = -5;
+        if (job.fd >= 0) { close(job.fd); job.fd = -1; }
+        if (job.tmpPath.length) unlink(job.tmpPath.fileSystemRepresentation);
+        task = job.task;
+        session = job.session;
+        job.task = nil;
+        job.session = nil;
+        [jobs removeObjectForKey:@(handle)];
+    }
+    [lock unlock];
+    [task cancel];
+    [session invalidateAndCancel];
+}
+
+void trellis_mac_https_release(uint32_t handle) {
+    if (handle == 0) return;
+    NSLock *lock = trellis_https_lock();
+    [lock lock];
+    NSMutableDictionary<NSNumber *, TrellisHttpsJob *> *jobs = trellis_https_jobs();
+    TrellisHttpsJob *job = jobs[@(handle)];
+    BOOL stillRunning = job && !job.done;
+    if (job && !stillRunning) {
+        [jobs removeObjectForKey:@(handle)];
+    }
+    [lock unlock];
+    if (stillRunning) trellis_mac_https_cancel(handle);
+}

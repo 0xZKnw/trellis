@@ -85,7 +85,7 @@ checkpoint and checks auxiliary weight availability (`text_encoder`, `vae`,
 rotations, cached `t=0` text-prefix K/V, barrier-free `simd_sum` FlashAttention,
 8-step `Qwen21TurboScheduler`, and `QwenImage21VAE` RGBA decoder with atomic
 ImageIO PNG output (`512×512` cold M5: **39.68 s** EN, **39.85 s** FR;
-`Base` and `--reference-image` editing remain unimplemented).
+Turbo-only, `--reference-image` editing remains unimplemented).
 
 `lfm3_blood svg-info MODEL_DIR` inspects Unlimited-SVG checkpoint metadata.
 `lfm3_blood svg MODEL_DIR --image PATH` runs native image-to-SVG generation on

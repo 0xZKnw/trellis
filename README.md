@@ -29,30 +29,39 @@ Cyber-Frost 35B, the decoder expects `qwen4_moe`, EXL3 Mul1,
 For **Muse-Glimmer 1.5 30B**, use the 3.0 bpw EXL3 Mul1 export
 [`Honkware/Muse-Glimmer-1.5-30B-exl3-3.0bpw`](https://huggingface.co/Honkware/Muse-Glimmer-1.5-30B-exl3-3.0bpw/tree/43024710a25b9aafbe4f226686bf0855ae89421f),
 including `config.json`, `generation_config.json` and `tokenizer.json`.
-This experimental decoder supports direct text replies and chat history.
-It has no image/video encoder, tool calls, MCP, DFlash or cross-turn KV reuse.
-The 4,096-token limit includes the formatted conversation and the reply.
+Supports direct text replies, chat history, `reasoning_effort`, FP16 KV cache,
+2,048-slot sliding ring buffers, cross-turn prefix reuse and `Mul1Mpp` prefill
+up to **32,768** tokens. Vision (`model.vision_tower`), tool calls and MCP remain
+unavailable on Muse.
 
 Keep the index and all its shards together. The engine validates headers,
 keeps the active expert weights in reusable Metal buffers and reads the
 required n-gram rows on demand. Leave `TRELLIS_BLOOD_DFLASH2` unset for these
-text-only models.
+models.
 
 The bridge reports the effective context in `ready.context_limit`. The prompt
 and answer share this budget. Request a smaller allocation with
 `--context-length N` when memory is limited.
 
-| Model | Maximum requested context | Attention above 2,048 tokens |
-| --- | ---: | --- |
-| Mistral 5 Nano | 327,680 | DSA |
-| Qwen4 and Cyber-Frost | 262,144 | QSA |
-| Muse-Glimmer 1.5 30B | 4,096 | 2,048-token sliding window; global every fourth layer |
+| Model | Maximum requested context | Attention above 2,048 tokens | Multimodal / Tools / JSON |
+| --- | ---: | --- | --- |
+| LFM3 1.7B (5/8 bpw) | 262,144 | hybrid | DFlash2 (`--dflash2`), stdio MCP (`set_mcp`) |
+| Mistral 5 Nano (`turboderp` / `WynnD QAD`) | 327,680 | DSA + prefix cache | `reasoning_effort`, `tool_calls`, `json_schema`, stdio MCP (`set_mcp`); EXL3 vision not yet ported (0 audio tensors in local exports) |
+| Qwen4 and Cyber-Frost 35B | 262,144 | QSA (40/40 resident on 24 GiB Macs via 18 GiB auto budget) | opt-in MTP (`--mtp`, `set_mtp`), `reasoning_effort`, `tool_calls`, `json_schema`, stdio MCP (`set_mcp`), native BF16 Metal vision + interleaved M-RoPE in `lfm3_blood bridge` |
+| Muse-Glimmer 1.5 30B | 32,768 | 2,048-slot sliding ring; global every 4th layer; FP16 KV | `reasoning_effort`, prefix reuse, `Mul1Mpp`; EXL3 vision not yet ported |
+| Unlimited-SVG 8 bpw | — | DeepEncoder SAM + CLIP-L + DeepSeek-V2 MoE | Image-to-SVG byte-for-byte identical to Rust (`test_rgba.png`: 8.87 s cold M5) |
 
-These limits describe allocation and admission. Quality, latency and peak
-Metal memory at the maximum lengths remain under evaluation. Above 61,440
-positions, Qwen loads the routed experts for some layers on demand. To cap
-Qwen independently, set `TB_QWEN_LONG_CONTEXT` to 0, 1, 2, 3 or 4 for
+These limits describe allocation and admission. Full-window `262k`/`327k` quality
+and latency sweeps are not run by default; targeted checks (`512`–`8,192` tokens,
+65k Qwen4 superchunk prefill, 2,251-token Muse ring wrap) are logged in `opti.md`.
+To cap Qwen's RAM budget explicitly, set `TB_QWEN_RAM_BUDGET_MIB` (e.g. `12g` or MiB ≥ 4096);
+to cap its context independently, set `TB_QWEN_LONG_CONTEXT` to 0, 1, 2, 3 or 4 for
 2,048, 8,192, 32,768, 131,072 or 262,144 tokens respectively.
+
+`lfm3_blood bridge` also includes a native stdio JSON-RPC 2.0 MCP client
+(`lfm3/mcp_client.blood`, protocol `2025-11-25`) supporting `set_mcp` (`servers[]`
+or `config_path`), `mcp_tool_catalog`, direct `mcp_call`, and `mcp_enabled` +
+`tool_rounds` loops on Qwen4/Cyber-Frost and NemoChonk.
 
 For a long CLI run, use `--prefill --prefill-progress` to print the number
 of completed prompt tokens, the total and elapsed nanoseconds on stderr.
@@ -76,15 +85,17 @@ by the desktop UI and supports `--max-tokens`, `--temperature`, `--top-p`,
 `--seed`, `--progress-every`, `--no-repetition-stop`, `--output PATH` and
 `SIGUSR1`/`SIGTERM` cancellation. Verified byte-for-byte identical to the
 Trellis 3.0.9 Rust/MLX runtime on square RGB (361 B) and non-square RGBA PNGs
-(115 tokens, transparency composited on white); current cold M5 timing trails
-Rust (9.4 s vs 5.0 s on the 115-token RGBA probe and 9.5 s vs 7.5 s on the
-256×256 square probe, with `enc=5.09 s / pre=0.86 s / dec=2.84 s`). Set
+(115 tokens, transparency composited on white); current cold M5 timing with raw
+BF16 GEMM and register FlashAttention accumulators is **8.87 s** on
+`test_rgba.png` (335 B) and **8.93 s** on `test_square.png` (361 B). Set
 `TB_SVG_PROFILE=1` to print per-stage encoder timings on stderr.
 
 Qwen4-35B and Cyber-Frost-35B checkpoints carrying `mtp.*` also support
-opt-in native MTP speculative decoding in `lfm3_blood bridge` with
-`TB_QWEN4_MTP=1` (optional `TB_QWEN4_MTP_DEPTH=1..3`, `TB_QWEN4_MTP_COMPACT=0`,
-`TB_QWEN4_MTP_PROF=1`). Matching affine Q4 shortlist heads in
+opt-in native MTP speculative decoding via `--mtp` / `--no-mtp` / `--mtp-depth 1..3`,
+live `set_mtp` RPC, or `TB_QWEN4_MTP=1` (with `Q4M-EVICT` confidence truncation,
+`Q4M-LOOKUP` prompt lookup and eager expert warmup; opt-outs
+`TB_QWEN4_MTP_EVICT=0`, `TB_QWEN4_MTP_LOOKUP=0`, `TB_QWEN4_MTP_WARM=0`). Matching
+affine Q4 shortlist heads in
 `~/Library/Application Support/io.mlxl3.desktop/Drafts/qwen4-mtp-q4-v1/` are
 auto-selected via cosine check against `lm_head` (falling back to the full
 `lm_head` when absent).

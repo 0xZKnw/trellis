@@ -43,18 +43,28 @@ identifier `com.0xzknw.trellis-blood` are for local use. The build leaves
 - Select a local checkpoint on the Models page or set `TRELLIS_BLOOD_MODEL`.
   LFM3 1.7B EXL3 MCG (5 bpw v2 or 8 bpw) can use a LiquidAI BF16 draft
   via `TRELLIS_BLOOD_DFLASH2`. LFM3 takes priority during initial discovery.
-  Muse-Glimmer 1.5 30B EXL3 Mul1 3.0 bpw supports experimental text chat
-  on the Agent page, with up to 4,096 tokens for prompt and reply combined.
-  Select its local folder on the Models page. Media, project tools, MCP and
-  DFlash are unavailable for Muse. Its conversation is re-evaluated each turn.
+  Muse-Glimmer 1.5 30B EXL3 Mul1 3.0 bpw supports text chat on the Agent page
+  up to **32,768** tokens with FP16 KV, 2,048-slot sliding ring buffers,
+  cross-turn prefix reuse, `reasoning_effort` and `Mul1Mpp`. Select its local
+  folder on the Models page. Vision, project tools, MCP and DFlash remain
+  unavailable for Muse.
   Mistral 5 Nano (NemoChonk turboderp or WynnD QAD), Qwen4 35B-A3B and
   Cyber-Frost 35B use sharded EXL3 Mul1 weights. The desktop does not hard-cap
   a family at 2,048 tokens: it passes the requested context to the engine,
   reads the negotiated `context_limit` and the model capacity
   `model_context_limit` from `ready`, and falls back to 2,048 tokens only for
   an older or limited bridge that does not report them. This candidate accepts
-  up to 327,680 requested tokens for Nano and 262,144 for Qwen4/Cyber-Frost.
-  Above 61,440, Qwen loads routed experts on demand for part of its layers.
+  up to 327,680 requested tokens for Nano and 262,144 for Qwen4/Cyber-Frost
+  (all 40 Qwen4 expert layers stay resident on 24 GiB Macs via the 18 GiB auto
+  RAM budget; override with `TB_QWEN_RAM_BUDGET_MIB`). Qwen4/Cyber-Frost also
+  exposes an opt-in MTP toggle in **Réglages › Modèles & DFlash** (live
+  `set_mtp` RPC).
+  The native Blood **Agent** (zero Pi runtime) supports zero-sandbox `bash`
+  (inherits user `PATH`/`HOME`, timeout 60 s default / 600 s max, head+tail
+  truncation saving full logs to `/tmp/trellis-bash-*.log`), session approval
+  modes (`ask`, `auto_edit`, `yolo`), mixed multi-call batches with
+  before/after checkpoints, automatic `AGENTS.md`/`CLAUDE.md`/`.trellis/rules.md`
+  discovery, `@file` mention expansion and a 3-strike RepeatGuard.
   The MoE CLI accepts an optional `--context-length N` to reserve a larger
   context for the same input. Full-length quality, peak memory and latency
   still require validation. History,

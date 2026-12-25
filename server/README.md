@@ -116,8 +116,20 @@ curl -sN http://127.0.0.1:8787/v1/chat/completions \
   moteur à sa fin, `load_duration` nul (processus résident), préremplissage
   et décodage mesurés dans le moteur (absents avec un ancien bridge).
   Le décodage va du premier au dernier jeton, donc zéro pour un seul jeton.
-- `GET /v1/capabilities` : fonctions disponibles. Les outils, les sorties
-  structurées, les images et les embeddings restent indisponibles.
+- `GET /v1/capabilities` : reflète dynamiquement les capacités du moteur chargé :
+  - `reasoning_effort` (`qwen4_moe`, `nemochonk`, `muse_glimmer`), champs
+    `reasoning_content` (OpenAI), bloc `thinking` (Anthropic) et
+    `message.thinking` (Ollama).
+  - `tool_calls` (`tools`, `tool_choice`, `tool_calls`, `role: "tool"`,
+    Anthropic `tool_use`, Ollama `tool_calls`) sur `qwen4_moe` et `nemochonk`.
+  - `json_schema` / `validated_json` / `constrained_decoding`
+    (`response_format`: `text`, `json_object`, `json_schema` ; Ollama `format`)
+    sur `qwen4_moe` et `nemochonk`.
+  - `mtp` lorsque le serveur est lancé avec `--mtp` (`--mtp-depth 1..3`) sur
+    Qwen4 / Cyber-Frost.
+  - Les images HTTP (`image_url`), `logit_bias`, `multiple_choices` (`n > 1`)
+    et les embeddings restent actuellement à `false` (la vision Qwen4/Cyber-Frost
+    est disponible directement dans `lfm3_blood bridge`).
 
 ### Limites par défaut
 

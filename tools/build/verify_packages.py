@@ -25,10 +25,10 @@ import tempfile
 from pathlib import Path
 
 from build_lfm3 import BLOOD_VERSION
+from gpu_lock import default_lock_path
 
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_SIBLINGS = ROOT.parent
-DEFAULT_MIX_LOCK = Path("mix-stq1_0/build/lfm3-dflash2/gpu.lock")
 
 PACKAGE_SUFFIXES = (
     "metal",
@@ -73,13 +73,6 @@ def resolve_blood(value: str) -> str:
     if found:
         return found
     raise VerifyError(f"Blood executable not found: {value}")
-
-
-def default_lock_path() -> Path:
-    candidate = ROOT.parent / DEFAULT_MIX_LOCK
-    if candidate.is_file():
-        return candidate
-    return Path(tempfile.gettempdir()) / "blood-gpu.lock"
 
 
 @contextlib.contextmanager

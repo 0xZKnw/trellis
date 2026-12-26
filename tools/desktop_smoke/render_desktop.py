@@ -8,7 +8,7 @@ snapshot options defined by desktop/app/shell/scenes.blood and desktop/app/main.
             [--english] [--compact|--reference-size|--wide] [--expanded]
 
 All scenes and the contact sheet run under one shared, non-blocking exclusive
-fcntl flock on ../mix-stq1_0/build/lfm3-dflash2/gpu.lock. Each scene has its
+fcntl flock selected by tools/build/gpu_lock.py. Each scene has its
 own timeout and runs with an isolated temporary HOME/TMPDIR, so neither the
 installed application in /Applications nor user workspace data is touched.
 
@@ -33,6 +33,7 @@ import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from runpy import run_path
 
 try:
     from PIL import Image, ImageDraw, ImageFont, ImageOps
@@ -56,7 +57,7 @@ except ModuleNotFoundError:
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_BUNDLE = ROOT / "desktop" / "dist" / "Trellis Blood.app"
 DEFAULT_OUT_DIR = ROOT / "desktop" / "dist" / "scenes"
-DEFAULT_GPU_LOCK = ROOT.parent / "mix-stq1_0" / "build" / "lfm3-dflash2" / "gpu.lock"
+DEFAULT_GPU_LOCK = run_path(str(ROOT / "tools/build/gpu_lock.py"))["default_lock_path"]()
 OVERVIEW_NAME = "overview.jpg"
 OVERVIEW_COLUMNS = 4
 OVERVIEW_CELL_WIDTH = 420

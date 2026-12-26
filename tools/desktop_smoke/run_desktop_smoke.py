@@ -2,7 +2,7 @@
 """Opt-in macOS GPU integration smoke for the Blood desktop Agent path.
 
 This harness is not part of `make test` and uses the GPU. It:
-  1. takes the shared GPU flock (default ../mix-stq1_0/build/lfm3-dflash2/gpu.lock),
+  1. takes the shared GPU flock (see tools/build/gpu_lock.py),
   2. copies the desktop Blood workspace (without dist, caches or stores) into a
      disposable temporary directory,
   3. adds the Blood smoke test only to that copy's app/ directory,
@@ -33,6 +33,7 @@ import tempfile
 import time
 from contextlib import suppress
 from pathlib import Path
+from runpy import run_path
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent.parent
@@ -40,9 +41,7 @@ DEFAULT_BUNDLE = REPO / "desktop" / "dist" / "Trellis Blood.app"
 DEFAULT_MODEL = (
     Path.home() / "Documents" / "mix-stq1_0" / "models" / "LFM3-1.7B-EXL3-5bpw"
 )
-DEFAULT_GPU_LOCK = (
-    Path.home() / "Documents" / "mix-stq1_0" / "build" / "lfm3-dflash2" / "gpu.lock"
-)
+DEFAULT_GPU_LOCK = run_path(str(REPO / "tools/build/gpu_lock.py"))["default_lock_path"]()
 TEST_FILENAME = "desktop_gpu_smoke_tests.blood"
 TEMPLATE = HERE / TEST_FILENAME
 SUMMARY_KEYS = ("listed", "picked", "executed", "passed", "failed", "skipped", "refused")

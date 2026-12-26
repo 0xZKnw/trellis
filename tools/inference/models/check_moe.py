@@ -16,7 +16,7 @@ else:
 
 ROOT = Path(__file__).resolve().parents[3]
 ENGINE = ROOT / "desktop/dist/Trellis Blood.app/Contents/MacOS/lfm3_blood"
-LOCK = ROOT.parent / "mix-stq1_0/build/lfm3-dflash2/gpu.lock"
+LOCK = qb.default_gpu_lock_path()
 FRANCE = "Quelle est la capitale de la France ?"
 PORTUGAL = "Quelle est la capitale du Portugal ?"
 

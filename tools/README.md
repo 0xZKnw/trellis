@@ -29,3 +29,10 @@ python3 -B -m unittest discover -s tools/inference/models
 ```
 
 The inference unit tests use local fixtures. Real-model runs require explicit paths and a free GPU. Run one such job at a time.
+
+Run `python3 -B tools/build/gpu_lock.py` to see which lock the tools use.
+They reuse `../mix-stq1_0/build/lfm3-dflash2/gpu.lock` if it already exists.
+Standalone checkouts share `blood-gpu.lock` in the system temporary directory.
+When mixing these layouts or using different temporary directories, export the
+same absolute `GPU_LOCK` path in every shell. Its parent directory must exist.
+The older `LFM3_GPU_LOCK` setting also works when `GPU_LOCK` is unset.

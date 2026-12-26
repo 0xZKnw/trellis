@@ -1,15 +1,15 @@
 """Offline checks for the exact inputs used by the desktop bundle."""
 
 import os
+import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
 from xml.etree import ElementTree as ET
 
 import check_assets
-import check_native
 
 DESKTOP = Path(__file__).resolve().parents[1]
 RESOURCES = DESKTOP / "resources"
@@ -64,15 +64,27 @@ class Assets(unittest.TestCase):
             self.assertFalse(dest.exists())
 
     def test_native_lock_without_an_external_checkout(self):
-        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"TMPDIR": tmp}, clear=True):
-            packaging = Path(tmp) / "repo/desktop/packaging"
-            with patch.object(check_native, "PACKAGING", packaging):
-                self.assertEqual(check_native.gpu_lock(), Path(tmp) / "blood-gpu.lock")
-                legacy = Path(tmp) / "mix-stq1_0/build/lfm3-dflash2/gpu.lock"
-                legacy.parent.mkdir(parents=True)
-                legacy.touch()
-                self.assertEqual(check_native.gpu_lock(), legacy)
-                os.environ["GPU_LOCK"] = str(Path(tmp) / "shared")
-                self.assertEqual(check_native.gpu_lock(), Path(tmp) / "shared")
-                os.environ["LFM3_GPU_LOCK"] = str(Path(tmp) / "explicit")
-                self.assertEqual(check_native.gpu_lock(), Path(tmp) / "explicit")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            repo = root / "repo"
+            for name in ("desktop/packaging/check_native.py", "tools/build/gpu_lock.py"):
+                (repo / name).parent.mkdir(parents=True)
+                shutil.copyfile(DESKTOP.parent / name, repo / name)
+
+            def lock(**overrides):
+                result = subprocess.check_output(
+                    [sys.executable, "-IB", "-c",
+                     "import runpy; print(runpy.run_path('desktop/packaging/check_native.py')['DEFAULT_LOCK'])"],
+                    cwd=repo, env={"TMPDIR": str(root), **overrides}, text=True, timeout=10,
+                )
+                return Path(result.strip())
+
+            self.assertEqual(lock(), root / "blood-gpu.lock")
+            legacy = root / "mix-stq1_0/build/lfm3-dflash2/gpu.lock"
+            legacy.parent.mkdir(parents=True)
+            legacy.touch()
+            self.assertEqual(lock(), legacy)
+            shared, old = str(root / "shared lock"), str(root / "old")
+            self.assertEqual(lock(LFM3_GPU_LOCK=old), Path(old))
+            self.assertEqual(lock(GPU_LOCK=shared), Path(shared))
+            self.assertEqual(lock(GPU_LOCK=shared, LFM3_GPU_LOCK=old), Path(shared))

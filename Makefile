@@ -6,7 +6,7 @@ REFERENCE := engine/reference
 MODEL ?= $(REFERENCE)/fixtures/tiny.safetensors
 BINARY ?= $(LFM3_BIN)
 MODEL_DIR ?= ../mix-stq1_0/models/LFM3-1.7B-EXL3-5bpw
-GPU_LOCK ?= $(shell if [ -f ../mix-stq1_0/build/lfm3-dflash2/gpu.lock ]; then printf '%s\n' ../mix-stq1_0/build/lfm3-dflash2/gpu.lock; else printf '%s/blood-gpu.lock\n' "$${TMPDIR:-/tmp}"; fi)
+GPU_LOCK ?= $(shell $(PYTHON) -B tools/build/gpu_lock.py)
 
 UPSTREAM_SAFETENSORS ?= ../blood-safetensors/safetensors
 UPSTREAM_TENSOR ?= ../blood-tensor/tensor

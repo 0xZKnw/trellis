@@ -1,0 +1,166 @@
+namespace trellis
+
+test "Quantization Studio binds remote sources to the inspected repository and exact commit" {
+    let q = QuantStudio { source: "team/demo", output: "/new" }
+    let sha = "0123456789abcdef0123456789abcdef01234567"
+    assert quant_request(q, "probe", "").is_some()
+    for rev in [sha.clone(), "main", "local", "0123456789abcdef0123456789abcdef0123456g"] {
+        q.probe = "{\"source\":\"team/demo\",\"revision\":\"$rev\",\"fingerprint\":\"$sha\",\"conversion_supported\":true}"
+        assert quant_request(q, "convert", "/jobs").is_some() == (rev == sha)
+        q.source = "team/other"
+        assert quant_request(q, "convert", "/jobs").is_none()
+        q.source = "team/demo"
+    }
+    for invalid in ["https://example.org/a", "../user", "repo", "a/b/c"] {
+        q.source = invalid.clone()
+        assert quant_request(q, "probe", "").is_none()
+    }
+}
+
+test "Studio exports are detected only with complete matching EXL3 metadata" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("trellis-studio-catalog")?
+        defer td.close_quiet()
+        let dir = td.path()
+        let name = "model-00001-of-00001.safetensors"
+        std.sys.write_text("$dir/config.json", r#"{"model_type":"lfm3","tie_word_embeddings":true,"dtype":"bfloat16"}"#)?
+        std.sys.write_text("$dir/tokenizer.json", "{}")?
+        std.sys.write_text("$dir/quantization_config.json", r#"{"quant_method":"exl3"}"#)?
+        std.sys.write_text("$dir/model.safetensors.index.json", "{\"weight_map\":{\"a.trellis\":\"$name\",\"a.mcg\":\"$name\",\"b.trellis\":\"$name\"}}")?
+        let report = "$dir/mlxl3_convert_report.json"
+        for i in 0..16u64 {
+            let family = if i & 1u64 == 0 { "lfm3" } else { "lfm2" }
+            let code = if i & 2u64 == 0 { 1u64 } else { 2u64 }
+            let phase = if i & 4u64 == 0 { "complete" } else { "running" }
+            let width = if i & 8u64 == 0 { 4u64 } else { 9u64 }
+            std.sys.write_text(report, "{\"family\":\"$family\",\"status\":\"$phase\",\"codebook\":$code,\"bits\":$width,\"shards\":[\"$name\"]}")?
+            if i == 0 {
+                assert !catalog_target_dir_ok(dir)
+                std.sys.write_text("$dir/$name", "fixture")?
+                assert catalog_target_bits(dir) == .Some(4.0)
+                assert model_family_for_path(dir) == MODEL_FAMILY_LFM3
+                assert registry_inspect_folder(dir) is .Ok(info) && info.bits == .Some(4.0) && info.format == "EXL3" && info.modules == 2
+            }
+            assert catalog_target_dir_ok(dir) == (i == 0)
+        }
+    }
+}
+
+test "Quantization Studio requires a fresh probe and bounds all dimensions before launch" {
+    let q = QuantStudio { source: "/local", output: "/new", probe: r#"{"source":"/local","revision":"local","fingerprint":"a","conversion_supported":true,"modules":["lm_head"]}"# }
+    for i in 0..256u64 {
+        q.bits = if i & 1u64 == 0 { "2" } else { "8" }
+        q.calibration = if i & 2u64 == 0 { "" } else { "/calib" }
+        q.validation = "/validate"
+        q.rows = if i & 4u64 == 0 { "32" } else { "8192" }
+        q.sequence = if i & 8u64 == 0 { "32" } else { "4096" }
+        if i & 16u64 != 0 { q.bits = "8.1" }
+        if i & 32u64 != 0 { q.calibration = "/validate" }
+        if i & 64u64 != 0 { q.rows = "8193" }
+        if i & 128u64 != 0 { q.sequence = "31" }
+        let line = quant_request(q, "convert", "/jobs")
+        assert line.is_some() == (i < 16)
+        if line is .Some(text) { assert text.contains("\"modules\":[]") }
+    }
+    q = QuantStudio { repo: "team/demo", job: "/job", output: "/new" }
+    for bits in 0..4u64 {
+        q.ready = bits & 1u64 != 0
+        q.confirm = bits & 2u64 != 0
+        assert quant_request(q, "publish", "/jobs").is_some() == (bits == 3)
+    }
+    q.repo = "../../etc"
+    assert quant_request(q, "publish", "/jobs").is_none()
+}
+
+test "Quantization Studio closes stdin and consumes a worker result without registering partial files" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys } {
+        let td = std.r#test.TempDir.with_prefix("trellis-studio-worker")?
+        defer td.close_quiet()
+        let (source, exe) = amt_setup(td.path(), r#"#!/bin/sh
+set -eu
+[ "$1" = quantize ]
+payload=$(cat)
+case "$payload" in *'"operation":"probe"'*) ;; *) exit 20 ;; esac
+echo '{"type":"progress","phase":"probe","text":"read"}'
+echo '{"type":"result","result":{"source":"local","model_type":"lfm3","revision":"local","reason":"Already quantized","conversion_supported":false}}'
+"#)?
+        std.sys.write_text("$source/config.json", "{}")?
+        let s = App { store_path: "${td.path()}/workspace.json", quant: QuantStudio { source, worker: exe } }
+        let t = Transport {}
+        defer transport_close(mut t)
+        assert quant_start(mut s, mut t, "probe")
+        for _ in 0..1000 {
+            quant_pump(mut s, mut t)
+            if s.quant.active.is_empty() { break }
+            std.time.sleep(std.time.millis(2))
+        }
+        assert !t.running && s.quant.active.is_empty() && s.quant.status.contains("Already quantized")
+        assert !quant_probe_ready(s.quant) && !s.quant.ready
+        quant_change(mut s, "quant_source", "/other")
+        assert s.quant.probe.is_empty()
+    }
+}
+
+test "Studio local requests select the bundled engine and display held-out metrics" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("trellis-studio-native")?
+        defer td.close_quiet()
+        let root = td.path()
+        let s = App { server_path: "$root/trellis-server", engine_path: "$root/override" }
+        std.sys.write_text("$root/lfm3_blood", "fixture")?
+        quant_setup(mut s)
+        assert s.quant.worker == "$root/lfm3_blood"
+        s.quant.source = "/local"
+        assert !quant_on_hub(s.quant, "probe") && !quant_on_hub(s.quant, "convert")
+        assert quant_on_hub(s.quant, "publish")
+        s.quant.source = "team/model"
+        assert quant_on_hub(s.quant, "probe") && quant_on_hub(s.quant, "convert")
+        let result = std.json.Value.parse(r#"{"tokens":43,"teacher_ppl":21.6365,"ppl":21.8273,"kl":0.02639}"#)?
+        s.prefs.french = true
+        assert quant_quality(s, result) == "43 jetons · PPL BF16 21,64 → EXL3 21,83 · KL 0,026"
+        s.prefs.french = false
+        assert quant_quality(s, result) == "43 tokens · PPL BF16 21.64 → EXL3 21.83 · KL 0.026"
+    }
+}
+
+/// Opt-in slow run through the same asynchronous path as the Inspect and
+/// Convert buttons. Require a dedicated, absent registry before touching it.
+test "Studio converts BF16 with the bundled worker and registers the export" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys } {
+        let .Some(work) = std.sys.Env.var("TB_QC_WORK") else { return }
+        assert work.starts_with("/") && !registry_exists("$work/registry")
+        assert std.sys.Env.var("MLXL3_HOME") == .Some("$work/registry")
+        let bin = std.sys.Env.var("TB_QC_BIN") ?? ""
+        assert bin.starts_with("/") && registry_exists("$bin/lfm3_blood")
+        let s = App { store_path: "$work/workspace.json", server_path: "$bin/trellis-server" }
+        let t = Transport {}
+        defer transport_close(mut t)
+        quant_setup(mut s)
+        s.quant.source = std.sys.Env.var("TB_QC_SOURCE") ?? ""
+        assert s.quant.source.starts_with("/")
+        s.quant.output = "$work/converted"
+        s.quant.bits = std.sys.Env.var("TB_QC_BITS") ?? "5"
+        s.quant.rows = "128"
+        s.quant.sequence = "128"
+        s.quant.excluded = std.sys.Env.var("TB_QC_EXCLUDE") ?? ""
+        s.quant.validation = std.sys.Env.var("TB_QC_VALIDATION") ?? ""
+        for op in ["probe", "convert"] {
+            assert quant_start(mut s, mut t, op)
+            let previous = ""
+            for _ in 0..72000 {
+                quant_pump(mut s, mut t)
+                if previous != s.quant.status {
+                    std.sys.Stdio.eprintln(s.quant.status)
+                    previous = s.quant.status.clone()
+                }
+                if s.quant.active.is_empty() { break }
+                std.time.sleep(std.time.millis(80))
+            }
+            assert s.quant.active.is_empty() && quant_probe_ready(s.quant)
+        }
+        assert s.quant.ready && registry_exists("${s.quant.job}/job.json")
+        assert s.models.contains(s.quant.output)
+        assert registry_exists("$work/registry/models.json")
+        assert s.quant.validation.is_empty() || !s.quant.quality.is_empty()
+    }
+}

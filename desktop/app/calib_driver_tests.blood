@@ -21,7 +21,8 @@ test "MTP calibration driver sweeps 2 prompts per depth 0..3, averages and picks
     let s0: [f64; 4] = [30.0, 36.0, 42.0, 38.0]
     let s1: [f64; 4] = [32.0, 37.0, 44.0, 40.0]
     for step in 0..4u64 {
-        assert calib_driver_event(mut s, "{\"type\":\"mtp_status\",\"request_id\":\"calib-set-${step}\",\"mtp_active\":true}", 100u64) == "send_probe"
+        let enabled = step > 0u64
+        assert calib_driver_event(mut s, "{\"type\":\"mtp_status\",\"request_id\":\"calib-set-${step}\",\"mtp_active\":${enabled},\"mtp_depth\":${step}}", 100u64) == "send_probe"
         let comp0 = "{\"type\":\"complete\",\"request_id\":\"calib-run-${step}-0\",\"stats\":{\"generated_tokens\":24,\"decode_tps\":${s0[step]}}}"
         assert calib_driver_event(mut s, comp0, 150u64) == "send_probe"
         let expect = if step < 3u64 { "send_next_set" } else { "done" }
@@ -33,7 +34,7 @@ test "MTP calibration driver sweeps 2 prompts per depth 0..3, averages and picks
     assert s.mtp_wanted && s.mtp_depth == 2u64
     assert s.calib_rows.len() == 4u64
     assert s.calib_error.is_empty()
-    assert calib_profile_key(s.prefs.model, s.context_limit) == "Qwen4-35B|ctx=32768|apple-silicon-arm64"
+    assert calibration_key(s) == "/models/Qwen4-35B|ctx=32768|apple-silicon-arm64"
 
     // Error mid-sweep restores previous MTP settings.
     s.calib_prev_wanted = false
@@ -72,4 +73,177 @@ test "Lab comparison supports same-model reasoning effort comparison" {
     s.compare.runs[0].phase = COMPARE_PHASE_GENERATING
     assert comparison_event(mut s.compare, "{\"type\":\"delta\",\"request_id\":\"R0\",\"phase\":\"thinking\",\"text\":\"hmm\"}", 10u64) == "progress"
     assert s.compare.runs[0].is_thinking
+}
+
+test "Lab single-model comparison sends three distinct supported levels on each bridge" {
+    for family in [MODEL_FAMILY_QWEN4, MODEL_FAMILY_MUSE, MODEL_FAMILY_NANO, MODEL_FAMILY_LFM3] {
+        let s = App {
+            page: "lab"
+            lab_tab: LAB_TAB_COMPARE
+            models: ["/only"]
+            model_kinds: [family.clone()]
+            compare: CompareState { prompt: "Fibonacci" }
+        }
+        compare_prepare(mut s)
+        if family == MODEL_FAMILY_LFM3 {
+            assert !s.compare.compare_thinking && !compare_can_start(s)
+            continue
+        }
+        assert s.compare.compare_thinking && compare_can_start(s)
+        let levels = Vec.new<str>()
+        for target in [COMPARE_TARGET_BRIEF, COMPARE_TARGET_BALANCED, COMPARE_TARGET_EXTENDED] {
+            s.compare.left_target = target.clone()
+            s.compare.right_target = if target == COMPARE_TARGET_BRIEF { "extended" } else { "brief" }
+            assert compare_start(mut s)
+            let request = std.json.Value.parse(comparison_request(s.compare))?
+            let effort = wire_text(request, "reasoning_effort")
+            assert !levels.contains(effort)
+            if family == MODEL_FAMILY_QWEN4 { assert effort == "low" || effort == "high" || effort == "xhigh" }
+            if family == MODEL_FAMILY_NANO { assert effort == "low" || effort == "high" || effort == "max" }
+            if family == MODEL_FAMILY_MUSE { assert effort == "low" || effort == "medium" || effort == "high" }
+            levels.push(effort)
+            compare_cancel(mut s.compare)
+        }
+    }
+}
+
+test "Acceleration DFlash sweep confirms all widths, excludes stale replies and refuses fabricated speeds" {
+    let s = App {
+        ready: true
+        model_family: MODEL_FAMILY_LFM3
+        dflash_loaded: true
+        prefs: Prefs { model: "/local", draft_model: "/draft" }
+        calib_dflash: true
+        calib_prev_wanted: true
+        calib_prev_depth: 2u64
+        calib_rid: "calib-set-0"
+        calib_waiting_set: true
+    }
+    assert calibration_available(s)
+    assert act_calibration_begin(mut s)
+    assert calib_driver_event(mut s, r#"{"type":"dflash_status","request_id":"stale","dflash_active":false}"#, 1u64) == "continue"
+    for width in 0..16u64 {
+        let on = width != 0u64
+        let status = "{\"type\":\"dflash_status\",\"request_id\":\"calib-set-${width}\",\"dflash_active\":${on},\"lfm3_fixed_width\":${width}}"
+        assert calib_driver_event(mut s, status, 100u64) == "send_probe"
+        for probe in 0..2u64 {
+            let speed = if width == 5u64 { 109u64 } else { 100u64 }
+            let response = "{\"type\":\"complete\",\"request_id\":\"calib-run-${width}-${probe}\",\"stats\":{\"decode_tps\":${speed}}}"
+            let expected = if probe == 0u64 { "send_probe" } else if width == 15u64 { "done" } else { "send_next_set" }
+            assert calib_driver_event(mut s, response, 110u64) == expected
+        }
+    }
+    assert s.calib_best == 5i64 && s.prefs.dflash_width == 5u64 && s.prefs.dflash
+    assert s.calib_progress == 1.0 && s.calib_rows.len() == 16u64 && !s.calib_running
+    assert act_calibration_begin(mut s)
+    s.calib_rid = "probe"
+    assert calib_driver_event(mut s, r#"{"type":"complete","request_id":"probe","stats":{}}"#, 200u64) == "error"
+    assert !s.calib_running && !s.calib_error.is_empty() && s.prefs.dflash_width == 2u64
+    s.memory_pressure = true
+    assert !calibration_available(s)
+}
+
+test "Acceleration manual settings are bounded and persist model-specific sampling without copying tools" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("trellis_tunings")?
+        defer td.close_quiet()
+        let path = td.join("workspace.json")?
+        let s = App {
+            store_path: path.clone()
+            model_family: MODEL_FAMILY_QWEN4
+            prefs: Prefs { model: "/qwen", draft_model: "/draft", temperature: 0.6, max_tokens: 123u64 }
+            memory_total_bytes: 32u64 << 30u64
+            mtp_supported: true
+        }
+        let t = Transport {}
+        assert profile_apply(mut s, "performance") && s.mtp_wanted
+        acceleration_setting(mut s, mut t, "mtp_depth", "2")
+        acceleration_setting(mut s, mut t, "mtp_depth", "4")
+        assert s.mtp_depth == 2u64
+        remember_model_tuning(mut s)
+        s.prefs.model = "/lfm"
+        s.model_family = MODEL_FAMILY_LFM3
+        restore_model_tuning(mut s)
+        assert !s.mtp_wanted && s.prefs.temperature != 0.6
+        s.prefs.max_tokens = 333u64
+        acceleration_setting(mut s, mut t, "dflash_width", "15")
+        acceleration_setting(mut s, mut t, "dflash_width", "16")
+        assert s.prefs.dflash_width == 15u64
+        save_store(mut s)
+        let dst = App { store_path: path.clone() }
+        load_store(mut dst)
+        assert dst.error.is_empty() && dst.prefs.dflash_width == 15u64
+        dst.prefs.model = "/qwen"
+        dst.model_family = MODEL_FAMILY_QWEN4
+        restore_model_tuning(mut dst)
+        assert dst.mtp_wanted && dst.mtp_depth == 2u64 && dst.prefs.temperature == 0.6
+        assert dst.prefs.max_tokens == 333u64 && dst.prefs.context == 32768u64
+        dst.memory_pressure = true
+        dst.mtp_supported = true
+        assert profile_apply(mut dst, "balanced") && !dst.mtp_wanted && dst.prefs.context == 4096u64
+        dst.context_used = 4096u64
+        assert profile_plan(dst, "battery") is .None
+    }
+}
+
+priv fn draw_calib_scene(rec: TestRec, mut v: ui.View<Msg>) {
+    v.col("activity", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        product_draw_activity_options(rec.app, mut v, palette(rec.app))
+    }
+}
+
+test "Acceleration Activity actions and single-model comparison selector work at compact and wide widths" {
+    for width in [560.0f32, 920.0f32] {
+        let rec = TestRec { app: App {
+            ready: true, model_family: MODEL_FAMILY_QWEN4, mtp_supported: true,
+            models: ["/only"], model_kinds: [MODEL_FAMILY_QWEN4], compare: CompareState { prompt: "Fibonacci" }
+        } }
+        let w = ui.Scene.open<Msg>(19782u64, width, 960.0)
+        defer w.close()
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let panel = ui.key("activity").child("calibration-card").child("calibration-row")
+        let _ = w.step_with(rec, mut sh, ui.OutlineText {}, draw_calib_scene)
+        click_id(mut w, mut rec, panel.child("activity-calib-start"), draw_calib_scene, test_on)
+        assert rec.sets.len() == 1u64 && rec.sets[0].0 == "activity_calib_start"
+        rec.app.calib_running = true
+        w.invalidate()
+        let _ = w.step_with(rec, mut sh, ui.OutlineText {}, draw_calib_scene)
+        click_id(mut w, mut rec, panel.child("activity-calib-cancel"), draw_calib_scene, test_on)
+        assert rec.sets.len() == 2u64 && rec.sets[1].0 == "activity_calib_cancel"
+        rec.app.calib_running = false
+        compare_prepare(mut rec.app)
+        w.invalidate()
+        let _ = w.step_with(rec, mut sh, ui.OutlineText {}, draw_comparison_test)
+        let setup = ui.key("lab-compare").child("compare-setup")
+        click_id(mut w, mut rec, setup.child("target-B").child("effort-balanced"), draw_comparison_test, test_on)
+        assert rec.sets.len() == 3u64 && rec.sets[2].0 == "compare_right_target" && rec.sets[2].1 == "balanced"
+    }
+}
+
+test "Nano MTP is opt-in only after a compatible ready event and never changes sampling" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        let s = App { model_family: MODEL_FAMILY_NANO, prefs: Prefs { model: "/nano" } }
+        let t = Transport {}
+        assert !mtp_configurable(s)
+        assert receive_line(mut s, r#"{"type":"ready","bridge_protocol":1,"backend":"metal","mlx_enabled":false,"mtp_supported":true}"#) == "ready"
+        assert !mtp_configurable(s)
+        acceleration_setting(mut s, mut t, "mtp", "true")
+        assert !s.mtp_wanted
+        unload(mut s, mut t)
+        assert receive_line(mut s, r#"{"type":"ready","bridge_protocol":1,"backend":"metal","mlx_enabled":false,"mtp_supported":true,"mtp_experimental":true,"mtp_max_depth":2,"mtp_context_limit":2048,"mtp_depth":1,"context_limit":8192}"#) == "ready"
+        assert mtp_configurable(s) && !s.mtp_wanted && s.mtp_depth == 1u64
+        acceleration_setting(mut s, mut t, "mtp", "true")
+        assert s.mtp_wanted && s.mtp_depth == 1u64
+        acceleration_setting(mut s, mut t, "mtp_depth", "2")
+        acceleration_setting(mut s, mut t, "mtp_depth", "3")
+        assert s.mtp_wanted && s.mtp_depth == 2u64 && mtp_depth_limit(s) == 2u64
+        assert s.prefs.temperature == 0.2 && s.prefs.repetition == 1.05
+        assert receive_line(mut s, r#"{"type":"mtp_status","mtp_supported":true,"mtp_active":true,"mtp_depth":2}"#) == "mtp"
+        assert s.mtp_active && s.mtp_depth == 2u64 && mtp_configurable(s)
+        unload(mut s, mut t)
+        assert !mtp_configurable(s)
+        assert receive_line(mut s, r#"{"type":"ready","bridge_protocol":1,"backend":"metal","mlx_enabled":false,"mtp_supported":false}"#) == "ready"
+        assert !s.mtp_wanted && !mtp_configurable(s)
+    }
 }

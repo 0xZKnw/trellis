@@ -13,7 +13,7 @@ Run commands from the repository root. Start with the [build instructions](../do
 | [inference/bridge/](inference/bridge/) | Check the resident engine protocol, context, DFlash and MCP. |
 | [inference/models/](inference/models/) | Compare model outputs, layer state and accelerator behavior. |
 | [metrics/](metrics/) | Count maintained native and embedded Metal source by revision. See the [scope and commands](../docs/research/2026-12-26/nightshift/REPRODUCE.md#inventaire-des-sources). |
-| [proofs/](proofs/) | Verify bounds and indexing in the native sources with isolated checks and CBMC. Each script specifies its dependencies. |
+| [proofs/](proofs/README.md) | Verify bounds, indexing and symbolic contracts using CBMC, CrossHair and Z3. |
 | [reference/](reference/README.md) | Recreate the tiny deterministic CPU fixture and compare its output with the compiled decoder. |
 
 ## CPU checks

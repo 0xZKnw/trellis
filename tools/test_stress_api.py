@@ -12,6 +12,15 @@ import stress_api as api
 
 
 class StressAPI(unittest.TestCase):
+    def test_tool_fixture_reaches_the_bridge_replay_depth(self):
+        for deep, levels in ((False, 0), (True, 89)):
+            schema, args = api.fixture.tool_payload(deep)
+            field, value = schema["properties"]["city"], args["city"]
+            for _ in range(levels):
+                self.assertEqual(field["type"], "array")
+                field, (value,) = field["items"], value
+            self.assertEqual((field, value), ({"type": "string"}, "Zürich 🍀"))
+
     def test_schedule_balances_clients_and_replays_every_prompt(self):
         for start in range(0, 48, 12):
             cases = [api.workload(i, 17) for i in range(start, start + 12)]

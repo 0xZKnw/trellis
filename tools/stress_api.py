@@ -307,9 +307,9 @@ class Run:
 
     def fixture_tool_turn(self, path: str, stream: bool) -> str | None:
         """Replay a native tool response, including IDs and typed arguments, over HTTP."""
-        schema = {"type": "object", "properties": {"city": {"type": "string"}}}
+        schema, expected = fixture.tool_payload(stream)
         tool = {"type": "function", "function": {"name": "weather", "parameters": schema}}
-        body = chat("tools", tools=[tool], stream=stream)
+        body = chat("tools-deep" if stream else "tools", tools=[tool], stream=stream)
         if path == MESSAGES:
             body.update(max_tokens=32, tools=[{"name": "weather", "input_schema": schema}])
         if path == CHAT:
@@ -373,7 +373,7 @@ class Run:
                 require(cid is None, "Ollama should not require an ID")
                 reply["tool_name"] = name
             assistant = {"role": "assistant", "content": "", "tool_calls": [call]}
-        require(name == "weather" and args == {"city": "Zürich 🍀"}, "tool payload")
+        require(name == "weather" and args == expected, "tool payload")
         body["messages"].extend([assistant, reply])
         answer = exchange()
         require(accounting(answer, path, 32)[:2] == (5, 2), "reply counts")

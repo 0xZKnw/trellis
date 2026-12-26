@@ -7,10 +7,22 @@ import signal
 import sys
 import time
 from pathlib import Path
+from typing import Any
 
 
 def reply(prompt: str) -> str:
     return "Voilà 🍀 " + hashlib.sha256(prompt.encode()).hexdigest()[:12]
+
+
+def tool_payload(deep: bool) -> tuple[dict, dict]:
+    """Exercise all 90 levels available to arguments in a replayed tool call."""
+    city: Any = "Zürich 🍀"
+    schema: dict = {"type": "string"}
+    if deep:
+        for _ in range(89):
+            city = [city]
+            schema = {"type": "array", "items": schema}
+    return {"type": "object", "properties": {"city": schema}}, {"city": city}
 
 
 def send(**event) -> None:
@@ -66,8 +78,10 @@ def main() -> None:
         assert not cancelled and prompt != "discarded"
         if prompt == "cache":
             answer = body["conversation_id"]
-        elif prompt == "tools":
-            assert body["tools"][0]["function"]["name"] == "weather"
+        elif prompt in ("tools", "tools-deep"):
+            deep = prompt == "tools-deep"
+            schema, args = tool_payload(deep)
+            assert body["tools"][0]["function"] == {"name": "weather", "parameters": schema}
             answer = ""
             extra["tool_calls"] = [
                 {
@@ -75,13 +89,14 @@ def main() -> None:
                     "type": "function",
                     "function": {
                         "name": "weather",
-                        "arguments": '{"city":"Zürich 🍀"}',
+                        "arguments": args if deep else json.dumps(args, ensure_ascii=False),
                     },
                 }
             ]
         elif last["role"] == "tool":
             call = body["messages"][-2]["tool_calls"][0]
-            assert prompt == "23 °C" and call["function"]["arguments"] == {"city": "Zürich 🍀"}
+            _, expected = tool_payload(body["messages"][0]["content"] == "tools-deep")
+            assert prompt == "23 °C" and call["function"]["arguments"] == expected
             assert last["name"] == "weather"
             assert last["tool_call_id"] == call["id"] != "call_0"
             answer = "Très doux 🍀"

@@ -107,3 +107,9 @@ Avec `cd server`, `blood check --all-errors` et les 79 tests de `BLOOD_NO_VERDIC
 ## N08 — Confirmation d’annulation dans le test du bureau, 11 h 28
 
 **Fixture corrigée.** La [CI de N05](https://github.com/0xZKnw/trellis-blood/actions/runs/51934003020) avait échoué au test SIGUSR1, 409 tests du bureau passés sur 410. En écrivant deux fragments dans le même envoi, le faux moteur reproduit l'échec de façon déterministe. Une ligne déjà dans le tube peut précéder la confirmation d’arrêt. Le [test](../../../../desktop/app/transport_tests.blood) vérifie chaque numéro de fragment en attente, l’accusé de réception avec son compte exact, puis deux échanges avec le même processus, dans la borne initiale de 1 000 tentatives pour l’arrêt. Aucun changement de production. `cd desktop && blood check app && BLOOD_NO_VERDICT_CACHE=1 blood test app/transport_tests.blood --guard` passe les 25 tests. Le résultat distant sera vérifié séparément.
+
+## N09 — Séparation des propriétaires de préfixe HTTP
+
+Sur `f80e2fc`, deux tests rouges sur deux. Un client sans identifiant et un client OpenAI nommé littéralement `anon` pouvaient partager un propriétaire avec la même clé. Pour Anthropic, le serveur ignorait `metadata.user_id`. La valeur absente est désormais représentée par une chaîne vide, refusée comme identifiant fourni. L’adaptateur Anthropic applique au champ le même contrat que le serveur Chat Completions. Le moteur reçoit seulement l’identifiant dérivé. La portée du cache ne remplace pas l’authentification.
+
+Après correction, `blood check --all-errors`, 81/81 tests serveur `--frozen` sans cache de verdicts, deux tests ciblés avec ASan, compilation release et aller-retour HTTP de `tools/check_local_api.py` réussis. Vérifications de stabilité de l’ID, séparation des clients, absence de l’identifiant brut et rejet des champs mal formés avant l’appel du pont. Lint avec 92 avis. Aucun gain de débit revendiqué.

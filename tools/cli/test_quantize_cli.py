@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 
-def fixture(root: Path) -> Path:
+def fixture(root: Path) -> tuple[Path, list[str]]:
     source = root / "sparse BF16"
     source.mkdir()
     shapes = {
@@ -84,13 +84,13 @@ def fixture(root: Path) -> Path:
         file.write(struct.pack("<Q", len(raw)))
         file.write(raw)
         file.truncate(file.tell() + offset)
-    return source
+    return source, sorted(key for key, shape in shapes.items() if len(shape) == 2)
 
 
 def check(executable: Path) -> None:
     with tempfile.TemporaryDirectory(prefix="trellis-quant-") as temp:
         root = Path(temp).resolve()
-        source = fixture(root)
+        source, expected = fixture(root)
 
         def run(request: dict[str, Any], success: bool = False) -> dict[str, Any]:
             result = subprocess.run(
@@ -109,8 +109,33 @@ def check(executable: Path) -> None:
             return event
 
         probe = {"operation": "probe", "source": str(source)}
+        config = source / "config.json"
+        dense = json.loads(config.read_bytes())
+        for option, value, reason in (
+            ("quantization", {"bits": 4}, "already quantized"),
+            ("quantization_config", {"bits": 4}, "already quantized"),
+            ("num_experts", 8, "routed"),
+            ("text_config", {"num_experts": 8}, "routed"),
+            ("moe_intermediate_size", 2048, "routed"),
+        ):
+            config.write_text(json.dumps({**dense, option: value}))
+            assert reason in run(probe)["text"]
+        config.write_text(json.dumps({**dense, "quantization": {}, "num_experts": 0}))
+        assert run(probe, True)["result"]["conversion_supported"]
+        config.write_text(json.dumps(dense))
+        for filename in ("extra.safetensors", "model.safetensors.index.json"):
+            extra = source / filename
+            extra.write_text("bad")
+            assert "one unindexed" in run(probe)["text"]
+            extra.unlink()
         info = run(probe, True)["result"]
+        file_probe = {**probe, "source": str(source / "model.safetensors")}
+        assert run(file_probe, True)["result"] == info
         assert info["header_checked"] and info["conversion_supported"]
+        # The Studio deserializes the probe as a typed Source, including
+        # these two fields on success, before it enables Convert.
+        assert info["inference_supported"] is True
+        assert isinstance(info["reason"], str) and info["reason"]
         assert info["parameters"] == 1_728_801_536 and info["matrix_count"] == 142
         assert info["tied_head"] and info["revision"] == "local"
         assert info["source_bytes"] == (source / "model.safetensors").stat().st_size
@@ -131,10 +156,55 @@ def check(executable: Path) -> None:
         ):
             error = run({**request, "settings": {**settings, key: bad}})
             assert "expected 2" in error["text"]
+        # The Studio omits modules on convert. Always check the newly inspected
+        # source, even if a different client supplies an invented inventory.
+        invalid = (
+            "model.layers.1.feed_forward.w",  # not a complete name component
+            "model.layers.23.conv.in_proj.weight",  # tensor, not a module
+            "model.layers.1.operator_norm",  # vector
+            "model.layers.1.conv.conv",  # rank three
+            "model.layers.24",  # nonexistent
+        )
+        for prefix in invalid:
+            error = run(
+                {
+                    **request,
+                    "source": {**info, "modules": [prefix]},
+                    "settings": {**settings, "excluded": ["model.layers.1", prefix]},
+                }
+            )
+            assert error["text"] == f"Exclusion matches no source module: {prefix}"
+        for prefixes, reason in (
+            (["model.layers"], "every projection"),
+            (["model"], "every projection"),
+            (["model.layers.0"] * 129, "invalid excluded"),
+            (["model.layers.0", "model..layers.1"], "invalid exclusion"),
+        ):
+            error = run({**request, "settings": {**settings, "excluded": prefixes}})
+            assert reason in error["text"], error
+        assert info["modules"] == expected and len(expected) == 154
+        # The embedding and small attention gates are always plain F16, but
+        # their source matrices are valid exact exclusions too.
+        valid = [
+            "model.embed_tokens",
+            "model.layers.2.self_attn.gate_proj",
+            "model.layers.1",
+            "model.layers.1.conv",
+        ] + ["model.layers.1.conv"] * 124  # 128 valid overlapping prefixes
         for output in (source, root, source / "inside"):
-            assert "output" in run({**request, "output": str(output)})["text"]
+            error = run(
+                {
+                    **request,
+                    "source": {**info, "modules": []},
+                    "settings": {**settings, "excluded": valid},
+                    "output": str(output),
+                }
+            )
+            assert "output" in error["text"], error
         (source / "tokenizer.json").write_text('{"changed":true}')
         assert "source changed" in run(request)["text"]
+        stale = {**request, "settings": {**settings, "excluded": ["missing"]}}
+        assert "source changed" in run(stale)["text"]
         assert not (root / "output").exists() and not (root / "jobs").exists()
         weights = source / "model.safetensors"
         with weights.open("r+b") as file:

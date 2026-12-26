@@ -1024,3 +1024,7 @@ Essai réel réussi avec le rendu du prompt de `f5b94a4`. Une question en franç
 ### N118, cas de bord à poursuivre sur `567f80e`
 
 Vérifier le chemin des éditions autorisées de plus de 1 Mio face au plafond du transcript et le comportement de la garde de répétition lorsque deux sorties identiques comportent des chemins de journal temporaires distincts. Reproduire sur des données jetables. Tester aussi le cas où le moteur répond sans texte après un outil, ou quand sa limite coupe un appel. Ne pas relancer un effet de bord par défaut.
+
+### N118, vérification des grandes propositions et des répétitions
+
+Deux régressions reproduites sur `d12da42`. Une écriture autorisée de 1 200 000 octets était refusée par le plafond JSON de 1 Mio et la garde comptait 1 au lieu de 3 sur une commande identique placée avant une lecture en erreur, chaque journal portant un nouveau nom. La proposition reste complète jusqu’à l’écriture sur le disque et seule sa trace est réduite. Les résultats des commandes sont comparés avant l’ajout du nom de fichier temporaire. 10/10 sous garde après correction. La couverture supplémentaire des trois dialectes et d’un lot mixte refusé porte le sous-ensemble à 30/30 sous ASan, puis à 30/30 sous UBSan après le dernier ajustement de signature. Lint global à 1 616 avertissements et 1 922 conseils sans diagnostic supplémentaire sur le build 7. À compter de la demande de réserver le GPU, tests locaux CPU uniquement à faible priorité.

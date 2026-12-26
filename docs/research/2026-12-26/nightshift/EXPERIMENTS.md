@@ -703,3 +703,7 @@ Le cache natif de `9c70c7b` prend le dossier de modèles et deux réglages de t�
 ## N85 — Reprise explicite des conversations du bureau Rust
 
 Sur `a1062ca`, la première ouverture native peut importer une copie privée d’un historique compatible uniquement si `TRELLIS_IMPORT_RUST_HISTORY=1` et que la destination est vide. Une reprise partielle exige un journal correspondant à l’empreinte de la source. Les chemins de projets ne donnent aucune autorisation. Pas de modification de l’installation ou des conversations réelles. `blood load .`, `blood check --frozen`, 50/50 tests du stockage avec garde et 7/7 tests Adoption sous ASan, sur des profils jetables. Doublons, liens, conflit d’écriture, journal périmé, sauvegardes et migration déjà effectuée sont couverts.
+
+## N86 — Dossier géré de modèles
+
+La découverte au démarrage ignorait `MLXL3_MODELS_DIR`, bien que la page de stockage respecte déjà ce chemin. Sur `a69ed7e`, les 17 tests de catalogue passent avec garde. Le test ajouté couvre un chemin absolu contenant un espace, l’expansion de `~/`, la valeur vide, la conservation de la source et le dossier des assistants indépendant. Toutes les données d’essai sont temporaires.

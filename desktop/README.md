@@ -71,6 +71,9 @@ entry point and shared state live in `package.blood`, `main.blood` and
   The original remains in place. Existing native history takes precedence,
   and existing recovery files prevent first-time import.
 - Select a local checkpoint on the Models page or set `TRELLIS_BLOOD_MODEL`.
+  The managed target directory follows `MLXL3_MODELS_DIR` when set. An empty
+  override keeps the default Rust desktop model folder. Discovery leaves
+  the model files and the separate drafts folder in place.
   LFM3 1.7B EXL3 MCG, including exports from Quantization Studio, can use a LiquidAI BF16 draft
   via `TRELLIS_BLOOD_DFLASH2`. LFM3 takes priority during initial discovery.
   Muse-Glimmer 1.5 30B EXL3 Mul1 3.0 bpw supports text, image chat, `tool_calls`

@@ -65,7 +65,7 @@ TB_QC_METAL=1 BLOOD_NO_VERDICT_CACHE=1 python3 -B tools/build/build_lfm3.py --te
 ## Checklist de release (sans publication automatique)
 
 1. `git status` propre et CI verte (`.github/workflows/ci.yml`).
-2. Tests moteur, serveur, bureau, packaging et contrats des exécutables signés réussis. Voir le [bilan de parité](../PARITY_STATUS.md).
+2. Tests moteur, serveur, bureau, packaging et contrats des exécutables signés réussis. Voir le [bilan de parité](PARITY_STATUS.md).
 3. `audit_macho.py` OK (dépendances système uniquement, zéro runtime interdit).
 4. `codesign --verify --deep --strict` OK (signer avec Developer ID + notariser pour distribution publique).
 5. Générer le DMG + `.sha256` avec `desktop/packaging/build_dmg.sh`.

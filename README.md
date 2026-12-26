@@ -28,7 +28,7 @@ This repository contains four programs:
 | Local API | [Server, protocols and configuration](server/README.md) |
 | Integrations | [Retrieval and MCP examples](integrations/README.md) |
 | Development | [Build, verification and benchmark tools](tools/README.md) |
-| Qualification | [Build notes and licenses](docs/BUILD_AND_LICENSES.md) and [parity status](PARITY_STATUS.md) |
+| Qualification | [Build and licenses](docs/BUILD_AND_LICENSES.md), [parity status](docs/PARITY_STATUS.md) and [measurements](docs/research/2026-12-26/nightshift/) |
 
 ## Run the signed bundle from a terminal
 
@@ -52,7 +52,7 @@ trellis="$PWD/desktop/dist/Trellis Blood.app/Contents/MacOS/trellis"
 In interactive mode, each line starts a turn. Use `/clear` to discard the
 conversation or `/quit` to leave. Pass `--image FILE` with `-p` on a vision
 model. For `serve`, supply a secret on stdin. The alternative `--api-key`
-exposes the key in process arguments. See the [parity report](PARITY_STATUS.md)
+exposes the key in process arguments. See the [parity report](docs/PARITY_STATUS.md)
 for tested configurations and limits.
 
 ## Native EXL3 conversion
@@ -329,7 +329,7 @@ durations on stderr. The CLI and bridge share a limit of 262144 tokens including
 the answer. The binary handles the fixed shape/layout of
 `0xzknw/LFM3-1.7B-EXL3-v2-5bpw`. The loader also accepts the 8 bpw MCG
 layout and selects generic projections for K=8, outside the TensorOps kernel
-range. See the [numerical comparisons](PARITY_STATUS.md) for the tested
+range. See the [numerical comparisons](docs/PARITY_STATUS.md) for the tested
 exports and tolerances. The loader checks tensor names, shapes, types and
 codebooks, plus the layer order, dimensions and RoPE parameters in `config.json`
 when present. `safetensors.Reader` validates the layout and reads each tensor

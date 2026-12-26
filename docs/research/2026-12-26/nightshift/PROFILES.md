@@ -1,6 +1,6 @@
 # Profils du moteur 66f2f5d
 
-Les cinq premières étapes par part du temps mesuré dans les passes Metal. Les colonnes de durée proviennent de la sonde légère. Les pourcentages utilisent la sonde détaillée qui sépare les encodeurs. Les pics et les proportions ne s’additionnent pas avec le temps de bout en bout. Voir [le protocole](REPRODUCE.md) et les [compteurs](profiles.jsonl).
+Les cinq premières étapes par part du temps mesuré dans les passes Metal. Les colonnes de durée proviennent de la sonde légère. Les pourcentages utilisent la sonde détaillée qui sépare les encodeurs. Les pics et les proportions ne s’additionnent pas avec le temps de bout en bout. Voir [le protocole](REPRODUCE.md) et les [compteurs](data/metal/profiles.jsonl).
 
 Les deux lignes de chaque charge séparent le début jusqu’au premier texte visible et la suite de la réponse. Chaque ligne donne les totaux de cette phase. Les parenthèses indiquent les jetons d’entrée et de sortie de la requête entière. Le temps d’attente CPU et le temps GPU se chevauchent.
 

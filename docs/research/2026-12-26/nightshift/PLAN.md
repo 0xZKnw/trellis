@@ -1,6 +1,6 @@
 # Trellis Blood sur Apple M5, campagne du 26 décembre 2026
 
-Début à 02 h 17 CET, Europe/Paris. Premier bilan prévu vers 10 h, avec prolongation si une piste mesurable ou une validation le mérite. Réserver les 45 dernières minutes à la consolidation. La référence immuable est `41377d7f3ff416d80a9a3a7a5ac5255a00acba98`, au bout de 59 commits de parité. La [CI de référence](https://github.com/0xZKnw/trellis-blood/actions/runs/51876051634) a réussi. Le [bilan initial](../../../../PARITY_STATUS.md) décrit les limites numériques. Aucun ticket ouvert ou fermé trouvé sur le dépôt au démarrage.
+Début à 02 h 17 CET, Europe/Paris. Premier bilan prévu vers 10 h, avec prolongation si une piste mesurable ou une validation le mérite. Réserver les 45 dernières minutes à la consolidation. La référence immuable est `41377d7f3ff416d80a9a3a7a5ac5255a00acba98`, au bout de 59 commits de parité. La [CI de référence](https://github.com/0xZKnw/trellis-blood/actions/runs/51876051634) a réussi. Le [bilan initial](../../../PARITY_STATUS.md) décrit les limites numériques. Aucun ticket ouvert ou fermé trouvé sur le dépôt au démarrage.
 
 ## Environnement et limites
 

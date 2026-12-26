@@ -4,7 +4,7 @@
 
 Utiliser le Mac décrit dans [le plan](PLAN.md) sur secteur, sans compilation ou seconde charge GPU. La [procédure de compilation](../../../../README.md) fournit le binaire release. Les fichiers de mesure sont créés en mode exclusif. Laisser le verrou par défaut, commun aux outils de qualification. Ne jamais purger le cache disque ni injecter le profil utilisateur. Chaque bras de chaque paire est un processus distinct sous profil temporaire. Un même processus traite la série de cas dans l'ordre indiqué, avec `reuse_prompt_cache=false` et un identifiant de conversation distinct pour chaque requête.
 
-Fournir dans `ENGINE`, `LFM`, `DRAFT`, `QWEN` et `NANO` les chemins du moteur et des répertoires des modèles. Les noms complets de chaque checkpoint figurent dans [baseline.jsonl](baseline.jsonl). Rejouer la première commande avec LFM3 5 puis 8 bpw et un nom de sortie neuf. Les valeurs de `--case` désignent le corpus, le nombre de mots de remplissage, le plafond de sortie et la température. Lire les vrais comptes dans `in`, `evaluated` et `out`.
+Fournir dans `ENGINE`, `LFM`, `DRAFT`, `QWEN` et `NANO` les chemins du moteur et des répertoires des modèles. Les noms complets de chaque checkpoint figurent dans [baseline.jsonl](data/reference/baseline.jsonl). Rejouer la première commande avec LFM3 5 puis 8 bpw et un nom de sortie neuf. Les valeurs de `--case` désignent le corpus, le nombre de mots de remplissage, le plafond de sortie et la température. Lire les vrais comptes dans `in`, `evaluated` et `out`.
 
 ```sh
 python3 -B tools/inference/bench_trellis.py --model "$LFM" --draft "$DRAFT" \

@@ -41,8 +41,9 @@ def digest(path: Path) -> str:
 
 def stage(root: Path, identifier: str) -> Path:
     workspace = root / "build"
-    for folder in ("app", ".blood/pkgs"):
-        shutil.copytree(DESKTOP / folder, workspace / folder)
+    # Blood 0.0.23 resolves the frozen lock from its user package cache. A
+    # fresh checkout has no .blood/pkgs to copy into the disposable workspace.
+    shutil.copytree(DESKTOP / "app", workspace / "app")
     for name in ("package.lock", "workspace.blood"):
         shutil.copyfile(DESKTOP / name, workspace / name)
     # Replace only the interactive entry point in a private copy. Keep all
@@ -69,7 +70,16 @@ def build(workspace: Path, identifier: str, version: str, number: int) -> Path:
     source = metadata.read_text()
     assert declaration in source
     metadata.write_text(source.replace(declaration, declaration.replace(OLD, version)))
-    run("blood", "build", "trellis.main", "-o", executable, cwd=workspace)
+    run(
+        "blood",
+        "build",
+        "trellis.main",
+        "--db",
+        workspace.parent / "db",
+        "-o",
+        executable,
+        cwd=workspace,
+    )
     for tool in ("lfm3_blood", "trellis-server"):
         shutil.copy("/usr/bin/true", executable.parent / tool)
     info = {

@@ -1,6 +1,6 @@
 # Trellis Blood for macOS
 
-This port uses Blood 0.0.22, `ui` / `ui.app` and a resident Blood/Metal
+This port uses Blood 0.0.23, `ui` / `ui.app` and a resident Blood/Metal
 engine. It is developed separately from Trellis Desktop 3.0.9. The local
 workspace and the application bundle are independent of the installed app.
 The port is under development. Visual parity, model coverage and inference

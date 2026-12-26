@@ -250,7 +250,7 @@ se lance depuis la racine du dépôt, avec un moteur factice.
 - Pas de TLS, pas d'accès réseau externe.
 - La boucle HTTP reste disponible pendant les calculs. `/health` indique
   `busy` et `waiting`. Les réponses générées ferment la connexion après
-  écriture. Pour différer le statut HTTP avec le reactor Blood 0.0.22, le
+  écriture. Pour différer le statut HTTP avec le reactor Blood 0.0.23, le
   serveur envoie le préfixe `HTTP/1.1 ` avant la fin d’un tour JSON ou
   l’admission d’un flux en attente.
 - La suite Blood teste les échanges HTTP en mémoire. Les essais sur socket

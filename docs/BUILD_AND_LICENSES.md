@@ -3,7 +3,7 @@
 ## Versions épinglées
 
 - **Produit** : Trellis Blood `0.1.0` (`com.0xzknw.trellis-blood`, indépendant de `Trellis Desktop.app`)
-- **Compilateur** : Blood `0.0.22` (`~/.blood/toolchains/v0.0.22/blood`)
+- **Compilateur** : Blood `0.0.23` (`~/.blood/toolchains/v0.0.23/blood`)
 - **Plateforme** : macOS Apple Silicon (minimum déclaré `LSMinimumSystemVersion = 13.0`; M5 / 24 Go recommandé pour les modèles MoE et Qwen-Image-2.1 Turbo)
 - **Exécution** — Le moteur, le serveur et l’interface utilisent Blood, Metal et les frameworks système macOS. Le convertisseur local utilise Blood, Metal et Accelerate. Les opérations distantes de Quantization Studio utilisent la commande `hf` installée séparément.
 
@@ -11,7 +11,7 @@
 
 | Composant | Emplacement attendu | Usage |
 | --- | --- | --- |
-| Blood `0.0.22` | `~/.blood/bin/blood` | Compilation `lfm3_blood`, `trellis-server`, `trellis` |
+| Blood `0.0.23` | `~/.blood/bin/blood` | Compilation `lfm3_blood`, `trellis-server`, `trellis` |
 | Paquets Blood frères | Révisions dans [blood-deps.lock](../tools/build/blood-deps.lock) | Onze bibliothèques moteur et l’amont du serveur |
 | `llm_api` patché | `server/vendor/llm_api/` (`server/vendor/llm_api-upstream.sha256` + `server/vendor/llm_api-local.patch`) | Parseur/sérialiseur OpenAI vérifié par SHA-256 (`make -C server verify-vendor`) |
 | Python + `pathops` / `fonttools` | `desktop/dist/font-tools/bin/python` | Génération build-time des polices d'icônes SF/UI (`settings_fonts.py`, `test_icon_coverage.py`) |
@@ -22,11 +22,12 @@
 
 ```bash
 # Sur une copie neuve, sans remplacer de dépôt existant
+~/.blood/bin/blood toolchain install 0.0.23
 bash tools/build/checkout_blood.sh .. all
 python3 -m venv desktop/dist/font-tools
 desktop/dist/font-tools/bin/python -m pip install fonttools==4.69.1 skia-pathops==0.9.2
-(cd desktop && ~/.blood/bin/blood pkg fetch)
-(cd server && ~/.blood/bin/blood pkg fetch)
+(cd desktop && ~/.blood/bin/blood pkg fetch --frozen)
+(cd server && ~/.blood/bin/blood pkg fetch --frozen)
 
 # Tests CPU. Initialiser les magasins Blood avant la vérification figée.
 python3 tools/build/build_lfm3.py --test

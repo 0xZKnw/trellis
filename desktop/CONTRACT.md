@@ -2,7 +2,7 @@
 
 `app/state.blood` définit les types communs. Namespace `trellis`. Référence
 `../../mix-stq1_0/apps/MLXL3Rune/src` en lecture seule. Exemples API : `../../blood-obsidian/app`.
-Utiliser `~/.blood/bin/blood` 0.0.22 (ou `~/.blood/toolchains/v0.0.22/blood`). Aucune fenêtre, aucun accès GPU, aucune
+Utiliser `~/.blood/bin/blood` 0.0.23 (ou `~/.blood/toolchains/v0.0.23/blood`). Aucune fenêtre, aucun accès GPU, aucune
 inférence même de test. Chaque contributeur teste son module dans une copie
 temporaire isolée avec `state.blood` et les signatures manquantes si nécessaire.
 Ne pas modifier les fichiers des autres. Le moteur est en Blood et Metal. L’aperçu HTML utilise le framework

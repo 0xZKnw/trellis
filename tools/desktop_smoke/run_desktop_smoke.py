@@ -89,7 +89,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--blood",
         default=os.environ.get("BLOOD") or str(Path.home() / ".blood" / "bin" / "blood"),
-        help="Blood 0.0.22 executable (default: $BLOOD or ~/.blood/bin/blood)",
+        help="Blood 0.0.23 executable (default: $BLOOD or ~/.blood/bin/blood)",
     )
     parser.add_argument(
         "--keep",
@@ -253,6 +253,7 @@ def run_blood(
     env["TRELLIS_SMOKE_HOME"] = str(fake_home)
     env["TRELLIS_SMOKE_ENGINE"] = str(engine)
     env["TMPDIR"] = str(fake_home.parent / "tmp")
+    env["BLOOD_DB"] = str(fake_home.parent / "db")
     env["BLOOD_NO_VERDICT_CACHE"] = "1"
     env["BLOOD_TEST_TIMEOUT_MS"] = str(max(1_000, int(timeout * 1000)))
     command = [

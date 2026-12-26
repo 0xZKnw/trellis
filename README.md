@@ -1,6 +1,6 @@
 # trellis-blood
 
-Native inference on Apple Silicon with Blood 0.0.22 and Metal.
+Native inference on Apple Silicon with Blood 0.0.23 and Metal.
 This source tree includes the desktop app, local HTTP server and decoder.
 Bring your own model files. The only weights in this repository are a
 [small synthetic test fixture](tools/reference/reference.py). Desktop packaging
@@ -287,8 +287,9 @@ export MODEL_DIR=../mix-stq1_0/models/LFM3-1.7B-EXL3-5bpw  # or your local expor
 ./build/bin/lfm3_blood "$MODEL_DIR" --prompt 'Quelle est la capitale du Portugal ?' --generate 32
 ```
 
-`make lfm3` runs `tools/build/build_lfm3.py` with `$(BLOOD)` (Blood 0.0.22; the
-Makefile falls back to `~/.blood/bin/blood` off `PATH`). It creates a fresh
+`make lfm3` runs `tools/build/build_lfm3.py` with `$(BLOOD)`.
+The workspaces pin Blood 0.0.23. Install it with `blood toolchain install 0.0.23`.
+The Makefile falls back to `~/.blood/bin/blood` off `PATH`. It creates a fresh
 temporary workspace and removes it automatically on success, failure, or
 interruption. It stages `engine/src/`, the local `engine/sampling_metal/` package with
 independently addressable ranking rows, and the sibling `blood-*` checkouts listed

@@ -193,7 +193,8 @@ def stage_workspace(workspace: Path) -> None:
 
     members_list = ", ".join(f'"{name}"' for name in members)
     (workspace / "workspace.blood").write_text(
-        f"Workspace {{\n    members: [{members_list}]\n}}\n", encoding="utf-8"
+        f'Workspace {{\n    members: [{members_list}]\n    toolchain: "0.0.23"\n}}\n',
+        encoding="utf-8",
     )
 
     for manifest in sorted(workspace.glob("*/package.blood")):

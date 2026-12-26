@@ -1,7 +1,7 @@
 # Trellis Desktop for macOS
 
 Trellis uses Blood 0.0.24, `ui` / `ui.app` and a resident Blood/Metal engine.
-The 3.1.0 update replaces Trellis Desktop 3.0.9 in Applications. Its workspace
+The 3.1.1 update replaces Desktop 3.0.9 or 3.1.0 in Applications. Its workspace
 is separate from the 3.0.9 conversation file. See [upgrading and importing
 chats](../docs/MIGRATION.md).
 
@@ -72,7 +72,7 @@ Run these commands from the repository root. The first step places the
 pinned Blood libraries beside the checkout. The icon, fonts, glyphs,
 license notices and WikiText-2 excerpt live in [resources](resources/).
 The build verifies their [checksums](packaging/assets.sha256) before it
-stages any files. Font tools are needed only at build time.
+stages any files. The font tools require Python 3.11 or later. These steps use Python 3.13, as in CI.
 
 ```sh
 bash tools/build/checkout_blood.sh .. all
@@ -81,7 +81,7 @@ bash tools/build/checkout_blood.sh .. all
 cd desktop
 make check
 BLOOD_NO_VERDICT_CACHE=1 make test
-python3 -m venv dist/font-tools
+python3.13 -m venv dist/font-tools
 dist/font-tools/bin/python -m pip install fonttools==4.69.1 skia-pathops==0.9.2
 make bundle PYTHON="$PWD/dist/font-tools/bin/python"
 make audit

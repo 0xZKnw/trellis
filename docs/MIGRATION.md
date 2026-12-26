@@ -1,14 +1,15 @@
-# Upgrading to Trellis Desktop 3.1.0
+# Upgrading to Trellis Desktop 3.1.1
 
 Trellis Desktop keeps its name and location in Applications. The new app uses
 Blood for its workspace, inference engine, server and EXL3 converter.
 
 | Starting point | What to do |
 | --- | --- |
-| Trellis Desktop 3.0.9 on Apple silicon, macOS 26.2 or later | Use **Settings → Updates**. The updater chooses the [upgrade image](https://github.com/0xZKnw/trellis/releases/download/v3.1.0/MLXL3-Desktop-v3.1.0-b147-Apple-Silicon.dmg) and replaces the app. For first-time chat import, use the manual instructions below instead. |
-| New Mac installation or manual import on Apple silicon, macOS 15 or later | Download the [native image](https://github.com/0xZKnw/trellis/releases/download/v3.1.0/Trellis-Desktop-v3.1.0-b147-arm64.dmg) and verify it before installing. |
+| Trellis Desktop 3.1.0 | Open **Settings → Updates**. The updater chooses the native image and keeps your workspace. |
+| Trellis Desktop 3.0.9 on Apple silicon, macOS 26.2 or later | Use **Settings → Updates**. The updater chooses the [upgrade image](https://github.com/0xZKnw/trellis/releases/download/v3.1.1/MLXL3-Desktop-v3.1.1-b148-Apple-Silicon.dmg) and replaces the app. [History import](#import-conversations) runs automatically. |
+| New Mac installation or manual import on Apple silicon, macOS 15 or later | Download the [native image](https://github.com/0xZKnw/trellis/releases/download/v3.1.1/Trellis-Desktop-v3.1.1-b148-arm64.dmg) and verify it before installing. |
 | Standalone Trellis Blood build 146 | Quit the standalone app and install the native image manually. Your existing Blood workspace takes priority. Open one app at a time. |
-| Windows x64 | Use the [3.0.9 release](https://github.com/0xZKnw/trellis/releases/tag/v3.0.9). Version 3.1.0 is for Mac. |
+| Windows x64 | Use the [3.0.9 release](https://github.com/0xZKnw/trellis/releases/tag/v3.0.9). Version 3.1.1 is for Mac. |
 
 Both images install **Trellis Desktop.app**. Choose one. Only the larger image
 includes the legacy 3.0.6 runtime that the 3.0.9 updater validates before
@@ -19,17 +20,17 @@ features in Quantization Studio require the external `hf` tool. See
 
 ## Verify the download
 
-For manual installation, save the [native DMG](https://github.com/0xZKnw/trellis/releases/download/v3.1.0/Trellis-Desktop-v3.1.0-b147-arm64.dmg)
-and [its checksum](https://github.com/0xZKnw/trellis/releases/download/v3.1.0/Trellis-Desktop-v3.1.0-b147-arm64.dmg.sha256)
+For manual installation, save the [native DMG](https://github.com/0xZKnw/trellis/releases/download/v3.1.1/Trellis-Desktop-v3.1.1-b148-arm64.dmg)
+and [its checksum](https://github.com/0xZKnw/trellis/releases/download/v3.1.1/Trellis-Desktop-v3.1.1-b148-arm64.dmg.sha256)
 to Downloads with their original filenames. In Terminal, run
 
 ```sh
 cd "$HOME/Downloads"
-shasum -a 256 -c Trellis-Desktop-v3.1.0-b147-arm64.dmg.sha256
+shasum -a 256 -c Trellis-Desktop-v3.1.1-b148-arm64.dmg.sha256
 ```
 
-Look for `Trellis-Desktop-v3.1.0-b147-arm64.dmg: OK`. The
-[release notes](releases/desktop/release-v3.1.0.md#artifacts) list both hashes.
+Look for `Trellis-Desktop-v3.1.1-b148-arm64.dmg: OK`. The
+[release notes](releases/desktop/release-v3.1.1.md#artifacts) list both hashes.
 If verification fails, discard the files. Both builds use ad hoc signing
 without Apple notarization. macOS may block them. You can also
 [build from source](BUILD_AND_LICENSES.md).
@@ -40,13 +41,13 @@ before launching the new app.
 
 ## Import conversations
 
-### Current source builds
+### Trellis Desktop 3.1.1
 
 Trellis automatically copies missing conversations from the 3.0.9 and Rune prototype profiles into the local workspace at launch. You can already have conversations in the new workspace. Trellis keeps your existing drafts, ignores duplicate IDs and remembers deletions. The original conversation files stay intact. Only folders you have already authorized in the new workspace can be reattached. Shell permissions and tool sessions are excluded.
 
 Set `TRELLIS_IMPORT_RUST_HISTORY=0` to disable this automatic step or `MLXL3_CONVERSATIONS_PATH` to select a single source. The Dock shows **Trellis**. The bundle path and identifier stay compatible with in-place updates.
 
-### Published 3.1.0 installers
+### Older 3.1.0 installers
 
 An in-place update preserves the old conversation file. Importing it into a
 new workspace is optional. For a fresh workspace or an existing Blood profile,
@@ -56,9 +57,6 @@ profile**, install manually and use this command for the **first launch**.
 ```sh
 TRELLIS_IMPORT_RUST_HISTORY=1 "/Applications/Trellis Desktop.app/Contents/MacOS/trellis"
 ```
-
-For a source build, replace the executable path with
-`desktop/dist/Trellis Desktop.app/Contents/MacOS/trellis` from the checkout root.
 
 The importer reads `~/Library/Application Support/io.mlxl3.desktop/conversations.json`
 or the file selected by `MLXL3_CONVERSATIONS_PATH`. It keeps that file intact.
@@ -85,7 +83,7 @@ recovery files and custom paths.
 
 ## Release compatibility
 
-Trellis Desktop 3.1.0 reads `vX.Y.Z` releases from `0xZKnw/trellis` and selects
+Trellis Desktop 3.1.x reads `vX.Y.Z` releases from `0xZKnw/trellis` and selects
 `Trellis-Desktop-vX.Y.Z-bN-arm64.dmg`. Desktop 3.0.9 selects the matching
 `MLXL3-Desktop-vX.Y.Z-bN-Apple-Silicon.dmg` instead. The updater checks asset
 names, download URLs and SHA-256 digests.

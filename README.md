@@ -9,8 +9,8 @@
 </p>
 
 <p align="center">
-  <strong><a href="https://github.com/0xZKnw/trellis/releases/download/v3.1.0/Trellis-Desktop-v3.1.0-b147-arm64.dmg">Download 3.1.0 for Apple silicon</a></strong>
-  &nbsp;·&nbsp; <a href="https://github.com/0xZKnw/trellis/releases/tag/v3.1.0">Release notes &amp; checksums</a>
+  <strong><a href="https://github.com/0xZKnw/trellis/releases/download/v3.1.1/Trellis-Desktop-v3.1.1-b148-arm64.dmg">Download 3.1.1 for Apple silicon</a></strong>
+  &nbsp;·&nbsp; <a href="https://github.com/0xZKnw/trellis/releases/tag/v3.1.1">Release notes &amp; checksums</a>
   &nbsp;·&nbsp; <a href="https://github.com/0xZKnw/trellis/releases/tag/v3.0.9">Windows 3.0.9</a>
   &nbsp;·&nbsp; <a href="docs/BUILD_AND_LICENSES.md">Build from source</a>
   &nbsp;·&nbsp; <a href="https://discord.gg/9hU46NVNnY">Discord</a>
@@ -18,11 +18,11 @@
 
 ![Trellis working on a project, with three open tabs and a file read in the activity panel](docs/desktop/workbench/sidebar.png)
 
-**Trellis Desktop** runs on Metal. The current source uses Blood 0.0.24 and bundles Pi 1.8.0 for agent sessions. The app includes the inference engine, command-line tools, HTTP server and EXL3 converter. Model weights are a separate download. Once a compatible model is on disk, you can chat offline.
+**Trellis Desktop** runs on Metal. Trellis 3.1.1 uses Blood 0.0.24 and bundles Pi 1.8.0 for agent sessions. The app includes the inference engine, command-line tools, HTTP server and EXL3 converter. Model weights are a separate download. Once a compatible model is on disk, you can chat offline.
 
 ## Get started
 
-> **Installing the published 3.1.0 update from 3.0.9 on Mac?** Open **Settings → Updates** for an in-place upgrade. You can reuse your models. To bring over old chats into a new workspace, [install manually and import on first launch](docs/MIGRATION.md#import-conversations) instead. Existing Blood workspaces take priority.
+> **Updating from 3.0.9 or 3.1.0 on Mac?** Back up your chats, then open **Settings → Updates**. Trellis 3.1.1 [imports missing conversations](docs/MIGRATION.md#import-conversations) automatically and keeps your current drafts. You can reuse your models.
 
 1. **Install.** On an Apple silicon Mac running **macOS 15 or later**, [verify the download](docs/MIGRATION.md#verify-the-download), open the disk image and drag **Trellis Desktop** into Applications. This build is ad hoc signed. Apple has not notarized it.
 2. **Choose a model.** Open **Models** to select a local checkpoint or download a supported model. LFM3 1.7B is a small starting point. Available memory and Metal features determine which models fit.
@@ -30,7 +30,7 @@
 
 ## Working on a project
 
-In the current source build, the **+** beside **Projects** opens the macOS folder picker. Use the **+** beside a project to start a task there or the **+** beside **Recent** to start with an empty private folder. Trellis [imports previous conversations](docs/MIGRATION.md#current-source-builds) on launch.
+The **+** beside **Projects** opens the macOS folder picker. Use the **+** beside a project to start a task there or the **+** beside **Recent** to start with an empty private folder. Trellis [imports previous conversations](docs/MIGRATION.md#trellis-desktop-311) on launch.
 
 Use **⌘K** to find a chat or command, **⌘T** to open the unsent draft and **⌃Tab** to move between conversations. Each tab keeps its draft. Click the activity panel to see the model’s reasoning and tool calls. If a file is binary, the agent can [continue with the next file](docs/desktop/workbench/agent-recovery.png) and keep earlier results.
 

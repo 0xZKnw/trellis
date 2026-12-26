@@ -1,7 +1,7 @@
 # Building Trellis on macOS
 
 Use an Apple Silicon Mac with the macOS SDK, command-line developer tools,
-Git, Python 3 and Blood 0.0.24. The [bundle metadata](../desktop/packaging/Info.plist)
+Git, Python 3.11 or later and Blood 0.0.24. The [bundle metadata](../desktop/packaging/Info.plist)
 declares macOS 15.0 as the minimum. The bundle audit checks the deployment
 targets of all five Mach-O files. Model memory and Metal feature requirements
 vary by workload. See the [parity report](PARITY_STATUS.md) for tested paths.
@@ -59,8 +59,10 @@ The separate reference decoder (`make test`) also needs sibling checkouts of
 
 ## Build and check the local app
 
+The font tools require Python 3.11 or later. The following commands use Python 3.13 to match CI.
+
 ```sh
-python3 -m venv desktop/dist/font-tools
+python3.13 -m venv desktop/dist/font-tools
 py="$PWD/desktop/dist/font-tools/bin/python"
 "$py" -m pip install fonttools==4.69.1 skia-pathops==0.9.2
 make -C desktop bundle PYTHON="$py"
@@ -102,7 +104,7 @@ TRELLIS_UPGRADE_ARCHIVE="$archive" bash tools/ci/check_dmg.sh
 ```
 
 These steps leave `/Applications` untouched and publish nothing. The
-[3.1.0 download](MIGRATION.md#verify-the-download) uses an ad hoc signature
+[3.1.1 download](MIGRATION.md#verify-the-download) uses an ad hoc signature
 and has no Apple notarization. For a Developer ID distribution, sign the app
 and disk image with the appropriate identity and verify notarization. Use a
 clean checkout, check CI and test a fresh install, Finder launch, migration

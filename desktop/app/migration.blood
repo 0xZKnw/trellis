@@ -118,6 +118,8 @@ pub fn import_workspace(mut s: App, src: str) needs { std.sys.Fs } {
             // Old folders must not be activated implicitly, even when locally authorized.
             let imported = task.clone()
             imported.project = ""
+            imported.memory_ids = []
+            for i in 0..imported.turns.len() { imported.turns[i].sources = [] }
             // A conversation import cannot grant permissions in a different project.
             imported.allowed_tools = []
             imported.transcript = ""
@@ -187,7 +189,10 @@ pub fn export_workspace(mut s: App, dst: str) needs { std.sys.Fs } {
         return
     }
 
+    let inline = s.inline_memories
+    s.inline_memories = !s.memories.is_empty()
     let encoded = encode_store(s, MAX_STORE_BYTES)
+    s.inline_memories = inline
     let .Some(text) = encoded else {
         s.error = "Export : contenu trop volumineux, fichier non cree (${dst})."
         return
@@ -248,30 +253,48 @@ pub struct MigrationReport {
     pub error: str = ""
 }
 
-/// Non-destructive preview of a Rust/Rune or native snapshot before importing.
-/// Never modifies `s` or `src`.
-pub fn migration_preview(s: App, src: str) -> MigrationReport needs { std.sys.Fs } {
+/// Read once into a scratch workspace. The exact data counted in the report
+/// is also the data merged. No folder, attachment path or tool is opened.
+fn migration_stage(s: App, mut staged: App) -> MigrationReport needs { std.sys.Fs } {
     let rep = MigrationReport {}
+    let src = staged.store_path.clone()
     if src.is_empty() { rep.error = "Chemin source manquant."; return rep }
-    let staged = App { store_path: src.clone() }
-    load_store(mut staged)
-    if !staged.error.is_empty() {
-        rep.error = staged.error.clone()
-        return rep
+    if !s.store_path.is_empty() {
+        for reserved in [s.store_path.clone(), "${s.store_path}.backup", mem_path(s.store_path)] {
+            if migration_same_path(src, reserved) || migration_same_file(src, reserved) {
+                rep.error = "Sélectionnez un autre espace de travail."
+                return rep
+            }
+        }
     }
+    load_store(mut staged)
+    let exists = try { std.sys.Fs.exists(src)? } catch { std.sys.IoError { .. } => false }
+    if !exists { rep.error = "Fichier source introuvable."; return rep }
+    if !staged.error.is_empty() { rep.error = staged.error.clone(); return rep }
+    load_workspace_memories(mut staged)
     rep.tasks_total = staged.tasks.len()
     rep.projects_found = staged.projects.len()
     rep.memories_found = staged.memories.len()
+    let ids = Vec.new<str>()
+    for task in s.tasks { ids.push(std.text.lower(task.id)) }
+    let fresh = Vec.new<Task>()
     for task in staged.tasks {
-        let dup = false
-        for ex in s.tasks {
-            if std.text.eq_ignore_ascii_case(ex.id, task.id) { dup = true; break }
+        let id = std.text.lower(task.id)
+        if ids.contains(id) { rep.tasks_duplicate += 1u64 }
+        else {
+            ids.push(id)
+            fresh.push(task.clone())
+            rep.tasks_new += 1u64
         }
-        if dup { rep.tasks_duplicate += 1u64 }
-        else { rep.tasks_new += 1u64 }
         if !task.allowed_tools.is_empty() { rep.skipped_permissions += 1u64 }
     }
+    staged.tasks = fresh
     rep
+}
+
+pub fn migration_preview(s: App, src: str) -> MigrationReport needs { std.sys.Fs } {
+    let staged = App { store_path: src.clone() }
+    migration_stage(s, mut staged)
 }
 
 /// Creates a non-overwriting backup of the current workspace before migration.
@@ -296,73 +319,151 @@ pub fn migration_backup_store(s: App) -> str needs { std.sys.Fs } {
     ""
 }
 
-/// Selective non-destructive migration with mandatory backup before writing.
-/// Never inherits `allowed_tools` / permissions or stale transcripts.
-pub fn import_workspace_selective(mut s: App, src: str, include_projects: bool, include_memories: bool) -> MigrationReport needs { std.sys.Fs } {
-    let rep = migration_preview(s, src.clone())
-    if !rep.error.is_empty() { s.error = "Import : ${rep.error}"; return rep }
-    if s.readonly {
-        rep.error = "Espace de travail en lecture seule."
-        s.error = "Import : ${rep.error}"
-        return rep
+fn migration_merge_projects(mut next: App, staged: App) -> u64 {
+    let before = next.projects.len()
+    for path in staged.projects {
+        if path.trim().is_empty() || next.projects.contains(path) { continue }
+        next.projects.push(path.clone())
     }
-    let has_store = !s.store_path.is_empty()
-    if has_store {
-        let bak = migration_backup_store(s)
-        if bak.is_empty() {
-            let exists = try { std.sys.Fs.exists(s.store_path.clone())? } catch { std.sys.IoError { .. } => false }
-            if exists {
-                rep.error = "Sauvegarde préalable échouée — import annulé."
-                s.error = "Import : ${rep.error}"
-                return rep
+    let profile_ids = Vec.new<str>()
+    for profile in staged.profiles {
+        if next.profiles.len() >= PROJECT_MAX_PROFILES { break }
+        if projects_profile_ix(next, profile.id) is .Some(_) { continue }
+        next.profiles.push(profile.clone())
+        profile_ids.push(profile.id.clone())
+    }
+    for meta in staged.project_metas {
+        if !staged.projects.contains(meta.path) || projects_meta_ix(next, meta.path) is .Some(_) { continue }
+        let imported = meta.clone()
+        if !profile_ids.contains(meta.profile_id) { imported.profile_id = "" }
+        next.project_metas.push(imported)
+    }
+    let previous = next.project.clone()
+    for doc in staged.documents {
+        if !staged.projects.contains(doc.project) { continue }
+        next.project = doc.project.clone()
+        let _ = projects_add_document(mut next, doc.file_name, doc.original_path, doc.text)
+    }
+    next.project = previous
+    next.projects.len() - before
+}
+
+/// An ID collision with different text must never select an unrelated local
+/// memory. Return only the IDs that still represent the source's facts.
+fn migration_merge_memories(mut next: App, staged: App) -> Vec<str> {
+    let kept = Vec.new<str>()
+    for entry in staged.memories {
+        let exists = false
+        for local in next.memories {
+            if std.text.eq_ignore_ascii_case(local.id, entry.id) {
+                if local.text == entry.text { kept.push(mem_id_key(entry.id)) }
+                exists = true
+                break
             }
-        } else {
-            rep.backup_path = bak
         }
+        if exists { continue }
+        let list = next.memories.clone()
+        list.push(entry.clone())
+        if !mem_valid(list) { continue }
+        next.memories = list
+        kept.push(mem_id_key(entry.id))
     }
-    let staged = App { store_path: src.clone() }
-    load_store(mut staged)
-    let before_tasks = s.tasks.len()
-    let before_projects = s.projects.len()
-    let before_memories = s.memories.len()
+    kept
+}
+
+fn migration_merge_tasks(mut next: App, staged: App, projects: bool, memory_ids: Vec<str>) {
     for task in staged.tasks {
-        let dup = false
-        for ex in s.tasks {
-            if std.text.eq_ignore_ascii_case(ex.id, task.id) { dup = true; break }
-        }
-        if dup { continue }
         let imported = task.clone()
-        if !include_projects { imported.project = "" }
-        // Permissions and raw transcripts are never inherited across installations.
+        if !projects || !staged.projects.contains(task.project) {
+            imported.project = ""
+            for i in 0..imported.turns.len() { imported.turns[i].sources = [] }
+        }
+        imported.memory_ids = []
+        for id in task.memory_ids {
+            if memory_ids.contains(mem_id_key(id)) { imported.memory_ids.push(id.clone()) }
+        }
         imported.allowed_tools = []
         imported.transcript = ""
-        s.tasks.push(imported)
+        next.tasks.push(imported)
     }
-    if include_projects {
-        for p in staged.projects {
-            let has = false
-            for ep in s.projects { if ep == p { has = true; break } }
-            if !has { s.projects.push(p.clone()); rep.projects_imported += 1u64 }
+    if next.home_draft.is_empty() && next.home_images.is_empty() && !next.home_plan
+        && (has_task(next) || (next.draft.is_empty() && next.draft_images.is_empty() && !next.plan_draft)) {
+        next.home_draft = staged.home_draft.clone()
+        next.home_images = staged.home_images.clone()
+        next.home_plan = staged.home_plan
+        if !has_task(next) {
+            next.draft = next.home_draft.clone()
+            load_draft_media(mut next)
         }
     }
-    if include_memories {
-        for m in staged.memories {
-            let has = false
-            for em in s.memories { if em.id == m.id { has = true; break } }
-            if !has { s.memories.push(m.clone()); rep.memories_imported += 1u64 }
+}
+
+/// Persist the sidecar first, keeping its exact former bytes for rollback.
+/// Refuse to overwrite malformed data or changes made by another process.
+fn migration_persist(mut next: App, old: App, memories_changed: bool) -> str needs { std.sys.Fs } {
+    let path = mem_path(next.store_path)
+    let previous = ""
+    if memories_changed {
+        let exists = try { let _ = std.sys.Fs.lstat(path)?; true } catch {
+            std.sys.IoError { kind, .. } if kind == std.sys.IoKind.NotFound => false,
+            std.sys.IoError { .. } => return "Fichier de souvenirs inaccessible.",
+        }
+        if exists {
+            let bytes = try { std.sys.Fs.read_regular_bounded_nofollow(path, MEM_FILE_MAX_BYTES)? } catch {
+                std.sys.IoError { .. } => return "Lecture des souvenirs impossible.",
+            }
+            previous = try { bytes.to_str()? } catch { std.Malformed { .. } => return "Fichier de souvenirs invalide." }
+            let entries = try { std.json.decode<Vec<MemoryEntry>>(previous)? } catch {
+                std.json.Bad { .. } => return "Fichier de souvenirs invalide.",
+            }
+            if mem_encode(entries) != mem_encode(old.memories) { return "Les souvenirs locaux ont changé. Rechargez-les avant l’import." }
+        } else {
+            let parent = parent_dir(path)
+            if !parent.is_empty() {
+                try { std.sys.Fs.make_dir_all(parent)? } catch { std.sys.IoError { .. } => return "Dossier de destination inaccessible." }
+            }
+        }
+        if !mem_save(next.store_path, next.memories) { return "Écriture des souvenirs impossible." }
+    }
+    save_store(mut next)
+    if !next.readonly { return "" }
+    if memories_changed {
+        let restored = try {
+            if previous.is_empty() { std.sys.Fs.remove(path)? }
+            else { std.sys.Fs.write_atomic(path, std.bytes.of_str(previous))? }
+            true
+        } catch { std.sys.IoError { .. } => false }
+        if !restored { return "Échec de la restauration des souvenirs. Utilisez la sauvegarde préalable." }
+    }
+    next.error.clone()
+}
+
+pub fn import_workspace_selective(mut s: App, src: str, include_projects: bool, include_memories: bool) -> MigrationReport needs { std.sys.Fs } {
+    let staged = App { store_path: src.clone() }
+    let rep = migration_stage(s, mut staged)
+    if s.readonly || s.busy { rep.error = "Espace de travail en lecture seule ou occupé." }
+    if !rep.error.is_empty() { s.error = "Import : ${rep.error}"; return rep }
+    let next = s.clone()
+    if include_projects { rep.projects_imported = migration_merge_projects(mut next, staged) }
+    let ids = if include_memories { migration_merge_memories(mut next, staged) } else { Vec.new<str>() }
+    rep.memories_imported = next.memories.len() - s.memories.len()
+    migration_merge_tasks(mut next, staged, include_projects, ids)
+    migration_clear_error(mut next)
+    next.dirty = true
+    if !s.store_path.is_empty() {
+        let exists = try { std.sys.Fs.exists(s.store_path)? } catch { std.sys.IoError { .. } => true }
+        if exists {
+            rep.backup_path = migration_backup_store(s)
+            if rep.backup_path.is_empty() { rep.error = "Sauvegarde préalable impossible. Import annulé." }
+        }
+        if rep.error.is_empty() { rep.error = migration_persist(mut next, s, rep.memories_imported > 0u64) }
+        if !rep.error.is_empty() {
+            rep.memories_imported = 0u64
+            rep.projects_imported = 0u64
+            s.error = "Import : ${rep.error}"
+            return rep
         }
     }
-    if has_store {
-        let was_dirty = s.dirty
-        s.dirty = true
-        save_store(mut s)
-        if s.readonly {
-            while s.tasks.len() > before_tasks { let _ = s.tasks.pop() catch { std.NotFound { .. } => break } }
-            while s.projects.len() > before_projects { let _ = s.projects.pop() catch { std.NotFound { .. } => break } }
-            while s.memories.len() > before_memories { let _ = s.memories.pop() catch { std.NotFound { .. } => break } }
-            s.dirty = was_dirty
-            rep.error = "Écriture refusée — rollback effectué."
-        }
-    }
+    s = next
     rep
 }

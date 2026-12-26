@@ -1,7 +1,29 @@
 // No Metal device required. Exercise the same opaque handles as Blood.
 #import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
 #include <assert.h>
 #include "../../engine/patches/metal/shim/metal_shim.h"
+
+@interface FakeDevice : NSObject
+@property MTLGPUFamily lastFamily;
+@end
+@implementation FakeDevice
+- (BOOL)supportsFamily:(MTLGPUFamily)family {
+    self.lastFamily = family;
+    return family == (MTLGPUFamily)1011;
+}
+@end
+
+static void check_apple_families(void) {
+    FakeDevice *dev = [FakeDevice new];
+    uint64_t handle = (uint64_t)(uintptr_t)(__bridge void *)dev;
+    for (uint32_t code = 0; code <= 10; ++code) {
+        assert(bm_device_supports_family(handle, code) == (code == 10));
+        assert(dev.lastFamily == (MTLGPUFamily)(1001 + code));
+    }
+    assert(bm_device_supports_family(handle, UINT32_MAX) == -1);
+    assert(bm_device_supports_family(0, 10) == -1);
+}
 
 @interface CountingEncoder : NSObject
 @property int ends;
@@ -68,6 +90,7 @@ static void check_scope(BOOL compute, BOOL explicitEnd) {
 
 int main(void) {
     @autoreleasepool {
+        check_apple_families();
         check_scope(YES, NO);
         check_scope(YES, YES);
         check_scope(NO, NO);

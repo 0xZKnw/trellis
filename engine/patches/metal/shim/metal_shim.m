@@ -139,9 +139,12 @@ int32_t bm_device_supports_family(uint64_t device, uint32_t family) {
         case 8: f = MTLGPUFamilyApple9; break;
 #if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
         case 9: f = MTLGPUFamilyApple10; break;
-        case 10: f = MTLGPUFamilyApple11; break;
 #else
         case 9: f = (MTLGPUFamily)1010; break;
+#endif
+#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 270000
+        case 10: f = MTLGPUFamilyApple11; break;
+#else
         case 10: f = (MTLGPUFamily)1011; break;
 #endif
         case 11: f = MTLGPUFamilyMac2; break;

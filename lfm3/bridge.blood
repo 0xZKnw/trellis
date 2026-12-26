@@ -178,51 +178,37 @@ priv fn bridge_runtime_info() -> std.json.Value {
     o.finish()
 }
 
-priv fn bridge_file_size(dir: str, name: str) -> u64 needs { std.sys.Fs } {
-    try { std.sys.Fs.stat(std.path.join(dir, name))?.len } catch { std.sys.IoError { .. } => 0u64 }
-}
-
-priv fn bridge_sharded_size(dir: str) -> u64 needs { std.sys.Fs } {
-    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return 0 }
-    let bytes = 0u64
-    for entry in entries {
-        if entry.kind is .File && entry.name.ends_with(".safetensors") {
-            bytes = std.u64.saturating_add(bytes, bridge_file_size(dir, entry.name))
-        }
-    }
-    bytes
-}
-
-priv fn bridge_model_entry(dir: str) -> std.json.Value needs { std.sys.Fs } {
+priv fn bridge_model_entry(dir: str, info: RegistryFolderInfo) -> std.json.Value {
     let o = std.json.object()
     o.push("name", bridge_json_str(bridge_model_name(dir)))
     o.push("path", bridge_json_str(dir))
-    let arch = nano_arch(dir)
-    o.push("model_type", bridge_json_str(if arch.is_empty() { "lfm3" } else { arch }))
-    o.push("format", bridge_json_str("exl3"))
-    let bits = quantization_bits(dir) ?? 0.0
-    let bytes = 0u64
-    if moe_supported_type(arch) {
-        let cfg = try { read_checkpoint_config(dir)? } catch { metal.Error { .. } => bridge_empty_object() }
-        if cfg.get_view("quantization_config") is .Some(q) {
-            let key = if arch != "qwen4_moe" { "bits" } else { "avg_bits" }
-            if q.get_view(key) is .Some(value) && value.as_f64() is .Some(n) { bits = n }
-        }
-        bytes = bridge_sharded_size(dir)
-    } else {
-        bytes = bridge_file_size(dir, "model.safetensors")
-    }
-    o.push("bits", std.json.Value.from_f64(bits))
-    o.push("size_bytes", std.json.Value.from_u64(bytes))
+    o.push("model_type", bridge_json_str(info.model_type))
+    o.push("format", bridge_json_str(std.text.lower(info.format)))
+    o.push("bits", std.json.Value.from_f64(info.bits ?? 0.0))
+    o.push("size_bytes", std.json.Value.from_u64(info.size_bytes))
     o.finish()
 }
 
-priv fn bridge_model_list() -> std.json.Value needs { std.sys.Fs, std.sys.Env } {
+priv fn bridge_model_list() -> std.json.Value needs { std.sys.Fs, std.sys.Env } fails { CliError } {
     let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
-    match bridge_environment_model() {
-        .Some(dir) => items.push(bridge_model_entry(dir)),
-        .None => {}
+    let reg = cli_registry()?
+    let scan = registry_scan(reg)
+    if !scan.valid { fail CliError { message: scan.error } }
+    let env = bridge_environment_model()
+    let found = false
+    for entry in scan.entries {
+        if env == .Some(entry.path.clone()) { found = true }
+        let obj = std.json.object()
+        obj.push("name", bridge_json_str(entry.name))
+        for pair in registry_object_entries(registry_entry_to_value_fresh(entry)) {
+            obj.push(pair.0.clone(), pair.1.clone())
+        }
+        items.push(obj.finish())
     }
+    if !found { match env {
+        .Some(dir) => { if registry_inspect_folder(dir) is .Ok(info) { items.push(bridge_model_entry(dir, info)) } },
+        .None => {}
+    } }
     std.json.Value.List { items }
 }
 
@@ -300,6 +286,14 @@ priv fn bridge_resolve_model(arg: str) -> (str, str) needs { std.sys.Fs, std.sys
         fail CliError { message: "bridge requires a model name or directory" }
     }
     let path_like = arg.contains("/") || arg == "." || arg == ".."
+    if !arg.starts_with("/") && !arg.starts_with(".") && registry_valid_name(arg) {
+        let reg = cli_registry()?
+        let scan = registry_scan(reg)
+        if !scan.valid { fail CliError { message: scan.error } }
+        for item in scan.entries {
+            if item.name == arg { return (item.path.clone(), arg.clone()) }
+        }
+    }
     if path_like {
         let name = bridge_model_name(arg)
         return (arg.clone(), name)
@@ -573,19 +567,25 @@ priv fn bridge_cli(args: [str]) -> u8
         return 0u8
     }
     if cmd == "list" {
-        if args.len() != 2 || args[1] != "--json" {
+        if args.len() > 2 || (args.len() == 2 && args[1] != "--json") {
             fail CliError { message: "usage: list --json" }
         }
-        bridge_send(bridge_model_list())?
+        bridge_send(bridge_model_list()?)?
         return 0u8
     }
     if cmd == "inspect" {
-        if args.len() != 2 || args[1].is_empty() {
-            fail CliError { message: "usage: inspect MODEL_DIR" }
+        if (args.len() != 2 && !(args.len() == 3 && args[2] == "--summary")) || args[1].is_empty() {
+            fail CliError { message: "usage: inspect MODEL_DIR [--summary]" }
         }
-        let (dir, _name) = bridge_resolve_model(args[1])?
-        let entry = bridge_model_entry(dir.clone())
-        let arch = nano_arch(dir.clone())
+        let (raw, _name) = bridge_resolve_model(args[1])?
+        let dir = cli_model_path(raw)?
+        let info = match registry_inspect_folder(dir.clone()) {
+            .Err(reason) => fail CliError { message: reason },
+            .Ok(value) => value,
+        }
+        if args.len() == 3 { cli_check_folder(dir, info.model_type)? }
+        let entry = bridge_model_entry(dir.clone(), info)
+        let arch = info.model_type.clone()
         let o = std.json.object()
         match entry {
             .Object { keys, values } => {
@@ -593,100 +593,24 @@ priv fn bridge_cli(args: [str]) -> u8
             }
             _ => {}
         }
+        if args.len() == 3 && arch == "lfm3" {
+            let count = if registry_exists("$dir/model.safetensors") { 142u64 } else { info.modules }
+            o.push("module_count", std.json.Value.from_u64(count))
+        }
         let is_emb = embed_is_dir(dir.clone())
-        let tools_ok = !is_emb
+        let tools_ok = !is_emb && (arch == "lfm3" || moe_supported_type(arch))
         o.push("embeddings_supported", bridge_json_bool(is_emb))
         o.push("tool_calls_supported", bridge_json_bool(tools_ok))
-        o.push("json_schema_supported", bridge_json_bool(!is_emb && (arch.is_empty() || arch == "lfm3" || arch == "qwen4_moe" || arch == "nemochonk")))
-        o.push("mtp_supported", bridge_json_bool(arch == "qwen4_moe"))
+        o.push("json_schema_supported", bridge_json_bool(!is_emb && (arch == "lfm3" || arch == "qwen4_moe" || arch == "nemochonk")))
+        o.push("mtp_supported", bridge_json_bool((arch == "qwen4_moe" || arch == "nemochonk") && cli_mtp_present(dir)))
         bridge_send(o.finish())?
         return 0u8
     }
-    if cmd == "register" {
-        if args.len() != 2 || args[1].is_empty() {
-            fail CliError { message: "usage: register MODEL_DIR" }
-        }
-        let (dir, name) = bridge_resolve_model(args[1])?
-        let is_dir = try { std.sys.Fs.stat(dir.clone())?.kind is .Dir } catch { std.sys.IoError { .. } => false }
-        if !is_dir { fail CliError { message: "model directory not found: $dir" } }
-        let home = std.sys.Env.var("HOME") ?? ""
-        if home.is_empty() { fail CliError { message: "HOME is not set" } }
-        let reg_dir = std.path.join(home, "Library/Application Support/io.mlxl3.desktop")
-        let _ = try { std.sys.Fs.make_dir_all(reg_dir.clone())?; true } catch { std.sys.IoError { .. } => false }
-        let reg_path = std.path.join(reg_dir, "models.json")
-        let prev = try {
-            let b = std.sys.Fs.read_regular_bounded(reg_path.clone(), 1_048_576u64)?
-            std.text.from_utf8_slice(b.view_of())?
-        } catch {
-            std.sys.IoError { .. } => "{\"version\":1,\"models\":[]}".clone(),
-            std.Malformed { .. } => "{\"version\":1,\"models\":[]}".clone(),
-        }
-        let doc = try { std.json.decode_value_bytes(prev, 16)? } catch {
-            std.json.Bad { .. } => fail CliError { message: "existing models.json is invalid JSON" },
-        }
-        let items = std.buf.new<std.json.Value>()
-        let already = false
-        if doc.get_view("models") is .Some(mv) && mv.is_array() {
-            for i in 0..mv.len() {
-                if mv.at_view(i) is .Some(item) {
-                    if bridge_field_str(item.to_owned(), "path") == .Some(dir.clone()) { already = true }
-                    items.push(item.to_owned())
-                }
-            }
-        }
-        if !already {
-            let ne = std.json.object()
-            ne.push("name", bridge_json_str(name.clone()))
-            ne.push("path", bridge_json_str(dir.clone()))
-            items.push(ne.finish())
-        }
-        let out = std.json.object()
-        out.push("version", std.json.Value.from_u64(1u64))
-        out.push("models", std.json.Value.List { items })
-        let body = std.json.encode<std.json.Value>(out.finish())
-        try { std.sys.Fs.write_atomic(reg_path.clone(), std.bytes.of_str(body).view_of())? } catch {
-            std.sys.IoError { .. } => fail CliError { message: "cannot write registry: $reg_path" },
-        }
-        let ack = std.json.object()
-        ack.push("registered", bridge_json_bool(true))
-        ack.push("already_present", bridge_json_bool(already))
-        ack.push("path", bridge_json_str(dir))
-        ack.push("registry", bridge_json_str(reg_path))
-        bridge_send(ack.finish())?
-        return 0u8
+    if cmd == "register" || cmd == "remove" {
+        return cli_registry_edit(args)?
     }
-    if cmd == "hub" {
-        if args.len() == 2 && args[1] == "pending" {
-            let items = std.buf.new<std.json.Value>()
-            let home = std.sys.Env.var("HOME") ?? ""
-            if !home.is_empty() {
-                let models_root = std.path.join(home, "Library/Application Support/io.mlxl3.desktop/Models")
-                let entries = try { std.sys.Fs.list(models_root.clone())? } catch { std.sys.IoError { .. } => [] }
-                for e in entries {
-                    if e.kind is .Dir && e.name.ends_with(".part") {
-                        let st_path = std.path.join(std.path.join(models_root.clone(), e.name.clone()), ".hf-state.json")
-                        let raw_opt: Option<std.json.Value> = try {
-                            let b = std.sys.Fs.read_regular_bounded(st_path, 524_288u64)?
-                            .Some(std.json.decode_value_bytes(std.text.from_utf8_slice(b.view_of())?, 16)?)
-                        } catch {
-                            std.sys.IoError { .. } => .None,
-                            std.Malformed { .. } => .None,
-                            std.json.Bad { .. } => .None,
-                        }
-                        if raw_opt is .Some(v) { items.push(v) }
-                    }
-                }
-            }
-            bridge_send(std.json.Value.List { items })?
-            return 0u8
-        }
-        if args.len() >= 2 && (args[1] == "search" || args[1] == "download" || args[1] == "resume") {
-            fail CliError { message: "hub ${args[1]} requires the desktop HTTPS downloader (Trellis Blood.app Settings -> Hugging Face); CLI runs offline without curl/Python" }
-        }
-        fail CliError { message: "usage: hub pending | search | download | resume" }
-    }
-    if cmd == "serve" {
-        fail CliError { message: "use trellis-server --engine PATH --model DIR --host 127.0.0.1 --port 8787 (with TRELLIS_BLOOD_SERVER_TOKEN or --api-key-stdin)" }
+    if cmd == "hub" || cmd == "serve" || cmd == "mcp" {
+        return cli_delegate(args)?
     }
     if cmd == "bridge" {
         return bridge_run_bridge(args)?

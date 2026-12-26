@@ -20,6 +20,7 @@ struct Waiting {
     include_usage: bool
     expect_think: bool
     omit_thinking: bool = false
+    schema: Option<std.json.Value> = .None
     line: str
     extra_lines: Vec<(str, str)>
     expires_ms: u64
@@ -33,9 +34,11 @@ struct Waiting {
 const HTTP_PREFIX: str = "HTTP/1.1 "
 
 priv fn Api.rest<E: Engine + ?Discard>(mut a: Api<E>, id: http.ConnId, tx: std.bytes.Bytes, close: bool) {
-    let buf = try { std.bytes.Bytes.to_str(tx)? } catch { std.Malformed { .. } => "" }
-    let bytes = if buf.starts_with(HTTP_PREFIX) { buf[HTTP_PREFIX.len()..].clone() }
-        else { "500 Internal Server Error\r\nConnection: close\r\nContent-Length: 0\r\n\r\n" }
+    let failure = "500 Internal Server Error\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+    let bytes = try {
+        let buf = std.bytes.Bytes.to_str(tx)?
+        if buf.starts_with(HTTP_PREFIX) { buf[HTTP_PREFIX.len()..].clone() } else { failure.clone() }
+    } catch { std.Malformed { .. } => failure }
     a.frames.push(StreamFrame { conn_id: id, bytes, close_after: close })
 }
 
@@ -351,7 +354,18 @@ priv fn Api.emit_delta<E: Engine + ?Discard>(mut a: Api<E>, reasoning: str, answ
 }
 
 priv fn Api.finish_complete_stream<E: Engine + ?Discard>(mut a: Api<E>) {
-    if a.streaming && a.conn_alive && a.turn.explicit_thinking.is_empty() {
+    // Validate each choice before either publishing it or starting the next one.
+    if a.conn_alive && a.turn.schema is .Some(schema) {
+        let complete = a.turn.completion()
+        let answer = complete.choices[0].content.clone()
+        if a.turn.tool_calls_json is .Some(_) || !valid_output(schema, answer) {
+            a.finish_with_error_tail(engine_error("Model did not return complete JSON conforming to response_format"))
+            return
+        }
+        if a.streaming {
+            a.emit_delta(complete.choices[0].reasoning_content.clone() ?? "", answer)
+        }
+    } else if a.streaming && a.conn_alive && a.turn.explicit_thinking.is_empty() {
         let (rc, text) = a.turn.filter.feed("", a.turn.expect_think, true)
         a.emit_delta(rc, text)
     }
@@ -374,8 +388,10 @@ priv fn Api.finish_complete_stream<E: Engine + ?Discard>(mut a: Api<E>) {
         let created = a.turn.created
         let model = a.turn.model.clone()
         let expect_think = a.turn.expect_think
+        let schema = move a.turn.schema
         a.turn = Turn.new(next_rid, cid, model, created, false)
         a.turn.expect_think = expect_think
+        a.turn.schema = move schema
         a.deadline_ms = event_deadline(perf_ms(), a.turn_end_ms, a.cfg.event_timeout_ms)
         return
     }
@@ -480,7 +496,7 @@ priv fn Api.handle_event_line<E: Engine + ?Discard>(mut a: Api<E>, line: str) {
         TurnStep.Continue { text } => {
             match text {
                 .Some(delta) => {
-                    if delta.len() > 0u64 && a.streaming && a.conn_alive {
+                    if delta.len() > 0u64 && a.streaming && a.conn_alive && a.turn.schema is .None {
                         if a.turn.last_thinking { a.emit_delta(delta, "") }
                         else if !a.turn.explicit_thinking.is_empty() { a.emit_delta("", delta) }
                         else {
@@ -544,7 +560,7 @@ pub fn Api.pump<E: Engine + ?Discard>(mut a: Api<E>) {
 }
 
 priv fn Api.setup_turn<E: Engine + ?Discard>(mut a: Api<E>, move wait: Waiting) {
-    let Waiting { conn, request_id, completion_id, wire, stream, include_usage, expect_think, omit_thinking, extra_lines, date, cors, .. } = move wait
+    let Waiting { conn, request_id, completion_id, wire, stream, include_usage, expect_think, omit_thinking, schema, extra_lines, date, cors, .. } = move wait
     let start = perf_ms()
     let created = a.created + (start - a.origin_ms) / 1000u64
     a.has_inflight = true
@@ -553,6 +569,7 @@ priv fn Api.setup_turn<E: Engine + ?Discard>(mut a: Api<E>, move wait: Waiting) 
     a.turn = Turn.new(request_id, completion_id.clone(), a.model_id.clone(), created, include_usage)
     a.turn.expect_think = expect_think
     a.turn.blocks.omit = omit_thinking
+    a.turn.schema = move schema
     a.streaming = stream
     a.conn_alive = true
     a.conn_id = conn
@@ -827,8 +844,9 @@ priv fn Api.handle_chat<E: Engine + ?Discard>(
             },
         }
     }
-    try {
+    let schema = try {
         validate_for_bridge(parsed, a.model_id, a.cfg)?
+        output_schema(parsed)?
     } catch {
         err => {
             send_error(mut tx, wire, err, date, close, a.cors_header.clone(), false)
@@ -861,16 +879,23 @@ priv fn Api.handle_chat<E: Engine + ?Discard>(
             extra_lines.push((erid, eline))
         }
     }
-    if line.len + 1u64 > MAX_BRIDGE_LINE_BYTES {
-        let err = api_error(413, "invalid_request_error", "request_too_large", "The rendered request exceeds the engine line limit", Option.Some("messages"))
-        send_error(mut tx, wire, err, date, close, a.cors_header.clone(), false)
-        return http.StreamAction.Respond
-    }
     let expect_think = request_expects_thinking(parsed.reasoning_effort, parsed.enable_thinking)
     let wait = Waiting {
         conn: id, request_id, completion_id, wire, stream: parsed.stream, include_usage: parsed.include_usage,
-        expect_think, omit_thinking, line, extra_lines, expires_ms: std.u64.saturating_add(perf_ms(), a.cfg.queue_timeout_ms),
+        expect_think, omit_thinking, schema, line, extra_lines, expires_ms: std.u64.saturating_add(perf_ms(), a.cfg.queue_timeout_ms),
         date: std.slice.to_vec(date), cors: a.cors_header.clone(),
+    }
+    a.enqueue(move wait, date, close, mut tx)
+}
+
+priv fn Api.enqueue<E: Engine + ?Discard>(mut a: Api<E>, move wait: Waiting, date: [u8], close: bool, mut tx: std.bytes.Bytes) -> http.StreamAction {
+    let wire = wait.wire
+    let stream = wait.stream
+    let incremental = stream && wait.schema is .None
+    if wait.line.len + 1u64 > MAX_BRIDGE_LINE_BYTES {
+        let err = api_error(413, "invalid_request_error", "request_too_large", "The rendered request exceeds the engine line limit", Option.Some("messages"))
+        send_error(mut tx, wire, err, date, close, a.cors_header.clone(), false)
+        return http.StreamAction.Respond
     }
     if a.active() {
         a.waiting.push(move wait)
@@ -883,13 +908,13 @@ priv fn Api.handle_chat<E: Engine + ?Discard>(
             send_error(mut tx, wire, err, date, close, a.cors_header.clone(), false)
             return http.StreamAction.Respond
         }
-        if parsed.stream { begin_stream_headers(mut tx, wire, date, a.cors_header.clone()) }
+        if stream { begin_stream_headers(mut tx, wire, date, a.cors_header.clone()) }
         else { tx.push_str(HTTP_PREFIX) }
         a.setup_turn(move wait)
     }
     http.StreamAction.StartSse {
         config: http.SseConfig {
-            max_queue_bytes: if parsed.stream { a.cfg.stream_queue_bytes } else { MAX_BRIDGE_LINE_BYTES + 65536u64 },
+            max_queue_bytes: if incremental { a.cfg.stream_queue_bytes } else { MAX_BRIDGE_LINE_BYTES + 65536u64 },
             heartbeat_ms: 0u64,
             write_timeout_ms: 10_000u64,
         },

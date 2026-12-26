@@ -27,12 +27,17 @@ assert "TRELLIS_BLOOD_SERVER_TOKEN" not in os.environ
 assert os.getenv("TRELLIS_BLOOD_DFLASH2") == "/fixtures/draft"
 assert sys.argv[1:] == ["bridge", "/fixtures/local", "--context-length", "2048"]
 print('{"type":"loading"}', flush=True)
-print('{"type":"ready","bridge_protocol":1,"backend":"metal","mlx_enabled":false}', flush=True)
+print('{"type":"ready","bridge_protocol":1,"backend":"metal","mlx_enabled":false,"json_schema_supported":true}', flush=True)
 for line in sys.stdin:
     request = json.loads(line)
     assert request["type"] == "generate"
-    assert request["messages"][-1] == {"role": "user", "content": "Bonjour !"}
     rid = request["request_id"]
+    if request["messages"][-1]["content"] == "incomplete":
+        print(json.dumps(dict(type="delta", request_id=rid, phase="answer", text='{"partial":')), flush=True)
+        print(json.dumps(dict(type="complete", request_id=rid, assistant_context='{"partial":',
+                              stop_reason="length", stats=dict(prompt_tokens=5, generated_tokens=2))), flush=True)
+        continue
+    assert request["messages"][-1] == {"role": "user", "content": "Bonjour !"}
     for word in ["Réponse", " locale"]:
         print(json.dumps(dict(type="delta", request_id=rid, phase="answer", text=word)), flush=True)
     print(json.dumps(dict(type="complete", request_id=rid, assistant_context="Réponse locale",
@@ -42,7 +47,7 @@ Path(__file__).with_suffix(".done").touch()
 
 
 class LocalAPI(unittest.TestCase):
-    def request(self, route, body=None, *, auth=True):
+    def request(self, route, body=None, *, auth=True, status=200):
         conn = HTTPConnection("127.0.0.1", self.port, timeout=140 if REAL else 5)
         try:
             headers = {"Connection": "close", "Content-Type": "application/json"}
@@ -53,10 +58,29 @@ class LocalAPI(unittest.TestCase):
             response = conn.getresponse()
             payload = response.read().decode()
             self.assertNotIn(self.token, payload)
-            self.assertEqual(response.status, 200 if auth else 401, payload)
+            self.assertEqual(response.status, status if auth else 401, payload)
             return payload
         finally:
             conn.close()
+
+    def check_schema_failures(self, body):
+        body = {**body, "messages": [{"role": "user", "content": "incomplete"}]}
+        route = "chat/completions"
+        fmt = {"type": "json_schema"}
+        self.request(route, {**body, "response_format": fmt}, status=400)
+        fmt["json_schema"] = {"name": "example", "schema": {"$ref": "#/absent"}}
+        self.request(route, {**body, "response_format": fmt}, status=400)
+        fmt["json_schema"]["schema"] = {"type": "object"}
+        body["response_format"] = fmt
+        error = json.loads(self.request(route, body, status=502))
+        self.assertIn("error", error)
+        stream = self.request(route, {**body, "stream": True})
+        events = [json.loads(line[6:]) for line in stream.splitlines()
+                  if line.startswith("data: {")]
+        self.assertTrue(any("error" in event for event in events), events)
+        for event in events:
+            for choice in event.get("choices", []):
+                self.assertFalse(choice.get("delta", {}).get("content"), stream)
 
     def test_auth_generation_stream_and_shutdown(self):
         if REAL:
@@ -109,6 +133,11 @@ class LocalAPI(unittest.TestCase):
                     self.assertEqual(events.pop(), "[DONE]")
                     words = [json.loads(e)["choices"][0]["delta"].get("content", "") for e in events]
                     self.assertEqual("".join(words), answer)
+                    if not REAL:
+                        self.check_schema_failures(body)
+                        # The next turn must still use the same live server.
+                        recovered = json.loads(self.request("chat/completions", body))
+                        self.assertEqual(recovered["choices"][0]["message"]["content"], answer)
                 finally:
                     proc.terminate()
                     try:

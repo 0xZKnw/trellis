@@ -28,10 +28,10 @@ desktop/dist/font-tools/bin/python -m pip install fonttools==4.69.1 skia-pathops
 (cd desktop && ~/.blood/bin/blood pkg fetch)
 (cd server && ~/.blood/bin/blood pkg fetch)
 
-# Tests CPU
+# Tests CPU. Initialiser les magasins Blood avant la vérification figée.
 python3 tools/build_lfm3.py --test
-make -C server check test verify-vendor
 make -C desktop check
+make -C server check test verify-vendor
 (cd desktop && BLOOD_NO_VERDICT_CACHE=1 ~/.blood/bin/blood test app/)
 python3 -B -m unittest discover -s desktop/packaging
 

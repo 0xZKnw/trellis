@@ -126,7 +126,7 @@ and answer share this budget. Request a smaller allocation with
 | Mistral 5 Nano (`turboderp` / `WynnD QAD`) | 327,680 | DSA + prefix cache | Experimental MTP (SC heads, depth 1–2, sampling by opt-in), `reasoning_effort`, `tool_calls`, `json_schema`, stdio MCP (`set_mcp`), native Metal EXL3 Pixtral vision (`engine/src/models/nano/nano_vision.blood`, 30 layers streamed, 0 audio tensors in local exports) |
 | Qwen4 and Cyber-Frost 35B | 262,144 | QSA (40/40 resident on 24 GiB Macs via 18 GiB auto budget) | opt-in MTP (`--mtp`, `set_mtp`), `reasoning_effort`, `tool_calls`, `json_schema`, stdio MCP (`set_mcp`), native BF16 Metal vision + interleaved M-RoPE (`engine/src/models/qwen4/q4_vision.blood`) |
 | Muse-Glimmer 1.5 30B | 32,768 | 2,048-slot sliding ring; global every 4th layer; FP16 KV | `reasoning_effort`, prefix reuse, `Mul1Mpp`, `tool_calls`, stdio MCP (`set_mcp`), native Metal EXL3 vision (`engine/src/models/muse/muse_vision.blood`, 50 layers streamed) |
-| LFM2.5-Embedding-350M | — | Bidirectional BF16, Metal 4 MPP `matmul2d` `32×64` | Native embeddings (`/v1/embeddings` float & base64, `/api/embed`, `/api/embeddings`) |
+| LFM2.5-Embedding-350M | — | BF16 checkpoint, FP16 CLS projections, BF16 mean pooling, Metal 4 MPP `matmul2d` `32×64` | Native embeddings (`/v1/embeddings` float & base64, `/api/embed`, `/api/embeddings`) |
 | Unlimited-SVG 8 bpw | — | DeepEncoder SAM + CLIP-L + DeepSeek-V2 MoE | Image-to-SVG byte-for-byte identical to Rust (`test_rgba.png`: 8.87 s cold M5) |
 | Qwen-Image-2.1 Turbo EXL3 4-bit | — | Qwen3-VL Q4 text encoder + 32-block EXL3 DiT (Metal 4 MPP) + RGBA VAE | Native text-to-image (`512×512`, 8 steps: **39.68 s** M5; zero Python/MLX) |
 

@@ -1,8 +1,8 @@
-/// Native Metal BF16 bidirectional LFM2 encoder (`Lfm2BidirectionalModel`,
+/// Native Metal bidirectional LFM2 encoder with BF16 checkpoint weights (`Lfm2BidirectionalModel`,
 /// e.g. `LFM2.5-Embedding-350M`).
 ///
-/// Uses batched single-command-buffer execution across sequences with a
-/// `simdgroup_float8x8` 32x64 tiled BF16 GEMM and reused GPU scratch buffers.
+/// Batches sequences in a single command buffer with 32x64 MPP tiles.
+/// Rust-compatible CLS uses FP16. Mean pooling keeps the BF16 path.
 /// Matches Trellis 3.0.9's embedding bridge contract:
 ///   - `ready` advertises `embeddings_supported: true`, `chat_supported: false`,
 ///     `embedding_dimensions`, `context_limit` and `model_context_limit`.
@@ -20,8 +20,18 @@ priv const EMB_MSL: str = r#"
 #include <metal_simdgroup_matrix>
 using namespace metal;
 
+// Matrix buffers are converted once at load time. Rust's
+// dense LFM2 encoder uses F16 at each materialized operation boundary.
+#ifdef EMB_CLS_HALF
+#define EMB_ACT half
+#define EMB_ROUND(v) float(half(v))
+#else
+#define EMB_ACT bfloat
+#define EMB_ROUND(v) v
+#endif
+
 static inline float emb_bf16(ushort bits) {
-    return as_type<float>(uint(bits) << 16u);
+    return EMB_ROUND(as_type<float>(uint(bits) << 16u));
 }
 
 kernel void emb_gather(
@@ -43,7 +53,7 @@ kernel void emb_gather(
 kernel void emb_rmsnorm(
     device const float *x [[buffer(0)]],
     device const ushort *w [[buffer(1)]],
-    device bfloat *y [[buffer(2)]],
+    device EMB_ACT *y [[buffer(2)]],
     constant uint *cfg [[buffer(3)]],
     uint tgid [[threadgroup_position_in_grid]],
     uint tid [[thread_position_in_threadgroup]]
@@ -53,7 +63,7 @@ kernel void emb_rmsnorm(
     float eps = as_type<float>(cfg[2]);
     uint w_off = (head_mod > 0u) ? ((tgid % head_mod) * dim) : 0u;
     device const float *xr = x + ulong(tgid) * dim;
-    device bfloat *yr = y + ulong(tgid) * dim;
+    device EMB_ACT *yr = y + ulong(tgid) * dim;
     threadgroup float red[64];
     float acc = 0.0f;
     for (uint i = tid; i < dim; i += 64u) {
@@ -68,7 +78,7 @@ kernel void emb_rmsnorm(
     }
     float inv = rsqrt(red[0] / float(dim) + eps);
     for (uint i = tid; i < dim; i += 64u) {
-        yr[i] = bfloat(xr[i] * inv * emb_bf16(w[w_off + i]));
+        yr[i] = EMB_ACT(xr[i] * inv * emb_bf16(w[w_off + i]));
     }
 }
 
@@ -100,7 +110,7 @@ kernel void emb_rmsnorm_f32(
     }
     float inv = rsqrt(red[0] / float(dim) + eps);
     for (uint i = tid; i < dim; i += 64u) {
-        yr[i] = xr[i] * inv * emb_bf16(w[w_off + i]);
+        yr[i] = EMB_ROUND(xr[i] * inv * emb_bf16(w[w_off + i]));
     }
 }
 
@@ -132,9 +142,18 @@ kernel void emb_rmsnorm_gather(
     }
     float inv = rsqrt(red[0] / float(dim) + eps);
     for (uint i = tid; i < dim; i += 64u) {
-        yr[i] = xr[i] * inv * emb_bf16(w[i]);
+        yr[i] = EMB_ROUND(xr[i] * inv * emb_bf16(w[i]));
     }
 }
+
+#ifdef EMB_CLS_HALF
+// Only the private projection buffers are converted. The checkpoint and
+// the BF16 table, norms and short convolution kernels remain unmodified.
+kernel void emb_matrix_to_half(device ushort *bits [[buffer(0)]],
+    constant uint &count [[buffer(1)]], uint gid [[thread_position_in_grid]]) {
+    if (gid < count) bits[gid] = as_type<ushort>(half(as_type<float>(uint(bits[gid]) << 16u)));
+}
+#endif
 
 // Fast simdgroup_float8x8 tiled GEMM: Y[M, N] = X[M, K] @ W[N, K]^T (W raw BF16).
 // Tile: BM=32, BN=64, BK=16, 128 threads (4 simdgroups, each owns 16x32 = 2x4 8x8 tiles).
@@ -247,7 +266,7 @@ kernel void emb_shortconv(
     device const ushort *w [[buffer(1)]],
     device const uint *seq_start [[buffer(2)]],
     device const uint *seq_end [[buffer(3)]],
-    device bfloat *out [[buffer(4)]],
+    device EMB_ACT *out [[buffer(4)]],
     constant uint *cfg [[buffer(5)]],
     uint2 gid [[thread_position_in_grid]]
 ) {
@@ -266,11 +285,11 @@ kernel void emb_shortconv(
             ulong base = ulong(src_r) * stride;
             float b = bcx[base + col];
             float xv = bcx[base + 2u * dim + col];
-            acc = fma(emb_bf16(w[ulong(col) * 3u + uint(k)]), b * xv, acc);
+            acc = fma(emb_bf16(w[ulong(col) * 3u + uint(k)]), EMB_ROUND(b * xv), acc);
         }
     }
     float c = bcx[ulong(row) * stride + dim + col];
-    out[ulong(row) * dim + col] = bfloat(c * acc);
+    out[ulong(row) * dim + col] = EMB_ACT(c * EMB_ROUND(acc));
 }
 
 // Split-half rotate_half RoPE applied in-place using per-row sequence position.
@@ -301,15 +320,15 @@ kernel void emb_rope(
         ulong base = (ulong(row) * hq + head) * hd;
         float x1 = q[base + tid];
         float x2 = q[base + tid + half_hd];
-        q[base + tid] = x1 * cs - x2 * sn;
-        q[base + tid + half_hd] = x1 * sn + x2 * cs;
+        q[base + tid] = EMB_ROUND(x1 * cs - x2 * sn);
+        q[base + tid + half_hd] = EMB_ROUND(x1 * sn + x2 * cs);
     }
     if (head < hkv) {
         ulong base = (ulong(row) * hkv + head) * hd;
         float x1 = k[base + tid];
         float x2 = k[base + tid + half_hd];
-        k[base + tid] = x1 * cs - x2 * sn;
-        k[base + tid + half_hd] = x1 * sn + x2 * cs;
+        k[base + tid] = EMB_ROUND(x1 * cs - x2 * sn);
+        k[base + tid + half_hd] = EMB_ROUND(x1 * sn + x2 * cs);
     }
 }
 
@@ -323,7 +342,7 @@ kernel void emb_attn(
     device const float *v [[buffer(2)]],
     device const uint *seq_start [[buffer(3)]],
     device const uint *seq_end [[buffer(4)]],
-    device bfloat *out [[buffer(5)]],
+    device EMB_ACT *out [[buffer(5)]],
     constant uint *cfg [[buffer(6)]],
     uint2 tgid [[threadgroup_position_in_grid]],
     uint2 tid2 [[thread_position_in_threadgroup]],
@@ -366,8 +385,8 @@ kernel void emb_attn(
             acc = acc * alpha + p * float2(v[ix], v[ix + 32u]);
             m = m_new;
         }
-        out[col] = bfloat((l > 0.0f) ? (acc.x / l) : 0.0f);
-        out[col + 32u] = bfloat((l > 0.0f) ? (acc.y / l) : 0.0f);
+        out[col] = EMB_ACT((l > 0.0f) ? (acc.x / l) : 0.0f);
+        out[col + 32u] = EMB_ACT((l > 0.0f) ? (acc.y / l) : 0.0f);
         return;
     }
     threadgroup float red[128];
@@ -393,20 +412,28 @@ kernel void emb_attn(
         m = m_new;
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    out[col] = bfloat((l > 0.0f) ? (acc / l) : 0.0f);
+    out[col] = EMB_ACT((l > 0.0f) ? (acc / l) : 0.0f);
 }
 
 kernel void emb_silu_mul(
     device const float *gate [[buffer(0)]],
     device const float *up [[buffer(1)]],
-    device bfloat *out [[buffer(2)]],
+    device EMB_ACT *out [[buffer(2)]],
     constant uint *cfg [[buffer(3)]],
     uint gid [[thread_position_in_grid]]
 ) {
     uint total = cfg[0];
     if (gid >= total) return;
     float g = gate[gid];
-    out[gid] = bfloat((g / (1.0f + exp(-g))) * up[gid]);
+#ifdef EMB_CLS_HALF
+    // MLX's Sigmoid uses exp(abs(g)), then selects y or (1-y).
+    half x = half(g);
+    half p = 1 / (1 + exp(abs(x)));
+    half sigmoid = x < 0 ? p : 1 - p;
+    out[gid] = (x * sigmoid) * half(up[gid]);
+#else
+    out[gid] = EMB_ACT((g / (1.0f + exp(-g))) * up[gid]);
+#endif
 }
 "#
 
@@ -417,13 +444,22 @@ priv const EMB_MPP_MSL: str = r#"
 using namespace metal;
 using namespace mpp::tensor_ops;
 
-// Direct BF16 x BF16 -> FP32 Metal 4 MPP matmul2d (zero staging copy).
+// Metal 4 MPP accumulates FP16 or BF16 projections into FP32.
+#ifdef EMB_CLS_HALF
+#define EMB_MAT half
+#else
+#define EMB_MAT bfloat
+#endif
+
 // cfg = [M, K, N, mode], mode=0 overwrite, mode=1 residual add.
 kernel void emb_gemm_mpp(
-    device const bfloat *x [[buffer(0)]],
-    device const bfloat *w [[buffer(1)]],
+    device const EMB_MAT *x [[buffer(0)]],
+    device const EMB_MAT *w [[buffer(1)]],
     device float *y [[buffer(2)]],
     constant uint4 &cfg [[buffer(3)]],
+#ifdef EMB_CLS_HALF
+    uint tid [[thread_index_in_threadgroup]],
+#endif
     uint2 g [[threadgroup_position_in_grid]]
 ) {
     int M = int(cfg.x);
@@ -432,19 +468,46 @@ kernel void emb_gemm_mpp(
     uint mode = cfg.w;
     constexpr int TM = 32;
     constexpr int TN = 64;
+#ifndef EMB_CLS_HALF
     constexpr int TK = 32;
+#endif
     int m0 = int(g.y) * TM;
     int n0 = int(g.x) * TN;
     if (m0 >= M || n0 >= N) return;
 
-    tensor<device bfloat, dextents<int, 2>, tensor_inline> tA(
-        const_cast<device bfloat *>(x), dextents<int, 2>{K, M}, array<int, 2>{1, K});
-    tensor<device bfloat, dextents<int, 2>, tensor_inline> tB(
-        const_cast<device bfloat *>(w), dextents<int, 2>{K, N}, array<int, 2>{1, K});
+    tensor<device EMB_MAT, dextents<int, 2>, tensor_inline> tA(
+        const_cast<device EMB_MAT *>(x), dextents<int, 2>{K, M}, array<int, 2>{1, K});
+    tensor<device EMB_MAT, dextents<int, 2>, tensor_inline> tB(
+        const_cast<device EMB_MAT *>(w), dextents<int, 2>{K, N}, array<int, 2>{1, K});
     tensor<device float, dextents<int, 2>, tensor_inline> tC(
         y, dextents<int, 2>{N, M}, array<int, 2>{1, N});
     auto c_slice = tC.slice(n0, m0);
 
+#ifdef EMB_CLS_HALF
+    // Each thread owns one column and 16 of the 32 rows. Save the original
+    // residual before MPP overwrites its tile. A threadgroup never shares
+    // any output cell with another threadgroup, even on a partial edge.
+    uint col = uint(n0) + (tid & 63u);
+    uint row0 = uint(m0) + (tid >> 6u);
+    half carry[16];
+    if (mode == 1u) {
+        #pragma clang loop unroll(full)
+        for (uint j = 0u; j < 16u; ++j) {
+            uint row = row0 + 2u * j;
+            if (row < cfg.x && col < cfg.z) carry[j] = half(y[ulong(row) * cfg.z + col]);
+        }
+        threadgroup_barrier(mem_flags::mem_device);
+    }
+    // Both NT slices start at column zero and expose exactly K elements.
+    // Keep FP32 accumulation internal to one MPP call per destination tile.
+    constexpr auto desc = matmul2d_descriptor(
+        TM, TN, static_cast<int>(metal::dynamic_extent), false, true, false,
+        matmul2d_descriptor::mode::multiply);
+    matmul2d<desc, execution_simdgroups<4>> full;
+    auto left = tA.slice(0, m0);
+    auto right = tB.slice(0, n0);
+    full.run(left, right, c_slice);
+#else
     if (mode == 1u) {
         constexpr auto desc_acc = matmul2d_descriptor(
             TM, TN, TK, false, true, false,
@@ -473,6 +536,21 @@ kernel void emb_gemm_mpp(
             op1.run(a_slice, b_slice, c_slice);
         }
     }
+#endif
+#ifdef EMB_CLS_HALF
+    // MPP accumulates each full dot in FP32. Round the projection first,
+    // then and only then round the addition with the previous half state.
+    threadgroup_barrier(mem_flags::mem_device);
+    #pragma clang loop unroll(full)
+    for (uint j = 0u; j < 16u; ++j) {
+        uint row = row0 + 2u * j;
+        if (row < cfg.x && col < cfg.z) {
+            ulong index = ulong(row) * cfg.z + col;
+            half dot = half(y[index]);
+            y[index] = mode == 1u ? float(half(float(carry[j]) + float(dot))) : float(dot);
+        }
+    }
+#endif
 }
 "#
 
@@ -570,6 +648,19 @@ pub struct EmbedModel {
     pub prepend_bos: bool,
 }
 
+// The Rust encoder dispatches on the exact architecture name. The older
+// auto_map fallback still loads as before, with its original BF16 arithmetic.
+priv fn emb_lfm2_architecture(v: std.json.Value) -> bool {
+    if v.get_view("architectures") is .Some(arr) && arr.is_array() {
+        for i in 0..arr.len() {
+            if arr.at_view(i) is .Some(item) && item.as_str() == .Some("Lfm2BidirectionalModel") {
+                return true
+            }
+        }
+    }
+    false
+}
+
 /// True when `dir/config.json` describes an `Lfm2BidirectionalModel` retrieval encoder.
 pub fn embed_is_dir(dir: str) -> bool needs { std.sys.Fs } {
     let cfg_path = std.path.join(dir, "config.json")
@@ -584,13 +675,7 @@ pub fn embed_is_dir(dir: str) -> bool needs { std.sys.Fs } {
     let v = try { std.json.decode_value_bytes(text, 32)? } catch {
         std.json.Bad { .. } => return false,
     }
-    if v.get_view("architectures") is .Some(arr) && arr.is_array() {
-        for i in 0..arr.len() {
-            if arr.at_view(i) is .Some(item) && item.as_str() == .Some("Lfm2BidirectionalModel") {
-                return true
-            }
-        }
-    }
+    if emb_lfm2_architecture(v) { return true }
     if v.get_view("auto_map") is .Some(am) && am.get_view("AutoModel") is .Some(m) {
         if m.as_str() is .Some(s) && s.contains("Lfm2BidirectionalModel") {
             return true
@@ -599,20 +684,62 @@ pub fn embed_is_dir(dir: str) -> bool needs { std.sys.Fs } {
     false
 }
 
-fn emb_library(dev: metal.Device) -> metal.Library needs { metal.MetalSys } fails { metal.Error } {
+priv fn emb_layer_source(msl: str, cls_half: bool) -> str {
+    if !cls_half { return msl.clone() }
+    let source = "#define EMB_CLS_HALF 1\n"
+    source.push(msl)
+    source
+}
+
+fn emb_library(dev: metal.Device, cls_half: bool) -> metal.Library needs { metal.MetalSys } fails { metal.Error } {
     let opts = metal.CompileOptions.new()
     defer opts.close()
     opts.set_fast_math(false)
-    dev.new_library_with_options(EMB_MSL, opts)?
+    dev.new_library_with_options(emb_layer_source(EMB_MSL, cls_half), opts)?
 }
 
-fn emb_mpp_pipeline(dev: metal.Device) -> metal.Pipeline needs { metal.MetalSys } fails { metal.Error } {
+fn emb_mpp_pipeline(dev: metal.Device, cls_half: bool) -> metal.Pipeline needs { metal.MetalSys } fails { metal.Error } {
     let mpp_opts = metal.CompileOptions.new()
     defer mpp_opts.close()
     mpp_opts.set_language_version(.V4_0)?
-    let mpp_lib = dev.new_library_with_options(EMB_MPP_MSL, mpp_opts)?
+    if cls_half { mpp_opts.set_fast_math(false) }
+    let mpp_lib = dev.new_library_with_options(emb_layer_source(EMB_MPP_MSL, cls_half), mpp_opts)?
     defer mpp_lib.close()
     emb_pipe(dev, mpp_lib, "emb_gemm_mpp")?
+}
+
+priv fn emb_cast_matrix(enc: metal.Encoder, matrix: metal.Buffer) needs { metal.MetalSys } fails { metal.Error } {
+    let count = matrix.length() / 2u64
+    enc.set_buffer(0, matrix, 0)?
+    enc.set_u32s(1, [count.to_u32()])?
+    enc.dispatch((count + 255u64) / 256u64, 1, 1, 256, 1, 1)?
+}
+
+// The dense projections are disjoint private buffers. One command buffer
+// converts all of them after the final upload and before the first encode.
+priv fn emb_cast_layers(dev: metal.Device, lib: metal.Library, queue: metal.Queue, layers: [EmbLayer])
+    needs { metal.MetalSys } fails { metal.Error } {
+    let pipe = emb_pipe(dev, lib, "emb_matrix_to_half")?
+    defer pipe.close()
+    let cb = queue.new_command_buffer()?
+    defer cb.close()
+    let enc = cb.compute_encoder()?
+    defer enc.close()
+    enc.set_pipeline(pipe)?
+    for layer in layers {
+        emb_cast_matrix(enc, layer.w1)?
+        emb_cast_matrix(enc, layer.w2)?
+        emb_cast_matrix(enc, layer.w3)?
+        if layer.conv_in is .Some(w) { emb_cast_matrix(enc, w)? }
+        if layer.conv_out is .Some(w) { emb_cast_matrix(enc, w)? }
+        if layer.q_proj is .Some(w) { emb_cast_matrix(enc, w)? }
+        if layer.k_proj is .Some(w) { emb_cast_matrix(enc, w)? }
+        if layer.v_proj is .Some(w) { emb_cast_matrix(enc, w)? }
+        if layer.o_proj is .Some(w) { emb_cast_matrix(enc, w)? }
+    }
+    enc.end()?
+    cb.commit()?
+    cb.wait()?
 }
 
 fn emb_pipe(dev: metal.Device, lib: metal.Library, name: str) -> metal.Pipeline needs { metal.MetalSys } fails { metal.Error } {
@@ -748,6 +875,16 @@ priv fn emb_detect_mean_pooling(dir: str) -> bool needs { std.sys.Fs } {
     false
 }
 
+priv struct EmbLayout {
+    mean_pooling: bool,
+    cls_half: bool,
+}
+
+priv fn emb_layout(cfg: std.json.Value, dir: str) -> EmbLayout needs { std.sys.Fs } {
+    let mean_pooling = emb_detect_mean_pooling(dir)
+    EmbLayout { mean_pooling, cls_half: !mean_pooling && emb_lfm2_architecture(cfg) }
+}
+
 priv fn emb_detect_prepend_bos(dir: str) -> bool needs { std.sys.Fs } {
     let p = std.path.join(dir, "tokenizer.json")
     let v = try { emb_read_json(p)? } catch { metal.Error { .. } => return true }
@@ -814,13 +951,15 @@ pub fn EmbedModel.load(dev: metal.Device, dir: str) -> EmbedModel needs { std.sy
     }
     let ff = w1_shape[0]
 
-    let lib = emb_library(dev)?
+    let layout = emb_layout(cfg, dir)
+    let lib = emb_library(dev, layout.cls_half)?
     defer lib.close()
     let gather_pipe = emb_pipe(dev, lib, "emb_gather")?; errdefer gather_pipe.close()
     let rms_pipe = emb_pipe(dev, lib, "emb_rmsnorm")?; errdefer rms_pipe.close()
     let rms_f32_pipe = emb_pipe(dev, lib, "emb_rmsnorm_f32")?; errdefer rms_f32_pipe.close()
     let rms_gather_pipe = emb_pipe(dev, lib, "emb_rmsnorm_gather")?; errdefer rms_gather_pipe.close()
-    let gemm_pipe = emb_mpp_pipeline(dev)?; errdefer gemm_pipe.close()
+    let gemm_pipe = emb_mpp_pipeline(dev, layout.cls_half)?
+    errdefer gemm_pipe.close()
     let conv_pipe = emb_pipe(dev, lib, "emb_shortconv")?; errdefer conv_pipe.close()
     let rope_pipe = emb_pipe(dev, lib, "emb_rope")?; errdefer rope_pipe.close()
     let attn_pipe = emb_pipe(dev, lib, "emb_attn")?; errdefer attn_pipe.close()
@@ -866,6 +1005,7 @@ pub fn EmbedModel.load(dev: metal.Device, dir: str) -> EmbedModel needs { std.sy
                 fail metal.Error { message: "embed: unsupported layer type ${ltypes[i]} at layer $i" }
             }
         }
+        if layout.cls_half { emb_cast_layers(dev, lib, queue, layers.view_of())? }
     } catch {
         metal.Error { message } => {
             emb_close_layers(move layers)
@@ -888,7 +1028,7 @@ pub fn EmbedModel.load(dev: metal.Device, dir: str) -> EmbedModel needs { std.sy
         norm_eps,
         rope_theta,
         context_limit: ctx_lim,
-        mean_pooling: emb_detect_mean_pooling(dir),
+        mean_pooling: layout.mean_pooling,
         prepend_bos: emb_detect_prepend_bos(dir),
     }
 }

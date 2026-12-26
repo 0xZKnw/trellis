@@ -18,6 +18,19 @@ draft. Control–Tab and Shift–Control–Tab cycle through open chats. Command
 closes a tab and keeps its conversation in history. Open tabs are local to
 the current session. Each conversation retains its own draft.
 
+Use **Open folder** in the composer to pick a project. With no folder
+selected, the conversation is a chat. In a project, allowed tools run
+automatically. **Tools** controls permissions. Shell access runs with your
+user account, so enable it only for a trusted project.
+
+The **Thinking** control lists the selected model's supported levels.
+LFM3, Qwen4, Nano and Muse start with reasoning enabled. A model can
+answer or call a tool without generating a separate reasoning segment.
+The [compact view](../docs/desktop/workbench/thinking.png) shows the
+last three lines, including any tool calls in that part of the turn.
+Click it to [expand the whole turn](../docs/desktop/workbench/thinking-open.png).
+The final reply stays below it. Reopening a saved turn never runs its tools again.
+
 The right sidebar contains generation controls and measurements from the
 last completed reply in that chat. It docks on wide windows and floats over
 the conversation in narrow ones. macOS supplies the sidebar material. Menus
@@ -102,10 +115,18 @@ entry point and shared state live in `package.blood`, `main.blood` and
   LFM3 1.7B EXL3 MCG, including exports from Quantization Studio, can use a LiquidAI BF16 draft
   via `TRELLIS_BLOOD_DFLASH2`. LFM3 takes priority during initial discovery.
   Muse-Glimmer 1.5 30B EXL3 Mul1 3.0 bpw supports text, image chat, `tool_calls`
-  (`<atem:function_calls>`) and stdio MCP on the Agent page up to **32,768**
-  tokens with FP16 KV, 2,048-slot sliding ring buffers, cross-turn prefix reuse,
-  `reasoning_effort`, `Mul1Mpp` and native Metal EXL3 vision (50 layers streamed).
-  DFlash remains LFM3-only.
+  (`<atem:function_calls>`) and stdio MCP on the Agent page. Muse can
+  negotiate up to **1,048,576 positions**. Global FP16 KV storage grows
+  with use, while local layers keep a 2,048-position sliding window.
+  The negotiated capacity does not guarantee room for a full prompt of
+  that size on a given Mac. The native Metal path supports prefix reuse,
+  TensorOps on compatible hardware and EXL3 vision.
+  Pick the matching Muse assistant as a separate draft for DFlash2.
+  New Muse profiles request maximum context and greedy sampling. Saved
+  custom tuning takes precedence. The draft uses widths 1–15 (default 15)
+  with temperature 0 or top-k 1, repetition 1 and presence 0. For a saved
+  non-greedy preset, **Apply** in model settings selects compatible sampling.
+  The draft is skipped for images, constrained JSON and logit bias.
   Mistral 5 Nano (NemoChonk turboderp or WynnD QAD), Qwen4 35B-A3B and
   Cyber-Frost 35B use sharded EXL3 Mul1 weights. The desktop does not hard-cap
   a family at 2,048 tokens: it passes the requested context to the engine,
@@ -137,7 +158,7 @@ entry point and shared state live in `package.blood`, `main.blood` and
   still require validation. History, drafts, attachments and tool results
   follow the negotiated limit. LFM3, Nano, Muse and Qwen4 use model-specific
   Agent prompts (see Agent below).
-  The Models page also accepts an absolute local folder path. Refresh scans
+  The Models page opens a native folder picker. Refresh scans
   the model registries and local directories, preserving valid selections.
   Targets and drafts have separate lists. Weights are not included.
   With **Load model on startup** enabled, the bridge starts once the window
@@ -150,7 +171,9 @@ entry point and shared state live in `package.blood`, `main.blood` and
   import from Rune preserves up to 8 MiB of pictures per turn or draft.
   The local vision bridge accepts up to 16 MiB per encoded request including
   the images. Text alone and other requests retain their 8,000,000-byte limit.
-  Choose `reasoning_effort` (`off`/`low`/`medium`/`high`/`xhigh`) in Settings.
+  The composer and Settings expose the same choices. LFM3 offers on/off.
+  Qwen4 offers off, low, high and extra high. Nano offers off, low and high.
+  Muse supports low through extra high without a dedicated off level.
   The bridge uses one JSON line per request or event. The UI rejects an
   incompatible handshake. Idle unloading applies to a ready desktop engine.
   Generation, tool approval and local server activity suspend the timer.
@@ -224,23 +247,24 @@ entry point and shared state live in `package.blood`, `main.blood` and
   The content policy blocks remote resources (including CDNs) and forms.
   Embedded pages have no native message bridge. Code copy uses the parsed
   source even when the preview is open.
-- Agent is the only conversation mode. It uses a bounded local tool loop when
+- Agent uses a bounded local tool loop when
   a project has been selected, with a family-specific rendered prompt and
-  tool-call dialect (LFM3/Qwen4 XML, Nano [TOOL_CALLS]). The rendered prompt is
+  tool-call dialect (LFM3/Qwen4 XML, Nano `[TOOL_CALLS]`, Muse ATEM).
+  A Muse project tool needs a matching function recipient from the engine.
+  Examples addressed to the user remain text. The rendered prompt is
   budgeted against the engine-negotiated context: the requested answer length
   is reserved, oldest conversation history is dropped first, and tool results
   are shortened dynamically (head and tail kept) instead of a fixed 1,400-byte
   cut. A request that still exceeds the budget after fitting is refused before
   sending with a readable context error. Composer and attachment limits start
   at 64 KiB and grow with the negotiated context up to 1 MiB. The default tools
-  (`read`, `list`, `search`) require approval. The Agent menu offers **Agent**
+  (`read`, `list`, `search`) run in the selected folder. The menu offers **Agent**
   and the one-shot **Plan · next message without tools** (stored on that user
   turn as `Turn.plan`, re-read from Rune `trellisPlan`, kept when editing or
   retrying, and offering no tools for that turn only; an interrupted Plan can
   be resumed from the draft). **Allow project edits** lives in the Tools menu
   as an option, no longer as a conversation mode.
-  Preview a proposal to inspect its path and changes. Applying it requires a
-  separate confirmation for that request. The agent can create one new file
+  When permitted, edits can run automatically. The agent can create one new file
   or replace one unambiguous text fragment in an existing file. The editor
   rejects hidden path components, symbolic links below the project, stale
   contents and files over 8 KiB. Changing tasks resets the option. Use a
@@ -252,7 +276,7 @@ entry point and shared state live in `package.blood`, `main.blood` and
   out of the model's catalog.
 - With a vision-capable model and a selected project, the Agent can request
   a `screenshot` of a local HTML page. Each request requires explicit approval,
-  including in automatic modes. A temporary WebKit view renders the page at
+  even when other tools run automatically. A temporary WebKit view renders the page at
   960 × 640 and can simulate clicks, typing, key presses and waits. A request
   can include up to 64 steps and four snapshots. This tool captures just the
   rendered page and has no access to the Mac desktop.
@@ -331,8 +355,16 @@ See [server](../server/README.md) for routes and limits.
 `make test` uses CPU fixtures. `ui.FakeShell` and `ui.OutlineText` exercise
 the view tree without native drawing. The JSONL integration fixture launches
 a disposable text process, verifies two consecutive messages on the same
-connection, then returns an invalid event. A separate fixture checks that a
-tool call pauses until the user approves it. No model is needed.
+connection, then returns an invalid event. Separate tests check execution of
+allowed tools, refusal of disallowed calls and confirmation of local HTML
+previews. No model is needed for those fixtures.
+
+For a real desktop round trip, run `blood test app/engine/agent_live_tests.blood
+--release --timeout 780 --show-output` under the GPU lock with
+`TB_REASONING_MODEL` and `TB_REASONING_ENGINE` set to absolute local
+paths. Set `TB_REASONING_DRAFT` to test a matching assistant. The test
+asks a question in French and reads a file from a disposable project.
+It skips model execution when the model path is unset.
 
 Real snapshots **use the GPU**, even without a visible window. The fixture
 path bypasses model discovery, history and preferences. For example, with
@@ -344,7 +376,8 @@ the GPU available:
   --scene estampe --english --reference-size
 ```
 
-Scenes: `estampe`, `estampe-light`, `chat` (legacy fixture name, Agent page), `settings`
+Scenes include `workbench-new`, `workbench-thinking`, `workbench-thinking-open`,
+`workbench-answer`, `estampe`, `estampe-light`, `chat` (legacy fixture name, Agent page), `settings`
 and each settings tab (`settings-general`, `settings-appearance`, `settings-models`,
 `settings-conversations`, `settings-connections`, `settings-privacy`, `settings-updates`),
 `models`, `inspector`, `search`, `server`, `projects`, `data`, `activity`, `lab`,

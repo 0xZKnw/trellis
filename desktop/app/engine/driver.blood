@@ -219,13 +219,6 @@ fn stop_turn(mut s: App, mut t: Transport) needs { std.sys.Host, std.sys.ProcSys
     mark_turn_interrupted(mut s)
     if s.bash_proc.active {
         agent_bash_kill(mut s.bash_proc)
-        if has_task(s) {
-            let ix = s.active.to_u64()
-            let n = s.tasks[ix].turns.len()
-            if n > 0u64 && s.tasks[ix].turns[n - 1u64].role == "assistant" {
-                s.tasks[ix].turns[n - 1u64].reasoning.push("\n[stopped]\n")
-            }
-        }
         finish_turn(mut s, tr(s, "Commande bash interrompue.", "Bash command stopped."))
         return
     }
@@ -338,20 +331,12 @@ priv fn handle_complete(mut s: App) {
     let ix = s.active.to_u64()
     let n = s.tasks[ix].turns.len()
     let body = s.tasks[ix].turns[n - 1].content.clone()
-    if s.project.is_empty() || !agent_is_call(body.clone()) {
-        finish_turn(mut s, "")
-        return
-    }
+    // The parser already excludes quoted examples and malformed or oversized calls.
+    if s.project.is_empty() || s.tasks[ix].turns[n - 1u64].role != "assistant" { finish_turn(mut s, ""); return }
+    let .Some(calls) = agent_parse_answer(body) else { finish_turn(mut s, ""); return }
+    turn_tool_begin(mut s, calls[0], body)
     if agent_planning(s) {
         finish_turn(mut s, tr(s, "Plan : aucun outil n’est exécuté pendant ce tour.", "Plan: no tools run during this turn."))
-        return
-    }
-    if body.len() > AGENT_PROTO_ANSWER_MAX {
-        finish_turn(mut s, tr(s, "Réponse d’outil trop longue.", "Tool response too long."))
-        return
-    }
-    let .Some(calls) = agent_parse_answer(body.clone()) else {
-        finish_turn(mut s, tr(s, "Appel d’outil illisible.", "Unreadable tool call."))
         return
     }
     if !agent_tools_enabled(s) {
@@ -443,7 +428,6 @@ priv fn driver_finalize_tool_batch(
     s.transcript = transcript.clone()
     s.tool_round += 1u64
     s.tasks[ix].transcript = transcript
-    s.tasks[ix].turns[n - 1].reasoning.push("${answer}\n")
     s.tasks[ix].turns[n - 1].content = ""
     s.pending_call = ""
     s.edit_review = .None
@@ -491,6 +475,9 @@ priv fn driver_continue_batch(
     let mcp_names = mcp_all_tool_names(s)
     for i in start_idx..calls.len() {
         let call = calls[i]
+        // The first item was recorded at approval time. Resume a batch only
+        // after appending the preceding command's last UTF-8 output.
+        if i > 0u64 { turn_tool_begin(mut s, call, "") }
         let cname = call.name.clone()
         if cname == AGENT_TOOL_BASH {
             let .Some(parsed) = driver_parse_bash(call.args.clone()) else {
@@ -508,24 +495,22 @@ priv fn driver_continue_batch(
                     proc.budget = budget
                     s.bash_proc = proc
                     s.edit_review = .None
-                    if has_task(s) {
-                        let ix = s.active.to_u64()
-                        let n = s.tasks[ix].turns.len()
-                        if n > 0u64 { s.tasks[ix].turns[n - 1].reasoning.push("[bash] $ ${parsed.0}\n") }
-                    }
                     s.status = tr(s, "Exécution bash…", "Running bash…")
                     s.dirty = true
                     return
                 }
                 .Err(err) => {
+                    turn_tool_result(mut s, false)
                     results.push(err)
                     continue
                 }
             }
         }
+        let ok = true
         let out_text = if cname == "list_skills" || cname == "read_skill" {
-            let text = skill_tool_result(s, call) ?? "Skill resource unavailable or outside the selected skill."
-            agent_fit_tool_result(text, budget)
+            let resource = skill_tool_result(s, call)
+            ok = resource.is_some()
+            agent_fit_tool_result(resource ?? "Skill resource unavailable or outside the selected skill.", budget)
         } else if agent_tool_is_readonly(cname.clone()) {
             let .Some(r) = agent_run_call(call, clean_root.clone()) else {
                 finish_turn(mut s, tr(s, "Échec de l’outil ${cname}.", "Tool ${cname} failed."))
@@ -547,11 +532,13 @@ priv fn driver_continue_batch(
             // driver_validate_calls checked the global switch, model and
             // project for every MCP item in this exact approved answer.
             let mr = manager_call(mut s.mcp_runtime, cname, agent_call_arguments(call), false)
+            ok = !mr.is_error
             agent_fit_tool_result(mr.text.clone(), budget)
         } else {
             finish_turn(mut s, tr(s, "Outil non pris en charge : ${cname}.", "Unsupported tool: ${cname}."))
             return
         }
+        turn_tool_result(mut s, ok)
         results.push(out_text)
     }
     driver_finalize_tool_batch(mut s, mut t, answer, calls, results, has_mut)
@@ -577,6 +564,7 @@ priv fn driver_pump_bash(mut s: App, mut t: Transport) needs { std.sys.Host, std
         s.dirty = true
     }
     if !polled.done { return }
+    turn_tool_result(mut s, !polled.timed_out && !polled.failed)
     let answer = s.bash_proc.answer.clone()
     let clean_root = s.bash_proc.clean_root.clone()
     let results = s.bash_proc.pre_results.clone()
@@ -640,10 +628,17 @@ priv fn approve_call(mut s: App, mut t: Transport) needs { std.sys.Host, std.sys
         let _ = driver_checkpoint(mut s, "Après modification — ${rel_title}")
     } else if calls.len() == 1u64 && mcp_names.contains(calls[0].name.clone()) {
         let result = mcp_execute_call(mut s, answer.clone())
+        turn_tool_result(mut s, !result.is_error)
         transcript = agent_continue_mcp(s.transcript.clone(), answer.clone(), agent_fit_tool_result(result.text.clone(), agent_output_budget(s)))
-    } else if read_calls_only(answer.clone()) {
+    } else if calls.len() == 1u64 && read_calls_only(answer) {
         transcript = agent_continue(s.transcript.clone(), answer.clone(), s.project.clone())
     } else {
+        // Read-only batches use the common per-call loop for precise failure
+        // attribution. Keep agent_continue's transcript check before any I/O.
+        if read_calls_only(answer) && agent_transcript_decode(s.transcript).is_none() {
+            finish_turn(mut s, tr(s, "Appel refusé ou résultat trop long.", "Call rejected or result too long."))
+            return
+        }
         let .Some(clean_root) = agent_clean_root(s.project.clone()) else {
             finish_turn(mut s, tr(s, "Sélectionnez à nouveau le dossier du projet.", "Select the project folder again."))
             return
@@ -676,7 +671,7 @@ priv fn approve_call(mut s: App, mut t: Transport) needs { std.sys.Host, std.sys
     s.transcript = transcript.clone()
     s.tool_round += 1u64
     s.tasks[ix].transcript = transcript
-    s.tasks[ix].turns[n - 1].reasoning.push("${answer}\n")
+    turn_tool_result(mut s, true)
     s.tasks[ix].turns[n - 1].content = ""
     s.pending_call = ""
     s.edit_review = .None
@@ -712,9 +707,10 @@ fn pump_bridge(mut s: App, mut t: Transport) needs { std.sys.Host, std.sys.ProcS
             submit_turn(mut s, mut t)
             if !agent_planning(s) && s.prefs.mcp && s.mcp_runtime.enabled { mcp_runtime_copy(mut s) }
         }
-        if action == "complete" {
+        if action == "complete" || action == "message" {
             lab_stamp(mut s, std.time.wall_ns().to_f64() / 1_000_000_000.0, image_today_day())
-            handle_complete(mut s)
+            if action == "message" { finish_turn(mut s, "") }
+            else { handle_complete(mut s) }
             if driver_pending_auto_approve(s) {
                 approve_call(mut s, mut t)
             }

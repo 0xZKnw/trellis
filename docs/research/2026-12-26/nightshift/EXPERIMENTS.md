@@ -903,3 +903,56 @@ Candidat signé 25591c7c, Qwen4 35B A3B v3, contexte 2 048, génération limité
 Le client du premier essai à 2 048 a reconnu la fin de réponse mais pas encore l’événement distinct d’annulation. Le dernier essai traite explicitement les deux. [Pilote à 384 jetons](data/lfm3/lf-native-2.jsonl) et [rejeu à 2 048 jetons](data/lfm3/lf-native-4.jsonl). Le moteur de 57de96f, identique au binaire testé df783d2d, annonce la capacité de raisonnement sur les poids LFM3 v2 5 bpw avec l’assistant DFlash2, contexte 262 144, largeur 8, top-k 80, top-p 1, pénalité 1,05, graine 42. Réponse au calcul correcte (17), canal de réflexion distinct, réponse finale sans balise de contrôle, balise préservée lorsque demandée littéralement, SIGUSR1 suivi d’une reprise et restitution exacte du code de référence au second tour. Les événements finaux correspondent à chaque flux de texte. Cela vérifie la séparation et quelques tâches, sans garantir que le modèle termine toujours dans son budget.
 
 Le curseur ne réveillait pas le rendu entre frappes. La nouvelle horloge donne exactement un rendu par échéance dans 32 cycles simulés de 530 ms et aucun rendu demandé juste avant. Les essais de panneau à 820 et 1 440 points vérifient l’arrêt après animation, le mode instantané, le blocage des clics pendant l’ouverture et la stabilité de la saisie. Ce sont des contrôles de la scène réelle avec horloge de test, pas une mesure de fréquence d’affichage de macOS.
+
+### N111, profils et contrôle du raisonnement en conditions réelles
+
+Sur la base 1df7f88, tester la demande de raisonnement de l’interface et la transmission du canal séparé de bout en bout sur les familles installées. En profil jetable, charger une famille à la fois avec le moteur de 57de96f. Utiliser une question de calcul à température zéro, un dossier temporaire avec une référence absente de la consigne et les outils réels sans confirmation. Vérifier le texte final, l’existence du flux de réflexion, le résultat de lecture dans le transcript, l’absence de marqueur dans la réponse affichée et les jetons réellement générés. Conserver le contexte négocié et la limite de 2 048 jetons pour LFM3. Pour les gros modèles, tests fonctionnels à contexte 4 096 et même limite de sortie, sans inférence de débit à partir de ces exécutions. Faire les tests l’un après l’autre sous verrou et surveillance de pression.
+
+### N111, premiers essais
+
+Le premier client de test a été refusé au typage (sortie de diagnostic non prise en charge). Après correction, moteur df783d2d et paramètres du bureau, LFM3 v2 5 bpw, draft 3, contexte 262 144, calcul 503 jetons, 178 blocs, puis lecture réelle de README.md et réponse exacte ORME-729. Le dernier tour utilise 34 jetons et 10 blocs. La première tentative Qwen4 35B v3 a été interrompue par le garde de pression (niveau 4, 9,1 s). Aucun résultat retenu sur ce modèle. Poursuivre les contrôles avec le même verrou, attendre le retour à 1 et vérifier l’absence de tout compilateur concurrent. Pour Qwen4, comparer la configuration de résidence courante et les mesures antérieures avant un nouvel essai.
+
+### N111, diagnostic de marqueurs
+
+Nano turboderp 2,12 bpw a bien annoncé le raisonnement. La question de calcul a généré 179 jetons, mais un contrôle est resté dans les 652 caractères de réponse et le canal de réflexion est resté vide. Examiner uniquement les positions des marqueurs de structure dans les événements à la même température, en gardant la longueur et le contexte identiques. Les tokenizers déclarent les IDs 34 et 35 pour Nano, 248068 et 248069 pour Qwen4 et Cyber-Frost. Comparer les contrôles effectivement émis à ceux du gabarit.
+
+### N111, diagnostic Nano et plan Qwen
+
+Le client de diagnostic initial s’arrêtait au premier événement de démarrage. Après lecture jusqu’à ready, Nano high fournit un [marqueur d’ouverture au premier delta et une fermeture au delta 161](data/nano/diag-nano2.jsonl), puis une réponse contenant le résultat. Le pont non corrigé mélangeait bien les deux canaux. Pour le diagnostic Qwen4 à contexte 4 096 et limite 2 048, réduire seulement la résidence des experts en mémoire via TB_QWEN_RAM_BUDGET_MIB=10240 dans le processus de test. Le chemin long au-delà de 2 048 et son plan de chargement partiel permettent un test fonctionnel à pression plus basse. Aucun changement de poids ou de valeur par défaut installée, aucune comparaison de vitesse entre ces configurations.
+
+### N111, diagnostic Qwen4
+
+Avec un budget de 10 240 Mio pour la résidence des experts, les mesures du garde restent à 1. Le [rejeu du calcul](data/qwen4/diag-qwen1.jsonl) donne une seule fermeture au delta 31, à la position 103 dans la réponse affichée, et aucun contrôle ouvrant généré car il est dans la consigne. Le nombre 17 figure bien dans la réponse. Le bureau et le serveur ne transmettaient pas au moteur la variable de budget pourtant documentée. Le contrôle vérifie la transmission de cette seule clé, les 28 tests du transport et les 84 tests du serveur avec garde passent. Conserver cette limite explicite pour les prochains essais Qwen, sans modifier la quantification ni les choix de l’utilisateur. Vérifier également Muse, même corpus, force 256 et DFlash2.
+
+### N111, parcours Muse et revalidation des trois ponts
+
+À 4 096 et avec le profil de test initial, Muse high a donné le bon calcul avec 540 jetons, 2 230 octets de réflexion et 21 de réponse. Dans le projet, 99 jetons et 206 octets de réponse, mais aucune lecture du fichier. Aucun bloc de brouillon, car le réglage de répétition 1,05 exclut le mode glouton de Muse. Pour la suite, isoler le gabarit agent, puis tester Muse avec le profil glouton documenté, température 0, répétition 1 et présence 0. Exiger explicitement des blocs DFlash2 dans cette configuration. Ne pas interpréter ce changement de configuration comme un gain de vitesse.
+
+Le moteur de test 2e258dd9 sépare les marqueurs par ID. Rejouer le même calcul et la même lecture depuis le bureau avec db7951d et la collecte chronologique des outils, sans changer les réglages sur Nano, Qwen4, Cyber-Frost et LFM3. Exiger une réponse lisible, une vraie lecture et son événement dans la conversation, sans balise de contrôle. Tester les coupures et les lots en plus du parcours réel.
+
+### N111, résultats depuis le bureau avec collecte des outils
+
+Sur le moteur a8c0db0 et la collecte 153e0fa (même contenu que les copies d’essai), 4 096 de contexte, limite 2 048, température 0, effort élevé. En projet, le fichier README.md existe seulement dans le dossier temporaire. Chaque succès ci-dessous demande une lecture terminée, la référence ORME-729 dans le transcript outil, la référence dans le texte final et un fichier inchangé. Le calcul demande 17 dans le canal de réponse et une réflexion distincte. Longueurs en octets UTF-8. Les tests de parcours ne mesurent pas la vitesse.
+
+| Modèle | Jetons du calcul | Réflexion / réponse | Réflexion / réponse en projet | Résultat |
+|---|---:|---:|---:|---|
+| Nano 2,12 bpw | 179 | 601 / 36 | 225 / 8 | Deux succès |
+| Qwen4 35B v3 | 61 | 103 / 100 | 84 / 8 | Deux succès |
+| Cyber-Frost | 65 | 102 / 92 | 0 / 8 | Deux succès, appel direct sans texte de réflexion en projet |
+| Muse Glimmer 3,0 bpw | 547 | 2 268 / 21 | 487 / 8 | Deux succès avec le correctif ATEM, 128 puis 10 blocs DFlash2 |
+
+Budget explicite de 10 240 Mio pour Qwen4 et Cyber-Frost. Pour Muse, la variante gloutonne et le correctif du gabarit ont été testés ensemble. Ce résultat valide le chemin complet, il ne permet pas d’attribuer séparément l’écart au gabarit ou à l’échantillonnage. Contrôle complémentaire prévu sans brouillon, avec le profil de répétition 1,05, même référence et même contexte. Rejouer aussi LFM3 DFlash2 sur le chemin qui exige maintenant l’événement outil.
+
+### N111, témoin sans brouillon et distribution des appels
+
+LFM3 v2, 5 bpw, 262 144, largeur 3 a réussi le calcul en 503 jetons, 178 blocs, puis la lecture avec 10 blocs sur la réponse finale. Sur Muse, le retour à la répétition 1,05, sans brouillon, confirme que le correctif du gabarit suffit au parcours. 540 jetons sur le calcul et 79 sur la dernière réponse de projet, 0 bloc, fichier lu, réponse de huit octets et événement présent. Le modèle avait échoué à lire le fichier sur la même configuration avant le correctif.
+
+Une réponse Muse adressée à l’utilisateur peut contenir un exemple ATEM brut. Le test négatif à la frontière de réception reproduit la création d’un appel en attente sans destinataire confirmé. Utiliser uniquement les contrôles du tokenizer pour attester les destinations, une invocation par segment, vérifier le nom et refuser les exemples pour user ou commentary. Les 18 contrôles ciblés du moteur et les 48 du bureau passent avec le correctif. Revalider sur le même scénario avec le moteur 6388ff45 et l’assistant. Ce test n’est pas un benchmark.
+
+### N111, profil par défaut de Muse et contexte maximal
+
+Les contrôles de destinataire passent sur ebd85bc et 685f545. Même calcul, même référence, mêmes longueurs et mêmes compteurs que l’essai glouton à 4 096. En revanche un modèle neuf ouvrait encore par défaut 8 192 positions et ne rendait pas le brouillon éligible. Échec reproduit au premier contrôle de limite. Pour les nouvelles sélections Muse, essayer la capacité du checkpoint, 1 048 576, température 0, répétition 1, présence 0 et largeur 15, conserver les réglages personnalisés et le choix d’activer ou non DFlash. Rejouer le parcours depuis la sélection dans un profil vierge, vérifier la capacité négociée, les propositions et blocs DFlash2, le calcul et la lecture. La longueur traitée est mesurée séparément de la capacité déclarée.
+
+### N111, profil validé sur le moteur de test
+
+Avec le réglage d2b9fdb depuis un profil vierge et le moteur release 6388ff45, la négociation a donné 1 048 576 positions. Calcul, 184 jetons d’entrée, 547 de sortie, 2 268 octets de réflexion, 21 de réponse et 128 blocs DFlash2. Dernière requête du projet après lecture, 1 313 jetons d’entrée, 79 de sortie, 487 octets de réflexion, 8 en réponse, 10 blocs, référence correcte. Le test exige aussi des propositions réelles et un événement read terminé. Le pic de pression mémoire observé reste sous le seuil d’arrêt. La capacité complète n’a pas été remplie. Les essais à 4 096 et à capacité maximale donnent les mêmes longueurs, sans affirmation de parité bit à bit ou de gain de débit à partir de ces seules données.

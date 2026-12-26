@@ -8,7 +8,7 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/.." && pwd)"
 APP="${1:-$ROOT/dist/Trellis Blood.app}"
 VERSION="${2:-0.1.0}"
-BUILD="${3:-4}"
+BUILD="${3:-5}"
 OUT_DIR="${4:-$ROOT/dist}"
 SIGN_IDENTITY="${SIGN_IDENTITY:--}"
 

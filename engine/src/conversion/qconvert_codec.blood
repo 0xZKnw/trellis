@@ -1,0 +1,522 @@
+/// Dense EXL3 MCG encoder. Both scale selection and block LDLQ run the same
+/// two-pass cyclic Viterbi search. One Metal workgroup owns a whole 16x16 tile.
+namespace lfm3
+
+// On Apple10 and later the reference converter uses a cooperative 16x32x16
+// multiply (TF32 inputs). Rounding changes here affect every later LDLQ tile.
+priv const QC_NAX_MSL: str = """
+#include <metal_stdlib>
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+using namespace metal;
+using namespace mpp::tensor_ops;
+
+kernel void qc_feedback(device const float *l [[buffer(0)]],
+                        device const float *error [[buffer(1)]],
+                        device float *cache [[buffer(2)]],
+                        constant uint4 &p [[buffer(3)]],
+                        constant uint &end [[buffer(4)]],
+                        uint2 g [[threadgroup_position_in_grid]]) {
+    uint row = p.z + g.y * 16, col = g.x * 32;
+    constexpr auto desc = matmul2d_descriptor(16, 32, 16, false, false, true,
+        matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroup> op;
+    auto a = op.get_left_input_cooperative_tensor<float, float, float>();
+    auto b = op.get_right_input_cooperative_tensor<float, float, float>();
+    auto sum = op.get_destination_cooperative_tensor<decltype(a), decltype(b), float>();
+    for (ushort i = 0; i < sum.get_capacity(); ++i) sum[i] = 0.0f;
+    for (uint t = p.w; t < end; t += 16) {
+        for (ushort i = 0; i < a.get_capacity(); ++i) {
+            auto xy = a.get_multidimensional_index(i);
+            a[i] = l[(t + xy[0]) * p.x + row + xy[1]];
+        }
+        for (ushort i = 0; i < b.get_capacity(); ++i) {
+            auto xy = b.get_multidimensional_index(i);
+            b[i] = error[(t + xy[1]) * p.y + col + xy[0]];
+        }
+        op.run(a, b, sum);
+    }
+    for (ushort i = 0; i < sum.get_capacity(); ++i) {
+        auto xy = sum.get_multidimensional_index(i);
+        cache[(row + xy[1]) * p.y + col + xy[0]] += sum[i];
+    }
+}
+"""
+
+priv const QC_SEARCH_MSL: str = """
+#include <metal_stdlib>
+#include <metal_simdgroup_matrix>
+using namespace metal;
+
+// Lᵀ times the reconstruction error from a completed range of rows.
+// p = (inputs, outputs, first destination row, first error row).
+kernel void qc_feedback(device const float *l [[buffer(0)]],
+                        device const float *error [[buffer(1)]],
+                        device float *cache [[buffer(2)]],
+                        constant uint4 &p [[buffer(3)]],
+                        constant uint &end [[buffer(4)]],
+                        uint2 g [[threadgroup_position_in_grid]],
+                        uint simd [[simdgroup_index_in_threadgroup]]) {
+    uint i = p.z + 16 * g.y + 8 * (simd >> 1);
+    uint j = 16 * g.x + 8 * (simd & 1);
+    simdgroup_float8x8 sum = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    for (uint t = p.w; t < end; t += 8) {
+        simdgroup_float8x8 a, b;
+        simdgroup_load(a, l + t * p.x + i, p.x, ulong2(0), true);
+        simdgroup_load(b, error + t * p.y + j, p.y);
+        simdgroup_multiply_accumulate(sum, a, b, sum);
+    }
+    simdgroup_float8x8 prev;
+    simdgroup_load(prev, cache + i * p.y + j, p.y);
+    prev.thread_elements()[0] += sum.thread_elements()[0];
+    prev.thread_elements()[1] += sum.thread_elements()[1];
+    simdgroup_store(prev, cache + i * p.y + j, p.y);
+}
+
+// Consecutive groups of eight labels follow the decoder's SIMD lane order.
+inline uint qc_address(uint t, uint stride) {
+    uint row = ((t >> 3) & 3) * 2 + (t & 1) + (t & 2) * 4;
+    uint col = (t >> 5) + (t & 4) * 2;
+    return row * stride + col;
+}
+
+#define EDGES (65536u >> RATE)
+#define BRANCHES (1u << RATE)
+#define GROUP min(256u, EDGES / 4u)
+#if RATE < 4
+#define COST_BARRIER mem_flags::mem_device
+#else
+#define COST_BARRIER mem_flags::mem_threadgroup
+#endif
+
+kernel void qc_search(device const float *w [[buffer(0)]],
+                      device const float *cache [[buffer(1)]],
+                      device float *error [[buffer(2)]],
+                      device ushort *packed [[buffer(3)]],
+                      device const half4 *book [[buffer(4)]],
+                      device uchar4 *path [[buffer(5)]],
+                      device half4 *scratch [[buffer(6)]],
+                      device float *loss [[buffer(7)]],
+                      constant uint4 &p [[buffer(8)]],
+                      constant uint2 &q [[buffer(9)]],
+                      uint slot [[threadgroup_position_in_grid]],
+                      uint tid [[thread_index_in_threadgroup]]) {
+    // Scale samples follow a wrapped diagonal of width three.
+    uint tile = p.w + slot;
+    bool sample = q.y != 0;
+    uint row = sample ? 16 * ((tile / 3) % (p.x / 16)) : p.z;
+    uint col = sample ? 16 * ((tile / 3 + tile % 3) % (p.y / 16)) : 16 * tile;
+    float scale = as_type<float>(q.x);
+    uint origin = row * p.y + col;
+    threadgroup float target[256];
+    threadgroup ushort states[256];
+    threadgroup uint pin;
+    for (uint t = tid; t < 256; t += GROUP) {
+        uint at = origin + qc_address(t, p.y);
+        float val = w[at] * scale;
+        target[t] = sample ? val : val + cache[at];
+    }
+    if (tid == 0) pin = 0;
+    path += slot * 256 * (EDGES / 4);
+#if RATE < 4
+    device half4 *costs = scratch + slot * (EDGES / 2);
+    device half *scalars = (device half *)costs;
+#else
+    threadgroup half4 costs[EDGES / 2];
+    threadgroup half *scalars = (threadgroup half *)costs;
+#endif
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // First pass starts halfway around the ring and finds the predecessor
+    // of label zero. The second pass pins both ends to that same edge.
+    for (uint pass = 0; pass < 2; ++pass) {
+        uint roll = pass == 0 ? 128u : 0u;
+        uint fixed = pin;
+        for (uint step = 0; step < 256; ++step) {
+            uint t = (step + roll) & 255;
+            float x = target[t];
+            uint src = (1 - (step & 1)) * EDGES;
+            uint dst = (step & 1) * (EDGES / 4);
+            for (uint g = tid; g < EDGES / 4; g += GROUP) {
+                uint low = (4 * g) >> RATE;
+                float4 best = 65504.0f;
+                // K8 has no spare sentinel, and every edge >> 8 is zero.
+                // A saturated cost must therefore choose branch zero.
+                uchar4 choice = uchar4(RATE == 8 ? 0u : 255u);
+                for (uint b = 0; b < BRANCHES; ++b) {
+                    uint pred = (b * (EDGES >> RATE)) | low;
+                    float prev = step ? float(scalars[src + pred]) :
+                        (pass && pred != fixed ? 65504.0f : 0.0f);
+                    float4 diff = float4(book[b * (EDGES / 4) + g]) - x;
+                    float4 value = fma(diff, diff, float4(prev));
+                    choice = select(choice, uchar4(uchar(b)), value < best);
+                    best = min(value, best);
+                }
+                costs[dst + g] = half4(best);
+                if (pass || t < 128) path[t * (EDGES / 4) + g] = choice;
+            }
+            threadgroup_barrier(COST_BARRIER);
+        }
+        threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+        if (tid == 0) {
+            uint edge = fixed;
+            if (!pass) {
+                half best = 65504.0h;
+                for (uint e = 0; e < EDGES; ++e) {
+                    half v = scalars[EDGES + e];
+                    if (v < best) { edge = e; best = v; }
+                }
+            }
+            for (int i = pass ? 255 : 127; i >= 0; --i) {
+                uint b = ((device uchar *)path)[uint(i) * EDGES + edge];
+                uint pred = (b * (EDGES >> RATE)) | (edge >> RATE);
+#if RATE < 8
+                if (b == 255) pred = 0;
+#endif
+                if (pass) states[i] = ushort((pred << RATE) | edge);
+                edge = pred;
+            }
+            pin = edge;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+    }
+    for (uint t = tid; t < 256; t += GROUP) {
+        float dq = float(((device const half *)book)[states[t]]);
+        uint at = origin + qc_address(t, p.y);
+        if (sample) {
+            float delta = dq / scale - w[at];
+            loss[tile * 256 + t] = delta * delta;
+        } else {
+            error[at] = w[at] * scale - dq;
+        }
+    }
+    if (!sample) {
+        uint base = (row / 16 * (p.y / 16) + tile) * 16 * RATE;
+        for (uint logical = tid; logical < 16 * RATE; logical += GROUP) {
+            uint word = 0;
+            for (uint bit = 0; bit < 16; ++bit) {
+                uint at = logical * 16 + bit;
+                word = (word << 1) | ((states[at / RATE] >> (RATE - 1 - at % RATE)) & 1);
+            }
+            packed[base + (logical ^ 1)] = ushort(word);
+        }
+    }
+}
+"""
+
+pub struct QcModule {
+    pub suh: Vec<f32>,
+    pub svh: Vec<f32>,
+    pub packed: std.bytes.Bytes,
+}
+
+pub struct QcCodec {
+    dev: metal.Device,
+    queue: metal.Queue,
+    book: metal.Buffer,
+    search: metal.Pipeline,
+    feedback: metal.Pipeline,
+    nax: bool,
+    rate: u64,
+}
+
+fn qc_mcg(state: u32) -> f32 {
+    let v = (state.wrapping_mul(0xcbac1fedu32) & 0x8fff8fffu32) ^ 0x3b603b60u32
+    let a = std.f16.from_bits((v & 65535u32).to_u16()).to_f32()
+    let b = std.f16.from_bits((v >> 16u32).to_u16()).to_f32()
+    (a + b).to_f16().to_f32()
+}
+
+pub fn QcCodec.new(dev: metal.Device) -> QcCodec needs { metal.MetalSys } fails { metal.Error } {
+    let queue = dev.new_queue()?
+    errdefer queue.close()
+    let book = dev.new_buffer(65536 * 2)?
+    errdefer book.close()
+    let table = Vec.with_capacity<u16>(65536)
+    for i in 0u32..65536u32 { table.push(qc_mcg(i).to_f16().to_bits()) }
+    book.write_u16(0, table)?
+    QcCodec {
+        dev: dev.clone(), queue: queue, book: book,
+        search: metal.Pipeline.empty(), feedback: metal.Pipeline.empty(), nax: false, rate: 0,
+    }
+}
+
+pub fn QcCodec.close(move c: QcCodec) needs { metal.MetalSys } {
+    c.queue.close()
+    c.book.close()
+    c.search.close()
+    c.feedback.close()
+}
+
+priv fn qc_feedback_nax(dev: metal.Device) -> metal.Pipeline needs { metal.MetalSys } fails { metal.Error } {
+    let opts = metal.CompileOptions.new()
+    defer opts.close()
+    opts.set_fast_math(false)
+    opts.set_language_version(.V4_0)?
+    let lib = dev.new_library_with_options(QC_NAX_MSL, opts)?
+    defer lib.close()
+    let f = lib.new_function("qc_feedback")?
+    defer f.close()
+    dev.new_pipeline(f)?
+}
+
+// Apple10 identifies the hardware. A machine with an older Metal compiler
+// may still lack cooperative tensors. Keep the FP32 pipeline available there.
+priv fn qc_feedback_pipeline(dev: metal.Device, lib: metal.Library)
+    -> (metal.Pipeline, bool) needs { metal.MetalSys } fails { metal.Error } {
+    if dev.supports_family(.Apple10) {
+        let candidate: Option<metal.Pipeline> = try { .Some(qc_feedback_nax(dev)?) } catch { metal.Error { .. } => .None }
+        if candidate is .Some(p) {
+            if p.max_threads() >= 32 && p.thread_execution_width() == 32 { return (p, true) }
+            p.close()
+        }
+    }
+    let f = lib.new_function("qc_feedback")?
+    defer f.close()
+    let p = dev.new_pipeline(f)?
+    if p.max_threads() < 128 || p.thread_execution_width() != 32 {
+        p.close()
+        fail metal.Error { message: "Unsupported Metal workgroup size for LDLQ" }
+    }
+    (p, false)
+}
+
+priv fn QcCodec.prepare(mut c: QcCodec, k: u64) needs { metal.MetalSys } fails { metal.Error } {
+    if k == c.rate { return }
+    let source = "#define RATE $k\n$QC_SEARCH_MSL"
+    let opts = metal.CompileOptions.new()
+    defer opts.close()
+    opts.set_fast_math(false)
+    let lib = c.dev.new_library_with_options(source, opts)?
+    defer lib.close()
+    let f = lib.new_function("qc_search")?
+    defer f.close()
+    let search = c.dev.new_pipeline(f)?
+    errdefer search.close()
+    if search.max_threads() < qc_threads(k) {
+        fail metal.Error { message: "Unsupported Metal workgroup size for EXL3 conversion" }
+    }
+    if c.rate == 0 {
+        let (feedback, nax) = qc_feedback_pipeline(c.dev, lib)?
+        c.feedback = feedback
+        c.nax = nax
+    }
+    let old_search = c.search.clone()
+    c.search = search
+    c.rate = k
+    old_search.close()
+}
+
+priv fn qc_threads(k: u64) -> u64 {
+    let count = 16384u64 >> k
+    if count > 256u64 { 256u64 } else { count }
+}
+
+priv struct QcWorkspace {
+    rows: u64,
+    cols: u64,
+    tiles: u64,
+    capacity: u64,
+    inner: metal.Buffer,
+    cache: metal.Buffer,
+    error: metal.Buffer,
+    packed: metal.Buffer,
+    path: metal.Buffer,
+    costs: metal.Buffer,
+    loss: metal.Buffer,
+}
+
+priv fn QcWorkspace.new(c: QcCodec, rows: u64, cols: u64, inner: [f32]) -> QcWorkspace
+    needs { metal.MetalSys } fails { metal.Error } {
+    let edge_count = 65536u64 >> c.rate
+    let tiles = 3u64 * (if rows > cols { rows } else { cols }) / 16u64
+    // At most 256 MiB of backpointers. No tile crosses a launch boundary.
+    let max_tiles = 268435456u64 / (256u64 * edge_count)
+    let capacity = if tiles > max_tiles { max_tiles } else { tiles }
+    let raw = c.dev.new_buffer(rows * cols * 4)?
+    errdefer raw.close()
+    raw.write_f32(0, inner)?
+    let cache = c.dev.new_buffer(rows * cols * 4)?
+    errdefer cache.close()
+    let error = c.dev.new_buffer(rows * cols * 4)?
+    errdefer error.close()
+    let packed = c.dev.new_buffer(rows * cols * c.rate / 8)?
+    errdefer packed.close()
+    let path = c.dev.new_buffer(capacity * 256u64 * edge_count)?
+    errdefer path.close()
+    let costs = c.dev.new_buffer(if c.rate < 4 { capacity * edge_count * 4 } else { 16u64 })?
+    errdefer costs.close()
+    let loss = c.dev.new_buffer(tiles * 256u64 * 4u64)?
+    errdefer loss.close()
+    QcWorkspace {
+        rows, cols, tiles, capacity, inner: raw, cache, error, packed, path, costs, loss,
+    }
+}
+
+priv fn QcWorkspace.close(move w: QcWorkspace) needs { metal.MetalSys } {
+    w.inner.close()
+    w.cache.close()
+    w.error.close()
+    w.packed.close()
+    w.path.close()
+    w.costs.close()
+    w.loss.close()
+}
+
+priv fn QcWorkspace.encode(w: QcWorkspace, c: QcCodec, enc: metal.Encoder, top: u64, scale: f32, sample: bool)
+    needs { metal.MetalSys } fails { metal.Error } {
+    let count = if sample { w.tiles } else { w.cols / 16u64 }
+    let q = [scale.to_bits(), if sample { 1u32 } else { 0u32 }]
+    enc.set_pipeline(c.search)?
+    enc.set_buffer(0, w.inner, 0)?
+    enc.set_buffer(1, w.cache, 0)?
+    enc.set_buffer(2, w.error, 0)?
+    enc.set_buffer(3, w.packed, 0)?
+    enc.set_buffer(4, c.book, 0)?
+    enc.set_buffer(5, w.path, 0)?
+    enc.set_buffer(6, w.costs, 0)?
+    enc.set_buffer(7, w.loss, 0)?
+    enc.set_u32s(9, q)?
+    let off = 0u64
+    while off < count {
+        let n = if count - off > w.capacity { w.capacity } else { count - off }
+        let p = [w.rows.to_u32(), w.cols.to_u32(), top.to_u32(), off.to_u32()]
+        enc.set_u32s(8, p)?
+        enc.dispatch(n, 1, 1, qc_threads(c.rate), 1, 1)?
+        enc.memory_barrier(.Buffers)?
+        off += n
+    }
+}
+
+priv fn QcWorkspace.score(w: QcWorkspace, c: QcCodec, scale: f64) -> f64
+    needs { metal.MetalSys } fails { metal.Error } {
+    let cmd = c.queue.new_command_buffer()?
+    defer cmd.close()
+    let enc = cmd.compute_encoder()?
+    defer enc.close()
+    w.encode(c, enc, 0, scale.to_f32(), true)?
+    enc.end()?
+    cmd.commit()?
+    cmd.wait()?
+    let loss = Vec.filled<f32>(w.tiles * 256u64, 0.0f32)
+    let dst = loss.slice_mut(0, w.tiles * 256u64)
+    w.loss.read_f32(0, mut dst)?
+    let total = 0.0f64
+    for v in loss { total += v.to_f64() }
+    if !total.is_finite() { fail metal.Error { message: "Invalid EXL3 scale search loss" } }
+    total / (w.tiles * 256u64).to_f64()
+}
+
+priv fn QcWorkspace.scale(w: QcWorkspace, c: QcCodec) -> f32
+    needs { metal.MetalSys } fails { metal.Error } {
+    let step = 2.0f64 - (1.0f64 + std.f64.sqrt(5.0f64)) / 2.0f64
+    let a = 0.1f64
+    let b = 1.9f64
+    let x = a + step * (b - a)
+    let y = b - step * (b - a)
+    let fx = w.score(c, x)?
+    let fy = w.score(c, y)?
+    while b - a > 0.01f64 {
+        if fx < fy {
+            b = y
+            y = x
+            fy = fx
+            x = a + step * (b - a)
+            fx = w.score(c, x)?
+        } else {
+            a = x
+            x = y
+            fx = fy
+            y = b - step * (b - a)
+            fy = w.score(c, y)?
+        }
+    }
+    ((a + b) / 2.0f64).to_f32()
+}
+
+priv fn QcWorkspace.feedback(w: QcWorkspace, c: QcCodec, enc: metal.Encoder, factor: metal.Buffer,
+    top: u64, bottom: u64, end: u64) needs { metal.MetalSys } fails { metal.Error } {
+    let p = [w.rows.to_u32(), w.cols.to_u32(), top.to_u32(), bottom.to_u32()]
+    let stop = [end.to_u32()]
+    enc.set_pipeline(c.feedback)?
+    enc.set_buffer(0, factor, 0)?
+    enc.set_buffer(1, w.error, 0)?
+    enc.set_buffer(2, w.cache, 0)?
+    enc.set_u32s(3, p)?
+    enc.set_u32s(4, stop)?
+    if c.nax {
+        enc.dispatch(w.cols / 32, (bottom - top) / 16, 1, 32, 1, 1)?
+    } else {
+        enc.dispatch(w.cols / 16, (bottom - top) / 16, 1, 128, 1, 1)?
+    }
+    enc.memory_barrier(.Buffers)?
+}
+
+priv fn QcWorkspace.ldlq(w: QcWorkspace, c: QcCodec, l: [f32]) -> std.bytes.Bytes
+    needs { metal.MetalSys } fails { metal.Error } {
+    let factor = c.dev.new_buffer(w.rows * w.rows * 4u64)?
+    defer factor.close()
+    factor.write_f32(0, l)?
+    let end = w.rows
+    while end > 0 {
+        let cmd = c.queue.new_command_buffer()?
+        defer cmd.close()
+        if end == w.rows {
+            let blit = cmd.blit_encoder()?
+            defer blit.close()
+            blit.fill_buffer(w.cache, 0, w.cache.length(), 0u8)?
+            blit.end()?
+        }
+        let enc = cmd.compute_encoder()?
+        defer enc.close()
+        let start = end - 128u64
+        let bottom = end
+        while bottom > start {
+            let top = bottom - 16u64
+            if bottom < end { w.feedback(c, enc, factor, top, bottom, end)? }
+            w.encode(c, enc, top, 1.0f32, false)?
+            bottom = top
+        }
+        if start > 0 { w.feedback(c, enc, factor, 0, start, end)? }
+        enc.end()?
+        cmd.commit()?
+        cmd.wait()?
+        end = start
+    }
+    let n = w.packed.length()
+    let packed = std.bytes.Bytes.zeroed(n)
+    let dst = packed.slice_mut(0, n)
+    w.packed.read(0, mut dst)?
+    packed
+}
+
+fn qc_validate(inputs: u64, outputs: u64, samples: u64, k: u64, weights: u64, acts: u64)
+    fails { metal.Error } {
+    if inputs == 0 || outputs == 0 || inputs > 8192 || outputs > 8192 || inputs % 128 != 0 || outputs % 128 != 0
+        || samples < 2 || samples > 8192 || k < 2 || k > 8 || weights != inputs * outputs || acts != samples * inputs {
+        fail metal.Error { message: "Invalid dense EXL3 weight shape, calibration size or bit rate" }
+    }
+}
+
+/// Quantize one row-major [outputs, inputs] projection from [samples, inputs]
+/// calibration rows. The packed data is little-endian U16 [inputs/16, outputs/16, 16*k].
+pub fn QcCodec.quantize(mut c: QcCodec, source: [f32], inputs: u64, outputs: u64, activations: [f32],
+    samples: u64, k: u64, seed: u64) -> QcModule needs { metal.MetalSys, QcAccel } fails { metal.Error } {
+    qc_validate(inputs, outputs, samples, k, source.len(), activations.len())?
+    for v in activations {
+        if !v.is_finite() { fail metal.Error { message: "Nonfinite EXL3 calibration data" } }
+    }
+    c.prepare(k)?
+    let basis = qc_basis(source, inputs, outputs, seed)?
+    let w = QcWorkspace.new(c, inputs, outputs, basis.inner)?
+    defer w.close()
+    let scale = w.scale(c)?
+    // Materialize the FP32 product before subtracting each decoded weight.
+    // Fusing the scale into the residual changes subsequent LDLQ decisions.
+    for i in 0u64..basis.inner.len() { basis.inner[i] *= scale }
+    w.inner.write_f32(0, basis.inner)?
+    for i in 0u64..inputs { basis.suh[i] /= scale }
+    let x = qc_rotate(activations, samples, inputs, basis.suh)?
+    let factor = qc_ldl(x, samples, inputs)?
+    let packed = w.ldlq(c, factor)?
+    QcModule { suh: basis.suh, svh: basis.svh, packed }
+}

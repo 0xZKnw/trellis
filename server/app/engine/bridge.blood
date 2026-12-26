@@ -1,0 +1,242 @@
+/// Resident JSONL child bridge (lfm3_blood bridge) and the small Engine interface
+/// used by the HTTP layer. The production implementation owns a real child process;
+/// tests substitute a deterministic in-memory Engine without spawning or loading a model.
+namespace trellis_server
+
+/// One non-blocking engine poll result.
+pub enum EnginePoll {
+    Event { line: str }
+    Timeout
+    Eof
+    Failed
+}
+
+/// A line-oriented request/event stream to the resident engine.
+pub trait Engine {
+    /// Send one request line (without the trailing newline). False means the engine is unusable.
+    fn submit(mut e: Self, line: str) -> bool
+    /// Return one complete response line, or report timeout/EOF/I/O failure.
+    fn next_event(mut e: Self, timeout_ms: u64) -> EnginePoll
+    /// Raw JSON line of the bridge ready event (used by /v1/capabilities); "{}" when absent.
+    fn ready_info(e: Self) -> str
+}
+
+/// Startup failure with a short, secret-free explanation.
+pub struct BridgeStartError {
+    pub message: str
+    pub interrupted: bool = false
+}
+
+priv enum LineResult {
+    NeedMore
+    Line { text: str }
+    TooLong
+    Malformed
+}
+
+priv fn take_line(mut rx: std.bytes.Bytes, max_line: u64) -> LineResult {
+    let pos: u64 = std.bytes.find_byte(rx.view_of(), 0u64, rx.len(), 10u8)
+    // The limit includes the LF, even when it arrives with the last bytes.
+    if pos >= max_line { return LineResult.TooLong }
+    if pos < rx.len() {
+        let end: u64 = pos
+        if end > 0u64 && rx.byte(end - 1u64) == 13u8 { end -= 1u64 }
+        let text = try {
+            std.bytes.Bytes.to_str_range(rx, 0u64, end)?
+        } catch {
+            std.Malformed { .. } => return LineResult.Malformed,
+        }
+        rx.consume(pos + 1u64)
+        return LineResult.Line { text }
+    }
+    LineResult.NeedMore
+}
+
+/// Owned child process speaking the exact lfm3_blood bridge protocol on pipes.
+pub struct ChildEngine {
+    priv child: std.sys.IoChild
+    priv rx: std.bytes.Bytes
+    priv dead: bool
+    priv max_line: u64
+    priv ready: str
+}
+
+impl Engine for ChildEngine {
+    fn submit(mut e: Self, line: str) -> bool {
+        if e.dead { return false }
+        let out = std.bytes.Bytes.with_capacity(line.len() + 1u64)
+        out.push_str(line)
+        out.push_byte(10u8)
+        let ok = try {
+            e.child.write_all(out.view_of())?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !ok { e.dead = true }
+        ok
+    }
+
+    fn next_event(mut e: Self, timeout_ms: u64) -> EnginePoll {
+        if e.dead { return EnginePoll.Failed }
+        loop {
+            match take_line(mut e.rx, e.max_line) {
+                LineResult.Line { text } => return EnginePoll.Event { line: text },
+                LineResult.TooLong => {
+                    e.dead = true
+                    return EnginePoll.Failed
+                },
+                LineResult.Malformed => {
+                    e.dead = true
+                    return EnginePoll.Failed
+                },
+                LineResult.NeedMore => {}
+            }
+            let timeout_ns: u64 = std.u64.saturating_mul(timeout_ms, 1_000_000u64)
+            let n: u64 = try {
+                e.child.read_stdout_within(mut e.rx, timeout_ns)?
+            } catch {
+                std.sys.IoError { kind, .. } if kind == std.sys.IoKind.TimedOut => return EnginePoll.Timeout,
+                std.sys.IoError { .. } => {
+                    e.dead = true
+                    return EnginePoll.Failed
+                },
+            }
+            if n == 0u64 { return EnginePoll.Eof }
+        }
+    }
+
+    fn ready_info(e: Self) -> str {
+        e.ready.clone()
+    }
+}
+
+priv fn abort_engine(move e: ChildEngine) needs { std.sys.Process } {
+    let ChildEngine { child, rx: _rx, dead: _dead, max_line: _max_line,
+        ready: _ready } = move e
+    child.abort()
+}
+
+/// How long orderly shutdown waits after closing the bridge's stdin before aborting it.
+pub const SHUTDOWN_GRACE_MS: u64 = 1000
+
+/// The child bridge stays in its own process group (SpawnOptions.piped() sets
+/// own_group = true), separate from the HTTP server's group. On orderly server
+/// shutdown close its stdin to request EOF, wait briefly for the bridge to finish,
+/// then abort (which also reaps) if it is still running.
+pub fn ChildEngine.shutdown(move e: ChildEngine) needs { std.sys.Process } {
+    let ChildEngine { child, rx: _rx, dead: _dead, max_line: _max_line,
+        ready: _ready } = move e
+    child.close_stdin()
+    let grace_ns: u64 = SHUTDOWN_GRACE_MS * 1_000_000u64
+    let exited: bool = try {
+        child.wait_within(grace_ns)?.is_some()
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if exited {
+        let _ = try { child.close()?; true } catch { std.sys.IoError { .. } => false }
+    } else {
+        child.abort()
+    }
+}
+
+/// Send SIGUSR1 to the resident bridge so it cancels the active turn.
+pub fn ChildEngine.cancel(e: ChildEngine) needs { std.sys.ProcSys } {
+    if e.dead { return }
+    let pid: u32 = e.child.pid()
+    if pid == 0u32 { return }
+    let _ = try { std.sys.ProcSys.send_signal(pid.to_i32(), std.os.SIGUSR1)?; 0i32 } catch { std.os.Errno { .. } => 0i32 }
+}
+
+priv fn child_environment() -> Vec<str> needs { std.sys.Env } {
+    // The local HTTP credential belongs to this process alone. Retain the
+    // Metal environment, including an explicitly selected DFlash2 draft.
+    let envp: Vec<str> = []
+    let names: Vec<str> = [
+        "HOME", "PATH", "USER", "TMPDIR", "LANG", "LC_ALL", "TRELLIS_BLOOD_DFLASH2",
+        "MLXL3_MODELS_DIR", "MLXL3_QWEN4_MTP_COMPACT", "TB_QWEN4_MTP_COMPACT",
+    ]
+    for name in names {
+        if std.sys.Env.var(name) is .Some(value) { envp.push("$name=$value") }
+    }
+    envp
+}
+
+/// Spawn ENGINE bridge MODEL --context-length N and wait, bounded, for the
+/// bridge protocol 1 ready event. loading is the only other accepted startup event.
+pub fn start_child(cli: Cli, watcher: std.sys.SignalWatcher) -> ChildEngine needs { std.sys.Process, std.sys.Env, std.sys.Signals } fails { BridgeStartError } {
+    let engine = cli.engine.clone()
+    let cmd = std.sys.command(engine)
+    cmd.env = .Some(child_environment())
+    let args = child_arguments(cli)
+    for i in 0..args.len() {
+        std.sys.arg(mut cmd, args[i])
+    }
+    let spawned = try {
+        std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    } catch {
+        std.sys.IoError { .. } => fail BridgeStartError { message: "cannot start the engine process '$engine'" },
+    }
+    let ce = ChildEngine {
+        child: spawned,
+        rx: std.bytes.Bytes.new(),
+        dead: false,
+        max_line: MAX_BRIDGE_LINE_BYTES,
+        ready: "{}",
+    }
+    let attempts: u64 = 0u64
+    while attempts < 240u64 {
+        let signal = try { std.sys.Signals.try_recv(watcher)? } catch {
+            std.sys.IoError { .. } => {
+                abort_engine(move ce)
+                fail BridgeStartError { message: "signal watcher failed during engine startup" }
+            }
+        }
+        if signal is .Some(_) {
+            abort_engine(move ce)
+            fail BridgeStartError { message: "interrupted during engine startup", interrupted: true }
+        }
+        attempts += 1u64
+        match ce.next_event(250u64) {
+            EnginePoll.Event { line } => {
+                let parsed = try {
+                    parse_event(line.clone())?
+                } catch {
+                    ProtocolError { message } => {
+                        let why = message
+                        abort_engine(move ce)
+                        fail BridgeStartError { message: "invalid engine startup event: $why" }
+                    },
+                }
+                match parsed {
+                    BridgeEvent.Ready { .. } => {
+                        ce.ready = line
+                        return ce
+                    }
+                    BridgeEvent.Loading => {}
+                    BridgeEvent.Error { message, .. } => {
+                        let safe = sanitize_message(message, 256u64)
+                        abort_engine(move ce)
+                        fail BridgeStartError { message: "engine failed while loading the model: $safe" }
+                    }
+                    _ => {
+                        abort_engine(move ce)
+                        fail BridgeStartError { message: "engine sent an unexpected startup event" }
+                    },
+                }
+            }
+            EnginePoll.Timeout => {}
+            EnginePoll.Eof => {
+                abort_engine(move ce)
+                fail BridgeStartError { message: "engine exited before reporting ready" }
+            }
+            EnginePoll.Failed => {
+                abort_engine(move ce)
+                fail BridgeStartError { message: "engine pipe failed before reporting ready" }
+            }
+        }
+    }
+    abort_engine(move ce)
+    fail BridgeStartError { message: "engine did not report ready within 60 seconds" }
+}

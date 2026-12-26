@@ -1,0 +1,157 @@
+/// Paths, digests and versions are argv entries, never shell source.
+namespace trellis
+
+/// All replacements happen on the destination volume. Keep the displaced
+/// version until the replacement has actually opened its first window.
+const UPDATE_FILES: str = r#"
+set -eu
+umask 077
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+root=$1
+app=$2
+kind=$3
+asset=$4
+sha=$5
+version=$6
+build=$7
+bytes=$8
+owner=$PPID
+status() {
+    printf '%s' "$1" > "$root/state.tmp"
+    mv -f "$root/state.tmp" "$root/state"
+}
+verify_file() {
+    [ -f "$asset" ] && [ ! -L "$asset" ] || return 1
+    [ "$(stat -f %z "$asset")" = "$bytes" ] || return 1
+    [ "$(shasum -a 256 < "$asset" | cut -d' ' -f1)" = "$sha" ]
+}
+verify_app() {
+    [ -d "$1" ] && [ ! -L "$1" ] || return 1
+    plist="$1/Contents/Info.plist"
+    [ "$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$plist")" = com.0xzknw.trellis-blood ] || return 1
+    [ "$(/usr/libexec/PlistBuddy -c 'Print CFBundleExecutable' "$plist")" = trellis ] || return 1
+    for exe in trellis lfm3_blood trellis-server; do
+        [ -x "$1/Contents/MacOS/$exe" ] && [ ! -L "$1/Contents/MacOS/$exe" ] || return 1
+    done
+    codesign --verify --deep --strict "$1"
+}
+prepare_app() {
+    mkdir "$work/volume"
+    hdiutil attach -nobrowse -readonly -noautoopen -mountpoint "$work/volume" "$asset"
+    mounted=1
+    src="$work/volume/Trellis Blood.app"
+    verify_app "$src"
+    [ "$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$plist")" = "$version" ]
+    [ "$(/usr/libexec/PlistBuddy -c 'Print CFBundleVersion' "$plist")" = "$build" ]
+    ditto "$src" "$next"
+    hdiutil detach "$work/volume"
+    mounted=0
+    verify_app "$next"
+}
+prepare_engine() {
+    mkdir "$next"
+    # Archive members do not determine the destination or create links.
+    member=$(tar -tzf "$asset" | grep -E '^([[:alnum:]_.-]+/)*lfm3_blood$')
+    [ "$(printf '%s\n' "$member" | wc -l | tr -d ' ')" = 1 ]
+    tar -xOzf "$asset" -- "$member" > "$next/lfm3_blood"
+    chmod 700 "$next/lfm3_blood"
+    codesign --verify --strict "$next/lfm3_blood"
+    file -b "$next/lfm3_blood" | grep -q arm64
+    shasum -a 256 < "$next/lfm3_blood" | cut -d' ' -f1 > "$next/sha"
+    printf '%s' "$version" > "$next/version"
+}
+restore_previous() {
+    if [ "$switched" = 1 ]; then
+        mv "$target" "$work/rejected" || return 1
+        switched=0
+    fi
+    if [ -e "$work/previous" ]; then mv "$work/previous" "$target"; fi
+}
+switch_payload() {
+    [ ! -L "$target" ] || return 1
+    if [ -e "$target" ]; then mv "$target" "$work/previous" || return 1; fi
+    mv "$next" "$target" || { restore_previous; return 1; }
+    switched=1
+}
+"#
+
+/// A failed preparation leaves the original app running. The worker waits
+/// for an explicit handoff and process exit before touching the destination.
+const UPDATE_RUN: str = r#"
+[ -d "$root" ] && [ ! -L "$root" ]
+mkdir "$root/lock" || exit 1
+rm -f "$root/state" "$root/handoff" "$root/healthy"
+(
+    mounted=0
+    switched=0
+    work=''
+    success=0
+    # shellcheck disable=SC2329 # Invoked by the EXIT trap in this subshell.
+    cleanup() {
+        set +e
+        if [ "$mounted" = 1 ] && hdiutil detach "$work/volume"; then mounted=0; fi
+        if [ "$success" != 1 ]; then
+            if [ "$switched" = 1 ]; then
+                if restore_previous; then
+                    status restored
+                    open -n "$app"
+                else
+                    status recovery-failed
+                fi
+            else
+                status failed
+                if [ -f "$root/handoff" ] && ! kill -0 "$owner" 2>/dev/null; then open -n "$app"; fi
+            fi
+        fi
+        if [ -n "$work" ] && [ "$mounted" = 0 ] && [ ! -e "$work/previous" ]; then rm -rf "$work"; fi
+        rm -f "$root/handoff" "$root/healthy"
+        rmdir "$root/lock"
+    }
+    trap cleanup EXIT
+    verify_file
+    verify_app "$app"
+    if [ "$kind" = engine ]; then target="$root/engine"; else target="$app"; fi
+    work=$(mktemp -d "$(dirname "$target")/.trellis-blood-install.XXXXXXXX")
+    next="$work/Trellis Blood.app"
+    if [ "$kind" = engine ]; then prepare_engine; else prepare_app; fi
+    status prepared
+    n=0
+    while kill -0 "$owner" 2>/dev/null; do
+        sleep 1
+        n=$((n + 1))
+        [ "$n" -lt 120 ]
+    done
+    [ -f "$root/handoff" ]
+    switch_payload
+    status "launch-$kind-$version"
+    open -n "$app"
+    n=0
+    while [ ! -f "$root/healthy" ]; do
+        sleep 1
+        n=$((n + 1))
+        [ "$n" -lt 60 ]
+    done
+    success=1
+    status installed
+    rm -f "$asset" "$root/handoff" "$root/healthy"
+    rm -rf "$work/previous"
+) </dev/null >/dev/null 2>&1 &
+"#
+
+fn updater_worker(root: str, app: str, job: UpdateJob) -> bool needs { std.sys.Process } {
+    let release = job.release
+    let kind = job.kind
+    if !updater_valid_digest(release.asset.digest) || (kind != "app" && kind != "engine") { return false }
+    let source = UPDATE_FILES.clone()
+    source.push(UPDATE_RUN)
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = ["-c", source, "trellis-update", root.clone(), app.clone(), kind.clone(), job.file.clone(),
+        std.text.lower(release.asset.digest[7u64..].clone()), release.version.clone(), "${release.build}", "${release.asset.size}"]
+    cmd.stdout = .Null
+    cmd.stderr = .Null
+    cmd.timeout_ns = 5_000_000_000u64
+    try { let _ = std.sys.Process.run(cmd)?; true } catch {
+        std.sys.IoError { .. } => false,
+        std.sys.Nonzero { .. } => false,
+    }
+}

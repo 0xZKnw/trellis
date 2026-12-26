@@ -1,0 +1,674 @@
+/// Metal Shading Language kernels for the Unlimited-SVG port. Every triple-quoted block below is
+/// extracted and compiled offline (xcrun metal -c -std=metal4.0 -fno-fast-math) by msl_check.py;
+/// no GPU device is opened and numerical parity on Apple silicon is NOT claimed (see NOTES.md).
+/// Kernels follow the operation order of unlimited_svg.rs / unlimited_svg_vision.rs (FP32
+/// accumulation, NeoX RoPE, causal prefix mask, FP32 gate softmax + greedy top-k without
+/// renormalization, relative-position bias decomposition, PIL fixed-point bicubic).
+namespace lfm3
+
+/// Preprocessing: BF16 rounding of normalized RGB8 and PIL pad compositing.
+pub const SVG_MSL_PREPROCESS: str = """
+#include <metal_stdlib>
+using namespace metal;
+
+kernel void svg_norm_bf16(
+    device const uchar* rgb [[buffer(0)]],
+    device float* out [[buffer(1)]],
+    constant uint& count [[buffer(2)]],
+    uint gid [[thread_position_in_grid]])
+{
+    if (gid >= count) return;
+    float x = (float(rgb[gid]) / 255.0f - 0.5f) / 0.5f;
+    uint bits = as_type<uint>(x);
+    uint lsb = (bits >> 16u) & 1u;
+    uint rounded = (bits + 0x7FFFu + lsb) & 0xFFFF0000u;
+    out[gid] = as_type<float>(rounded);
+}
+
+kernel void svg_pad_composite(
+    device const uchar* resized [[buffer(0)]],
+    device uchar* canvas [[buffer(1)]],
+    device const uchar* color [[buffer(2)]],
+    constant uint& rw [[buffer(3)]],
+    constant uint& rh [[buffer(4)]],
+    constant uint& left [[buffer(5)]],
+    constant uint& top [[buffer(6)]],
+    constant uint& side [[buffer(7)]],
+    uint gid [[thread_position_in_grid]])
+{
+    uint total = side * side;
+    if (gid >= total) return;
+    uint y = gid / side;
+    uint x = gid % side;
+    uint dst = gid * 3u;
+    if (y >= top && y < top + rh && x >= left && x < left + rw) {
+        uint src = ((y - top) * rw + (x - left)) * 3u;
+        canvas[dst] = resized[src];
+        canvas[dst + 1u] = resized[src + 1u];
+        canvas[dst + 2u] = resized[src + 2u];
+    } else {
+        canvas[dst] = color[0];
+        canvas[dst + 1u] = color[1];
+        canvas[dst + 2u] = color[2];
+    }
+}
+"""
+
+/// PIL 8-bit bicubic resize: horizontal pass then vertical pass, 22-bit fixed point and rounding.
+pub const SVG_MSL_BICUBIC: str = """
+#include <metal_stdlib>
+using namespace metal;
+
+static inline uchar svg_clip8(long value) {
+    if (value >= (1L << 30)) return 255u;
+    if (value <= 0L) return 0u;
+    return uchar(value >> 22);
+}
+
+kernel void svg_resize_rgb_h(
+    device const uchar* src [[buffer(0)]],
+    device uchar* dst [[buffer(1)]],
+    device const uint* first [[buffer(2)]],
+    device const uint* wlen [[buffer(3)]],
+    device const int* weights [[buffer(4)]],
+    constant uint& in_w [[buffer(5)]],
+    constant uint& in_h [[buffer(6)]],
+    constant uint& out_w [[buffer(7)]],
+    constant uint& kmax [[buffer(8)]],
+    uint gid [[thread_position_in_grid]])
+{
+    uint plane = out_w * 3u;
+    uint total = in_h * plane;
+    if (gid >= total) return;
+    uint y = gid / plane;
+    uint rem = gid % plane;
+    uint x = rem / 3u;
+    uint c = rem % 3u;
+    uint f = first[x];
+    uint n = wlen[x];
+    device const int* wr = weights + x * kmax;
+    long sum = 1L << 21;
+    for (uint j = 0; j < n; ++j) {
+        sum += long(src[(y * in_w + f + j) * 3u + c]) * long(wr[j]);
+    }
+    dst[gid] = svg_clip8(sum);
+}
+
+kernel void svg_resize_rgb_v(
+    device const uchar* src [[buffer(0)]],
+    device uchar* dst [[buffer(1)]],
+    device const uint* first [[buffer(2)]],
+    device const uint* wlen [[buffer(3)]],
+    device const int* weights [[buffer(4)]],
+    constant uint& in_w [[buffer(5)]],
+    constant uint& out_h [[buffer(6)]],
+    constant uint& kmax [[buffer(7)]],
+    uint gid [[thread_position_in_grid]])
+{
+    uint plane = in_w * 3u;
+    uint total = out_h * plane;
+    if (gid >= total) return;
+    uint y = gid / plane;
+    uint rem = gid % plane;
+    uint x = rem / 3u;
+    uint c = rem % 3u;
+    uint f = first[y];
+    uint n = wlen[y];
+    device const int* wr = weights + y * kmax;
+    long sum = 1L << 21;
+    for (uint j = 0; j < n; ++j) {
+        sum += long(src[((f + j) * in_w + x) * 3u + c]) * long(wr[j]);
+    }
+    dst[gid] = svg_clip8(sum);
+}
+"""
+
+/// LayerNorm (SAM/CLIP FP32) and RMSNorm (LM FP16, FP32 compute), one thread per row.
+pub const SVG_MSL_NORM: str = """
+#include <metal_stdlib>
+using namespace metal;
+
+kernel void svg_layernorm_f32(
+    device const float* x [[buffer(0)]],
+    device const float* w [[buffer(1)]],
+    device const float* b [[buffer(2)]],
+    device float* out [[buffer(3)]],
+    constant uint& rows [[buffer(4)]],
+    constant uint& width [[buffer(5)]],
+    constant float& eps [[buffer(6)]],
+    uint row [[thread_position_in_grid]])
+{
+    if (row >= rows) return;
+    device const float* xr = x + row * width;
+    device float* yr = out + row * width;
+    float sum = 0.0f;
+    for (uint i = 0; i < width; ++i) sum += xr[i];
+    float mean = sum / float(width);
+    float var = 0.0f;
+    for (uint i = 0; i < width; ++i) {
+        float d = xr[i] - mean;
+        var += d * d;
+    }
+    float inv = rsqrt(var / float(width) + eps);
+    for (uint i = 0; i < width; ++i) {
+        yr[i] = (xr[i] - mean) * inv * w[i] + b[i];
+    }
+}
+
+kernel void svg_rmsnorm_f32(
+    device const float* x [[buffer(0)]],
+    device const float* w [[buffer(1)]],
+    device float* out [[buffer(2)]],
+    constant uint& rows [[buffer(3)]],
+    constant uint& width [[buffer(4)]],
+    constant float& eps [[buffer(5)]],
+    uint row [[thread_position_in_grid]])
+{
+    if (row >= rows) return;
+    device const float* xr = x + row * width;
+    device float* yr = out + row * width;
+    float ss = 0.0f;
+    for (uint i = 0; i < width; ++i) ss += xr[i] * xr[i];
+    float inv = rsqrt(ss / float(width) + eps);
+    for (uint i = 0; i < width; ++i) yr[i] = xr[i] * inv * w[i];
+}
+
+kernel void svg_rmsnorm_f16(
+    device const half* x [[buffer(0)]],
+    device const half* w [[buffer(1)]],
+    device half* out [[buffer(2)]],
+    constant uint& rows [[buffer(3)]],
+    constant uint& width [[buffer(4)]],
+    constant float& eps [[buffer(5)]],
+    uint row [[thread_position_in_grid]])
+{
+    if (row >= rows) return;
+    device const half* xr = x + row * width;
+    device half* yr = out + row * width;
+    float ss = 0.0f;
+    for (uint i = 0; i < width; ++i) {
+        float v = float(xr[i]);
+        ss += v * v;
+    }
+    float inv = rsqrt(ss / float(width) + eps);
+    for (uint i = 0; i < width; ++i) {
+        yr[i] = half(float(xr[i]) * inv * float(w[i]));
+    }
+}
+"""
+
+/// NeoX half-split RoPE: freqs[i] = theta^(-2i/dim); out_i = a*cos - b*sin; out_{i+half} = b*cos + a*sin.
+pub const SVG_MSL_ROPE: str = """
+#include <metal_stdlib>
+using namespace metal;
+
+kernel void svg_rope_neox_f32(
+    device const float* x [[buffer(0)]],
+    device float* out [[buffer(1)]],
+    constant uint& seq [[buffer(2)]],
+    constant uint& heads [[buffer(3)]],
+    constant uint& dim [[buffer(4)]],
+    constant float& theta [[buffer(5)]],
+    constant uint& offset [[buffer(6)]],
+    uint gid [[thread_position_in_grid]])
+{
+    uint half_dim = dim / 2u;
+    uint total = seq * heads * half_dim;
+    if (gid >= total) return;
+    uint i = gid % half_dim;
+    uint th = gid / half_dim;
+    uint h = th % heads;
+    uint pos = th / heads;
+    float freq = pow(theta, -2.0f * float(i) / float(dim));
+    float angle = float(offset + pos) * freq;
+    float c = cos(angle);
+    float s = sin(angle);
+    uint base = (pos * heads + h) * dim;
+    float a = x[base + i];
+    float b = x[base + i + half_dim];
+    out[base + i] = a * c - b * s;
+    out[base + i + half_dim] = b * c + a * s;
+}
+
+kernel void svg_rope_neox_f16(
+    device const half* x [[buffer(0)]],
+    device half* out [[buffer(1)]],
+    constant uint& seq [[buffer(2)]],
+    constant uint& heads [[buffer(3)]],
+    constant uint& dim [[buffer(4)]],
+    constant float& theta [[buffer(5)]],
+    constant uint& offset [[buffer(6)]],
+    uint gid [[thread_position_in_grid]])
+{
+    uint half_dim = dim / 2u;
+    uint total = seq * heads * half_dim;
+    if (gid >= total) return;
+    uint i = gid % half_dim;
+    uint th = gid / half_dim;
+    uint h = th % heads;
+    uint pos = th / heads;
+    float freq = pow(theta, -2.0f * float(i) / float(dim));
+    float angle = float(offset + pos) * freq;
+    float c = cos(angle);
+    float s = sin(angle);
+    uint base = (pos * heads + h) * dim;
+    float a = float(x[base + i]);
+    float b = float(x[base + i + half_dim]);
+    out[base + i] = half(a * c - b * s);
+    out[base + i + half_dim] = half(b * c + a * s);
+}
+"""
+
+/// Scaled dot-product attention split into scores (with optional causal prefix mask), row softmax
+/// and probability-vector application. Layout is token-major [seq, heads, dim].
+pub const SVG_MSL_SDPA: str = """
+#include <metal_stdlib>
+using namespace metal;
+
+kernel void svg_sdpa_scores_f32(
+    device const float* q [[buffer(0)]],
+    device const float* k [[buffer(1)]],
+    device float* scores [[buffer(2)]],
+    constant uint& sq [[buffer(3)]],
+    constant uint& sk [[buffer(4)]],
+    constant uint& heads [[buffer(5)]],
+    constant uint& dim [[buffer(6)]],
+    constant float& scale [[buffer(7)]],
+    constant uint& causal [[buffer(8)]],
+    constant uint& prefix [[buffer(9)]],
+    uint gid [[thread_position_in_grid]])
+{
+    uint total = sq * heads * sk;
+    if (gid >= total) return;
+    uint c = gid % sk;
+    uint th = gid / sk;
+    uint h = th % heads;
+    uint r = th / heads;
+    if (causal != 0u && c > prefix + r) {
+        scores[gid] = -INFINITY;
+        return;
+    }
+    uint qoff = (r * heads + h) * dim;
+    uint koff = (c * heads + h) * dim;
+    float dot = 0.0f;
+    for (uint d = 0; d < dim; ++d) dot += q[qoff + d] * k[koff + d];
+    scores[gid] = dot * scale;
+}
+
+kernel void svg_sdpa_scores_f16(
+    device const half* q [[buffer(0)]],
+    device const half* k [[buffer(1)]],
+    device float* scores [[buffer(2)]],
+    constant uint& sq [[buffer(3)]],
+    constant uint& sk [[buffer(4)]],
+    constant uint& heads [[buffer(5)]],
+    constant uint& dim [[buffer(6)]],
+    constant float& scale [[buffer(7)]],
+    constant uint& causal [[buffer(8)]],
+    constant uint& prefix [[buffer(9)]],
+    uint gid [[thread_position_in_grid]])
+{
+    uint total = sq * heads * sk;
+    if (gid >= total) return;
+    uint c = gid % sk;
+    uint th = gid / sk;
+    uint h = th % heads;
+    uint r = th / heads;
+    if (causal != 0u && c > prefix + r) {
+        scores[gid] = -INFINITY;
+        return;
+    }
+    uint qoff = (r * heads + h) * dim;
+    uint koff = (c * heads + h) * dim;
+    float dot = 0.0f;
+    for (uint d = 0; d < dim; ++d) dot += float(q[qoff + d]) * float(k[koff + d]);
+    scores[gid] = dot * scale;
+}
+
+kernel void svg_softmax_rows_f32(
+    device const float* x [[buffer(0)]],
+    device float* out [[buffer(1)]],
+    constant uint& rows [[buffer(2)]],
+    constant uint& width [[buffer(3)]],
+    uint row [[thread_position_in_grid]])
+{
+    if (row >= rows) return;
+    device const float* xr = x + row * width;
+    device float* yr = out + row * width;
+    float mx = xr[0];
+    for (uint i = 1; i < width; ++i) {
+        if (xr[i] > mx) mx = xr[i];
+    }
+    float sum = 0.0f;
+    for (uint i = 0; i < width; ++i) {
+        float e = exp(xr[i] - mx);
+        yr[i] = e;
+        sum += e;
+    }
+    for (uint i = 0; i < width; ++i) yr[i] = yr[i] / sum;
+}
+
+kernel void svg_sdpa_apply_f32(
+    device const float* probs [[buffer(0)]],
+    device const float* v [[buffer(1)]],
+    device float* out [[buffer(2)]],
+    constant uint& sq [[buffer(3)]],
+    constant uint& sk [[buffer(4)]],
+    constant uint& heads [[buffer(5)]],
+    constant uint& dim [[buffer(6)]],
+    uint gid [[thread_position_in_grid]])
+{
+    uint total = sq * heads * dim;
+    if (gid >= total) return;
+    uint d = gid % dim;
+    uint th = gid / dim;
+    uint h = th % heads;
+    uint r = th / heads;
+    float acc = 0.0f;
+    for (uint c = 0; c < sk; ++c) {
+        acc += probs[(r * heads + h) * sk + c] * v[(c * heads + h) * dim + d];
+    }
+    out[gid] = acc;
+}
+
+kernel void svg_sdpa_apply_f16(
+    device const float* probs [[buffer(0)]],
+    device const half* v [[buffer(1)]],
+    device half* out [[buffer(2)]],
+    constant uint& sq [[buffer(3)]],
+    constant uint& sk [[buffer(4)]],
+    constant uint& heads [[buffer(5)]],
+    constant uint& dim [[buffer(6)]],
+    uint gid [[thread_position_in_grid]])
+{
+    uint total = sq * heads * dim;
+    if (gid >= total) return;
+    uint d = gid % dim;
+    uint th = gid / dim;
+    uint h = th % heads;
+    uint r = th / heads;
+    float acc = 0.0f;
+    for (uint c = 0; c < sk; ++c) {
+        acc += probs[(r * heads + h) * sk + c] * float(v[(c * heads + h) * dim + d]);
+    }
+    out[gid] = half(acc);
+}
+"""
+
+/// Sparse MoE router: FP32 gate logits -> precise softmax over every expert -> greedy top-k
+/// (descending probability, ties by larger expert index) with raw probabilities (no renormalization).
+pub const SVG_MSL_ROUTER: str = """
+#include <metal_stdlib>
+using namespace metal;
+
+constant uint SVG_ROUTER_MAX_EXPERTS = 1024u;
+
+kernel void svg_router_topk_f32(
+    device const float* logits [[buffer(0)]],
+    device uint* indices [[buffer(1)]],
+    device float* scores [[buffer(2)]],
+    constant uint& rows [[buffer(3)]],
+    constant uint& experts [[buffer(4)]],
+    constant uint& k [[buffer(5)]],
+    uint row [[thread_position_in_grid]])
+{
+    if (row >= rows || experts == 0u || experts > SVG_ROUTER_MAX_EXPERTS || k == 0u || k > experts) return;
+    device const float* lg = logits + row * experts;
+    float probs[SVG_ROUTER_MAX_EXPERTS];
+    uchar used[SVG_ROUTER_MAX_EXPERTS];
+    float mx = lg[0];
+    for (uint e = 1; e < experts; ++e) {
+        if (lg[e] > mx) mx = lg[e];
+    }
+    float sum = 0.0f;
+    for (uint e = 0; e < experts; ++e) {
+        probs[e] = exp(lg[e] - mx);
+        sum += probs[e];
+    }
+    for (uint e = 0; e < experts; ++e) {
+        probs[e] = probs[e] / sum;
+        used[e] = 0u;
+    }
+    for (uint slot = 0; slot < k; ++slot) {
+        uint best = 0u;
+        float best_val = -INFINITY;
+        bool found = false;
+        for (uint e = 0; e < experts; ++e) {
+            if (used[e] != 0u) continue;
+            float p = probs[e];
+            if (!found || p > best_val || (p == best_val && e > best)) {
+                found = true;
+                best_val = p;
+                best = e;
+            }
+        }
+        used[best] = 1u;
+        indices[row * k + slot] = best;
+        scores[row * k + slot] = best_val;
+    }
+}
+"""
+
+/// Elementwise activations, SwiGLU, embedding gather with image-feature replacement and argmax.
+pub const SVG_MSL_ELEMENTWISE: str = """
+#include <metal_stdlib>
+using namespace metal;
+
+kernel void svg_swiglu_f32(
+    device const float* gate [[buffer(0)]],
+    device const float* up [[buffer(1)]],
+    device float* out [[buffer(2)]],
+    constant uint& count [[buffer(3)]],
+    uint gid [[thread_position_in_grid]])
+{
+    if (gid >= count) return;
+    float g = gate[gid];
+    out[gid] = (g / (1.0f + exp(-g))) * up[gid];
+}
+
+kernel void svg_swiglu_f16(
+    device const half* gate [[buffer(0)]],
+    device const half* up [[buffer(1)]],
+    device half* out [[buffer(2)]],
+    constant uint& count [[buffer(3)]],
+    uint gid [[thread_position_in_grid]])
+{
+    if (gid >= count) return;
+    float g = float(gate[gid]);
+    out[gid] = half((g / (1.0f + exp(-g))) * float(up[gid]));
+}
+
+// Abramowitz & Stegun 7.1.26 erf approximation (|error| < 1.5e-7); MSL has no erf builtin.
+static inline float svg_erf_approx(float x) {
+    float ax = fabs(x);
+    float t = 1.0f / (1.0f + 0.3275911f * ax);
+    float poly = (((((1.061405429f * t - 1.453152027f) * t) + 1.421413741f) * t - 0.284496736f) * t + 0.254829592f) * t;
+    float e = 1.0f - poly * exp(-ax * ax);
+    return x < 0.0f ? -e : e;
+}
+
+kernel void svg_gelu_f32(
+    device const float* x [[buffer(0)]],
+    device float* out [[buffer(1)]],
+    constant uint& count [[buffer(2)]],
+    uint gid [[thread_position_in_grid]])
+{
+    if (gid >= count) return;
+    float v = x[gid];
+    out[gid] = 0.5f * v * (1.0f + svg_erf_approx(v * 0.7071067811865475f));
+}
+
+kernel void svg_quick_gelu_f32(
+    device const float* x [[buffer(0)]],
+    device float* out [[buffer(1)]],
+    constant uint& count [[buffer(2)]],
+    uint gid [[thread_position_in_grid]])
+{
+    if (gid >= count) return;
+    float v = x[gid];
+    out[gid] = v * (1.0f / (1.0f + exp(-1.702f * v)));
+}
+
+kernel void svg_embed_with_image_f16(
+    device const half* embed [[buffer(0)]],
+    device const uint* tokens [[buffer(1)]],
+    device const half* features [[buffer(2)]],
+    device half* out [[buffer(3)]],
+    constant uint& hidden [[buffer(4)]],
+    constant uint& count [[buffer(5)]],
+    constant uint& first [[buffer(6)]],
+    constant uint& image_rows [[buffer(7)]],
+    uint gid [[thread_position_in_grid]])
+{
+    uint total = count * hidden;
+    if (gid >= total) return;
+    uint row = gid / hidden;
+    uint col = gid % hidden;
+    if (row >= first && row < first + image_rows) {
+        out[gid] = features[(row - first) * hidden + col];
+    } else {
+        uint id = tokens[row];
+        out[gid] = embed[id * hidden + col];
+    }
+}
+
+kernel void svg_argmax_f32(
+    device const float* x [[buffer(0)]],
+    device uint* out [[buffer(1)]],
+    constant uint& rows [[buffer(2)]],
+    constant uint& cols [[buffer(3)]],
+    uint row [[thread_position_in_grid]])
+{
+    if (row >= rows || cols == 0u) return;
+    device const float* xr = x + row * cols;
+    uint best = 0u;
+    float best_val = xr[0];
+    for (uint c = 1; c < cols; ++c) {
+        if (xr[c] > best_val) {
+            best_val = xr[c];
+            best = c;
+        }
+    }
+    out[row] = best;
+}
+"""
+
+/// NHWC convolution with weight layout [cout, kh, kw, cin] (SAM neck 1x1/3x3 same/stride 2).
+pub const SVG_MSL_CONV: str = """
+#include <metal_stdlib>
+using namespace metal;
+
+kernel void svg_conv2d_f32(
+    device const float* x [[buffer(0)]],
+    device const float* weight [[buffer(1)]],
+    device float* out [[buffer(2)]],
+    constant uint& h [[buffer(3)]],
+    constant uint& w [[buffer(4)]],
+    constant uint& cin [[buffer(5)]],
+    constant uint& cout [[buffer(6)]],
+    constant uint& kh [[buffer(7)]],
+    constant uint& kw [[buffer(8)]],
+    constant uint& pad [[buffer(9)]],
+    constant uint& stride [[buffer(10)]],
+    constant uint& ho [[buffer(11)]],
+    constant uint& wo [[buffer(12)]],
+    uint gid [[thread_position_in_grid]])
+{
+    uint total = ho * wo * cout;
+    if (gid >= total) return;
+    uint co = gid % cout;
+    uint rem = gid / cout;
+    uint ox = rem % wo;
+    uint oy = rem / wo;
+    float acc = 0.0f;
+    for (uint ky = 0; ky < kh; ++ky) {
+        for (uint kx = 0; kx < kw; ++kx) {
+            int iy = int(oy * stride + ky) - int(pad);
+            int ix = int(ox * stride + kx) - int(pad);
+            if (iy >= 0 && ix >= 0 && iy < int(h) && ix < int(w)) {
+                uint y = uint(iy);
+                uint xx = uint(ix);
+                for (uint ci = 0; ci < cin; ++ci) {
+                    acc += x[(y * w + xx) * cin + ci] * weight[((co * kh + ky) * kw + kx) * cin + ci];
+                }
+            }
+        }
+    }
+    out[gid] = acc;
+}
+"""
+
+/// SAM relative-position attention: decomposed q.Rh + q.Rw bias with online softmax, one thread
+/// per (batch, head, query token). rh_t/rw_t are (side, dim, side) transposed relative tables.
+pub const SVG_MSL_SAM_REL_ATTN: str = """
+#include <metal_stdlib>
+using namespace metal;
+
+constant uint SVG_SAM_MAX_SIDE = 128u;
+constant uint SVG_SAM_MAX_DIM = 128u;
+
+kernel void svg_sam_rel_attn_f32(
+    device const float* q [[buffer(0)]],
+    device const float* k [[buffer(1)]],
+    device const float* v [[buffer(2)]],
+    device const float* rh_t [[buffer(3)]],
+    device const float* rw_t [[buffer(4)]],
+    device float* out [[buffer(5)]],
+    constant uint& batch [[buffer(6)]],
+    constant uint& heads [[buffer(7)]],
+    constant uint& h [[buffer(8)]],
+    constant uint& w [[buffer(9)]],
+    constant uint& dim [[buffer(10)]],
+    constant float& scale [[buffer(11)]],
+    uint gid [[thread_position_in_grid]])
+{
+    if (dim > SVG_SAM_MAX_DIM || h > SVG_SAM_MAX_SIDE || w > SVG_SAM_MAX_SIDE) return;
+    uint tokens = h * w;
+    uint total = batch * heads * tokens;
+    if (gid >= total) return;
+    uint qt = gid % tokens;
+    uint th = gid / tokens;
+    uint hd = th % heads;
+    uint b = th / heads;
+    uint qy = qt / w;
+    uint qx = qt % w;
+    uint qoff = ((b * heads + hd) * tokens + qt) * dim;
+    float bh[SVG_SAM_MAX_SIDE];
+    float bw[SVG_SAM_MAX_SIDE];
+    float acc[SVG_SAM_MAX_DIM];
+    for (uint ky = 0; ky < h; ++ky) {
+        float s = 0.0f;
+        for (uint d = 0; d < dim; ++d) s += q[qoff + d] * rh_t[(qy * dim + d) * h + ky];
+        bh[ky] = s;
+    }
+    for (uint kx = 0; kx < w; ++kx) {
+        float s = 0.0f;
+        for (uint d = 0; d < dim; ++d) s += q[qoff + d] * rw_t[(qx * dim + d) * w + kx];
+        bw[kx] = s;
+    }
+    for (uint d = 0; d < dim; ++d) acc[d] = 0.0f;
+    float m = -INFINITY;
+    float l = 0.0f;
+    for (uint ky = 0; ky < h; ++ky) {
+        for (uint kx = 0; kx < w; ++kx) {
+            uint koff = ((b * heads + hd) * tokens + ky * w + kx) * dim;
+            float dot = 0.0f;
+            for (uint d = 0; d < dim; ++d) dot += q[qoff + d] * k[koff + d];
+            float s = dot * scale + bh[ky] + bw[kx];
+            float wgt;
+            if (s > m) {
+                float corr = (m == -INFINITY) ? 0.0f : exp(m - s);
+                l = l * corr + 1.0f;
+                for (uint d = 0; d < dim; ++d) acc[d] *= corr;
+                m = s;
+                wgt = 1.0f;
+            } else {
+                wgt = exp(s - m);
+                l += wgt;
+            }
+            for (uint d = 0; d < dim; ++d) acc[d] += wgt * v[koff + d];
+        }
+    }
+    for (uint d = 0; d < dim; ++d) out[qoff + d] = acc[d] / l;
+}
+"""

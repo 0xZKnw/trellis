@@ -1,0 +1,898 @@
+/// Native Metal vision encoder for Qwen4-35B / Cyber-Frost-35B (`model.visual.*`).
+/// Follows `qwen4_vision.rs` (27 BF16 ViT blocks, patch=16, merge=2, 48x48 bilinear
+/// pos_embed, 2D RoPE head_dim=72, gelu_pytorch_tanh MLP, exact GELU merger) and
+/// provides interleaved M-RoPE positions (sections [11, 11, 10]) for Q4Model.
+/// Lazy-loaded on the first image request so text-only startup stays untouched.
+namespace lfm3
+
+pub const Q4V_PATCH: u64 = 16u64
+pub const Q4V_MERGE: u64 = 2u64
+pub const Q4V_PATCH_VALUES: u64 = 1536u64
+pub const Q4V_IMAGE_TOKEN_ID: u32 = 248_056u32
+pub const Q4V_POS_SIDE: u64 = 48u64
+pub const Q4V_POS_COUNT: u64 = 2304u64
+pub const Q4V_HIDDEN: u64 = 1152u64
+pub const Q4V_INTERMEDIATE: u64 = 4304u64
+pub const Q4V_HEADS: u64 = 16u64
+pub const Q4V_HEAD_DIM: u64 = 72u64
+pub const Q4V_MERGED: u64 = 4608u64
+pub const Q4V_OUT_HIDDEN: u64 = 2048u64
+pub const Q4V_DEPTH: u64 = 27u64
+pub const Q4V_MAX_PIXELS: u64 = 1920u64 * 1080u64
+pub const Q4V_CONVERSATION_PIXELS: u64 = 16_777_216u64
+pub const Q4V_MAX_IMAGES: u64 = 8u64
+pub const Q4V_MIN_PIXELS: u64 = 65_536u64
+pub const Q4V_MAX_IMAGE_BYTES: u64 = 20u64 * 1024u64 * 1024u64
+
+const Q4V_MSL: str = """
+#include <metal_stdlib>
+#include <metal_simdgroup_matrix>
+using namespace metal;
+
+static inline float q4v_bf16(ushort bits) {
+    return as_type<float>(uint(bits) << 16u);
+}
+
+static inline float q4v_erf(float x) {
+    float ax = fabs(x);
+    float t = 1.0f / (1.0f + 0.3275911f * ax);
+    float poly = (((((1.061405429f * t - 1.453152027f) * t) + 1.421413741f) * t - 0.284496736f) * t + 0.254829592f) * t;
+    float e = 1.0f - poly * exp(-ax * ax);
+    return x < 0.0f ? -e : e;
+}
+
+static inline float q4v_gelu_tanh(float x) {
+    const float kRoot = 0.7978845608028654f; // sqrt(2 / pi)
+    float inner = kRoot * (x + 0.044715f * x * x * x);
+    return 0.5f * x * (1.0f + precise::tanh(inner));
+}
+
+// Bounds-checked 32x32 tiled GEMM: Y[M, N] = X[M, K] * W[N, K]^T + optional bias.
+// W is raw BF16 (ushort), accumulation is FP32.
+// mode: 0 = bias, 1 = bias + residual y, 2 = bias + gelu_tanh, 3 = bias + exact gelu, 4 = no bias.
+kernel void q4v_gemm_bf16(
+    device const float* x [[buffer(0)]],
+    device const ushort* w [[buffer(1)]],
+    device const ushort* b [[buffer(2)]],
+    device float* y [[buffer(3)]],
+    constant uint4& cfg [[buffer(4)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint2 g [[threadgroup_position_in_grid]]) {
+    uint M = cfg.x, K = cfg.y, N = cfg.z, mode = cfg.w;
+    uint m0 = g.y * 32u, n0 = g.x * 32u;
+    uint sgm = (sg >> 1u) * 16u;
+    uint sgn = (sg & 1u) * 16u;
+
+    threadgroup float As[32][16];
+    threadgroup float Bs[32][16];
+    threadgroup float Cs[32][32];
+
+    simdgroup_float8x8 acc00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    for (uint k0 = 0u; k0 < K; k0 += 16u) {
+        for (uint idx = tid; idx < 512u; idx += 128u) {
+            uint r = idx >> 4u;
+            uint c = idx & 15u;
+            uint gk = k0 + c;
+            uint gr = m0 + r;
+            uint gn = n0 + r;
+            As[r][c] = (gr < M && gk < K) ? x[ulong(gr) * K + gk] : 0.0f;
+            Bs[r][c] = (gn < N && gk < K) ? q4v_bf16(w[ulong(gn) * K + gk]) : 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        simdgroup_float8x8 a0, a1, b0, b1;
+        simdgroup_load(a0, &As[sgm][0], 16);
+        simdgroup_load(a1, &As[sgm + 8u][0], 16);
+        simdgroup_load(b0, &Bs[sgn][0], 16, ulong2(0, 0), true);
+        simdgroup_load(b1, &Bs[sgn + 8u][0], 16, ulong2(0, 0), true);
+        simdgroup_multiply_accumulate(acc00, a0, b0, acc00);
+        simdgroup_multiply_accumulate(acc01, a0, b1, acc01);
+        simdgroup_multiply_accumulate(acc10, a1, b0, acc10);
+        simdgroup_multiply_accumulate(acc11, a1, b1, acc11);
+
+        simdgroup_load(a0, &As[sgm][8], 16);
+        simdgroup_load(a1, &As[sgm + 8u][8], 16);
+        simdgroup_load(b0, &Bs[sgn][8], 16, ulong2(0, 0), true);
+        simdgroup_load(b1, &Bs[sgn + 8u][8], 16, ulong2(0, 0), true);
+        simdgroup_multiply_accumulate(acc00, a0, b0, acc00);
+        simdgroup_multiply_accumulate(acc01, a0, b1, acc01);
+        simdgroup_multiply_accumulate(acc10, a1, b0, acc10);
+        simdgroup_multiply_accumulate(acc11, a1, b1, acc11);
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    simdgroup_store(acc00, &Cs[sgm][sgn], 32);
+    simdgroup_store(acc01, &Cs[sgm][sgn + 8u], 32);
+    simdgroup_store(acc10, &Cs[sgm + 8u][sgn], 32);
+    simdgroup_store(acc11, &Cs[sgm + 8u][sgn + 8u], 32);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint idx = tid; idx < 1024u; idx += 128u) {
+        uint r = idx >> 5u;
+        uint c = idx & 31u;
+        uint gr = m0 + r;
+        uint gc = n0 + c;
+        if (gr >= M || gc >= N) continue;
+        ulong at = ulong(gr) * N + gc;
+        float val = Cs[r][c];
+        if (mode != 4u) val += q4v_bf16(b[gc]);
+        if (mode == 1u) val += y[at];
+        else if (mode == 2u) val = q4v_gelu_tanh(val);
+        else if (mode == 3u) val = 0.5f * val * (1.0f + q4v_erf(val * 0.7071067811865475f));
+        y[at] = val;
+    }
+}
+
+// Add bilinear-interpolated 48x48 learned pos_embed (BF16 [2304, 1152]) to x [n, 1152].
+kernel void q4v_pos_add(
+    device float* x [[buffer(0)]],
+    device const ushort* pos_emb [[buffer(1)]],
+    device const uint* taps [[buffer(2)]],
+    device const float* weights [[buffer(3)]],
+    constant uint2& cfg [[buffer(4)]], // [n, hidden]
+    uint2 gid [[thread_position_in_grid]]) {
+    uint row = gid.y;
+    uint col = gid.x;
+    if (row >= cfg.x || col >= cfg.y) return;
+    uint base = row * 4u;
+    float acc = 0.0f;
+    for (uint k = 0u; k < 4u; ++k) {
+        acc += weights[base + k] * q4v_bf16(pos_emb[ulong(taps[base + k]) * cfg.y + col]);
+    }
+    x[ulong(row) * cfg.y + col] += acc;
+}
+
+// LayerNorm (eps = 1e-6) in FP32 with BF16 weight/bias. Grid: (rows) of 256 threads.
+kernel void q4v_layernorm(
+    device const float* x [[buffer(0)]],
+    device const ushort* w [[buffer(1)]],
+    device const ushort* b [[buffer(2)]],
+    device float* y [[buffer(3)]],
+    constant uint& dim [[buffer(4)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float scratch[8];
+    device const float* xr = x + ulong(row) * dim;
+    device float* yr = y + ulong(row) * dim;
+    float sum = 0.0f;
+    for (uint i = tid; i < dim; i += 256u) sum += xr[i];
+    sum = simd_sum(sum);
+    if (lane == 0u) scratch[sg] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float tot = 0.0f;
+        for (uint s = 0u; s < 8u; ++s) tot += scratch[s];
+        scratch[0] = tot / float(dim);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float mean = scratch[0];
+
+    float var = 0.0f;
+    for (uint i = tid; i < dim; i += 256u) {
+        float d = xr[i] - mean;
+        var += d * d;
+    }
+    var = simd_sum(var);
+    if (lane == 0u) scratch[sg] = var;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float tot = 0.0f;
+        for (uint s = 0u; s < 8u; ++s) tot += scratch[s];
+        scratch[0] = precise::rsqrt(tot / float(dim) + 1.0e-6f);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv = scratch[0];
+
+    for (uint i = tid; i < dim; i += 256u) {
+        yr[i] = (xr[i] - mean) * inv * q4v_bf16(w[i]) + q4v_bf16(b[i]);
+    }
+}
+
+// Split qkv [n, 3, heads, head_dim] into q, k, v [n, heads, head_dim] with 2D RoPE on q & k.
+// angles [n, head_dim/2] matches qwen4_vision::vision_angles.
+// Grid: (n, heads) of 36 threads (head_dim/2).
+kernel void q4v_qkv_rope(
+    device const float* qkv [[buffer(0)]],
+    device const float* angles [[buffer(1)]],
+    device float* q [[buffer(2)]],
+    device float* k [[buffer(3)]],
+    device float* v [[buffer(4)]],
+    constant uint3& cfg [[buffer(5)]], // [n, heads, head_dim]
+    uint2 gid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    uint n = cfg.x, heads = cfg.y, hd = cfg.z;
+    uint half_d = hd >> 1u;
+    uint row = gid.x, h = gid.y;
+    if (row >= n || h >= heads || tid >= half_d) return;
+    float ang = angles[ulong(row) * half_d + tid];
+    float cs = precise::cos(ang);
+    float sn = precise::sin(ang);
+    ulong stride_tok = ulong(3u) * heads * hd;
+    ulong qbase = ulong(row) * stride_tok + ulong(h) * hd;
+    ulong kbase = qbase + ulong(heads) * hd;
+    ulong vbase = kbase + ulong(heads) * hd;
+    ulong dst = (ulong(row) * heads + h) * hd;
+
+    float qa = qkv[qbase + tid];
+    float qb = qkv[qbase + tid + half_d];
+    q[dst + tid] = qa * cs - qb * sn;
+    q[dst + tid + half_d] = qb * cs + qa * sn;
+
+    float ka = qkv[kbase + tid];
+    float kb = qkv[kbase + tid + half_d];
+    k[dst + tid] = ka * cs - kb * sn;
+    k[dst + tid + half_d] = kb * cs + ka * sn;
+
+    v[dst + tid] = qkv[vbase + tid];
+    v[dst + tid + half_d] = qkv[vbase + tid + half_d];
+}
+
+// Full bidirectional multi-head attention with FP32 online softmax (no [n, n] score alloc).
+// q, k, v, out: [n, heads, head_dim]. Grid: (n, heads) of 32 threads (one simdgroup per (q, head)).
+kernel void q4v_attn(
+    device const float* q [[buffer(0)]],
+    device const float* k [[buffer(1)]],
+    device const float* v [[buffer(2)]],
+    device float* out [[buffer(3)]],
+    constant uint3& cfg [[buffer(4)]], // [n, heads, head_dim=72]
+    uint2 gid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    uint n = cfg.x, heads = cfg.y, hd = cfg.z;
+    uint qi = gid.x, h = gid.y;
+    if (qi >= n || h >= heads) return;
+    float scale = precise::rsqrt(float(hd));
+    // head_dim = 72 <= 96 => at most 3 floats per lane.
+    float q0 = (lane < hd) ? q[(ulong(qi) * heads + h) * hd + lane] : 0.0f;
+    float q1 = (lane + 32u < hd) ? q[(ulong(qi) * heads + h) * hd + lane + 32u] : 0.0f;
+    float q2 = (lane + 64u < hd) ? q[(ulong(qi) * heads + h) * hd + lane + 64u] : 0.0f;
+
+    float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f;
+    float m = -INFINITY;
+    float l = 0.0f;
+    ulong stride = ulong(heads) * hd;
+    device const float* kp = k + ulong(h) * hd;
+    device const float* vp = v + ulong(h) * hd;
+    for (uint ki = 0u; ki < n; ++ki) {
+        ulong off = ulong(ki) * stride;
+        float dot = 0.0f;
+        if (lane < hd) dot += q0 * kp[off + lane];
+        if (lane + 32u < hd) dot += q1 * kp[off + lane + 32u];
+        if (lane + 64u < hd) dot += q2 * kp[off + lane + 64u];
+        float score = simd_sum(dot) * scale;
+        float new_m = max(m, score);
+        float alpha = (m == -INFINITY) ? 0.0f : exp(m - new_m);
+        float p = exp(score - new_m);
+        m = new_m;
+        l = l * alpha + p;
+        o0 *= alpha;
+        o1 *= alpha;
+        o2 *= alpha;
+        if (lane < hd) o0 += p * vp[off + lane];
+        if (lane + 32u < hd) o1 += p * vp[off + lane + 32u];
+        if (lane + 64u < hd) o2 += p * vp[off + lane + 64u];
+    }
+    float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+    ulong d_off = (ulong(qi) * heads + h) * hd;
+    if (lane < hd) out[d_off + lane] = o0 * inv_l;
+    if (lane + 32u < hd) out[d_off + lane + 32u] = o1 * inv_l;
+    if (lane + 64u < hd) out[d_off + lane + 64u] = o2 * inv_l;
+}
+
+// Copy encoded vision rows [row_count, 2048] into all 4 FP32 streams of pf.streams
+// at [dst_start .. dst_start + row_count). cfg = [dst_start, row_count, src_offset, hidden].
+kernel void q4v_inject_streams(
+    device const float* img_rows [[buffer(0)]],
+    device float* streams [[buffer(1)]],
+    constant uint4& cfg [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]]) {
+    uint r = gid.y;
+    uint c = gid.x;
+    uint dst_start = cfg.x, count = cfg.y, src_off = cfg.z, hidden = cfg.w;
+    if (r >= count || c >= hidden) return;
+    float val = img_rows[ulong(src_off + r) * hidden + c];
+    ulong row_base = ulong(dst_start + r) * (hidden * 4u);
+    streams[row_base + c] = val;
+    streams[row_base + hidden + c] = val;
+    streams[row_base + 2u * hidden + c] = val;
+    streams[row_base + 3u * hidden + c] = val;
+}
+"""
+
+pub struct Q4PreparedImage {
+    pub height: u64, // in patches (multiple of 2)
+    pub width: u64,  // in patches (multiple of 2)
+    pub patches: Vec<f32>, // [height * width * 1536]
+}
+
+pub fn Q4PreparedImage.token_count(img: Q4PreparedImage) -> u64 {
+    (img.height / Q4V_MERGE) * (img.width / Q4V_MERGE)
+}
+
+pub struct Q4ImageSpan {
+    pub first: u64,
+    pub rows: u64,
+    pub cols: u64,
+    pub row_offset: u64, // offset into concatenated vision rows buffer
+}
+
+pub fn Q4ImageSpan.tokens(sp: Q4ImageSpan) -> u64 {
+    sp.rows * sp.cols
+}
+
+/// True when the checkpoint carries the BF16 Qwen4 vision tower (`model.visual.*`).
+pub fn q4v_present(dir: str) -> bool needs { std.sys.Fs } {
+    let idx_path = std.path.join(dir, "model.safetensors.index.json")
+    let text = try { std.sys.Fs.read_text(idx_path)? } catch { std.sys.IoError { .. } => return false, std.Malformed { .. } => return false }
+    std.text.contains(text.clone(), "model.visual.patch_embed.proj.weight")
+        && std.text.contains(text, "model.visual.merger.linear_fc2.weight")
+}
+
+/// `(row, col)` of each patch in Qwen4 merged 2x2 block order.
+pub fn q4v_patch_positions(height: u64, width: u64) -> Vec<(u64, u64)> {
+    let out = Vec.with_capacity<(u64, u64)>(height * width)
+    let blocks = width / Q4V_MERGE
+    for index in 0..(height * width) {
+        let in_col = index % Q4V_MERGE
+        let in_row = (index / Q4V_MERGE) % Q4V_MERGE
+        let b_col = (index / (Q4V_MERGE * Q4V_MERGE)) % blocks
+        let b_row = index / (Q4V_MERGE * Q4V_MERGE * blocks)
+        out.push((b_row * Q4V_MERGE + in_row, b_col * Q4V_MERGE + in_col))
+    }
+    out
+}
+
+priv fn q4v_axis_taps(index: u64, size: u64, side: u64) -> ((u64, u64), (f32, f32)) {
+    let denom = if size > 2u64 { size - 1u64 } else { 1u64 }
+    let src = index.to_f64() * (side - 1u64).to_f64() / denom.to_f64()
+    let fl = src.floor()
+    let frac = (src - fl).to_f32()
+    let lo = fl.to_u64()
+    let hi = if lo + 1u64 < side { lo + 1u64 } else { side - 1u64 }
+    let lo_c = if lo < side { lo } else { side - 1u64 }
+    ((lo_c, hi), (1.0f32 - frac, frac))
+}
+
+pub fn q4v_position_taps(height: u64, width: u64) -> (Vec<u32>, Vec<f32>) {
+    let pos = q4v_patch_positions(height, width)
+    let taps = Vec.with_capacity<u32>(pos.len() * 4u64)
+    let weights = Vec.with_capacity<f32>(pos.len() * 4u64)
+    for i in 0..pos.len() {
+        let (r, c) = pos[i]
+        let (rs, rws) = q4v_axis_taps(r, height, Q4V_POS_SIDE)
+        let (cs, cws) = q4v_axis_taps(c, width, Q4V_POS_SIDE)
+        taps.push((rs.0 * Q4V_POS_SIDE + cs.0).to_u32()); weights.push(rws.0 * cws.0)
+        taps.push((rs.0 * Q4V_POS_SIDE + cs.1).to_u32()); weights.push(rws.0 * cws.1)
+        taps.push((rs.1 * Q4V_POS_SIDE + cs.0).to_u32()); weights.push(rws.1 * cws.0)
+        taps.push((rs.1 * Q4V_POS_SIDE + cs.1).to_u32()); weights.push(rws.1 * cws.1)
+    }
+    (taps, weights)
+}
+
+pub fn q4v_vision_angles(height: u64, width: u64, head_dim: u64) -> Vec<f32> {
+    let quarter = head_dim / 4u64
+    let half = (head_dim / 2u64).to_f64()
+    let freqs = Vec.with_capacity<f64>(quarter)
+    for i in 0..quarter {
+        let exp = (2u64 * i).to_f64() / half
+        freqs.push(1.0f64 / 10_000.0f64.pow(exp))
+    }
+    let pos = q4v_patch_positions(height, width)
+    let angles = Vec.with_capacity<f32>(pos.len() * (head_dim / 2u64))
+    for p in 0..pos.len() {
+        let (r, c) = pos[p]
+        for i in 0..quarter { angles.push((r.to_f64() * freqs[i]).to_f32()) }
+        for i in 0..quarter { angles.push((c.to_f64() * freqs[i]).to_f32()) }
+    }
+    angles
+}
+
+/// Interleaved M-RoPE axis (0=T, 1=H, 2=W) for sections [11, 11, 10].
+pub fn q4v_mrope_axis(index: u64) -> u64 {
+    let rem = index % 3u64
+    if rem == 1u64 && index < 33u64 { 1u64 }
+    else if rem == 2u64 && index < 30u64 { 2u64 }
+    else { 0u64 }
+}
+
+/// Expand `<|image_pad|>` runs in `ids` to match each image's token count and
+/// compute interleaved M-RoPE `(t, h, w)` positions + trailing text shift.
+pub fn q4v_expand_tokens(ids: [u32], images: [Q4PreparedImage]) -> (Vec<u32>, Vec<Q4ImageSpan>, Vec<i32>, i64) fails { metal.Error } {
+    if images.is_empty() {
+        fail metal.Error { message: "lfm3: q4v_expand_tokens called with no images" }
+    }
+    let out_ids = Vec.with_capacity<u32>(ids.len() + 256u64)
+    let spans: Vec<Q4ImageSpan> = []
+    let img_idx = 0u64
+    let row_off = 0u64
+    let i = 0u64
+    while i < ids.len() {
+        if ids[i] == Q4V_IMAGE_TOKEN_ID {
+            while i < ids.len() && ids[i] == Q4V_IMAGE_TOKEN_ID { i += 1u64 }
+            if img_idx >= images.len() {
+                fail metal.Error { message: "lfm3: more <|image_pad|> placeholders than images" }
+            }
+            let im = images[img_idx]
+            let rows = im.height / Q4V_MERGE
+            let cols = im.width / Q4V_MERGE
+            let count = rows * cols
+            let first = out_ids.len()
+            for _ in 0..count { out_ids.push(Q4V_IMAGE_TOKEN_ID) }
+            spans.push(Q4ImageSpan { first, rows, cols, row_offset: row_off })
+            row_off += count
+            img_idx += 1u64
+        } else {
+            out_ids.push(ids[i])
+            i += 1u64
+        }
+    }
+    if img_idx != images.len() {
+        fail metal.Error { message: "lfm3: prompt has $img_idx image placeholders for ${images.len()} images" }
+    }
+    let n = out_ids.len()
+    let pos3 = Vec.with_capacity<i32>(n * 3u64)
+    let shift: i64 = 0i64
+    let si = 0u64
+    for r in 0..n {
+        if si < spans.len() && r >= spans[si].first + spans[si].tokens() {
+            let sp = spans[si]
+            let max_rc = if sp.rows > sp.cols { sp.rows.to_i64() } else { sp.cols.to_i64() }
+            shift += max_rc - sp.tokens().to_i64()
+            si += 1u64
+        }
+        if si < spans.len() && r >= spans[si].first && r < spans[si].first + spans[si].tokens() {
+            let sp = spans[si]
+            let start = sp.first.to_i64() + shift
+            let idx = r - sp.first
+            let dr = (idx / sp.cols).to_i64()
+            let dc = (idx % sp.cols).to_i64()
+            pos3.push(start.to_i32())
+            pos3.push((start + dr).to_i32())
+            pos3.push((start + dc).to_i32())
+        } else {
+            let p = (r.to_i64() + shift).to_i32()
+            pos3.push(p); pos3.push(p); pos3.push(p)
+        }
+    }
+    let final_shift: i64 = 0i64
+    for k in 0..spans.len() {
+        let sp = spans[k]
+        let max_rc = if sp.rows > sp.cols { sp.rows.to_i64() } else { sp.cols.to_i64() }
+        final_shift += max_rc - sp.tokens().to_i64()
+    }
+    (out_ids, spans, pos3, final_shift)
+}
+
+/// Match the two separate resampling steps in native/src/vision_input.rs.
+/// The per-image cap applies before rounding to the 32-pixel patch grid.
+priv fn q4v_capped_shape(height: u64, width: u64) -> (u64, u64) fails { metal.Error } {
+    if height == 0u64 || width == 0u64 || height > 32768u64 || width > 32768u64 {
+        fail metal.Error { message: "lfm3: image dimensions must be in 1..32768" }
+    }
+    let pixels = height * width
+    if pixels <= Q4V_MAX_PIXELS { return (height, width) }
+    let scale = (Q4V_MAX_PIXELS.to_f64() / pixels.to_f64()).sqrt()
+    let h = (height.to_f64() * scale).floor().to_u64()
+    let w = (width.to_f64() * scale).floor().to_u64()
+    (if h > 0u64 { h } else { 1u64 }, if w > 0u64 { w } else { 1u64 })
+}
+
+pub fn q4v_resized_shape(input_h: u64, input_w: u64) -> (u64, u64) fails { metal.Error } {
+    let (height, width) = q4v_capped_shape(input_h, input_w)?
+    let mx = if height > width { height } else { width }
+    let mn = if height < width { height } else { width }
+    if mx.to_f64() / mn.to_f64() > 200.0f64 {
+        fail metal.Error { message: "lfm3: image aspect ratio exceeds 200:1" }
+    }
+    let h = height.to_f64()
+    let w = width.to_f64()
+    let hh = svg_round_half_even(h / 32.0f64).to_f64() * 32.0f64
+    let ww = svg_round_half_even(w / 32.0f64).to_f64() * 32.0f64
+    if hh * ww < Q4V_MIN_PIXELS.to_f64() {
+        let beta = (Q4V_MIN_PIXELS.to_f64() / (h * w)).sqrt()
+        hh = (h * beta / 32.0f64).ceil() * 32.0f64
+        ww = (w * beta / 32.0f64).ceil() * 32.0f64
+    }
+    if hh < 32.0 || ww < 32.0 || hh * ww > Q4V_CONVERSATION_PIXELS.to_f64() {
+        fail metal.Error { message: "lfm3: resized image exceeds pixel limit" }
+    }
+    (hh.to_u64(), ww.to_u64())
+}
+
+/// Resize RGB8 [sh, sw, 3] to [dh, dw, 3] using separable antialiased Keys cubic (reuse svg_image.blood).
+priv fn q4v_resize_rgb(sw: u64, sh: u64, src: [u8], dw: u64, dh: u64) -> Vec<u8> {
+    if sw == dw && sh == dh {
+        let copy = Vec.with_capacity<u8>(src.len())
+        for i in 0..src.len() { copy.push(src[i]) }
+        return copy
+    }
+    let x_rows = svg_aa_cubic_coefficients(sw, dw)
+    let y_rows = svg_aa_cubic_coefficients(sh, dh)
+    let mid = svg_zeros_f64(sh * dw * 3u64)
+    for y in 0..sh {
+        let srow = y * sw * 3u64
+        let mrow = y * dw * 3u64
+        for x in 0..dw {
+            let xr = x_rows[x]
+            let r = 0.0f64; let g = 0.0f64; let b = 0.0f64
+            for k in 0..xr.weights.len() {
+                let off = srow + (xr.first + k) * 3u64
+                let w = xr.weights[k]
+                r += src[off].to_f64() * w
+                g += src[off + 1u64].to_f64() * w
+                b += src[off + 2u64].to_f64() * w
+            }
+            let dst = mrow + x * 3u64
+            mid[dst] = r; mid[dst + 1u64] = g; mid[dst + 2u64] = b
+        }
+    }
+    let out = Vec.with_capacity<u8>(dh * dw * 3u64)
+    for y in 0..dh {
+        let yr = y_rows[y]
+        for x in 0..dw {
+            let r = 0.0f64; let g = 0.0f64; let b = 0.0f64
+            for k in 0..yr.weights.len() {
+                let off = ((yr.first + k) * dw + x) * 3u64
+                let w = yr.weights[k]
+                r += mid[off] * w
+                g += mid[off + 1u64] * w
+                b += mid[off + 2u64] * w
+            }
+            out.push(q4v_clamp_u8(r))
+            out.push(q4v_clamp_u8(g))
+            out.push(q4v_clamp_u8(b))
+        }
+    }
+    out
+}
+
+priv fn q4v_clamp_u8(x: f64) -> u8 {
+    if x <= 0.0f64 { 0u8 } else if x >= 255.0f64 { 255u8 } else { x.round().to_u8() }
+}
+
+/// Convert upright RGB8 into Qwen4 patches [ph * pw * 1536] in merged 2x2 block order,
+/// values `(x / 127.5 - 1.0)`, 2 identical frames per patch.
+pub fn q4v_preprocess_rgb(sw: u64, sh: u64, rgb: [u8]) -> Q4PreparedImage fails { metal.Error } {
+    let (dh, dw) = q4v_resized_shape(sh, sw)?
+    if rgb.len() != sw * sh * 3u64 { fail metal.Error { message: "lfm3: invalid RGB image buffer length" } }
+    let (ch, cw) = q4v_capped_shape(sh, sw)?
+    let resized = if ch == sh && cw == sw {
+        q4v_resize_rgb(sw, sh, rgb, dw, dh)
+    } else {
+        let capped = q4v_resize_rgb(sw, sh, rgb, cw, ch)
+        q4v_resize_rgb(cw, ch, capped.view_of(), dw, dh)
+    }
+    let ph = dh / Q4V_PATCH
+    let pw = dw / Q4V_PATCH
+    let pos = q4v_patch_positions(ph, pw)
+    let patches = Vec.with_capacity<f32>(pos.len() * Q4V_PATCH_VALUES)
+    let inv = 1.0f32 / 127.5f32
+    for pi in 0..pos.len() {
+        let (pr, pc) = pos[pi]
+        let y0 = pr * Q4V_PATCH
+        let x0 = pc * Q4V_PATCH
+        // Layout: [channel=3][frame=2][py=16][px=16]
+        for ch in 0..3u64 {
+            for _frame in 0..2u64 {
+                for py in 0..Q4V_PATCH {
+                    let row_off = (y0 + py) * dw * 3u64 + ch
+                    for px in 0..Q4V_PATCH {
+                        let px_val = resized[row_off + (x0 + px) * 3u64].to_f32() * inv - 1.0f32
+                        patches.push(px_val)
+                    }
+                }
+            }
+        }
+    }
+    Q4PreparedImage { height: ph, width: pw, patches }
+}
+
+priv fn q4v_b64_val(b: u8) -> i32 {
+    if b >= 'A' && b <= 'Z' { (b - 'A').to_i32() }
+    else if b >= 'a' && b <= 'z' { (b - 'a' + 26u8).to_i32() }
+    else if b >= '0' && b <= '9' { (b - '0' + 52u8).to_i32() }
+    else if b == '+' { 62i32 }
+    else if b == '/' { 63i32 }
+    else { -1i32 }
+}
+
+pub fn q4v_base64_decode(encoded: str) -> Vec<u8> fails { metal.Error } {
+    let out = Vec.with_capacity<u8>((encoded.len() / 4u64) * 3u64 + 4u64)
+    let acc: u32 = 0u32
+    let bits: u32 = 0u32
+    for i in 0..encoded.len() {
+        let b = encoded.byte(i)
+        if b == '=' { break }
+        if b == ' ' || b == '\n' || b == '\r' || b == '\t' { continue }
+        let v = q4v_b64_val(b)
+        if v < 0i32 { fail metal.Error { message: "lfm3: invalid base64 byte in image data URL" } }
+        acc = (acc << 6u32) | v.to_u32()
+        bits += 6u32
+        if bits >= 8u32 {
+            bits -= 8u32
+            out.push(((acc >> bits) & 255u32).to_u8())
+            if out.len() > Q4V_MAX_IMAGE_BYTES {
+                fail metal.Error { message: "lfm3: decoded image exceeds 20 MiB" }
+            }
+        }
+    }
+    if out.is_empty() { fail metal.Error { message: "lfm3: empty decoded image" } }
+    out
+}
+
+pub fn q4v_preprocess_file(path: str) -> Q4PreparedImage needs { metal.MetalSys } fails { metal.Error } {
+    let (w, h, rgb) = metal.decode_image_rgb(path)?
+    q4v_preprocess_rgb(w, h, rgb.view_of())?
+}
+
+pub fn q4v_preprocess_data_url(url: str) -> Q4PreparedImage needs { std.sys.Fs, metal.MetalSys } fails { metal.Error } {
+    if !url.starts_with("data:image/") {
+        fail metal.Error { message: "lfm3: image must be a base64 data:image/ URL" }
+    }
+    let marker = ";base64,"
+    let off = try { url.find(marker)? } catch { std.NotFound { .. } => fail metal.Error { message: "lfm3: image data URL missing ;base64," } }
+    let encoded = url[off + marker.len()..]
+    let raw = q4v_base64_decode(encoded)?
+    let tmp = "/tmp/trellis-q4v-${std.perf.now_ns()}.img"
+    let ok = try {
+        std.sys.Fs.write(tmp.clone(), raw)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !ok { fail metal.Error { message: "lfm3: failed writing temporary image file" } }
+    defer { let _ = try { std.sys.Fs.remove(tmp.clone())? } catch { std.sys.IoError { .. } => () } }
+    q4v_preprocess_file(tmp)?
+}
+
+priv struct Q4VBlock {
+    norm1_w: metal.Buffer, norm1_b: metal.Buffer,
+    norm2_w: metal.Buffer, norm2_b: metal.Buffer,
+    qkv_w: metal.Buffer, qkv_b: metal.Buffer,
+    proj_w: metal.Buffer, proj_b: metal.Buffer,
+    fc1_w: metal.Buffer, fc1_b: metal.Buffer,
+    fc2_w: metal.Buffer, fc2_b: metal.Buffer,
+}
+
+pub struct Q4Vision {
+    dev: metal.Device,
+    queue: metal.Queue,
+    gemm_pipe: metal.Pipeline,
+    pos_add_pipe: metal.Pipeline,
+    ln_pipe: metal.Pipeline,
+    qkv_rope_pipe: metal.Pipeline,
+    attn_pipe: metal.Pipeline,
+    inject_pipe: metal.Pipeline,
+    patch_w: metal.Buffer, patch_b: metal.Buffer,
+    pos_emb: metal.Buffer,
+    blocks: Vec<Q4VBlock>,
+    merger_norm_w: metal.Buffer, merger_norm_b: metal.Buffer,
+    merger_fc1_w: metal.Buffer, merger_fc1_b: metal.Buffer,
+    merger_fc2_w: metal.Buffer, merger_fc2_b: metal.Buffer,
+}
+
+priv fn q4v_pipe(dev: metal.Device, lib: metal.Library, name: str) -> metal.Pipeline needs { metal.MetalSys } fails { metal.Error } {
+    let f = lib.new_function(name)?
+    defer f.close()
+    dev.new_pipeline(f)?
+}
+
+priv fn q4v_load_bf16(dev: metal.Device, mut shards: NanoShards, name: str, dims: [u64]) -> metal.Buffer needs { std.sys.Fs, std.os.Libc, metal.MetalSys } fails { metal.Error } {
+    let bytes = shards.svg_raw_bf16(name, dims)?
+    let buf = dev.new_buffer(bytes.len())?
+    errdefer buf.close()
+    buf.write(0u64, bytes.view_of())?
+    buf
+}
+
+pub fn Q4Vision.load(dev: metal.Device, dir: str) -> Q4Vision needs { std.sys.Fs, std.os.Libc, metal.MetalSys } fails { metal.Error } {
+    let opts = metal.CompileOptions.new()
+    defer opts.close()
+    opts.set_fast_math(false)
+    let lib = dev.new_library_with_options(Q4V_MSL, opts)?
+    defer lib.close()
+    let gemm_pipe = q4v_pipe(dev, lib, "q4v_gemm_bf16")?; errdefer gemm_pipe.close()
+    let pos_add_pipe = q4v_pipe(dev, lib, "q4v_pos_add")?; errdefer pos_add_pipe.close()
+    let ln_pipe = q4v_pipe(dev, lib, "q4v_layernorm")?; errdefer ln_pipe.close()
+    let qkv_rope_pipe = q4v_pipe(dev, lib, "q4v_qkv_rope")?; errdefer qkv_rope_pipe.close()
+    let attn_pipe = q4v_pipe(dev, lib, "q4v_attn")?; errdefer attn_pipe.close()
+    let inject_pipe = q4v_pipe(dev, lib, "q4v_inject_streams")?; errdefer inject_pipe.close()
+    let queue = dev.new_queue()?; errdefer queue.close()
+
+    let shards = NanoShards.open(dir)?
+    let p = "model.visual"
+    let patch_w = q4v_load_bf16(dev, mut shards, "$p.patch_embed.proj.weight", [Q4V_HIDDEN, 3u64, 2u64, Q4V_PATCH, Q4V_PATCH])?; errdefer patch_w.close()
+    let patch_b = q4v_load_bf16(dev, mut shards, "$p.patch_embed.proj.bias", [Q4V_HIDDEN])?; errdefer patch_b.close()
+    let pos_emb = q4v_load_bf16(dev, mut shards, "$p.pos_embed.weight", [Q4V_POS_COUNT, Q4V_HIDDEN])?; errdefer pos_emb.close()
+    let blocks = Vec.with_capacity<Q4VBlock>(Q4V_DEPTH)
+    for i in 0..Q4V_DEPTH {
+        let bp = "$p.blocks.$i"
+        blocks.push(Q4VBlock {
+            norm1_w: q4v_load_bf16(dev, mut shards, "$bp.norm1.weight", [Q4V_HIDDEN])?,
+            norm1_b: q4v_load_bf16(dev, mut shards, "$bp.norm1.bias", [Q4V_HIDDEN])?,
+            norm2_w: q4v_load_bf16(dev, mut shards, "$bp.norm2.weight", [Q4V_HIDDEN])?,
+            norm2_b: q4v_load_bf16(dev, mut shards, "$bp.norm2.bias", [Q4V_HIDDEN])?,
+            qkv_w: q4v_load_bf16(dev, mut shards, "$bp.attn.qkv.weight", [3u64 * Q4V_HIDDEN, Q4V_HIDDEN])?,
+            qkv_b: q4v_load_bf16(dev, mut shards, "$bp.attn.qkv.bias", [3u64 * Q4V_HIDDEN])?,
+            proj_w: q4v_load_bf16(dev, mut shards, "$bp.attn.proj.weight", [Q4V_HIDDEN, Q4V_HIDDEN])?,
+            proj_b: q4v_load_bf16(dev, mut shards, "$bp.attn.proj.bias", [Q4V_HIDDEN])?,
+            fc1_w: q4v_load_bf16(dev, mut shards, "$bp.mlp.linear_fc1.weight", [Q4V_INTERMEDIATE, Q4V_HIDDEN])?,
+            fc1_b: q4v_load_bf16(dev, mut shards, "$bp.mlp.linear_fc1.bias", [Q4V_INTERMEDIATE])?,
+            fc2_w: q4v_load_bf16(dev, mut shards, "$bp.mlp.linear_fc2.weight", [Q4V_HIDDEN, Q4V_INTERMEDIATE])?,
+            fc2_b: q4v_load_bf16(dev, mut shards, "$bp.mlp.linear_fc2.bias", [Q4V_HIDDEN])?,
+        })
+    }
+    let merger_norm_w = q4v_load_bf16(dev, mut shards, "$p.merger.norm.weight", [Q4V_HIDDEN])?; errdefer merger_norm_w.close()
+    let merger_norm_b = q4v_load_bf16(dev, mut shards, "$p.merger.norm.bias", [Q4V_HIDDEN])?; errdefer merger_norm_b.close()
+    let merger_fc1_w = q4v_load_bf16(dev, mut shards, "$p.merger.linear_fc1.weight", [Q4V_MERGED, Q4V_MERGED])?; errdefer merger_fc1_w.close()
+    let merger_fc1_b = q4v_load_bf16(dev, mut shards, "$p.merger.linear_fc1.bias", [Q4V_MERGED])?; errdefer merger_fc1_b.close()
+    let merger_fc2_w = q4v_load_bf16(dev, mut shards, "$p.merger.linear_fc2.weight", [Q4V_OUT_HIDDEN, Q4V_MERGED])?; errdefer merger_fc2_w.close()
+    let merger_fc2_b = q4v_load_bf16(dev, mut shards, "$p.merger.linear_fc2.bias", [Q4V_OUT_HIDDEN])?; errdefer merger_fc2_b.close()
+    Q4Vision {
+        dev: dev.clone(), queue, gemm_pipe, pos_add_pipe, ln_pipe, qkv_rope_pipe, attn_pipe, inject_pipe,
+        patch_w, patch_b, pos_emb, blocks,
+        merger_norm_w, merger_norm_b, merger_fc1_w, merger_fc1_b, merger_fc2_w, merger_fc2_b,
+    }
+}
+
+pub fn Q4Vision.close(move v: Q4Vision) needs { metal.MetalSys } {
+    v.gemm_pipe.close(); v.pos_add_pipe.close(); v.ln_pipe.close()
+    v.qkv_rope_pipe.close(); v.attn_pipe.close(); v.inject_pipe.close()
+    v.patch_w.close(); v.patch_b.close(); v.pos_emb.close()
+    for blk in v.blocks {
+        blk.norm1_w.close(); blk.norm1_b.close(); blk.norm2_w.close(); blk.norm2_b.close()
+        blk.qkv_w.close(); blk.qkv_b.close(); blk.proj_w.close(); blk.proj_b.close()
+        blk.fc1_w.close(); blk.fc1_b.close(); blk.fc2_w.close(); blk.fc2_b.close()
+    }
+    v.merger_norm_w.close(); v.merger_norm_b.close()
+    v.merger_fc1_w.close(); v.merger_fc1_b.close()
+    v.merger_fc2_w.close(); v.merger_fc2_b.close()
+    v.queue.close()
+}
+
+priv fn q4v_gemm(
+    v: Q4Vision, enc: metal.Encoder, x: metal.Buffer, w: metal.Buffer, b: metal.Buffer, y: metal.Buffer,
+    m: u64, k: u64, n: u64, mode: u32,
+) needs { metal.MetalSys } fails { metal.Error } {
+    let cfg: [u32; 4] = [m.to_u32(), k.to_u32(), n.to_u32(), mode]
+    enc.set_pipeline(v.gemm_pipe)?
+    enc.set_buffer(0, x, 0)?
+    enc.set_buffer(1, w, 0)?
+    enc.set_buffer(2, b, 0)?
+    enc.set_buffer(3, y, 0)?
+    enc.set_u32s(4u64, cfg)?
+    enc.dispatch((n + 31u64) / 32u64, (m + 31u64) / 32u64, 1u64, 128u64, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+}
+
+priv fn q4v_ln(
+    v: Q4Vision, enc: metal.Encoder, x: metal.Buffer, w: metal.Buffer, b: metal.Buffer, y: metal.Buffer,
+    rows: u64, dim: u64,
+) needs { metal.MetalSys } fails { metal.Error } {
+    let d: [u32; 1] = [dim.to_u32()]
+    enc.set_pipeline(v.ln_pipe)?
+    enc.set_buffer(0, x, 0)?
+    enc.set_buffer(1, w, 0)?
+    enc.set_buffer(2, b, 0)?
+    enc.set_buffer(3, y, 0)?
+    enc.set_u32s(4u64, d)?
+    enc.dispatch(rows, 1u64, 1u64, 256u64, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+}
+
+/// Encode one prepared image into `[h * w / 4, 2048]` FP32 language-model rows.
+pub fn Q4Vision.encode(v: Q4Vision, img: Q4PreparedImage) -> Vec<f32> needs { metal.MetalSys } fails { metal.Error } {
+    let n = img.height * img.width
+    let n_out = img.token_count()
+    let patch_buf = v.dev.new_buffer(n * Q4V_PATCH_VALUES * 4u64)?; defer patch_buf.close()
+    patch_buf.write_f32(0u64, img.patches.view_of())?
+    let (taps, weights) = q4v_position_taps(img.height, img.width)
+    let taps_buf = v.dev.new_buffer(taps.len() * 4u64)?; defer taps_buf.close()
+    let weights_buf = v.dev.new_buffer(weights.len() * 4u64)?; defer weights_buf.close()
+    let tb = std.bytes.Bytes.with_capacity(taps.len() * 4u64)
+    for tv in taps { tb.push_u32_le(tv) }
+    taps_buf.write(0u64, tb.view_of())?
+    weights_buf.write_f32(0u64, weights.view_of())?
+
+    let angles = q4v_vision_angles(img.height, img.width, Q4V_HEAD_DIM)
+    let angles_buf = v.dev.new_buffer(angles.len() * 4u64)?; defer angles_buf.close()
+    angles_buf.write_f32(0u64, angles.view_of())?
+
+    let x_buf = v.dev.new_buffer(n * Q4V_HIDDEN * 4u64)?; defer x_buf.close()
+    let norm_buf = v.dev.new_buffer(n * Q4V_HIDDEN * 4u64)?; defer norm_buf.close()
+    let qkv_buf = v.dev.new_buffer(n * 3u64 * Q4V_HIDDEN * 4u64)?; defer qkv_buf.close()
+    let q_buf = v.dev.new_buffer(n * Q4V_HIDDEN * 4u64)?; defer q_buf.close()
+    let k_buf = v.dev.new_buffer(n * Q4V_HIDDEN * 4u64)?; defer k_buf.close()
+    let v_buf = v.dev.new_buffer(n * Q4V_HIDDEN * 4u64)?; defer v_buf.close()
+    let attn_buf = v.dev.new_buffer(n * Q4V_HIDDEN * 4u64)?; defer attn_buf.close()
+    let mlp_buf = v.dev.new_buffer(n * Q4V_INTERMEDIATE * 4u64)?; defer mlp_buf.close()
+    let merger_up = v.dev.new_buffer(n_out * Q4V_MERGED * 4u64)?; defer merger_up.close()
+    let out_buf = v.dev.new_buffer(n_out * Q4V_OUT_HIDDEN * 4u64)?; defer out_buf.close()
+
+    let cb = v.queue.new_command_buffer()?; defer cb.close()
+    let enc = cb.compute_encoder()?; defer enc.close()
+    // Patch projection + bilinear 48x48 pos_embed.
+    q4v_gemm(v, enc, patch_buf, v.patch_w, v.patch_b, x_buf, n, Q4V_PATCH_VALUES, Q4V_HIDDEN, 0u32)?
+    let pcfg: [u32; 2] = [n.to_u32(), Q4V_HIDDEN.to_u32()]
+    enc.set_pipeline(v.pos_add_pipe)?
+    enc.set_buffer(0, x_buf, 0)?
+    enc.set_buffer(1, v.pos_emb, 0)?
+    enc.set_buffer(2, taps_buf, 0)?
+    enc.set_buffer(3, weights_buf, 0)?
+    enc.set_u32s(4u64, pcfg)?
+    enc.dispatch((Q4V_HIDDEN + 15u64) / 16u64, (n + 15u64) / 16u64, 1u64, 16u64, 16u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+
+    let qcfg: [u32; 3] = [n.to_u32(), Q4V_HEADS.to_u32(), Q4V_HEAD_DIM.to_u32()]
+    for i in 0..Q4V_DEPTH {
+        let blk = v.blocks[i]
+        q4v_ln(v, enc, x_buf, blk.norm1_w, blk.norm1_b, norm_buf, n, Q4V_HIDDEN)?
+        q4v_gemm(v, enc, norm_buf, blk.qkv_w, blk.qkv_b, qkv_buf, n, Q4V_HIDDEN, 3u64 * Q4V_HIDDEN, 0u32)?
+        enc.set_pipeline(v.qkv_rope_pipe)?
+        enc.set_buffer(0, qkv_buf, 0)?
+        enc.set_buffer(1, angles_buf, 0)?
+        enc.set_buffer(2, q_buf, 0)?
+        enc.set_buffer(3, k_buf, 0)?
+        enc.set_buffer(4, v_buf, 0)?
+        enc.set_u32s(5u64, qcfg)?
+        enc.dispatch(n, Q4V_HEADS, 1u64, Q4V_HEAD_DIM / 2u64, 1u64, 1u64)?
+        enc.memory_barrier(.Buffers)?
+
+        enc.set_pipeline(v.attn_pipe)?
+        enc.set_buffer(0, q_buf, 0)?
+        enc.set_buffer(1, k_buf, 0)?
+        enc.set_buffer(2, v_buf, 0)?
+        enc.set_buffer(3, attn_buf, 0)?
+        enc.set_u32s(4u64, qcfg)?
+        enc.dispatch(n, Q4V_HEADS, 1u64, 32u64, 1u64, 1u64)?
+        enc.memory_barrier(.Buffers)?
+
+        q4v_gemm(v, enc, attn_buf, blk.proj_w, blk.proj_b, x_buf, n, Q4V_HIDDEN, Q4V_HIDDEN, 1u32)?
+        q4v_ln(v, enc, x_buf, blk.norm2_w, blk.norm2_b, norm_buf, n, Q4V_HIDDEN)?
+        q4v_gemm(v, enc, norm_buf, blk.fc1_w, blk.fc1_b, mlp_buf, n, Q4V_HIDDEN, Q4V_INTERMEDIATE, 2u32)?
+        q4v_gemm(v, enc, mlp_buf, blk.fc2_w, blk.fc2_b, x_buf, n, Q4V_INTERMEDIATE, Q4V_HIDDEN, 1u32)?
+    }
+    // Merger: norm(dim=1152) -> view [n/4, 4608] -> fc1(exact GELU) -> fc2 -> [n/4, 2048].
+    q4v_ln(v, enc, x_buf, v.merger_norm_w, v.merger_norm_b, norm_buf, n, Q4V_HIDDEN)?
+    q4v_gemm(v, enc, norm_buf, v.merger_fc1_w, v.merger_fc1_b, merger_up, n_out, Q4V_MERGED, Q4V_MERGED, 3u32)?
+    q4v_gemm(v, enc, merger_up, v.merger_fc2_w, v.merger_fc2_b, out_buf, n_out, Q4V_MERGED, Q4V_OUT_HIDDEN, 0u32)?
+    enc.end()?
+    cb.commit()?
+    cb.wait()?
+
+    let out = Vec.filled<f32>(n_out * Q4V_OUT_HIDDEN, 0.0f32)
+    let dst = out.slice_mut(0, n_out * Q4V_OUT_HIDDEN)
+    out_buf.read_f32(0u64, mut dst)?
+    out
+}
+
+pub fn Q4Vision.inject_chunk(
+    v: Q4Vision, enc: metal.Encoder, img_rows: metal.Buffer, streams: metal.Buffer,
+    spans: [Q4ImageSpan], base_pos: u64, t: u64,
+) needs { metal.MetalSys } fails { metal.Error } {
+    let chunk_end = base_pos + t
+    for i in 0..spans.len() {
+        let sp = spans[i]
+        let s_end = sp.first + sp.tokens()
+        let lo = if sp.first > base_pos { sp.first } else { base_pos }
+        let hi = if s_end < chunk_end { s_end } else { chunk_end }
+        if hi <= lo { continue }
+        let count = hi - lo
+        let dst_start = lo - base_pos
+        let src_off = sp.row_offset + (lo - sp.first)
+        let cfg: [u32; 4] = [dst_start.to_u32(), count.to_u32(), src_off.to_u32(), Q4V_OUT_HIDDEN.to_u32()]
+        enc.set_pipeline(v.inject_pipe)?
+        enc.set_buffer(0, img_rows, 0)?
+        enc.set_buffer(1, streams, 0)?
+        enc.set_u32s(2u64, cfg)?
+        enc.dispatch((Q4V_OUT_HIDDEN + 255u64) / 256u64, count, 1u64, 256u64, 1u64, 1u64)?
+        enc.memory_barrier(.Buffers)?
+    }
+}

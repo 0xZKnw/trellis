@@ -1,0 +1,153 @@
+namespace trellis
+
+// Only this child and its stdio pipes participate in the exchange.
+priv const MCP_RECOVERY_SCRIPT: str = r#"set -eu
+IFS= read -r line
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}}}}'
+IFS= read -r line
+IFS= read -r line
+printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"echo","inputSchema":{"type":"object"}}]}}'
+id=3
+while IFS= read -r line; do
+    case "$line" in
+        *'"op":"callback"'*)
+            printf '%s\n' '{"jsonrpc":"2.0","method":"notifications/progress"}'
+            for peer in '"client-07"' '-2' '99'; do
+                printf '{"jsonrpc":"2.0","id":%s,"method":"roots/list"}\n' "$peer"
+                IFS= read -r answer
+                case "$answer" in *'"id":'"$peer"*'"code":-32601'*) ;; *) exit 5 ;; esac
+            done
+            ;;
+        *'"op":"error"'*)
+            printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"quota exceeded"}}\n' "$id"
+            id=$((id+1))
+            continue
+            ;;
+        *'"op":"invalid"'*) printf 'invalid\n'; exit 0 ;;
+        *'"op":"timeout"'*) exec /bin/sleep 8 ;;
+        *'"op":"truncated"'*) printf '{"jsonrpc":'; exit 0 ;;
+    esac
+    printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"ok"}]}}\n' "$id"
+    id=$((id+1))
+done"#
+
+priv fn mcp_fixture_call(mut m: McpManager, op: str) -> McpToolResult needs { std.sys.Host, std.os.Libc, std.sys.ProcSys } {
+    let args = std.json.object()
+    args.push("op", wire_str(op))
+    manager_call(mut m, "local.echo", args.finish(), op == "cancel")
+}
+
+test "MCP client: replies to peer requests with the original id and ignores notifications" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys } {
+        let td = std.r#test.TempDir.with_prefix("trellis-mcp-peer")?
+        defer td.close_quiet()
+        let cfg = McpServerConfig { command: "/bin/sh", args: ["-c", MCP_RECOVERY_SCRIPT], cwd: td.path(), call_timeout_seconds: .Some(1u64) }
+        let m = McpManager { enabled: true }
+        defer manager_close(mut m)
+        manager_attach(mut m, "local", cfg, deadline_after(3u64))
+        assert m.clients.len() == 1u64 && m.tools.len() == 1u64
+        let reply = mcp_fixture_call(mut m, "callback")
+        assert reply.text == "ok" && !reply.is_error
+    }
+}
+
+test "MCP client: protocol errors preserve the connection, broken pipes and cancellation restart on demand" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys } {
+        let td = std.r#test.TempDir.with_prefix("trellis-mcp-restart")?
+        defer td.close_quiet()
+        let cfg = McpServerConfig { command: "/bin/sh", args: ["-c", MCP_RECOVERY_SCRIPT], cwd: td.path(), call_timeout_seconds: .Some(1u64) }
+        let m = McpManager { enabled: true, configs: [("local", cfg.clone())] }
+        defer manager_close(mut m)
+        manager_attach(mut m, "local", cfg, deadline_after(3u64))
+        assert m.clients.len() == 1u64 && m.tools.len() == 1u64
+        let pid = m.clients[0].1.proc.pid
+        let refused = mcp_fixture_call(mut m, "error")
+        assert refused.is_error && refused.text == "MCP server: quota exceeded"
+        assert m.clients.len() == 1u64 && m.clients[0].1.proc.pid == pid
+        assert mcp_fixture_call(mut m, "ok").text == "ok"
+        for op in ["cancel", "invalid", "truncated", "timeout"] {
+            let previous = m.clients[0].1.proc.pid.to_i32()
+            let failed = mcp_fixture_call(mut m, op)
+            assert failed.is_error && m.clients.is_empty()
+            if op == "cancel" { assert failed.text.contains("cancelled") }
+            if op == "invalid" { assert failed.text.contains("invalid MCP JSON") }
+            if op == "truncated" { assert failed.text.contains("mid-line") }
+            if op == "timeout" { assert failed.text.contains("timed out") }
+            let status = std.sys.SpawnStatus { value: 0i32 }
+            let reaped = try { let _ = std.sys.ProcSys.wait(previous, mut status, std.sys.WNOHANG)?; false } catch { std.os.Errno { code } => code == std.os.ECHILD }
+            assert reaped
+            assert mcp_fixture_call(mut m, "cancel").is_error && m.clients.is_empty()
+            let next = mcp_fixture_call(mut m, "ok")
+            assert !next.is_error && next.text == "ok" && m.clients.len() == 1u64
+        }
+    }
+}
+
+test "MCP client: config escaping preserves Unicode without accepting line breaks" {
+    let .Ok(escaped) = curl_escape("résumé/étoile-🦊\\\"") else { assert false; return }
+    assert escaped == "résumé/étoile-🦊\\\\\\\""
+    assert curl_escape("a\nb") is .Err(_) && curl_escape("a\rb") is .Err(_)
+}
+
+test "MCP client: SSE answers a peer request within the session and removes temporary configs" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys } {
+        let td = std.r#test.TempDir.with_prefix("trellis-mcp-sse")?
+        defer td.close_quiet()
+        let exe = td.join("local-http")?
+        // This stand-in reads stdin and prints HTTP bytes. It never opens a socket.
+        std.sys.write_text(exe, r#"#!/bin/sh
+set -eu
+test "$4" = "--config"
+printf '%s\n' "$5" >> "$0.paths"
+IFS= read -r line
+case "$line" in
+    *'"method":"initialize"'*)
+        printf 'HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nMCP-Session-Id: abc-123\r\n\r\n'
+        printf 'data: {"jsonrpc":"2.0","method":"notifications/progress"}\r\n\r\n'
+        printf 'data: {"jsonrpc":"2.0","id":"peer-42","method":"roots/list"}\r\n\r\n'
+        printf 'data: {"jsonrpc":"2.0","id":9,"result":{"text":"reçu"}}\r\n\r\n'
+        ;;
+    *'"id":"peer-42"'*'"code":-32601'*)
+        /usr/bin/grep -Fq 'MCP-Session-Id: abc-123' "$5"
+        printf 'HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n'
+        ;;
+    *) exit 7 ;;
+esac"#)?
+        let fd = std.sys.Fs.open(exe, .Read)?
+        let changed = try { std.sys.set_file_mode(fd, 0o700u32)?; true } catch { std.sys.IoError { .. } => false }
+        std.sys.Fs.close_quiet(move fd)
+        assert changed
+        let conn = McpConnection { kind: 1u8, config: McpServerConfig { url: .Some("http://[::1]:1/étude") } }
+        let payload = std.json.Value.parse(r#"{"jsonrpc":"2.0","method":"initialize","id":9}"#)?
+        let result = http_exchange_with(mut conn, payload.clone(), true, false, deadline_after(3u64), exe)
+        let .Ok(.Some(reply)) = result else { assert false; return }
+        assert conn.session_id == "abc-123" && wire_text(reply, "text") == "reçu"
+        assert http_exchange_with(mut conn, payload.clone(), true, true, deadline_after(3u64), exe) is .Err(_)
+        assert http_exchange_with(mut conn, payload, true, false, 0u64, exe) is .Err(_)
+        let paths = std.sys.Fs.read_text("$exe.paths")?.trim().split("\n")
+        assert paths.len() == 2u64 && paths[0] != paths[1]
+        for path in paths { assert !registry_exists(path) }
+    }
+}
+
+test "MCP client: aggregate response budget accepts its last byte and rejects the next one" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys } {
+        for space in 0..8u64 {
+            let pair = std.sys.PipePair { read: -1i32, write: -1i32 }
+            std.sys.ProcSys.pipe(mut pair)?
+            let p = McpProc { out_fd: pair.read, in_fd: pair.write }
+            defer proc_close(mut p)
+            assert std.os.Libc.write(p.in_fd, std.bytes.of_str("ab🙂\n").view_of())? == 7i64
+            proc_close_in(mut p)
+            let left = space
+            let result = proc_pump_stdout(mut p, mut left)
+            if space == 7u64 {
+                assert result is .Ok(false) && left == 0u64 && p.eof
+                let .Ok(.Some(line)) = proc_take_line(mut p) else { assert false; return }
+                assert line == "ab🙂"
+            } else {
+                assert result is .Err(_) && p.inbox.len() == 0u64 && left == space
+            }
+        }
+    }
+}

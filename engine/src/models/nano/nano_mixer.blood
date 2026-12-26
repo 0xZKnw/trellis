@@ -1,0 +1,504 @@
+/// Mistral 5 Nano NemoChonk SC mixer kernels: GDP and <=2048-token MQA.
+///
+/// All activations and caches are FP32. All weights are raw Hugging Face BF16
+/// (16-bit words, widened to FP32 in the kernels). Geometry fixed here:
+/// hidden 3072, 24 GDP heads (q/k 128, v 64, 3 Householder steps), 16 MQA
+/// query heads over one shared 256-wide KV head, GDP scale 1/sqrt(128), MQA
+/// scale 1/16.
+///
+/// Buffer layouts (all FP32 unless noted; sizes in bytes):
+/// - GDP xq [3072] 12288, xk [9216] 36864, xv [4608] 18432.
+/// - GDP gate [1536] 6144, raw o_gate projection.
+/// - GDP beta [72] 288, raw [24, 3] projection before sigmoid.
+/// - GDP decay [24] 96, raw [24] projection before dt_bias/softplus/exp(-A*dt).
+/// - GDP conv_weight: raw HF BF16 [16896, 1, 4] 135168. Channels are q
+///   0..3072, k 3072..12288, v 12288..16896, with four taps contiguous each.
+/// - GDP a_log [24] BF16 48, dt_bias [24] BF16 48, o_norm [1536] BF16 3072.
+/// - GDP history [3, 16896] 202752, in/out. Row 0 is oldest. Rows hold the
+///   previous token inputs in the same q/k/v channel order as conv_weight.
+///   Initially zero; each call shifts in place to [row 1, row 2, current].
+/// - GDP state [24, 128, 64] 786432, in/out, layout [head, key, value],
+///   initially zero. Each call first scales every head by decay[head], then
+///   applies the three ordered Householder updates in place.
+/// - GDP y [1536] 6144, out: per-head RMSNorm(eps 1e-5) of (y * silu(gate)),
+///   then multiplied by o_norm.
+/// - MQA q [16, 256] 16384, k [256] 1024, v [256] 1024.
+/// - MQA kcache/vcache [2048, 256] 2097152 each, FP32 rows [position, 256].
+/// - MQA y [4096] 16384, out, [16, 256] flattened.
+/// - MQA pos in 0..=2047, 0-based: k/v are stored at row pos and attention
+///   reads cache rows 0..=pos for all 16 query heads.
+///
+/// GDP is one fused dispatch per token: the 24 per-head threadgroups keep the
+/// normalized q/k, v, beta and decay in threadgroup memory and finish the
+/// Householder state update and gated RMSNorm without a global scratch buffer.
+/// MQA is one fused dispatch: each query head attends rows 0..pos reading the
+/// current row directly from k/v (head 0 also appends it to the k/v caches).
+namespace lfm3
+
+priv const NANO_MIXER_TOTAL_CHANNELS: u64 = 16896u64
+priv const NANO_MIXER_HEADS: u64 = 24u64
+priv const NANO_MIXER_KEY_DIM: u64 = 128u64
+priv const NANO_MIXER_VAL_DIM: u64 = 64u64
+priv const NANO_MIXER_PREP_FLOATS: u64 = 18528u64
+priv const NANO_MIXER_PREP_BYTES: u64 = NANO_MIXER_PREP_FLOATS * 4u64
+
+priv const NANO_MIXER_XQ_BYTES: u64 = 3072u64 * 4u64
+priv const NANO_MIXER_XK_BYTES: u64 = 9216u64 * 4u64
+priv const NANO_MIXER_XV_BYTES: u64 = 4608u64 * 4u64
+priv const NANO_MIXER_GATE_BYTES: u64 = 1536u64 * 4u64
+priv const NANO_MIXER_BETA_BYTES: u64 = 72u64 * 4u64
+priv const NANO_MIXER_DECAY_BYTES: u64 = 24u64 * 4u64
+priv const NANO_MIXER_CONV_BYTES: u64 = 16896u64 * 4u64 * 2u64
+priv const NANO_MIXER_ALOG_BYTES: u64 = 24u64 * 2u64
+priv const NANO_MIXER_DTBIAS_BYTES: u64 = 24u64 * 2u64
+priv const NANO_MIXER_ONORM_BYTES: u64 = 1536u64 * 2u64
+priv const NANO_MIXER_HISTORY_BYTES: u64 = 3u64 * NANO_MIXER_TOTAL_CHANNELS * 4u64
+priv const NANO_MIXER_STATE_BYTES: u64 = NANO_MIXER_HEADS * NANO_MIXER_KEY_DIM * NANO_MIXER_VAL_DIM * 4u64
+priv const NANO_MIXER_Y_BYTES: u64 = 1536u64 * 4u64
+
+priv const NANO_MIXER_MQA_HEADS: u64 = 16u64
+priv const NANO_MIXER_MQA_DIM: u64 = 256u64
+priv const NANO_MIXER_MQA_MAX_TOKENS: u64 = 2048u64
+priv const NANO_MIXER_MQA_Q_BYTES: u64 = 16u64 * 256u64 * 4u64
+priv const NANO_MIXER_MQA_KV_BYTES: u64 = 256u64 * 4u64
+priv const NANO_MIXER_MQA_Y_BYTES: u64 = 16u64 * 256u64 * 4u64
+
+const NANO_MIXER_MSL: str = """
+#include <metal_stdlib>
+using namespace metal;
+
+#define NM_TOTAL_CHANNELS 16896u
+#define NM_Q_CHANNELS 3072u
+#define NM_K_CHANNELS 9216u
+#define NM_V_CHANNELS 4608u
+#define NM_BETA_OFFSET 16896u
+#define NM_DECAY_OFFSET 16968u
+#define NM_YRAW_OFFSET 16992u
+#define NM_KEY_DIM 128u
+#define NM_VAL_DIM 64u
+#define NM_MAX_TOKENS 2048u
+#define NM_MQA_DIM 256u
+#define NM_NEG_FLT_MAX -3.4028234663852886e+38f
+
+inline float nm_bf16(ushort bits) {
+    return as_type<float>(uint(bits) << 16);
+}
+
+inline float nm_silu(float z) {
+    float tail = 1.0f / (1.0f + precise::exp(fabs(z)));
+    return z * (z < 0.0f ? tail : 1.0f - tail);
+}
+
+inline float nm_conv_silu(float s0, float s1, float s2, float s3,
+                              device const ushort* conv_weight, uint g) {
+    #pragma clang fp contract(off)
+    const uint wi = g * 4u;
+    float z = 0.0f;
+    z += s0 * nm_bf16(conv_weight[wi]);
+    z += s1 * nm_bf16(conv_weight[wi + 1u]);
+    z += s2 * nm_bf16(conv_weight[wi + 2u]);
+    z += s3 * nm_bf16(conv_weight[wi + 3u]);
+    return nm_silu(z);
+}
+
+// One fused threadgroup of 256 threads per GDP head (24 groups): prefix
+// conv1d+SiLU (warp 0 = q, warps 1..3 = k, warps 4..6 = v, warp 7 =
+// beta/decay), unit normalization of q/k, three Householder state steps
+// (threads 0..63 own the value columns) and the 32-lane gate/RMSNorm/o_norm
+// output all execute in the original operation order. The Householder
+// key/query reads come directly from the threadgroup prep arrays.
+kernel void nm_gdp(
+    device const float* xq [[buffer(0)]],
+    device const float* xk [[buffer(1)]],
+    device const float* xv [[buffer(2)]],
+    device float* history [[buffer(3)]],
+    device const ushort* conv_weight [[buffer(4)]],
+    device const float* beta_in [[buffer(5)]],
+    device const float* decay_in [[buffer(6)]],
+    device const ushort* a_log [[buffer(7)]],
+    device const ushort* dt_bias [[buffer(8)]],
+    device const ushort* o_norm [[buffer(9)]],
+    device const float* gate [[buffer(10)]],
+    device float* state [[buffer(11)]],
+    device float* y [[buffer(12)]],
+    uint head [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    #pragma clang fp contract(off)
+    threadgroup float sh_q[NM_KEY_DIM];
+    threadgroup float sh_k[3u * NM_KEY_DIM];
+    threadgroup float sh_v[3u * NM_VAL_DIM];
+    threadgroup float sh_beta[3];
+    threadgroup float sh_decay[1];
+    threadgroup float sh_yraw[NM_VAL_DIM];
+
+    const uint warp = tid >> 5u;
+    if (warp == 7u) {
+        if (lane < 3u) {
+            const uint i = head * 3u + lane;
+            float b = beta_in[i];
+            float tail = 1.0f / (1.0f + precise::exp(fabs(b)));
+            sh_beta[lane] = b < 0.0f ? tail : 1.0f - tail;
+        } else if (lane == 3u) {
+            float d = decay_in[head] + nm_bf16(dt_bias[head]);
+            float dt = fmax(d, 0.0f) + precise::log(1.0f + precise::exp(-fabs(d)));
+            float a = precise::exp(nm_bf16(a_log[head]));
+            sh_decay[0] = precise::exp(-(a * dt));
+        }
+    } else if (warp == 0u) {
+        const uint col = lane * 4u;
+        const uint g = head * NM_KEY_DIM + col;
+        const float4 h0 = *reinterpret_cast<device const float4*>(history + g);
+        const float4 h1 = *reinterpret_cast<device const float4*>(history + NM_TOTAL_CHANNELS + g);
+        const float4 h2 = *reinterpret_cast<device const float4*>(history + 2u * NM_TOTAL_CHANNELS + g);
+        const float4 inp = *reinterpret_cast<device const float4*>(xq + g);
+        *reinterpret_cast<device float4*>(history + g) = h1;
+        *reinterpret_cast<device float4*>(history + NM_TOTAL_CHANNELS + g) = h2;
+        *reinterpret_cast<device float4*>(history + 2u * NM_TOTAL_CHANNELS + g) = inp;
+        const float d0 = nm_conv_silu(h0.x, h1.x, h2.x, inp.x, conv_weight, g);
+        float total = 0.0f;
+        total += d0 * d0;
+        const float d1 = nm_conv_silu(h0.y, h1.y, h2.y, inp.y, conv_weight, g + 1u);
+        total += d1 * d1;
+        const float d2 = nm_conv_silu(h0.z, h1.z, h2.z, inp.z, conv_weight, g + 2u);
+        total += d2 * d2;
+        const float d3 = nm_conv_silu(h0.w, h1.w, h2.w, inp.w, conv_weight, g + 3u);
+        total += d3 * d3;
+        const float inv = precise::rsqrt(simd_sum(total) + 1.0e-6f);
+        sh_q[col] = d0 * inv;
+        sh_q[col + 1u] = d1 * inv;
+        sh_q[col + 2u] = d2 * inv;
+        sh_q[col + 3u] = d3 * inv;
+    } else if (warp >= 1u && warp <= 3u) {
+        const uint j = warp - 1u;
+        const uint local = head * 3u + j;
+        const uint col = local * NM_KEY_DIM + lane * 4u;
+        const uint g = NM_Q_CHANNELS + col;
+        const float4 h0 = *reinterpret_cast<device const float4*>(history + g);
+        const float4 h1 = *reinterpret_cast<device const float4*>(history + NM_TOTAL_CHANNELS + g);
+        const float4 h2 = *reinterpret_cast<device const float4*>(history + 2u * NM_TOTAL_CHANNELS + g);
+        const float4 inp = *reinterpret_cast<device const float4*>(xk + col);
+        *reinterpret_cast<device float4*>(history + g) = h1;
+        *reinterpret_cast<device float4*>(history + NM_TOTAL_CHANNELS + g) = h2;
+        *reinterpret_cast<device float4*>(history + 2u * NM_TOTAL_CHANNELS + g) = inp;
+        const float d0 = nm_conv_silu(h0.x, h1.x, h2.x, inp.x, conv_weight, g);
+        float total = 0.0f;
+        total += d0 * d0;
+        const float d1 = nm_conv_silu(h0.y, h1.y, h2.y, inp.y, conv_weight, g + 1u);
+        total += d1 * d1;
+        const float d2 = nm_conv_silu(h0.z, h1.z, h2.z, inp.z, conv_weight, g + 2u);
+        total += d2 * d2;
+        const float d3 = nm_conv_silu(h0.w, h1.w, h2.w, inp.w, conv_weight, g + 3u);
+        total += d3 * d3;
+        const float inv = precise::rsqrt(simd_sum(total) + 1.0e-6f);
+        const uint o = j * NM_KEY_DIM + lane * 4u;
+        sh_k[o] = d0 * inv;
+        sh_k[o + 1u] = d1 * inv;
+        sh_k[o + 2u] = d2 * inv;
+        sh_k[o + 3u] = d3 * inv;
+    } else if (warp >= 4u && warp <= 6u) {
+        const uint wv = warp - 4u;
+        const uint col = head * 3u * NM_VAL_DIM + wv * NM_VAL_DIM + lane * 2u;
+        const uint g = NM_Q_CHANNELS + NM_K_CHANNELS + col;
+        const float2 h0 = *reinterpret_cast<device const float2*>(history + g);
+        const float2 h1 = *reinterpret_cast<device const float2*>(history + NM_TOTAL_CHANNELS + g);
+        const float2 h2 = *reinterpret_cast<device const float2*>(history + 2u * NM_TOTAL_CHANNELS + g);
+        const float2 inp = *reinterpret_cast<device const float2*>(xv + col);
+        *reinterpret_cast<device float2*>(history + g) = h1;
+        *reinterpret_cast<device float2*>(history + NM_TOTAL_CHANNELS + g) = h2;
+        *reinterpret_cast<device float2*>(history + 2u * NM_TOTAL_CHANNELS + g) = inp;
+        const uint o = wv * NM_VAL_DIM + lane * 2u;
+        sh_v[o] = nm_conv_silu(h0.x, h1.x, h2.x, inp.x, conv_weight, g) * 1.0f;
+        sh_v[o + 1u] = nm_conv_silu(h0.y, h1.y, h2.y, inp.y, conv_weight, g + 1u) * 1.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid < NM_VAL_DIM) {
+        device float* s = state + head * NM_KEY_DIM * NM_VAL_DIM;
+        const float decay = sh_decay[0];
+        // Fuse the decay pass into the first Householder dot product: each
+        // state element is loaded once, multiplied by decay, stored, and the
+        // exact i=0..127 dot accumulation uses that same FP32 value. This
+        // removes one 128-element read pass over the state per head.
+        threadgroup const float* k0 = sh_k;
+        float dot0 = 0.0f;
+        for (uint i = 0u; i < NM_KEY_DIM; ++i) {
+            const float scaled = s[i * NM_VAL_DIM + tid] * decay;
+            s[i * NM_VAL_DIM + tid] = scaled;
+            dot0 += k0[i] * scaled;
+        }
+        {
+            float change0 = (sh_v[tid] - dot0) * sh_beta[0];
+            for (uint i = 0u; i < NM_KEY_DIM; ++i) {
+                s[i * NM_VAL_DIM + tid] += k0[i] * change0;
+            }
+        }
+        for (uint j = 1u; j < 3u; ++j) {
+            threadgroup const float* kj = sh_k + j * NM_KEY_DIM;
+            float dot = 0.0f;
+            for (uint i = 0u; i < NM_KEY_DIM; ++i) {
+                dot += kj[i] * s[i * NM_VAL_DIM + tid];
+            }
+            float change = (sh_v[j * NM_VAL_DIM + tid] - dot) * sh_beta[j];
+            for (uint i = 0u; i < NM_KEY_DIM; ++i) {
+                s[i * NM_VAL_DIM + tid] += kj[i] * change;
+            }
+        }
+        float yraw = 0.0f;
+        for (uint i = 0u; i < NM_KEY_DIM; ++i) {
+            yraw += sh_q[i] * s[i * NM_VAL_DIM + tid];
+        }
+        sh_yraw[tid] = yraw * 0.08838834764831845f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid < 32u) {
+        float data[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float total = 0.0f;
+        const uint base = head * NM_VAL_DIM + tid * 4u;
+        if (tid < 16u) {
+            for (uint i = 0u; i < 4u; ++i) {
+                float z = gate[base + i];
+                data[i] = sh_yraw[tid * 4u + i] * nm_silu(z);
+                total = fma(data[i], data[i], total);
+            }
+        }
+        const float inv = precise::rsqrt(simd_sum(total) * (1.0f / 64.0f) + 1.0e-5f);
+        if (tid < 16u) {
+            for (uint i = 0u; i < 4u; ++i) {
+                y[base + i] = (data[i] * inv) * nm_bf16(o_norm[base + i]);
+            }
+        }
+    }
+}
+
+// Fused MQA store+attend: 16 groups of 256 threads, one group per query head.
+// Every head reads the current token's k/v directly from k/v (row pos), so no
+// grid-wide barrier is needed before attention; head 0 copies that row into
+// kcache/vcache[pos] for future tokens. Positions 0..pos-1 come from cache.
+// The logit dot order, max/exp passes and t=0..pos value accumulation order
+// are identical to the former separate store + attend pair.
+kernel void nm_mqa_attend(
+    device const float* q [[buffer(0)]],
+    device const float* k [[buffer(1)]],
+    device const float* v [[buffer(2)]],
+    device float* kcache [[buffer(3)]],
+    device float* vcache [[buffer(4)]],
+    device float* y [[buffer(5)]],
+    constant uint* p_pos [[buffer(6)]],
+    uint head [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]])
+{
+    #pragma clang fp contract(off)
+    threadgroup float probs[NM_MAX_TOKENS];
+    threadgroup float q_s[NM_MQA_DIM];
+    threadgroup float red_max[8];
+    threadgroup float red_sum[8];
+    const uint pos = p_pos[0];
+    const uint count = pos + 1u;
+    uint lane = tid & 31u;
+    uint warp = tid >> 5u;
+    if (head == 0u) {
+        kcache[pos * NM_MQA_DIM + tid] = k[tid];
+        vcache[pos * NM_MQA_DIM + tid] = v[tid];
+    }
+    q_s[tid] = q[head * NM_MQA_DIM + tid];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float local_max = NM_NEG_FLT_MAX;
+    for (uint t = tid; t < count; t += 256u) {
+        device const float4* kt4 = t == pos
+            ? reinterpret_cast<device const float4*>(k)
+            : reinterpret_cast<device const float4*>(kcache + t * NM_MQA_DIM);
+        float dot = 0.0f;
+        for (uint i = 0u; i < 64u; ++i) {
+            const float4 kv = kt4[i];
+            const uint j = i * 4u;
+            dot += q_s[j] * kv.x;
+            dot += q_s[j + 1u] * kv.y;
+            dot += q_s[j + 2u] * kv.z;
+            dot += q_s[j + 3u] * kv.w;
+        }
+        float logit = dot * 0.0625f;
+        probs[t] = logit;
+        local_max = fmax(local_max, logit);
+    }
+    float wmax = simd_max(local_max);
+    if (lane == 0u) {
+        red_max[warp] = wmax;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (warp == 0u) {
+        float v = lane < 8u ? red_max[lane] : NM_NEG_FLT_MAX;
+        v = simd_max(v);
+        if (lane == 0u) {
+            red_max[0] = v;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float maxval = red_max[0];
+    float local_sum = 0.0f;
+    for (uint t = tid; t < count; t += 256u) {
+        float w = precise::exp(probs[t] - maxval);
+        probs[t] = w;
+        local_sum += w;
+    }
+    float wsum = simd_sum(local_sum);
+    if (lane == 0u) {
+        red_sum[warp] = wsum;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (warp == 0u) {
+        float v = lane < 8u ? red_sum[lane] : 0.0f;
+        v = simd_sum(v);
+        if (lane == 0u) {
+            red_sum[0] = v;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv = 1.0f / red_sum[0];
+    float acc = 0.0f;
+    for (uint t = 0u; t < pos; ++t) {
+        acc += probs[t] * vcache[t * NM_MQA_DIM + tid];
+    }
+    acc += probs[pos] * v[tid];
+    y[head * NM_MQA_DIM + tid] = acc * inv;
+}
+"""
+
+/// Compiled GDP and MQA pipelines plus the internal GDP scratch buffer.
+pub struct NanoMixer {
+    gdp_pipe: metal.Pipeline,
+    attend_pipe: metal.Pipeline,
+}
+
+priv fn nano_mixer_need(buf: metal.Buffer, bytes: u64, label: str) needs { metal.MetalSys } fails { metal.Error } {
+    if buf.length() < bytes {
+        fail metal.Error { message: "lfm3: NanoMixer $label buffer too small" }
+    }
+}
+
+priv fn nano_mixer_pipeline(dev: metal.Device, lib: metal.Library, name: str) -> metal.Pipeline needs { metal.MetalSys } fails { metal.Error } {
+    let f = lib.new_function(name)?
+    defer f.close()
+    dev.new_pipeline(f)?
+}
+
+/// Compile the two mixer kernels (fused GDP, fused MQA store+attend).
+/// `dev` must be the device that supplies the caller's buffers and encoder.
+pub fn NanoMixer.new(dev: metal.Device) -> NanoMixer needs { metal.MetalSys } fails { metal.Error } {
+    let opts = metal.CompileOptions.new()
+    defer opts.close()
+    opts.set_fast_math(false)
+    let lib = dev.new_library_with_options(NANO_MIXER_MSL, opts)?
+    defer lib.close()
+    let gdp_pipe = nano_mixer_pipeline(dev, lib, "nm_gdp")?
+    errdefer gdp_pipe.close()
+    let attend_pipe = nano_mixer_pipeline(dev, lib, "nm_mqa_attend")?
+    errdefer attend_pipe.close()
+    NanoMixer { gdp_pipe, attend_pipe }
+}
+
+/// Release the pipelines. Close only after queued work using this mixer has
+/// completed.
+pub fn NanoMixer.close(move m: NanoMixer) needs { metal.MetalSys } {
+    m.attend_pipe.close()
+    m.gdp_pipe.close()
+}
+
+/// Encode one GDP token into `enc` with one dispatch: conv1d+SiLU (updating
+/// history), unit-normalize q/k, sigmoid beta, softplus+decay, decay state,
+/// three ordered Householder steps, then gate+per-head RMSNorm+o_norm to `y`.
+/// Buffer shapes and byte sizes are documented in the module comment.
+pub fn NanoMixer.gdp(
+    m: NanoMixer,
+    enc: metal.Encoder,
+    xq: metal.Buffer,
+    xk: metal.Buffer,
+    xv: metal.Buffer,
+    gate: metal.Buffer,
+    beta: metal.Buffer,
+    decay: metal.Buffer,
+    conv_weight: metal.Buffer,
+    a_log: metal.Buffer,
+    dt_bias: metal.Buffer,
+    o_norm: metal.Buffer,
+    history: metal.Buffer,
+    state: metal.Buffer,
+    y: metal.Buffer,
+) needs { metal.MetalSys } fails { metal.Error } {
+    nano_mixer_need(xq, NANO_MIXER_XQ_BYTES, "xq")?
+    nano_mixer_need(xk, NANO_MIXER_XK_BYTES, "xk")?
+    nano_mixer_need(xv, NANO_MIXER_XV_BYTES, "xv")?
+    nano_mixer_need(gate, NANO_MIXER_GATE_BYTES, "gate")?
+    nano_mixer_need(beta, NANO_MIXER_BETA_BYTES, "beta")?
+    nano_mixer_need(decay, NANO_MIXER_DECAY_BYTES, "decay")?
+    nano_mixer_need(conv_weight, NANO_MIXER_CONV_BYTES, "conv_weight")?
+    nano_mixer_need(a_log, NANO_MIXER_ALOG_BYTES, "a_log")?
+    nano_mixer_need(dt_bias, NANO_MIXER_DTBIAS_BYTES, "dt_bias")?
+    nano_mixer_need(o_norm, NANO_MIXER_ONORM_BYTES, "o_norm")?
+    nano_mixer_need(history, NANO_MIXER_HISTORY_BYTES, "history")?
+    nano_mixer_need(state, NANO_MIXER_STATE_BYTES, "state")?
+    nano_mixer_need(y, NANO_MIXER_Y_BYTES, "y")?
+
+    enc.set_pipeline(m.gdp_pipe)?
+    enc.set_buffers(0u64, [
+        xq.at(0u64),
+        xk.at(0u64),
+        xv.at(0u64),
+        history.at(0u64),
+        conv_weight.at(0u64),
+        beta.at(0u64),
+        decay.at(0u64),
+        a_log.at(0u64),
+        dt_bias.at(0u64),
+        o_norm.at(0u64),
+        gate.at(0u64),
+        state.at(0u64),
+        y.at(0u64),
+    ])?
+    enc.dispatch(NANO_MIXER_HEADS, 1u64, 1u64, 256u64, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+}
+
+/// Encode one MQA token into `enc` in one dispatch: append k/v at cache row
+/// `pos` for future tokens and attend with all 16 query heads over rows
+/// 0..=pos (row pos read directly from k/v) and write `y`.
+/// `pos` must be in 0..=2047; caches must hold at least pos+1 rows.
+pub fn NanoMixer.mqa(
+    m: NanoMixer,
+    enc: metal.Encoder,
+    q: metal.Buffer,
+    k: metal.Buffer,
+    v: metal.Buffer,
+    kcache: metal.Buffer,
+    vcache: metal.Buffer,
+    y: metal.Buffer,
+    pos: u64,
+) needs { metal.MetalSys } fails { metal.Error } {
+    if pos >= NANO_MIXER_MQA_MAX_TOKENS {
+        fail metal.Error { message: "lfm3: NanoMixer MQA position must be in 0..=2047" }
+    }
+    nano_mixer_need(q, NANO_MIXER_MQA_Q_BYTES, "q")?
+    nano_mixer_need(k, NANO_MIXER_MQA_KV_BYTES, "k")?
+    nano_mixer_need(v, NANO_MIXER_MQA_KV_BYTES, "v")?
+    nano_mixer_need(y, NANO_MIXER_MQA_Y_BYTES, "y")?
+    let rows: u64 = pos + 1u64
+    let cache_bytes: u64 = rows * NANO_MIXER_MQA_DIM * 4u64
+    nano_mixer_need(kcache, cache_bytes, "kcache")?
+    nano_mixer_need(vcache, cache_bytes, "vcache")?
+    let pos32: [u32; 1] = [pos.to_u32()]
+
+    enc.set_pipeline(m.attend_pipe)?
+    enc.set_buffers(0u64, [
+        q.at(0u64),
+        k.at(0u64),
+        v.at(0u64),
+        kcache.at(0u64),
+        vcache.at(0u64),
+        y.at(0u64),
+    ])?
+    enc.set_u32s(6u64, pos32)?
+    enc.dispatch(NANO_MIXER_MQA_HEADS, 1u64, 1u64, NANO_MIXER_MQA_DIM, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+}

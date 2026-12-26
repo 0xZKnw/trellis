@@ -1,0 +1,1128 @@
+/// Pure request, protocol and auth rules for the authenticated Trellis server.
+///
+/// Nothing in this file performs I/O: request validation, bridge JSONL
+/// encoding/decoding, turn state and error envelopes are deterministic data
+/// transformations shared by the HTTP layer and its isolated CPU tests.
+namespace trellis_server
+
+/// Environment variable carrying the bearer token.
+pub const ENV_TOKEN: str = "TRELLIS_BLOOD_SERVER_TOKEN"
+
+/// Default loopback port (kept at 8787 for existing Blood clients; pass --port 8000
+/// to match the Rust reference default).
+pub const DEFAULT_PORT: u16 = 8787
+
+/// Port used by the Rust reference (mlxl3 serve) when no explicit port is given.
+pub const REFERENCE_PORT: u16 = 8000
+
+/// Default KV-cache capacity handed to the bridge (keeps the usual deployment small).
+pub const DEFAULT_CONTEXT_LENGTH: u64 = 2048
+
+/// The LFM3 bridge's own maximum stdin line, including the trailing newline budget.
+pub const MAX_BRIDGE_LINE_BYTES: u64 = 8_000_000
+
+/// Largest bearer token accepted from the environment or an Authorization header.
+pub const MAX_TOKEN_BYTES: u64 = 512
+
+/// Exact JSONL line printed on stdout once the listener, reactor and signal watcher are open.
+/// It never contains configuration or the bearer token.
+pub const READY_LINE: str = "{\"type\":\"ready\"}"
+
+/// Server-side limits layered on top of `llm_api.Limits`.
+@derive(Copy)
+pub struct Config {
+    /// Maximum decoded request body bytes (inclusive; Rust reference: 16 MiB).
+    pub max_body_bytes: u64 = 16_777_216
+    /// Maximum messages in one request.
+    pub max_messages: u64 = 128
+    /// Maximum flattened bytes per message.
+    pub max_message_bytes: u64 = MAX_BRIDGE_LINE_BYTES
+    /// `max_tokens` when the request names neither token field.
+    pub default_max_tokens: u64 = 327_680
+    /// Largest `max_tokens` / `max_completion_tokens` accepted.
+    pub max_tokens_cap: u64 = 327_680
+    /// Wall-clock budget for one bridge turn.
+    pub turn_timeout_ms: u64 = 1_800_000
+    /// Inactivity limit between complete bridge events.
+    pub event_timeout_ms: u64 = 300_000
+    /// Per-client SSE queue ceiling enforced by the HTTP reactor.
+    pub stream_queue_bytes: u64 = 262_144
+    /// Rust 3.0.9: one active turn plus up to sixteen queued clients.
+    pub queue_depth: u64 = 16
+    pub queue_timeout_ms: u64 = 600_000
+
+}
+
+/// Limits passed to `llm_api.parse_request_with_limits`.
+pub fn Config.llm_limits(cfg: Config) -> llm_api.Limits {
+    llm_api.Limits {
+        max_body_bytes: cfg.max_body_bytes,
+        max_messages: cfg.max_messages,
+        max_message_bytes: cfg.max_message_bytes,
+        max_tokens_limit: cfg.max_tokens_cap,
+        max_json_depth: 96u64,
+    }
+}
+
+/// Bad command-line invocation.
+pub struct CliError {
+    pub message: str,
+}
+
+/// Validated server arguments (the bearer token is never a CLI argument).
+pub struct Cli {
+    pub engine: str
+    pub model: str
+    pub host: std.sys.IpAddr
+    pub port: u16
+    pub context_length: u64
+    pub api_key_stdin: bool
+    pub api_key: Option<str> = .None
+    pub serve: bool = false
+    pub draft: str = ""
+    pub draft_width: u64 = 0u64
+    pub mtp: bool
+    pub mtp_depth: u64
+}
+
+/// Short usage text printed for `--help` and argument errors.
+pub fn usage_text() -> str {
+    let out = "usage: trellis serve MODEL [--host HOST] [--port PORT] [--context-length N]\n"
+    out.push("       trellis-server --engine PATH --model DIR [same options]\n")
+    out.push("       [--mtp-head DIR | --mtp] [--mtp-depth 1..3] | [--dflash-draft DIR] [--dflash-mode 1..3 | --draft-width 1..15]\n")
+    out.push("       [--api-key-stdin | --api-key KEY] (or $ENV_TOKEN)\n")
+    out.push("--host accepts localhost or a literal IPv4/IPv6 address (default 127.0.0.1). Port 8000 for serve, 8787 for trellis-server.")
+    out
+}
+
+/// No DNS lookups, including for the local default.
+pub fn host_addr(host: str) -> std.sys.IpAddr fails { CliError } {
+    let literal = if host == "localhost" { "127.0.0.1" }
+        else if host.starts_with("[") && host.ends_with("]") && host.contains(":") {
+            host[1u64..host.len() - 1u64].clone()
+        } else { host.clone() }
+    try { std.sys.IpAddr.parse(literal)? } catch {
+        std.Malformed { .. } => fail CliError { message: "--host must be localhost or an IPv4 or IPv6 address" }
+    }
+}
+
+fn loopback_ip(ip: std.sys.IpAddr) -> bool {
+    let literal = ip.text()
+    literal == "::1" || literal.starts_with("127.")
+}
+
+fn server_key_ok(cli: Cli, token: str) -> bool {
+    token_acceptable(token) || (token.is_empty() && cli.serve && !cli.api_key_stdin && cli.api_key is .None && loopback_ip(cli.host))
+}
+
+/// Validate a private key read from standard input: 1..=512 visible ASCII bytes with one
+/// optional trailing newline (mirrors Rust read_server_key).
+pub fn parse_server_key(text: str) -> Option<str> {
+    let n = text.len()
+    if n == 0u64 || n > MAX_TOKEN_BYTES + 1u64 { return Option.None }
+    let end = if text.byte(n - 1u64) == 10u8 {
+        if n == 1u64 { return Option.None }
+        n - 1u64
+    } else { n }
+    if end == 0u64 || end > MAX_TOKEN_BYTES { return Option.None }
+    for i in 0..end {
+        let b = text.byte(i)
+        if b < 33u8 || b > 126u8 { return Option.None }
+    }
+    let key = text[0..end].clone()
+    Option.Some(key)
+}
+
+priv fn parse_u64_arg(text: str, flag: str, low: u64, high: u64) -> u64 fails { CliError } {
+    let value = try {
+        std.num.parse_u64(text)?
+    } catch {
+        std.Malformed { .. } => fail CliError { message: "$flag expects a non-negative integer" },
+        std.Overflow { .. } => fail CliError { message: "$flag is out of range" },
+    }
+    if value < low || value > high {
+        fail CliError { message: "$flag must be in $low..=$high" }
+    }
+    value
+}
+
+/// Parse argv excluding the program name. Engine and model are required; port and
+/// context length have bounded defaults. There are no positional arguments.
+pub fn parse_cli(args: [str]) -> Cli fails { CliError } {
+    let engine = ""
+    let model = ""
+    let host = host_addr("127.0.0.1")?
+    let serve = !args.is_empty() && args[0] == "serve"
+    let port: u16 = if serve { 8000u16 } else { DEFAULT_PORT }
+    let context_length: u64 = if serve { 0u64 } else { DEFAULT_CONTEXT_LENGTH }
+    let api_key: Option<str> = .None
+    let draft = ""
+    let draft_width = 0u64
+    let api_key_stdin = false
+    let mtp = false
+    let mtp_depth: u64 = 0u64
+    let saw_engine = false
+    let saw_model = false
+    let saw_host = false
+    let saw_port = false
+    let saw_context = false
+    let saw_key_stdin = false
+    let saw_mtp = false
+    let saw_mtp_depth = false
+    let i: u64 = if serve { 1u64 } else { 0u64 }
+    while i < args.len {
+        let flag = args[i]
+        if !flag.starts_with("--") {
+            fail CliError { message: "unexpected positional argument: $flag" }
+        }
+        if flag.starts_with("--api-key=") {
+            if api_key is .Some(_) { fail CliError { message: "--api-key was supplied more than once" } }
+            let key = flag[10u64..].clone()
+            if !token_acceptable(key) { fail CliError { message: "--api-key expects 1..512 visible ASCII bytes" } }
+            api_key = .Some(key)
+            i += 1u64
+            continue
+        }
+        if flag == "--api-key-stdin" {
+            if saw_key_stdin { fail CliError { message: "--api-key-stdin was supplied more than once" } }
+            api_key_stdin = true
+            saw_key_stdin = true
+            i += 1
+            continue
+        }
+        if flag == "--mtp" {
+            if saw_mtp { fail CliError { message: "--mtp was supplied more than once" } }
+            mtp = true
+            saw_mtp = true
+            i += 1
+            continue
+        }
+        if i + 1 >= args.len {
+            fail CliError { message: "$flag requires a value" }
+        }
+        let value = args[i + 1]
+        if value.len() == 0 {
+            fail CliError { message: "$flag requires a non-empty value" }
+        }
+        if flag == "--engine" {
+            if saw_engine { fail CliError { message: "--engine was supplied more than once" } }
+            engine = value.clone()
+            saw_engine = true
+        } else if flag == "--model" {
+            if saw_model { fail CliError { message: "--model was supplied more than once" } }
+            model = value.clone()
+            saw_model = true
+        } else if flag == "--host" {
+            if saw_host { fail CliError { message: "--host was supplied more than once" } }
+            host = host_addr(value)?
+            saw_host = true
+        } else if flag == "--port" {
+            if saw_port { fail CliError { message: "--port was supplied more than once" } }
+            port = parse_u64_arg(value, "--port", 1u64, 65535u64)?.to_u16()
+            saw_port = true
+        } else if flag == "--context-length" {
+            if saw_context { fail CliError { message: "--context-length was supplied more than once" } }
+            context_length = parse_u64_arg(value, "--context-length", 0u64, 1_048_576u64)?
+            saw_context = true
+        } else if flag == "--api-key" {
+            if api_key is .Some(_) { fail CliError { message: "--api-key was supplied more than once" } }
+            if !token_acceptable(value) { fail CliError { message: "--api-key expects 1..512 visible ASCII bytes" } }
+            api_key = .Some(value.clone())
+        } else if flag == "--mtp-head" {
+            if saw_mtp { fail CliError { message: "--mtp-head conflicts with --mtp or another --mtp-head" } }
+            // The currently supported Qwen4 family embeds its head in the target.
+            mtp = true
+            saw_mtp = true
+        } else if flag == "--dflash-draft" || flag == "--dflash2" {
+            if !draft.is_empty() { fail CliError { message: "DFlash draft was supplied more than once" } }
+            draft = value.clone()
+        } else if flag == "--dflash-mode" || flag == "--draft-width" {
+            if draft_width > 0u64 { fail CliError { message: "DFlash mode was supplied more than once" } }
+            draft_width = parse_u64_arg(value, flag, 1u64, if flag == "--draft-width" { 15u64 } else { 3u64 })?
+        } else if flag == "--mtp-depth" {
+            if saw_mtp_depth { fail CliError { message: "--mtp-depth was supplied more than once" } }
+            mtp_depth = parse_u64_arg(value, "--mtp-depth", 1u64, 3u64)?
+            saw_mtp_depth = true
+        } else {
+            fail CliError { message: "unknown option: $flag" }
+        }
+        i += 2
+    }
+    if !saw_engine { fail CliError { message: "missing required option: --engine" } }
+    if !saw_model { fail CliError { message: "missing required option: --model" } }
+    if api_key_stdin && api_key is .Some(_) { fail CliError { message: "--api-key and --api-key-stdin conflict" } }
+    if (mtp || saw_mtp_depth) && (!draft.is_empty() || draft_width > 0u64) {
+        fail CliError { message: "MTP and DFlash cannot be combined" }
+    }
+    if mtp && !saw_mtp_depth { mtp_depth = 1u64 }
+    Cli {
+        engine,
+        model,
+        host,
+        port,
+        context_length,
+        api_key_stdin, api_key, serve, draft, draft_width,
+        mtp,
+        mtp_depth,
+    }
+}
+
+fn child_arguments(cli: Cli) -> Vec<str> {
+    let args = bridge_args_with_mtp(cli.model, cli.context_length, cli.mtp, cli.mtp_depth)
+    if !cli.draft.is_empty() { args.push("--dflash2"); args.push(cli.draft.clone()) }
+    if cli.draft_width > 0u64 { args.push("--draft-width"); args.push("${cli.draft_width}") }
+    args
+}
+
+/// Arguments appended after the engine executable: `bridge MODEL --context-length N [--mtp] [--mtp-depth D]`.
+pub fn bridge_args_with_mtp(model: str, context_length: u64, mtp: bool, mtp_depth: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    out.push("bridge")
+    out.push(model.clone())
+    out.push("--context-length")
+    let n = ""
+    n.push_u64(context_length)
+    out.push(n)
+    if mtp { out.push("--mtp") }
+    if mtp_depth >= 1u64 && mtp_depth <= 3u64 {
+        out.push("--mtp-depth")
+        let d = ""
+        d.push_u64(mtp_depth)
+        out.push(d)
+    }
+    out
+}
+
+/// Arguments appended after the engine executable: `bridge MODEL --context-length N`.
+priv fn bridge_args(model: str, context_length: u64) -> Vec<str> {
+    bridge_args_with_mtp(model, context_length, false, 0u64)
+}
+
+/// Model id advertised by `/v1/models`: the final path component of the configured model directory.
+pub fn model_id_from_path(path: str) -> str {
+    let trimmed = path.trim()
+    if trimmed.len() == 0 { return "" }
+    let base = std.path.file_name(trimmed) ?? ""
+    base
+}
+
+/// A token must be 1..=512 visible ASCII bytes with no whitespace or control bytes.
+pub fn token_acceptable(token: str) -> bool {
+    if token.len() == 0 || token.len() > MAX_TOKEN_BYTES { return false }
+    for i in 0..token.len() {
+        let b = token.byte(i)
+        if b < 33u8 || b > 126u8 { return false }
+    }
+    true
+}
+
+/// Length-independent byte comparison for bearer tokens.
+pub fn constant_time_eq(a: str, b: str) -> bool {
+    let diff: u64 = if a.len() == b.len() { 0u64 } else { 1u64 }
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..n {
+        diff |= (a.byte(i) ^ b.byte(i)).to_u64()
+    }
+    diff == 0
+}
+
+/// Check `Authorization: Bearer TOKEN` (scheme compared ASCII-insensitively).
+/// Rejects missing, multi-space-free, non-ASCII or trailing control variants.
+pub fn authorization_ok(value: str, expected: str) -> bool {
+    let sp = try { value.find(" ") ? } catch { std.NotFound { .. } => return false }
+    if sp == 0 { return false }
+    let scheme = value[0..sp]
+    if !scheme.eq_ignore_ascii_case("bearer") { return false }
+    let token = value[sp + 1..]
+    if !token_acceptable(token) { return false }
+    constant_time_eq(token, expected)
+}
+
+/// Check a raw x-api-key header value (Anthropic clients).
+pub fn api_key_ok(value: str, expected: str) -> bool {
+    if !token_acceptable(value) { return false }
+    constant_time_eq(value, expected)
+}
+
+/// Both credential headers are accepted; whichever is present must match. At least one
+/// header is required (mirrors Rust authorized, single value per header).
+pub fn credentials_ok(auth: Option<str>, api_key: Option<str>, expected: str) -> bool {
+    let saw = false
+    let ok = true
+    match auth {
+        .Some(value) => {
+            saw = true
+            if !authorization_ok(value, expected) { ok = false }
+        }
+        .None => {}
+    }
+    match api_key {
+        .Some(value) => {
+            saw = true
+            if !api_key_ok(value, expected) { ok = false }
+        }
+        .None => {}
+    }
+    saw && ok
+}
+
+/// Loopback authority check matching Rust loopback_authority.
+pub fn loopback_authority(authority: str) -> bool {
+    if authority.len() == 0 { return false }
+    for i in 0..authority.len() {
+        let b = authority.byte(i)
+        if b == '@' || b == '/' || b == '?' || b == '#' || b < 33u8 || b > 126u8 { return false }
+    }
+    let host = ""
+    let port = ""
+    if authority.byte(0) == '[' {
+        let close = authority.find("]") ?? return false
+        let literal = authority[1u64..close].clone()
+        let ipv6 = std.sys.Ipv6Addr.parse(literal) ?? return false
+        if ipv6 != std.sys.Ipv6Addr.LOCALHOST { return false }
+        if close + 1u64 == authority.len() { return true }
+        if authority.byte(close + 1u64) != 58u8 { return false }
+        port = authority[close + 2u64..].clone()
+        host = "::1"
+    } else {
+        let colon = authority.find(":") ?? authority.len()
+        host = authority[0..colon].clone()
+        if colon < authority.len() {
+            port = authority[colon + 1u64..].clone()
+        }
+    }
+    if authority.ends_with(":") { return false }
+    if port.len() > 0 {
+        for i in 0..port.len() { if port.byte(i) < 48u8 || port.byte(i) > 57u8 { return false } }
+        let parsed = try { std.num.parse_u64(port)? } catch {
+            std.Malformed { .. } => return false,
+            std.Overflow { .. } => return false,
+        }
+        if parsed == 0u64 || parsed > 65535u64 { return false }
+    }
+    if host.eq_ignore_ascii_case("localhost") { return true }
+    if host == "::1" { return true }
+    let ipv4 = std.sys.Ipv4Addr.parse(host) ?? return false
+    ipv4.octets()[0] == 127u8
+}
+
+/// Browser Origin accepted for loopback HTTP/HTTPS origins only (Rust origin_allowed).
+pub fn origin_allowed(origin: str) -> bool {
+    let sep = origin.find("://") ?? return false
+    let scheme = origin[0..sep]
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") { return false }
+    let authority = origin[sep + 3u64..].clone()
+    if authority.contains("/") || authority.contains("?") || authority.contains("#") { return false }
+    loopback_authority(authority)
+}
+
+/// HTTP paths this server answers (for CORS preflight and routing).
+pub fn route_known(path: str) -> bool {
+    if path == "/" || path == "/health" || path == "/ready" || path == "/v1/models"
+        || path == "/v1/capabilities" || path == "/v1/chat/completions" || path == "/v1/messages"
+        || path == "/api/version" || path == "/api/tags" || path == "/api/ps" || path == "/api/show"
+        || path == "/api/chat" || path == "/api/generate" || path == "/v1/embeddings"
+        || path == "/api/embed" || path == "/api/embeddings" { return true }
+    path.starts_with("/v1/models/")
+}
+
+pub fn api_error(status: u16, kind: str, code: str, message: str, move param: Option<str>) -> llm_api.Error {
+    llm_api.Error {
+        message: message.clone(),
+        status,
+        kind: kind.clone(),
+        code: code.clone(),
+        param,
+    }
+}
+
+/// Stable errors owned by this server (authentication, overload and engine failures).
+pub fn auth_error() -> llm_api.Error {
+    api_error(401, "authentication_error", "invalid_api_key", "Invalid or missing bearer token", .None)
+}
+
+pub fn busy_error() -> llm_api.Error {
+    api_error(429, "server_error", "server_busy", "Another generation is already in progress", .None)
+}
+
+pub fn engine_unavailable_error() -> llm_api.Error {
+    api_error(503, "server_error", "engine_unavailable", "The local engine is unavailable; restart the server", .None)
+}
+
+pub fn engine_timeout_error() -> llm_api.Error {
+    api_error(504, "server_error", "engine_timeout", "The local engine did not finish within the turn deadline", .None)
+}
+
+pub fn engine_error(message: str) -> llm_api.Error {
+    let safe = sanitize_message(message, 512)
+    let text = if safe.len == 0 { "The local engine reported an error" } else { safe }
+    let out = "Local engine error: "
+    out.push(text)
+    api_error(502, "server_error", "engine_error", out, .None)
+}
+
+pub fn protocol_error(message: str) -> llm_api.Error {
+    let text = "Invalid response from the local engine: "
+    text.push(sanitize_message(message, 256))
+    api_error(502, "server_error", "engine_protocol_error", text, .None)
+}
+
+/// Bounded UTF-8-safe copy of an engine message for an API error.
+pub fn sanitize_message(message: str, limit: u64) -> str {
+    let trimmed = message.trim()
+    if trimmed.len() <= limit { return trimmed.clone() }
+    let end = trimmed.floor_char_boundary(limit)
+    let out = trimmed[0..end].clone()
+    out
+}
+
+/// Server-side compatibility checks that `llm_api` deliberately leaves to the server.
+/// The bridge supports one choice, no frequency penalty, initial
+/// system messages only, and a final user turn.
+pub fn validate_for_bridge(req: llm_api.ChatRequest, model_id: str, cfg: Config) -> () fails { llm_api.Error } {
+    if req.model != model_id {
+        fail llm_api.Error.model_not_found(req.model)
+    }
+    if req.n == 0u64 || req.n > 4u64 {
+        fail api_error(400, "invalid_request_error", "invalid_value", "The local engine supports n in 1..=4", .Some("n"))
+    }
+    if req.n > 1u64 && req.stream {
+        fail api_error(400, "invalid_request_error", "unsupported_feature", "Streaming with n > 1 is not supported", .Some("n"))
+    }
+    if req.frequency_penalty < -2.0 || req.frequency_penalty > 2.0 {
+        fail api_error(400, "invalid_request_error", "invalid_value", "frequency_penalty must be in [-2, 2]", .Some("frequency_penalty"))
+    }
+    let count = req.messages.len()
+    if count == 0 {
+        fail api_error(400, "invalid_request_error", "invalid_value", "messages must not be empty", .Some("messages"))
+    }
+    for i in 0..count {
+        let role = req.messages[i].role
+        let path = "messages[$i].role"
+        if role is llm_api.Role.Developer {
+            fail api_error(400, "invalid_request_error", "invalid_value", "The developer role is not supported by the local engine", .Some(path))
+        }
+        if role is llm_api.Role.System && i != 0 {
+            fail api_error(400, "invalid_request_error", "invalid_value", "Only the first message may have the system role", .Some(path))
+        }
+    }
+    let last = req.messages[count - 1].role
+    if last is llm_api.Role.User || last is llm_api.Role.Tool {
+        // Supported final turn.
+    } else {
+        fail api_error(400, "invalid_request_error", "invalid_value", "The final message must have the user or tool role", .Some("messages"))
+    }
+    let requested = req.token_limit(cfg.default_max_tokens)
+    if requested == 0 || requested > cfg.max_tokens_cap {
+        fail api_error(400, "invalid_request_error", "invalid_value", "max_tokens must be in 1..=${cfg.max_tokens_cap}", .Some("max_tokens"))
+    }
+}
+
+priv fn js_str(value: str) -> std.json.Value {
+    std.json.Value.Str { value: value.clone() }
+}
+
+// IDs are unique over one request, including prior assistant turns. Ollama
+// also accepts name-only replies. Bind these to the earliest matching call
+// still pending in the current turn, as Nano needs IDs to order the replies.
+priv struct ToolHistory {
+    names: Map<str, str> = Map.new<str, str>()
+    pending: Vec<str> = []
+    ollama: bool
+}
+
+// Six enclosing containers in the bridge request, with a total limit of 96.
+priv const TOOL_ARGUMENT_DEPTH: u64 = 90
+
+priv fn history_arguments(f: view std.json.Value, path: str) -> std.json.Value fails { llm_api.Error } {
+    let .Some(args) = f.get_view("arguments") else { return std.json.object().finish() }
+    if args.is_null() { return std.json.object().finish() }
+    if args.is_object() { return args.to_owned() }
+    if args.as_str() is .Some(raw) {
+        if raw.trim().is_empty() { return std.json.object().finish() }
+        let parsed = try { std.json.decode_value_bytes(std.bytes.of_str(raw), TOOL_ARGUMENT_DEPTH)? }
+            catch { std.json.Bad { .. } => fail bad_request("invalid_value", .Some(path.clone()), "invalid tool arguments JSON") }
+        if parsed.is_object() { return parsed }
+    }
+    fail bad_request("invalid_type", .Some(path.clone()), "tool arguments must be a JSON object")
+}
+
+priv fn ToolHistory.calls(mut h: ToolHistory, raw: str, index: u64) -> std.json.Value fails { llm_api.Error } {
+    let calls = try { std.json.decode_value_bytes(std.bytes.of_str(raw), 96)? }
+        catch { std.json.Bad { .. } => fail bad_request("invalid_value", .Some("messages[$index].tool_calls"), "invalid tool calls") }
+    let items = std.buf.new<std.json.Value>()
+    for i in 0..calls.len() {
+        let path = "messages[$index].tool_calls[$i]"
+        let .Some(call) = calls.at_view(i) else { fail bad_request("invalid_type", .Some(path), "invalid tool call") }
+        let id = match call.get_view("id") { .Some(v) => v.as_str() ?? "", .None => "" }
+        if id.is_empty() { fail bad_request("invalid_value", .Some(path), "each tool call requires an id") }
+        if h.names.contains_str(id) { fail bad_request("invalid_value", .Some(path), "duplicate tool call id") }
+        if call.get_view("type") is .Some(kind) && kind.as_str() != .Some("function") {
+            fail bad_request("invalid_value", .Some(path), "tool calls must have type function")
+        }
+        let .Some(f) = call.get_view("function") else { fail bad_request("invalid_type", .Some(path), "missing tool function") }
+        let name = match f.get_view("name") { .Some(v) => v.as_str() ?? "", .None => "" }
+        if name.is_empty() { fail bad_request("invalid_value", .Some(path), "each tool call requires a function name") }
+        let func = std.json.object()
+        func.push("name", js_str(name))
+        func.push("arguments", history_arguments(f, path)?)
+        let item = std.json.object()
+        item.push("id", js_str(id))
+        item.push("type", js_str("function"))
+        item.push("function", func.finish())
+        items.push(item.finish())
+        h.names.insert(id.clone(), name.clone())
+        if h.ollama { h.pending.push(id.clone()) }
+    }
+    std.json.Value.List { items }
+}
+
+priv fn ToolHistory.result(mut h: ToolHistory, message: llm_api.Message, index: u64) -> (Option<str>, Option<str>) fails { llm_api.Error } {
+    let id = message.tool_call_id.clone()
+    let name = message.name.clone()
+    if name is .Some(n) && n.is_empty() {
+        fail bad_request("invalid_value", .Some("messages[$index].name"), "tool result name cannot be empty")
+    }
+    for i in 0..h.pending.len() {
+        let cid = h.pending[i]
+        if cid.is_empty() { continue }
+        if id is .Some(explicit) {
+            if explicit != cid { continue }
+        } else {
+            let .Some(candidate) = h.names.lookup_str(cid) else { continue }
+            let .Some(n) = name else { continue }
+            if n != candidate { continue }
+            id = .Some(cid.clone())
+        }
+        h.pending[i] = ""
+        break
+    }
+    // A client may have trimmed away the original call. Preserve its own
+    // name in that case, but prefer the function that actually issued it.
+    if id is .Some(cid) && h.names.lookup_str(cid) is .Some(known) { name = .Some(known.clone()) }
+    (id, name)
+}
+
+priv fn message_json(message: llm_api.Message, index: u64, mut history: ToolHistory) -> std.json.Value fails { llm_api.Error } {
+    let m = std.json.object()
+    m.push("role", js_str(message.role.name()))
+    if message.reasoning_content is .Some(rc) { m.push("reasoning_content", js_str(rc)) }
+    if !message.image_urls.is_empty() {
+        let parts = std.buf.new<std.json.Value>()
+        let start = 0u64
+        for j in 0..(message.image_urls.len() + 1u64) {
+            let end = if j < message.image_offsets.len() { message.image_offsets[j] } else { message.content.len() }
+            if end > start {
+                let tp = std.json.object()
+                tp.push("type", js_str("text"))
+                tp.push("text", js_str(message.content[start..end].clone()))
+                parts.push(tp.finish())
+                start = end
+            }
+            if j == message.image_urls.len() { break }
+            let iu = std.json.object()
+            iu.push("url", js_str(message.image_urls[j]))
+            let ip = std.json.object()
+            ip.push("type", js_str("image_url"))
+            ip.push("image_url", iu.finish())
+            parts.push(ip.finish())
+        }
+        m.push("content", std.json.Value.List { items: parts })
+    } else {
+        m.push("content", js_str(message.content))
+    }
+    if message.role is llm_api.Role.Tool {
+        let (id, name) = history.result(message, index)?
+        if id is .Some(tid) { m.push("tool_call_id", js_str(tid)) }
+        if name is .Some(nm) { m.push("name", js_str(nm)) }
+    } else {
+        history.pending.clear()
+        if message.tool_calls_json is .Some(tc) {
+            let calls = history.calls(tc, index)?
+            if calls.len() > 0u64 { m.push("tool_calls", calls) }
+        }
+    }
+    m.finish()
+}
+
+priv fn bridge_messages(req: llm_api.ChatRequest, wire: WireFormat) -> std.json.Value fails { llm_api.Error } {
+    let history = ToolHistory { ollama: wire is WireFormat.OllamaChat }
+    let items = std.buf.new<std.json.Value>()
+    for i in 0..req.messages.len() {
+        items.push(message_json(req.messages[i], i, mut history)?)
+    }
+    std.json.Value.List { items }
+}
+
+priv fn seed_bits(v: i64) -> u64 {
+    if v < 0i64 { 18446744073709551615u64 - (-(v + 1i64)).to_u64() } else { v.to_u64() }
+}
+
+/// Encode one bridge `generate` request line (without the trailing newline).
+priv fn generate_line_seed(req: llm_api.ChatRequest, request_id: str, cfg: Config, seed_override: Option<u64>, prompt: BridgePrompt) -> str {
+    let o = std.json.object()
+    o.push("type", js_str("generate"))
+    o.push("request_id", js_str(request_id))
+    o.push("prefill_progress", std.json.Value.Bool { value: true })
+    o.push("messages", prompt.messages)
+    o.push("temperature", std.json.Value.from_f64(req.temperature))
+    o.push("top_k", std.json.Value.from_u64(req.top_k))
+    o.push("top_p", std.json.Value.from_f64(req.top_p))
+    o.push("min_p", std.json.Value.from_f64(req.min_p))
+    o.push("repetition_penalty", std.json.Value.from_f64(req.repetition_penalty))
+    o.push("max_tokens", std.json.Value.from_u64(req.token_limit(cfg.default_max_tokens)))
+    let stops = std.buf.new<std.json.Value>()
+    for i in 0..req.stop.len() {
+        stops.push(js_str(req.stop[i]))
+    }
+    o.push("stop", std.json.Value.List { items: stops })
+    o.push("presence_penalty", std.json.Value.from_f64(req.presence_penalty))
+    o.push("frequency_penalty", std.json.Value.from_f64(req.frequency_penalty))
+    if seed_override is .Some(seed) { o.push("seed", std.json.Value.from_u64(seed)) }
+    else if req.seed is .Some(v) { o.push("seed", std.json.Value.from_u64(seed_bits(v))) }
+    if req.reasoning_effort is .Some(eff) {
+        o.push("reasoning_effort", js_str(eff))
+    }
+    if req.enable_thinking is .Some(et) {
+        o.push("enable_thinking", std.json.Value.Bool { value: et })
+    }
+    if req.preserve_thinking is .Some(pt) {
+        o.push("preserve_thinking", std.json.Value.Bool { value: pt })
+    }
+    if prompt.tools is .Some(v) { o.push("tools", v) }
+    if prompt.choice is .Some(c) { o.push("tool_choice", js_str(c)) }
+    if req.parallel_tool_calls is .Some(ptc) {
+        o.push("parallel_tool_calls", std.json.Value.Bool { value: ptc })
+    }
+    if req.response_format_json is .Some(rf) {
+        if (try { Option<std.json.Value>.Some(std.json.decode_value_bytes(std.bytes.of_str(rf), 96)?) } catch { std.json.Bad { .. } => Option<std.json.Value>.None }) is .Some(v) {
+            o.push("response_format", v)
+        }
+    }
+    if req.logit_bias_json is .Some(lb) {
+        if (try { Option<std.json.Value>.Some(std.json.decode_value_bytes(std.bytes.of_str(lb), 16)?) } catch { std.json.Bad { .. } => Option<std.json.Value>.None }) is .Some(v) {
+            o.push("logit_bias", v)
+        }
+    }
+    let cache_id = http_cache_owner(req)
+    if cache_id.len() > 0u64 {
+        o.push("reuse_prompt_cache", std.json.Value.Bool { value: true })
+        o.push("conversation_id", js_str(cache_id))
+    } else {
+        o.push("reuse_prompt_cache", std.json.Value.Bool { value: false })
+    }
+    std.json.encode<std.json.Value>(o.finish())
+}
+
+priv fn fnv1a_push_str(h: u64, s: str) -> u64 {
+    let x = h
+    for i in 0..s.len() {
+        x = (x ^ s.byte(i).to_u64()).wrapping_mul(1099511628211u64)
+    }
+    (x ^ 0xffu64).wrapping_mul(1099511628211u64)
+}
+
+priv fn hex_u64(v: u64) -> str {
+    let hex = "0123456789abcdef"
+    let out = ""
+    let shift = 60u64
+    loop {
+        let nibble = (v >> shift) & 15u64
+        out.push(hex[nibble..nibble + 1u64].clone())
+        if shift == 0u64 { break }
+        shift -= 4u64
+    }
+    out
+}
+
+/// Derive a safe, bounded conversation scope for cross-turn prefix cache reuse.
+/// Isolates by model, user, explicit `prompt_cache_key` (or initial prompt turn),
+/// and never shares cache across different users or models.
+pub fn http_cache_owner(req: llm_api.ChatRequest) -> str {
+    if req.messages.is_empty() { return "" }
+    let h = 14695981039346656037u64
+    h = fnv1a_push_str(h, req.model)
+    // The parser rejects empty user IDs. Any nonempty sentinel, including
+    // "anon", could also name a real user sharing the same prompt cache key.
+    h = fnv1a_push_str(h, req.user ?? "")
+    match req.prompt_cache_key {
+        .Some(k) if k.len() > 0u64 => {
+            h = fnv1a_push_str(h, "key")
+            h = fnv1a_push_str(h, k)
+        }
+        _ => {
+            h = fnv1a_push_str(h, "msg0")
+            h = fnv1a_push_str(h, req.messages[0].role.name())
+            h = fnv1a_push_str(h, req.messages[0].content)
+            if req.messages.len() > 1u64 && req.messages[0].role is llm_api.Role.System {
+                h = fnv1a_push_str(h, "msg1")
+                h = fnv1a_push_str(h, req.messages[1].role.name())
+                h = fnv1a_push_str(h, req.messages[1].content)
+            }
+        }
+    }
+    let out = "http:"
+    out.push(hex_u64(h))
+    out
+}
+
+/// A request id is non-empty and at most 512 bytes (mirrors the bridge contract).
+pub fn request_id_valid(id: str) -> bool {
+    id.len() > 0 && id.len() <= 512
+}
+
+/// Measured by the bridge. Older bridges may omit both timings.
+pub struct EvalTimes {
+    pub prefill: Option<u64> = .None
+    pub decode: Option<u64> = .None
+}
+
+priv fn optional_ns(stats: std.json.Value, key: str) -> Option<u64> fails { ProtocolError } {
+    if stats.get_view(key) is .None { return .None }
+    .Some(event_u64(stats, key)?)
+}
+
+/// Decoded bridge event. Fields mirror the real `lfm3_blood bridge` JSONL protocol.
+pub enum BridgeEvent {
+    Loading
+    Ready { bridge_protocol: u64 }
+    ContextUsage { request_id: str, used_tokens: u64, context_limit: u64 }
+    Delta { request_id: str, phase: str, text: str }
+    Complete {
+        request_id: str,
+        usage: llm_api.Usage,
+        stop_reason: str,
+        assistant_context: str,
+        times: EvalTimes,
+        stop_sequence: Option<str>,
+        tool_calls_json: Option<str>,
+        visible_content: Option<str>,
+    }
+    Progress { request_id: str, keepalive: bool }
+    Cancelled { request_id: str }
+    Error { request_id: Option<str>, message: str }
+}
+
+/// Bridge protocol violation with a short diagnostic.
+pub struct ProtocolError {
+    pub message: str,
+}
+
+priv fn bad(move message: str) -> ProtocolError {
+    ProtocolError { message }
+}
+
+priv fn event_str(value: view std.json.Value, key: str) -> str fails { ProtocolError } {
+    let .Some(field) = value.get_view(key) else { fail bad("missing string field '$key'") }
+    let .Some(text) = field.as_str() else { fail bad("field '$key' must be a string") }
+    text.clone()
+}
+
+priv fn event_u64(value: view std.json.Value, key: str) -> u64 fails { ProtocolError } {
+    let .Some(field) = value.get_view(key) else { fail bad("missing integer field '$key'") }
+    let .Some(number) = field.as_u64() else { fail bad("field '$key' must be an unsigned integer") }
+    number
+}
+
+priv fn event_req_id(value: view std.json.Value) -> str fails { ProtocolError } {
+    let id = event_str(value, "request_id")?
+    if !request_id_valid(id) { fail bad("request_id is empty or exceeds 512 bytes") }
+    id
+}
+
+// Engine call IDs start over at call_0 on every generation. Scope them to
+// the server instance and request sequence (also per choice). Validate
+// arguments here before any wire adapter can embed them as raw JSON.
+priv fn event_tool_calls(value: view std.json.Value, request_id: str, reason: str, scope: u64) -> Option<str> fails { ProtocolError } {
+    let calls = value.get_view("tool_calls")
+    if calls is .Some(v) && !v.is_null() && !v.is_array() { fail bad("tool_calls must be an array") }
+    let present = calls is .Some(v) && v.is_array() && v.len() > 0u64
+    if present != (reason == "tool_calls") { fail bad("tool_calls do not match stop_reason") }
+    if !present { return .None }
+    let .Some(items) = calls else { return .None }
+    let seq = if request_id.starts_with("trellis-") { request_id[8u64..] } else { request_id }
+    let out = std.buf.new<std.json.Value>()
+    for i in 0..items.len() {
+        let .Some(item) = items.at_view(i) else { fail bad("missing tool call") }
+        if item.get_view("type") is .Some(kind) && kind.as_str() != .Some("function") { fail bad("invalid tool call type") }
+        let .Some(f) = item.get_view("function") else { fail bad("missing tool function") }
+        let name = event_str(f, "name")?
+        if name.is_empty() { fail bad("missing tool name") }
+        let .Some(args) = f.get_view("arguments") else { fail bad("missing tool arguments") }
+        let arguments = if args.as_str() is .Some(raw) { raw.clone() }
+            else if args.is_object() { jval(args.to_owned()) }
+            else { fail bad("tool arguments must be a JSON object") }
+        let parsed = try { std.json.decode_value_bytes(std.bytes.of_str(arguments), TOOL_ARGUMENT_DEPTH)? }
+            catch { std.json.Bad { .. } => fail bad("invalid or overly nested JSON in tool arguments") }
+        if !parsed.is_object() { fail bad("tool arguments must be a JSON object") }
+        let func = std.json.object()
+        func.push("name", js_str(name))
+        func.push("arguments", js_str(arguments))
+        let call = std.json.object()
+        call.push("id", js_str("call_${scope}_${seq}_$i"))
+        call.push("type", js_str("function"))
+        call.push("function", func.finish())
+        out.push(call.finish())
+    }
+    .Some(jval(std.json.Value.List { items: out }))
+}
+
+/// Parse one complete JSONL bridge event. Unknown event types and missing fields
+/// are rejected so a desynchronised child cannot be mistaken for a valid turn.
+pub fn parse_event(line: str) -> BridgeEvent fails { ProtocolError } {
+    parse_scoped_event(line, 0u64)?
+}
+
+priv fn parse_scoped_event(line: str, scope: u64) -> BridgeEvent fails { ProtocolError } {
+    let value = try {
+        std.json.decode_value_bytes(std.bytes.of_str(line), 96)?
+    } catch {
+        std.json.Bad { .. } => fail bad("event is not valid JSON"),
+    }
+    let kind = event_str(value, "type")?
+    if kind == "loading" {
+        return BridgeEvent.Loading
+    }
+    if kind == "ready" {
+        let protocol = event_u64(value, "bridge_protocol")?
+        if protocol != 1u64 { fail bad("unsupported bridge_protocol $protocol") }
+        return BridgeEvent.Ready { bridge_protocol: protocol }
+    }
+    if kind == "context_usage" {
+        let request_id = event_req_id(value)?
+        let used_tokens = event_u64(value, "used_tokens")?
+        let context_limit = event_u64(value, "context_limit")?
+        if context_limit == 0u64 || used_tokens > context_limit {
+            fail bad("context_usage values are inconsistent")
+        }
+        return BridgeEvent.ContextUsage { request_id, used_tokens, context_limit }
+    }
+    if kind == "delta" {
+        let request_id = event_req_id(value)?
+        let phase = event_str(value, "phase")?
+        let text = event_str(value, "text")?
+        return BridgeEvent.Delta { request_id, phase, text }
+    }
+    if kind == "generation_mode" || kind == "generation_status" || kind == "tool_start" || kind == "tool_result" {
+        let request_id = event_req_id(value)?
+        return BridgeEvent.Progress { request_id, keepalive: kind == "generation_status" }
+    }
+    if kind == "complete" {
+        let request_id = event_req_id(value)?
+        let .Some(stats) = value.get_view("stats") else { fail bad("complete is missing stats") }
+        let prompt_tokens = event_u64(stats, "prompt_tokens")?
+        let generated_tokens = event_u64(stats, "generated_tokens")?
+        if prompt_tokens == 0u64 { fail bad("complete requires a nonzero prompt token count") }
+        let usage = llm_api.Usage.new(prompt_tokens, generated_tokens)
+        // Older bridges may omit this optional counter. A cache hit is
+        // always a subset of the prompt, including for a fully cached turn.
+        if stats.get_view("cached_prompt_tokens") is .Some(field) && field.as_u64() is .Some(n) {
+            usage.cached_prompt_tokens = if n > prompt_tokens { prompt_tokens } else { n }
+        }
+        let stop_reason = event_str(value, "stop_reason")?
+        let assistant_context = event_str(value, "assistant_context")?
+        let stop_sequence: Option<str> = if value.get_view("stop_sequence") is .Some(field) {
+            match field.as_str() {
+                .Some(text) => if text.len() == 0u64 { Option.None } else { Option.Some(text.clone()) },
+                .None => Option.None,
+            }
+        } else { Option.None }
+        let tool_calls_json = event_tool_calls(value, request_id, stop_reason, scope)?
+        let visible_content: Option<str> = if value.get_view("visible_content") is .Some(vc) {
+            match vc.as_str() { .Some(s) => .Some(s.clone()), .None => .None }
+        } else { .None }
+        return BridgeEvent.Complete {
+            request_id,
+            usage,
+            stop_reason,
+            times: EvalTimes { prefill: optional_ns(stats, "prefill_ns")?, decode: optional_ns(stats, "decode_ns")? },
+            assistant_context,
+            stop_sequence,
+            tool_calls_json,
+            visible_content,
+        }
+    }
+    if kind == "cancelled" {
+        return BridgeEvent.Cancelled { request_id: event_req_id(value)? }
+    }
+    if kind == "error" {
+        let message = event_str(value, "message")?
+        let id: Option<str> = if value.get_view("request_id") is .Some(_) {
+            let rid = event_str(value, "request_id")?
+            if rid.len() == 0 { Option.None } else { Option.Some(rid) }
+        } else { Option.None }
+        return BridgeEvent.Error { request_id: id, message }
+    }
+    fail bad("unsupported bridge event type '$kind'")
+}
+
+/// How one bridge event advances the active turn.
+pub enum TurnStep {
+    Continue { text: Option<str> }
+    Complete
+    EngineError { error: llm_api.Error }
+    ProtocolError { error: llm_api.Error }
+}
+
+/// Accumulates one generation turn and validates ordering/integrity.
+pub struct Turn {
+    pub request_id: str
+    pub completion_id: str
+    pub model: str
+    pub created: u64
+    pub include_usage: bool
+    pub text: str
+    pub max_tokens: u64 = std.u64.MAX
+    pub finish_reason: Option<llm_api.FinishReason>
+    pub times: EvalTimes
+    pub stop_sequence: Option<str>
+    pub usage: llm_api.Usage
+    pub expect_think: bool
+    pub explicit_thinking: str = ""
+    pub last_thinking: bool = false
+    pub filter: ThinkingFilter = ThinkingFilter {}
+    pub blocks: MessageBlocks = MessageBlocks {}
+    pub schema: Option<std.json.Value> = .None
+    pub tool_calls_json: Option<str>
+    pub visible_content: Option<str>
+    pub done: bool
+}
+
+/// Create a fresh turn with deterministic ids supplied by the server.
+pub fn Turn.new(move request_id: str, move completion_id: str, move model: str, created: u64, include_usage: bool) -> Turn {
+    Turn {
+        request_id,
+        completion_id,
+        model,
+        created,
+        include_usage,
+        text: "",
+        finish_reason: Option.None,
+        times: EvalTimes {},
+        stop_sequence: Option.None,
+        usage: llm_api.Usage.new(0u64, 0u64),
+        expect_think: false,
+        tool_calls_json: .None,
+        visible_content: .None,
+        done: false,
+    }
+}
+
+/// Apply one bridge event to `turn`. On `.Complete` the turn holds final usage and finish reason.
+pub fn Turn.apply(mut turn: Turn, event: BridgeEvent) -> TurnStep {
+    if turn.done { return TurnStep.ProtocolError { error: protocol_error("event arrived after complete") } }
+    match event {
+        BridgeEvent.Loading => TurnStep.ProtocolError { error: protocol_error("loading event arrived during a turn") },
+        BridgeEvent.Ready { .. } => TurnStep.ProtocolError { error: protocol_error("ready event arrived during a turn") },
+        BridgeEvent.Progress { request_id, .. } => {
+            if request_id != turn.request_id {
+                return TurnStep.ProtocolError { error: protocol_error("request_id mismatch in progress event") }
+            }
+            TurnStep.Continue { text: Option.None }
+        },
+        BridgeEvent.ContextUsage { request_id, used_tokens: _, context_limit: _ } => {
+            if request_id != turn.request_id {
+                return TurnStep.ProtocolError { error: protocol_error("request_id mismatch in context_usage") }
+            }
+            TurnStep.Continue { text: Option.None }
+        },
+        BridgeEvent.Delta { request_id, phase, text } => {
+            if request_id != turn.request_id {
+                return TurnStep.ProtocolError { error: protocol_error("request_id mismatch in delta") }
+            }
+            if phase != "answer" && phase != "thinking" {
+                return TurnStep.ProtocolError { error: protocol_error("unsupported delta phase '$phase'") }
+            }
+            if turn.text.len() + turn.explicit_thinking.len() + text.len() > 16777216u64 {
+                return TurnStep.ProtocolError { error: protocol_error("response exceeds 16 MiB") }
+            }
+            turn.last_thinking = phase == "thinking"
+            if turn.last_thinking { turn.explicit_thinking.push(text) }
+            else { turn.text.push(text) }
+            if text.len() == 0 {
+                TurnStep.Continue { text: Option.None }
+            } else {
+                TurnStep.Continue { text: Option.Some(text.clone()) }
+            }
+        },
+        BridgeEvent.Complete { request_id, usage, stop_reason, assistant_context, stop_sequence, times, tool_calls_json, visible_content } => {
+            if request_id != turn.request_id {
+                return TurnStep.ProtocolError { error: protocol_error("request_id mismatch in complete") }
+            }
+            if assistant_context != turn.text {
+                return TurnStep.ProtocolError { error: protocol_error("complete text does not match streamed deltas") }
+            }
+            let finish: llm_api.FinishReason = if stop_reason == "tool_calls" {
+                llm_api.FinishReason.ToolCalls
+            } else if stop_reason == "stop" || stop_reason == "eos" || stop_reason == "stop_sequence" {
+                llm_api.FinishReason.Stop
+            } else if stop_reason == "length" || stop_reason == "max_tokens" || stop_reason == "context_full" {
+                llm_api.FinishReason.Length
+            } else {
+                return TurnStep.ProtocolError { error: protocol_error("unsupported stop_reason '$stop_reason'") }
+            }
+            if usage.completion_tokens > turn.max_tokens {
+                return TurnStep.ProtocolError { error: protocol_error("complete exceeded the requested token limit") }
+            }
+            turn.times = times
+            turn.usage = usage
+            turn.finish_reason = Option.Some(finish)
+            turn.stop_sequence = stop_sequence.clone()
+            turn.tool_calls_json = tool_calls_json.clone()
+            turn.visible_content = visible_content.clone()
+            turn.done = true
+            TurnStep.Complete
+        },
+        BridgeEvent.Cancelled { request_id } => {
+            if request_id != turn.request_id {
+                return TurnStep.ProtocolError { error: protocol_error("request_id mismatch in cancelled") }
+            }
+            TurnStep.EngineError { error: engine_error("generation was cancelled") }
+        },
+        BridgeEvent.Error { request_id, message } => {
+            match request_id {
+                .Some(id) => if id != turn.request_id {
+                    return TurnStep.ProtocolError { error: protocol_error("request_id mismatch in error") }
+                },
+                .None => {}
+            }
+            TurnStep.EngineError { error: engine_error(message) }
+        },
+    }
+}
+
+/// Final `llm_api.Completion` from a completed turn (assumes `turn.done`).
+pub fn Turn.completion(turn: Turn) -> llm_api.Completion {
+    let raw = match turn.visible_content.clone() {
+        .Some(vc) => vc,
+        .None => turn.text.clone(),
+    }
+    let (reasoning, visible) = if turn.explicit_thinking.is_empty() {
+        split_thinking(raw, turn.expect_think && turn.schema is .None)
+    } else { (Option.Some(turn.explicit_thinking.clone()), raw) }
+    if turn.blocks.omit && reasoning is .Some(_) { reasoning = .Some("") }
+    let choices: Vec<llm_api.Choice> = []
+    choices.push(llm_api.Choice {
+        index: 0u64,
+        content: visible,
+        finish_reason: turn.finish_reason ?? llm_api.FinishReason.Stop,
+        reasoning_content: reasoning,
+        tool_calls_json: turn.tool_calls_json.clone(),
+    })
+    llm_api.Completion.new(turn.completion_id.clone(), turn.created, turn.model.clone(), choices, turn.usage)
+}
+
+/// SSE frame carrying one arbitrary pre-serialized JSON object (for mid-stream errors).
+pub fn sse_json_data(json: str) -> str {
+    let out = "data: "
+    out.push(json)
+    out.push("\n\n")
+    out
+}
+
+/// Optionally append an error envelope and always append `[DONE]`.
+pub fn sse_error_tail(error: llm_api.Error) -> str {
+    let out = sse_json_data(error.json())
+    out.push(llm_api.done_sse())
+    out
+}

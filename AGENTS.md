@@ -1,4 +1,4 @@
-# MLXL3 — consignes pour les agents
+# Trellis — consignes pour les agents
 
 Ces règles s'appliquent à tout le dépôt, y compris aux scripts de benchmark,
 tests, harnais de preuve, packaging et workflows CI. Préserver les modifications
@@ -122,22 +122,20 @@ uniquement pour remplir le journal, ni publier sans demande de l'utilisateur.
   Sauvegarder les échecs avec un état explicite ; ne jamais laisser un rapport
   partiel annoncer une validation complète ou `parity: true` après divergence.
 
-## Vérification formelle et Kani
+## Vérification formelle
 
-- **Pour les changements Rust, tenter Kani sur l'implémentation réelle.**
-  Ajouter ou adapter un harnais `#[kani::proof]` pour les propriétés touchées :
-  bornes, arithmétique, formes, budgets, offsets, acceptation et transitions
-  d'état selon le changement. Une compilation ou des tests seuls ne remplacent
-  pas cette tentative.
-- Utiliser des entrées symboliques ; limiter `kani::assume` aux préconditions
-  réellement garanties par les appelants. Vérifier la portée des hypothèses et
-  utiliser `kani::cover!` pour les branches/cas importants. Garder les assertions
-  d'unwinding ; documenter les domaines et bornes de boucles/récursion.
-- Exécuter d'abord le harnais ciblé, puis la suite pertinente du package lorsque
-  praticable. Le dépôt utilise notamment `cargo kani --lib --no-default-features`
-  pour les contrats CPU. Inspecter les obligations individuelles, couvertures,
-  assertions inatteignables, fonctionnalités non prises en charge et timeouts.
-  Ne pas réduire le domaine ou ajouter un stub injustifié pour obtenir du vert.
+- Le bureau et le serveur utilisent Blood 0.0.23. Les commandes de préparation
+  et de vérification figurent dans [le guide de build](docs/BUILD_AND_LICENSES.md).
+  Vérifier la révision du compilateur avant les tests. Isoler les profils,
+  les magasins Blood et les fichiers temporaires.
+- Pour Blood et Metal, identifier les preuves disponibles dans `tools/proofs/`.
+  Vérifier que les harnais correspondent aux chemins et constantes du code livré.
+  Tester les invariants dans le langage du produit et exécuter les contrôles
+  instrumentés pertinents. Distinguer une borne sur les adresses de la correction
+  numérique du kernel. Documenter les tailles, débordements, hypothèses,
+  couvertures et limites. Ne pas réduire un domaine pour obtenir du vert.
+- Pour toute intervention sur une ancienne révision Rust, tenter Kani sur
+  l’implémentation réelle et conserver les assertions de déroulage.
 - Pour C/C++, Python et les autres langages, tenter le vérificateur source le
   plus fort praticable décrit par le skill (par exemple CBMC ou CrossHair),
   avec le vrai contexte de compilation et des abstractions explicites.
@@ -147,15 +145,15 @@ uniquement pour remplir le journal, ni publier sans demande de l'utilisateur.
   conserver le harnais utile, la commande et le diagnostic ; marquer la propriété
   **non vérifiée**. Un timeout n'est ni un succès ni un contre-exemple. Distinguer
   preuve déductive, model checking borné, recherche symbolique, exploration
-  exhaustive finie et tests échantillonnés. Une preuve CPU ne prouve pas MLX,
+  exhaustive finie et tests échantillonnés. Une preuve CPU ne prouve pas le GPU,
   Metal, l'allocateur, la concurrence ou la génération complète.
 
 ## Contrôles locaux et CI
 
 - Exécuter les contrôles applicables de format, lint strict, types, compilation,
   tests ciblés et suite pertinente complète. Vérifier la variante réellement
-  livrée ; pour le moteur, un build sans `mlx,chat` ne valide pas la FFI MLX.
-  Consulter `Cargo.toml`, les scripts et workflows actuels avant d'utiliser une
+  livrée avec les paquets épinglés dans `tools/build/blood-deps.lock`.
+  Consulter les Makefiles, les scripts et workflows actuels avant d'utiliser une
   ancienne commande de documentation. Un test ignoré, sauté ou absent reste
   non exécuté et doit être indiqué.
 - Les tests nécessitant un GPU Apple physique doivent être sélectionnés

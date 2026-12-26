@@ -1,0 +1,262 @@
+/// Integrity-checked resumable transfers for the app and independent engine.
+namespace trellis
+
+struct UpdateJob {
+    release: UpdateRelease = UpdateRelease {}
+    kind: str = ""
+    phase: str = ""
+    pending: str = ""
+    file: str = ""
+    handle: u32 = 0u32
+    started: u64 = 0u64
+}
+
+fn updater_root(s: App) -> str {
+    let dir = mac_parent_dir(s.store_path)
+    if !dir.starts_with("/") || dir.is_empty() { return "" }
+    "$dir/Updates"
+}
+
+priv fn updater_bundle_path(path: str) -> str {
+    let suffix = "/Contents/MacOS/trellis"
+    if !path.starts_with("/") || !path.ends_with(suffix) { return "" }
+    let app = path[0u64..path.len() - suffix.len()].clone()
+    if !app.ends_with(".app") || app.starts_with("/Volumes/") || app.contains("/AppTranslocation/") { return "" }
+    app
+}
+
+fn updater_safe_to_exit(s: App) -> bool {
+    !s.readonly && !s.busy && !s.serving && !s.submitted && !s.hf_dl.active && !s.pkg_dl.active
+        && !s.dictating && s.pending_attach_audio.is_empty() && !s.compare.running && !s.update_checking && !s.update_bundle.is_empty()
+        && !s.image.running && !s.svg.running && !s.calib_running && s.quant.active.is_empty()
+        && !s.bash_proc.active && s.capture.request.is_empty() && s.pending_documents.is_empty()
+}
+
+priv fn updater_directory(path: str) -> bool needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.lstat(path)? } catch { std.sys.IoError { .. } => return false }
+    st.kind is .Dir
+}
+
+priv fn updater_engine_file(path: str) -> bool needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.lstat(path)? } catch { std.sys.IoError { .. } => return false }
+    st.kind is .File && st.len > 0u64 && (st.mode & 0o100u16) != 0u16
+}
+
+/// The override can point only to a fixed profile location. Never select
+/// an unverified, obsolete or partial engine in place of the bundled one.
+fn updater_restore(mut s: App) needs { std.sys.Host, MacSys } {
+    s.update_bundle = updater_bundle_path(std.sys.Process.self_path() ?? "")
+    let root = updater_root(s)
+    if root.is_empty() || s.update_bundle.is_empty() || !updater_directory(root) { return }
+    let status = mac_read_bounded_str("$root/state", 128u64) ?? ""
+    let version = if updater_directory("$root/engine") {
+        mac_read_bounded_str("$root/engine/version", 64u64) ?? ""
+    } else { "" }
+    if updater_version_gt(version, UPDATER_CURRENT_VERSION) {
+        let sha = mac_read_bounded_str("$root/engine/sha", 128u64) ?? ""
+        let hex = sha.trim().clone()
+        let path = "$root/engine/lfm3_blood"
+        if updater_engine_file(path) && updater_valid_digest("sha256:$hex") && mac_hf_verify_file(path, 0u64, hex) {
+            s.engine_path = path
+            s.update_engine_version = version
+        } else {
+            s.update_status = tr(s, "Moteur non vérifié. Moteur intégré utilisé.", "Engine verification failed. Using the bundled engine.")
+        }
+    }
+    if status == "restored" {
+        s.update_status = tr(s, "Relance impossible. Version précédente restaurée.", "Relaunch failed. Previous version restored.")
+    } else if status == "recovery-failed" {
+        s.update_status = tr(s, "Restauration impossible. La sauvegarde a été conservée.", "Recovery failed. The backup has been kept.")
+    } else if status == "failed" {
+        s.update_status = tr(s, "Échec de l’installation. Version actuelle conservée.", "Installation failed. Current version kept.")
+    } else if status.starts_with("launch-") {
+        s.update_status = tr(s, "Mise à jour installée.", "Update installed.")
+    }
+}
+
+fn updater_healthy(s: App) needs { std.sys.Fs } {
+    let root = updater_root(s)
+    if root.is_empty() || s.update_bundle.is_empty() || !updater_directory(root) { return }
+    let status = mac_read_bounded_str("$root/state", 128u64) ?? ""
+    if status == "launch-app-$UPDATER_CURRENT_VERSION" || status == "launch-engine-${s.update_engine_version}" {
+        let _ = try { std.sys.Fs.write_atomic("$root/healthy", b"ok")?; true } catch { std.sys.IoError { .. } => false }
+    }
+}
+
+/// UI events are pure state transitions. Native actions run on the next sync.
+fn updater_action(mut s: App, key: str, value: str) -> bool {
+    if key == "channel" {
+        if s.update_checking || !s.update_job.phase.is_empty() { return true }
+        if value != s.prefs.channel {
+            s.update_app = .None
+            s.update_engine = .None
+            s.update_badge = false
+            s.update_status = ""
+            s.update_version = ""
+        }
+        return false
+    }
+    if key == "check_updates" { return !s.update_job.phase.is_empty() }
+    if key != "update_action" { return false }
+    if s.readonly || s.update_checking || !s.update_job.pending.is_empty() { return true }
+    let phase = s.update_job.phase.clone()
+    if phase.is_empty() && (value == "app" || value == "engine") {
+        let selected = if value == "app" { s.update_app.clone() } else { s.update_engine.clone() }
+        let .Some(release) = selected else { return true }
+        if release.beta && s.prefs.channel != "beta" { return true }
+        let root = updater_root(s)
+        if root.is_empty() || s.update_bundle.is_empty() {
+            s.update_status = tr(s, "Lancez l’application installée pour continuer.", "Open the installed app to continue.")
+            return true
+        }
+        let file = "$root/${release.asset.name}"
+        s.update_job = UpdateJob { release, kind: value.clone(), phase: "paused", pending: "resume", file }
+    } else if (value == "pause" && phase == "download") || (value == "resume" && phase == "paused")
+        || (value == "cancel" && (phase == "download" || phase == "paused" || phase == "verified"))
+        || (value == "install" && phase == "verified" && updater_safe_to_exit(s)) {
+        s.update_job.pending = value.clone()
+    }
+    true
+}
+
+fn updater_stop(mut s: App, discard: bool) needs { MacSys, std.sys.Fs } {
+    if s.update_job.handle != 0u32 {
+        if discard { MacSys.https_cancel(s.update_job.handle) }
+        else { MacSys.https_pause(s.update_job.handle) }
+        s.update_job.handle = 0u32
+    }
+    if discard && !s.update_job.file.is_empty() && updater_directory(updater_root(s)) {
+        let file = s.update_job.file.clone()
+        for path in [file.clone(), "$file.part"] {
+            let _ = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+        }
+    }
+    if discard { s.update_job = UpdateJob {} }
+    else if s.update_job.phase == "download" {
+        s.update_job.phase = "paused"
+    }
+}
+
+priv fn updater_verify(mut s: App, partial: bool) needs { MacSys, std.sys.Fs } {
+    let file = s.update_job.file.clone()
+    let path = if partial { "$file.part" } else { file.clone() }
+    let release = s.update_job.release.clone()
+    let complete = try {
+        let st = std.sys.Fs.lstat(path)?
+        st.kind is .File && st.nlink == 1u64 && st.len == release.asset.size
+    } catch { std.sys.IoError { .. } => false }
+    let buf = Vec.filled<u8>(64u64, 0u8)
+    let n = if complete { MacSys.sha256_file(path, mut buf.slice_mut(0u64, 64u64)) } else { 0u64 }
+    let got = std.text.from_utf8_slice(buf.slice(0u64, 64u64)) ?? ""
+    if n != 64u64 || !updater_verify_download(release, got).is_empty() {
+        updater_stop(mut s, true)
+        s.update_status = tr(s, "Taille ou empreinte SHA-256 invalide. Téléchargez de nouveau.", "Invalid size or SHA-256. Download again.")
+        return
+    }
+    if partial {
+        let published = try { std.sys.Fs.rename(path, file)?; true } catch { std.sys.IoError { .. } => false }
+        if !published {
+            s.update_job.phase = "paused"
+            s.update_status = tr(s, "Renommage impossible. Fichier vérifié conservé.", "Rename failed. Verified download retained.")
+            return
+        }
+    }
+    s.update_job.phase = "verified"
+    s.update_status = tr(s, "Empreinte SHA-256 vérifiée.", "SHA-256 verified.")
+}
+
+/// Returns the next network offset only when the local payload is incomplete.
+priv fn updater_prepare_download(mut s: App) -> Option<u64> needs { MacSys, std.sys.Fs } {
+    let root = updater_root(s)
+    let file = s.update_job.file.clone()
+    let release = s.update_job.release.clone()
+    let asset = release.asset
+    let ok = try { std.sys.Fs.make_dir_all(root)?; true } catch { std.sys.IoError { .. } => false }
+    if !ok || !updater_directory(root) || !updater_trusted_asset(asset.url, release.tag, asset.name) || !updater_valid_digest(asset.digest) {
+        updater_stop(mut s, true)
+        s.update_status = tr(s, "Téléchargement impossible. Vérifiez le dossier de l’application.", "Download failed. Check the application folder.")
+        return .None
+    }
+    if mac_hf_file_part_size(file) == asset.size {
+        updater_verify(mut s, false)
+        return .None
+    }
+    let part = mac_hf_file_part_size("$file.part")
+    if part == asset.size {
+        updater_verify(mut s, true)
+        return .None
+    }
+    let offset = if part < asset.size { part } else { 0u64 }
+    if MacSys.disk_free_bytes(root) < asset.size - offset {
+        s.update_status = tr(s, "Espace disque insuffisant.", "Not enough disk space.")
+        return .None
+    }
+    .Some(offset)
+}
+
+priv fn updater_resume(mut s: App) needs { MacSys, std.sys.Fs } {
+    let .Some(offset) = updater_prepare_download(mut s) else { return }
+    let asset = s.update_job.release.asset
+    let handle = MacSys.https_start_range(asset.url, "", s.update_job.file, asset.size, offset)
+    if handle == 0u32 {
+        s.update_status = tr(s, "Échec du téléchargement. Réessayez.", "Download failed. Try again.")
+        return
+    }
+    s.update_job.handle = handle
+    s.update_job.phase = "download"
+    s.update_status = tr(s, "Téléchargement en cours…", "Downloading…")
+}
+
+fn updater_poll(mut s: App) needs { MacSys, std.sys.Host } {
+    if s.update_job.phase.is_empty() { return }
+    let action = move s.update_job.pending
+    s.update_job.pending = ""
+    if action == "resume" { updater_resume(mut s); return }
+    if action == "pause" || action == "cancel" {
+        updater_stop(mut s, action == "cancel")
+        s.update_status = if action == "pause" { tr(s, "Téléchargement en pause.", "Download paused.") }
+            else { tr(s, "Téléchargement annulé.", "Download cancelled.") }
+        return
+    }
+    if action == "install" && s.update_job.phase == "verified" && updater_safe_to_exit(s) {
+        if updater_worker(updater_root(s), s.update_bundle, s.update_job) {
+            s.update_job.phase = "preparing"
+            s.update_job.started = std.perf.now_ns()
+            s.update_status = tr(s, "Vérification et préparation…", "Checking and preparing…")
+        } else {
+            s.update_status = tr(s, "Installation indisponible. Réessayez.", "Installation unavailable. Try again.")
+        }
+        return
+    }
+    if s.update_job.phase == "preparing" {
+        let root = updater_root(s)
+        let state = mac_read_bounded_str("$root/state", 128u64) ?? ""
+        if state == "failed" || std.perf.now_ns() - s.update_job.started > 240_000_000_000u64 {
+            s.update_job.phase = "verified"
+            s.update_status = tr(s, "Échec de préparation. Vérifiez les droits d’écriture.", "Preparation failed. Check write permissions.")
+        } else if state == "prepared" && updater_safe_to_exit(s) {
+            if s.dirty { save_store(mut s) }
+            if s.dirty {
+                s.update_status = tr(s, "Enregistrement impossible. Relance suspendue.", "Save failed. Restart suspended.")
+                return
+            }
+            s.update_relaunch = try { std.sys.Fs.write_atomic("$root/handoff", b"ok")?; true } catch { std.sys.IoError { .. } => false }
+        }
+        return
+    }
+    if s.update_job.handle == 0u32 { return }
+    let h = s.update_job.handle
+    let code = MacSys.https_poll(h)
+    if code == 0i32 {
+        let percent = MacSys.https_received(h) * 100u64 / s.update_job.release.asset.size
+        s.update_status = tr(s, "Téléchargement · $percent %", "Downloading · $percent%")
+        return
+    }
+    MacSys.https_release(h)
+    s.update_job.handle = 0u32
+    if code == 200i32 || code == 206i32 { updater_verify(mut s, false) }
+    else {
+        s.update_job.phase = "paused"
+        s.update_status = tr(s, "Téléchargement interrompu. Reprenez pour continuer.", "Download interrupted. Resume to continue.")
+    }
+}

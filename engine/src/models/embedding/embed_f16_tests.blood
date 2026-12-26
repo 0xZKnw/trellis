@@ -1,0 +1,113 @@
+namespace lfm3
+
+// Exercise the load-time precision decision without creating a Metal device.
+// Both libraries and the one-time projection conversion share this decision.
+priv fn emb_check_layout(cfg: std.json.Value, dir: str, mean: bool, half: bool)
+    needs { std.sys.Fs } {
+    let layout = emb_layout(cfg, dir)
+    assert layout.mean_pooling == mean && layout.cls_half == half
+    for msl in [EMB_MSL, EMB_MPP_MSL] {
+        let source = emb_layer_source(msl, layout.cls_half)
+        if half { assert source == "#define EMB_CLS_HALF 1\n$msl" }
+        else { assert source == msl }
+    }
+}
+
+test "embed: exact CLS architecture uses FP16 while mean and auto_map stay BF16" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("lfm2-precision")?
+        defer td.close_quiet()
+        let dir = td.path()
+        let config = td.join("config.json")?
+        let pool = td.join("1_Pooling")?
+        let settings = std.path.join(pool, "config.json")
+        std.sys.write_text(config, r#"{"architectures":["Other","Lfm2BidirectionalModel"]}"#)?
+        let cfg = emb_read_json(config)?
+        // No pooling file defaults to CLS, as before.
+        emb_check_layout(cfg, dir, false, true)
+        std.sys.Fs.create_dir(pool)?
+        std.sys.write_text(settings, r#"{"pooling_mode_mean_tokens":true}"#)?
+        emb_check_layout(cfg, dir, true, false)
+        std.sys.write_text(settings, r#"{"pooling_mode_mean_tokens":true,"pooling_mode_cls_token":true}"#)?
+        emb_check_layout(cfg, dir, false, true)
+        std.sys.write_text(settings, r#"{"pooling_mode_cls_token":true}"#)?
+        emb_check_layout(cfg, dir, false, true)
+        std.sys.write_text(config, r#"{"architectures":["Lfm2BidirectionalModelOther"],"auto_map":{"AutoModel":"custom.Lfm2BidirectionalModel"}}"#)?
+        assert embed_is_dir(dir)
+        emb_check_layout(emb_read_json(config)?, dir, false, false)
+        std.sys.write_text(config, r#"{"architectures":["Lfm2ForCausalLM"]}"#)?
+        assert !embed_is_dir(dir)
+        emb_check_layout(emb_read_json(config)?, dir, false, false)
+    }
+}
+
+// Check the CLS MPP projection, without opening any real checkpoint.
+// The two products are exactly representable even in the final K tile.
+// Row zero and even columns give 1 + 2^-11, exactly halfway between two
+// F16 values. Rounding the projection before subtracting 1 must give zero.
+priv fn emb_f16_boundary(dev: metal.Device, cast: metal.Pipeline, pipe: metal.Pipeline, m: u64, k: u64, n: u64)
+    needs { metal.MetalSys } fails { metal.Error } {
+    let a = Vec.filled<u16>(m * k, 0u16)
+    let b = Vec.filled<u16>(n * k, 0u16)
+    for r in 0u64..m {
+        a[r * k] = 0x3c00u16
+        a[(r + 1u64) * k - 1u64] = 0x3c00u16 + r.to_u16()
+    }
+    for c in 0u64..n {
+        b[c * k] = 0x3f80u16
+        b[(c + 1u64) * k - 1u64] = if c % 2u64 == 0u64 { 0x3a00u16 } else { 0x3a80u16 }
+    }
+    let x = dev.new_buffer(a.len() * 2u64)?
+    defer x.close()
+    let w = dev.new_buffer(b.len() * 2u64)?
+    defer w.close()
+    let count = ((m + 31u64) / 32u64) * 32u64 * ((n + 63u64) / 64u64) * 64u64 + 64u64
+    let y = dev.new_buffer(count * 4u64)?
+    defer y.close()
+    x.write_u16(0, a.view_of())?
+    w.write_u16(0, b.view_of())?
+    let queue = dev.new_queue()?
+    defer queue.close()
+    let cb = queue.new_command_buffer()?
+    defer cb.close()
+    let enc = cb.compute_encoder()?
+    enc.set_pipeline(cast)?
+    emb_cast_matrix(enc, w)?
+    enc.end()?
+    cb.commit()?
+    cb.wait()?
+    for mode in [0u32, 1u32] {
+        let result = Vec.filled<f32>(count, -1.0f32)
+        y.write_f32(0, result.view_of())?
+        emb_test_dispatch(queue, pipe, x, w, y, m, k, n, mode, mut result)?
+        for i in 0u64..count {
+            let expected = -1.0f32
+            if i < m * n {
+                let tie = i / n == 0u64 && (i % n) % 2u64 == 0u64
+                expected = if tie { 1.0f32 } else { 1.0009765625f32 }
+                if mode == 1u32 { expected -= 1.0f32 }
+            }
+            if result[i] != expected {
+                let actual = result[i]
+                fail metal.Error { message: "F16 probe M=$m K=$k N=$n mode=$mode [$i]: $actual != $expected" }
+            }
+        }
+    }
+}
+
+test "embed: CLS F16 MPP projection rounds before residual and respects tail rows" {
+    provide { std.sys.Host, metal.MetalSys } {
+        if std.sys.Env.var("TB_EMBED_METAL") != .Some("1") { return }
+        let dev = metal.Device.system_default()?
+        defer dev.close()
+        let lib = emb_library(dev, true)?
+        defer lib.close()
+        let cast = emb_pipe(dev, lib, "emb_matrix_to_half")?
+        defer cast.close()
+        let pipe = emb_mpp_pipeline(dev, true)?
+        defer pipe.close()
+        emb_f16_boundary(dev, cast, pipe, 1u64, 17u64, 1u64)?
+        emb_f16_boundary(dev, cast, pipe, 33u64, 1024u64, 65u64)?
+        emb_f16_boundary(dev, cast, pipe, 15u64, 4608u64, 64u64)?
+    }
+}

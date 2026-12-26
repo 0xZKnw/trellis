@@ -1,0 +1,264 @@
+/// The engine's prefix grammar guides generation. The HTTP boundary validates
+/// complete results independently, including schemas unsupported by that grammar.
+namespace trellis_server
+
+const SCHEMA_BYTES: u64 = 65_536u64
+const STRUCTURED_BYTES: u64 = 1_048_576u64
+const VALIDATION_BUDGET: u64 = 1_000_000u64
+const MAX_EXACT_NUMBER: f64 = 9007199254740991.0
+
+priv fn schema_error(message: str) -> llm_api.Error {
+    api_error(400u16, "invalid_request_error", "invalid_value", message, .Some("response_format"))
+}
+
+priv fn schema_type_valid(v: std.json.Value) -> bool {
+    let .Some(s) = v.as_str_view() else { return false }
+    s == "object" || s == "array" || s == "string" || s == "boolean" || s == "null" || s == "integer" || s == "number"
+}
+
+priv fn check_schema(s: std.json.Value, depth: u64) fails { llm_api.Error } {
+    if depth > 32u64 { fail schema_error("JSON schema nesting exceeds 32") }
+    if s.is_bool() { return }
+    if !s.is_object() { fail schema_error("schema must be an object or boolean") }
+    let names = object_keys(s)
+    for i in 0..names.len() {
+        let k = names[i]
+        for j in 0..i {
+            if names[j] == k { fail schema_error("duplicate schema keyword") }
+        }
+        let .Some(v) = s.get_view(k) else { fail schema_error("invalid schema") }
+        if k == "$$schema" || k == "title" || k == "description" {
+            if !v.is_str() { fail schema_error("schema annotation must be a string") }
+        } else if k == "default" || k == "examples" || k == "const" {
+            continue
+        } else if k == "type" {
+            if schema_type_valid(v) { continue }
+            if !v.is_array() || v.len() == 0u64 { fail schema_error("invalid schema type") }
+            for j in 0..v.len() {
+                let .Some(item) = v.at_view(j) else { fail schema_error("invalid type array") }
+                if !schema_type_valid(item) { fail schema_error("invalid type array") }
+            }
+        } else if k == "properties" {
+            if !v.is_object() || v.len() > 256u64 { fail schema_error("properties must be an object with at most 256 entries") }
+            let keys = object_keys(v)
+            for j in 0..keys.len() {
+                for p in 0..j {
+                    if keys[j] == keys[p] { fail schema_error("duplicate schema property") }
+                }
+                if v.get_view(keys[j]) is .Some(child) { check_schema(child, depth + 1u64)? }
+            }
+        } else if k == "required" {
+            if !v.is_array() || v.len() > 256u64 { fail schema_error("required must be an array of up to 256 names") }
+            for j in 0..v.len() {
+                if v.at_view(j) is .Some(item) && !item.is_str() { fail schema_error("required must contain only property names") }
+            }
+        } else if k == "items" || k == "additionalProperties" || k == "not" {
+            check_schema(v, depth + 1u64)?
+        } else if k == "minLength" || k == "maxLength" || k == "minItems" || k == "maxItems" || k == "minProperties" || k == "maxProperties" {
+            if v.as_u64() is .None { fail schema_error("schema length must be a non-negative integer") }
+        } else if k == "minimum" || k == "maximum" || k == "exclusiveMinimum" || k == "exclusiveMaximum" {
+            let .Some(n) = v.as_f64() else { fail schema_error("expected finite numeric bound") }
+            if n < -MAX_EXACT_NUMBER || n > MAX_EXACT_NUMBER { fail schema_error("numeric bound outside exact integer range") }
+        } else if k == "enum" {
+            if !v.is_array() || v.len() == 0u64 { fail schema_error("enum must be a nonempty array") }
+        } else if k == "allOf" || k == "anyOf" || k == "oneOf" {
+            if !v.is_array() || v.len() == 0u64 || v.len() > 32u64 { fail schema_error("expected 1 to 32 schema alternatives") }
+            for j in 0..v.len() {
+                if v.at_view(j) is .Some(child) { check_schema(child, depth + 1u64)? }
+            }
+        } else if k == "uniqueItems" {
+            if !v.is_bool() { fail schema_error("uniqueItems must be boolean") }
+        } else {
+            fail schema_error("unsupported JSON schema keyword: $k")
+        }
+    }
+}
+
+fn output_schema(req: llm_api.ChatRequest, tools_active: bool) -> Option<std.json.Value> fails { llm_api.Error } {
+    let .Some(raw) = req.response_format_json else { return .None }
+    if !req.stop.is_empty() || tools_active {
+        fail schema_error("structured output cannot be combined with stop sequences or tools")
+    }
+    let fmt = try { std.json.decode_value_bytes(std.bytes.of_str(raw), 96)? } catch {
+        std.json.Bad { .. } => fail schema_error("invalid or overly nested response_format"),
+    }
+    if fmt.get_view("type") is .Some(t) && t.as_str() == .Some("json_object") {
+        let obj = std.json.object()
+        obj.push("type", std.json.Value.Str { value: "object" })
+        return .Some(obj.finish())
+    }
+    let .Some(wrapper) = fmt.get_view("json_schema") else { fail schema_error("response_format.json_schema is required") }
+    let .Some(schema) = wrapper.get_view("schema") else { fail schema_error("response_format.json_schema.schema is required") }
+    if schema.encode().len() > SCHEMA_BYTES { fail schema_error("JSON schema exceeds 64 KiB") }
+    check_schema(schema, 0u64)?
+    .Some(schema.to_owned())
+}
+
+/// Zero is sticky, even under negation or a successful sibling of anyOf.
+priv fn spend_validation(mut left: u64, cost: u64) -> bool {
+    if left <= cost { left = 0u64; return false }
+    left -= cost
+    true
+}
+
+priv fn number_equal(a: std.json.Value, b: std.json.Value) -> bool {
+    if a.as_i64() is .Some(ai) && b.as_i64() is .Some(bi) { return ai == bi }
+    if a.as_u64() is .Some(au) && b.as_u64() is .Some(bu) { return au == bu }
+    let .Some(x) = a.as_f64() else { return false }
+    let .Some(y) = b.as_f64() else { return false }
+    if x != y { return false }
+    if x < -MAX_EXACT_NUMBER || x > MAX_EXACT_NUMBER {
+        if a.as_i64() is .Some(ai) { return x >= -9223372036854775808.0 && x < 9223372036854775808.0 && x.to_i64() == ai }
+        if b.as_i64() is .Some(bi) { return y >= -9223372036854775808.0 && y < 9223372036854775808.0 && y.to_i64() == bi }
+        if a.as_u64() is .Some(au) { return x >= 0.0 && x < 18446744073709551616.0 && x.to_u64() == au }
+        if b.as_u64() is .Some(bu) { return y >= 0.0 && y < 18446744073709551616.0 && y.to_u64() == bu }
+    }
+    true
+}
+
+priv fn json_same(a: std.json.Value, b: std.json.Value, mut left: u64) -> bool {
+    if !spend_validation(mut left, 1u64) { return false }
+    if a.is_number() { return number_equal(a, b) }
+    if a.is_null() { return b.is_null() }
+    if a.is_bool() { return a.as_bool() == b.as_bool() }
+    if a.as_str_view() is .Some(x) {
+        let .Some(y) = b.as_str_view() else { return false }
+        return x.len() == y.len() && spend_validation(mut left, x.len() / 256u64) && x == y
+    }
+    if a.len() != b.len() { return false }
+    if a.is_array() {
+        if !b.is_array() { return false }
+        for i in 0..a.len() {
+            let .Some(x) = a.at_view(i) else { return false }
+            let .Some(y) = b.at_view(i) else { return false }
+            if !json_same(x, y, mut left) { return false }
+        }
+        return true
+    }
+    if !b.is_object() { return false }
+    match a {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if !spend_validation(mut left, b.len()) { return false }
+                let .Some(y) = b.get_view(keys[i]) else { return false }
+                if !json_same(values[i], y, mut left) { return false }
+            }
+        }
+        _ => return false,
+    }
+    true
+}
+
+priv fn schema_accepts_type(t: std.json.Value, v: std.json.Value) -> bool {
+    let .Some(name) = t.as_str_view() else { return false }
+    if name == "object" { return v.is_object() }
+    if name == "array" { return v.is_array() }
+    if name == "string" { return v.is_str() }
+    if name == "null" { return v.is_null() }
+    if name == "boolean" { return v.is_bool() }
+    if name == "number" { return v.is_number() }
+    name == "integer" && v.as_f64() is .Some(n) && n.fract() == 0.0
+}
+
+priv fn length_ok(s: std.json.Value, count: u64, low: str, high: str) -> bool {
+    if s.get_view(low) is .Some(v) && v.as_u64() is .Some(n) && count < n { return false }
+    if s.get_view(high) is .Some(v) && v.as_u64() is .Some(n) && count > n { return false }
+    true
+}
+
+priv fn schema_matches(s: std.json.Value, v: std.json.Value, mut left: u64) -> bool {
+    if !spend_validation(mut left, 1u64) { return false }
+    if s.as_bool() is .Some(flag) { return flag }
+    if s.get_view("type") is .Some(t) {
+        if t.is_array() {
+            let ok = false
+            for i in 0..t.len() {
+                if !spend_validation(mut left, 1u64) { return false }
+                if t.at_view(i) is .Some(kind) && schema_accepts_type(kind, v) { ok = true; break }
+            }
+            if !ok { return false }
+        } else if !schema_accepts_type(t, v) { return false }
+    }
+    if s.get_view("const") is .Some(c) && !json_same(c, v, mut left) { return false }
+    if s.get_view("enum") is .Some(items) {
+        let ok = false
+        for i in 0..items.len() {
+            if items.at_view(i) is .Some(item) && json_same(item, v, mut left) { ok = true; break }
+            if left == 0u64 { return false }
+        }
+        if !ok { return false }
+    }
+    for key in ["allOf", "anyOf", "oneOf"] {
+        if s.get_view(key) is .Some(alts) {
+            let count = 0u64
+            for i in 0..alts.len() {
+                if alts.at_view(i) is .Some(child) && schema_matches(child, v, mut left) { count += 1u64 }
+                if left == 0u64 { return false }
+            }
+            if count == 0u64 || (key == "allOf" && count != alts.len()) || (key == "oneOf" && count != 1u64) { return false }
+        }
+    }
+    if s.get_view("not") is .Some(child) && schema_matches(child, v, mut left) { return false }
+    if v.is_number() {
+        let .Some(n) = v.as_f64() else { return false }
+        for key in ["minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum"] {
+            if s.get_view(key) is .Some(limit) && limit.as_f64() is .Some(bound) {
+                if n < -MAX_EXACT_NUMBER || n > MAX_EXACT_NUMBER { return false }
+                if (key == "minimum" && n < bound) || (key == "maximum" && n > bound) ||
+                    (key == "exclusiveMinimum" && n <= bound) || (key == "exclusiveMaximum" && n >= bound) { return false }
+            }
+        }
+    } else if v.as_str_view() is .Some(text) {
+        if !spend_validation(mut left, text.len() / 256u64) { return false }
+        return length_ok(s, std.text.char_count(text), "minLength", "maxLength")
+    } else if v.is_array() {
+        if !length_ok(s, v.len(), "minItems", "maxItems") { return false }
+        let unique = s.get_view("uniqueItems") is .Some(flag) && flag.as_bool() == .Some(true)
+        let child = s.get_view("items")
+        if unique || child is .Some(_) {
+            for i in 0..v.len() {
+                let .Some(item) = v.at_view(i) else { return false }
+                if child is .Some(rule) && !schema_matches(rule, item, mut left) { return false }
+                if unique {
+                    for j in 0..i {
+                        if v.at_view(j) is .Some(prev) && json_same(prev, item, mut left) { return false }
+                        if left == 0u64 { return false }
+                    }
+                }
+            }
+        }
+    } else if v.is_object() {
+        if !length_ok(s, v.len(), "minProperties", "maxProperties") { return false }
+        if s.get_view("required") is .Some(reqs) {
+            for i in 0..reqs.len() {
+                if !spend_validation(mut left, v.len()) { return false }
+                if reqs.at_view(i) is .Some(name) && name.as_str_view() is .Some(k) && v.get_view(k) is .None { return false }
+            }
+        }
+        let props = s.get_view("properties")
+        let extra = s.get_view("additionalProperties")
+        match v {
+            .Object { keys, values } => {
+                for i in 0..keys.len() {
+                    if props is .Some(map) {
+                        if !spend_validation(mut left, map.len()) { return false }
+                        if map.get_view(keys[i]) is .Some(rule) {
+                            if !schema_matches(rule, values[i], mut left) { return false }
+                            continue
+                        }
+                    }
+                    if extra is .Some(rule) && !schema_matches(rule, values[i], mut left) { return false }
+                }
+            }
+            _ => return false,
+        }
+    }
+    left > 0u64
+}
+
+fn valid_output(schema: std.json.Value, text: str) -> bool {
+    if text.is_empty() || text.len() > STRUCTURED_BYTES { return false }
+    let v = try { std.json.decode_value_bytes(std.bytes.of_str(text), 96)? } catch { std.json.Bad { .. } => return false }
+    let left = VALIDATION_BUDGET
+    schema_matches(schema, v, mut left) && left > 0u64
+}

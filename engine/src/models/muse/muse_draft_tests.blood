@@ -1,0 +1,97 @@
+namespace lfm3
+
+priv const MD_TEST_CFG: str = r#"{"architectures":["DFlash2DraftModel"],"model_type":"qwen3","hidden_size":6656,"vocab_size":202048,"intermediate_size":19968,"num_hidden_layers":5,"num_attention_heads":32,"num_key_value_heads":8,"head_dim":128,"sliding_window":2048,"max_position_embeddings":1048576,"num_target_layers":52,"rms_norm_eps":1e-05,"hidden_act":"silu","is_causal":false,"attention_bias":false,"use_sliding_window":true,"rope_parameters":{"rope_theta":500000.0,"rope_type":"default"},"quantization_config":{"quant_method":"exl3","codebook":"mul1"},"dflash_config":{"block_size":16,"conv_kernel_size":2,"conv_group_size":16,"selector_rank":256,"selector_top_k":16,"target_layer_ids":[1,13,25,37,49],"mask_token_id":201818}}"#
+
+test "Muse DFlash2 CPU rejects incompatible architecture, taps, causal attention and tokens" {
+    assert md_config(std.json.Value.parse(MD_TEST_CFG)?)? == 201818u32
+    for (a, b) in [
+        ("DFlash2DraftModel", "Qwen3ForCausalLM"), ("6656", "4096"), ("1048576", "8192"),
+        ("500000.0", "10000.0"), ("1e-05", "1e-06"), ("mul1", "mcg"),
+        ("is_causal\":false", "is_causal\":true"), ("1,13,25", "1,25,13"), ("25,37,", "25,"),
+        ("conv_kernel_size\":2", "conv_kernel_size\":3"), ("selector_rank\":256", "selector_rank\":128"),
+        ("201818", "-1"), ("201818", "202048"), ("201818", "4294967295"), ("mask_token_id", "missing"),
+    ] {
+        let cfg = std.json.Value.parse(MD_TEST_CFG.replace(a, b))?
+        let accepted = try { let _ = md_config(cfg)?; true } catch { metal.Error { .. } => false }
+        assert !accepted
+    }
+}
+
+test "Muse DFlash2 CPU checks signed trellis, geometry and scalar marker before upload" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("muse_draft")?
+        defer td.close_quiet()
+        let path = std.path.join(td.path(), "model.safetensors")
+        let header = r#"{"p.mul1":{"dtype":"I32","shape":[],"data_offsets":[0,4]},"p.suh":{"dtype":"F16","shape":[16],"data_offsets":[4,36]},"p.svh":{"dtype":"F16","shape":[16],"data_offsets":[36,68]},"p.trellis":{"dtype":"I16","shape":[1,1,80],"data_offsets":[68,228]}}"#
+        for kind in ["valid", "marker", "unsigned", "rate"] {
+            let bytes = std.bytes.Bytes.with_capacity(512)
+            bytes.push_u64_le(header.len())
+            if kind == "unsigned" { bytes.push_str(header.replace("I16", "U16")) } else { bytes.push_str(header) }
+            bytes.push_u32_le(if kind == "marker" { 0u32 } else { 0x83dcd12du32 })
+            for _ in 0..112 { bytes.push_u16_le(0u16) }
+            std.sys.Fs.write(path, bytes.into_vec())?
+            let r = safetensors.Reader.open(path, 512)?
+            defer safetensors.Reader.close(move r)
+            let w = md_empty()
+            let rate = if kind == "rate" { 8u64 } else { 10u64 }
+            let accepted = try { md_matrix(mut r, mut w, "p", 16, 16, rate)?; true } catch { metal.Error { .. } => false }
+            assert accepted == (kind == "valid")
+            if accepted { assert w.matrix("p")?.rate2 == 10 }
+            else { assert w.matrices.len() == 0 }
+            let incomplete = try { md_layout(mut r, mut w)?; false } catch { metal.Error { .. } => true }
+            assert incomplete
+        }
+    }
+}
+
+test "Muse DFlash2 CPU bounds prompts, embeddings and proposals up to the final legal position" {
+    let overflow = 18446744073709551615u64
+    let table = NanoTensorLoc { shard: 0, file_off: 65536, byte_len: 202048u64 * 6656 * 2 }
+    for n in 1u64..65u64 {
+        let bytes = n * 33280 * 4
+        md_check_append(1048576 - n, n, bytes)?
+        let short = try { md_check_append(0, n, bytes - 1)?; false } catch { metal.Error { .. } => true }
+        assert short
+        let late = try { md_check_append(1048577 - n, n, bytes)?; false } catch { metal.Error { .. } => true }
+        assert late
+    }
+    for n in [0u64, 65u64, overflow] {
+        let rejected = try { md_check_append(0, n, overflow)?; false } catch { metal.Error { .. } => true }
+        assert rejected
+    }
+    for width in 1u64..16u64 {
+        md_check_proposal(202047u32, 1048575 - width, width, table)?
+        for start in [1048576u64 - width, overflow] {
+            let rejected = try { md_check_proposal(0u32, start, width, table)?; false } catch { metal.Error { .. } => true }
+            assert rejected
+        }
+    }
+    for width in [0u64, 16u64, overflow] {
+        let rejected = try { md_check_proposal(0u32, 0, width, table)?; false } catch { metal.Error { .. } => true }
+        assert rejected
+    }
+    for id in [202048u32, 4294967295u32] {
+        let rejected = try { md_check_proposal(id, 0, 1, table)?; false } catch { metal.Error { .. } => true }
+        assert rejected
+    }
+    let short = NanoTensorLoc { shard: 0, file_off: 0, byte_len: table.byte_len - 1 }
+    let far = NanoTensorLoc { shard: 0, file_off: overflow, byte_len: table.byte_len }
+    for bad in [short, far] {
+        let rejected = try { md_check_proposal(0u32, 0, 1, bad)?; false } catch { metal.Error { .. } => true }
+        assert rejected
+    }
+}
+
+test "Muse DFlash2 CPU exact layout of the optional EXL3 assistant" {
+    provide { std.sys.Host } {
+        let .Some(dir) = std.sys.Env.var("TB_MUSE_DRAFT_LAYOUT") else { return }
+        assert md_config(read_checkpoint_config(dir)?)? == 201818u32
+        let r = safetensors.Reader.open(std.path.join(dir, "model.safetensors"), 1400000000)?
+        defer safetensors.Reader.close(move r)
+        let w = md_empty()
+        md_layout(mut r, mut w)?
+        assert r.len() == 189 && w.matrices.len() == 36
+        assert w.matrix("fc")?.packed_bytes() == 110755840
+        assert w.matrix("layers.4.mlp.gate_proj")?.rate2 == 5
+    }
+}

@@ -1,0 +1,1896 @@
+/// Native Qwen4-MoE / Cyber-Frost built-in MTP speculative decoding (`mtp.*`)
+/// with optional compact affine Q4 shortlist head (`qwen4-mtp-q4-v1`).
+///
+/// The MTP head is one full-attention QSA + MoE layer (no GDN, no PLE) that
+/// reuses the trunk's token embeddings and (when no matching compact Q4 head
+/// is present) the trunk's `lm_head`. Draft tokens are always verified by the
+/// trunk's exact weights (`q4mtp_verify_rows` + `q4mtp_commit_verified`), so a
+/// wrong proposal costs speed, never an emitted token.
+namespace lfm3
+
+const Q4MTP_LAYER: str = "mtp.layers.0"
+const Q4MTP_MIXER: str = "mtp.hyper_connection_mixer"
+const Q4MTP_MAX_DEPTH: u64 = 3u64
+const Q4MTP_MAX_VERIFY: u64 = Q4MTP_MAX_DEPTH + 1u64
+// A four-tap convolution retains the three previous input rows. The
+// verification shader packs them contiguously, without the spare row of
+// the trunk allocation. A wider stride would read a later proposal.
+const Q4MTP_HISTORY_BYTES: u64 = (Q4M_GDN_CONV_WIDTH - 1u64) * Q4M_GDN_QKV * 4u64
+const Q4MTP_EXPERTS: u64 = 256u64
+const Q4MTP_SHORTLIST_IN: u64 = 2048u64
+const Q4MTP_SHORTLIST_GROUPS: u64 = 32u64
+const Q4MTP_SHORTLIST_WORDS: u64 = 256u64
+const Q4MTP_EPS: f32 = 1e-6f32
+
+const Q4MTP_MSL: str = """
+#include <metal_stdlib>
+using namespace metal;
+
+inline float q4mtp_bf16(ushort bits) {
+    return as_type<float>(uint(bits) << 16);
+}
+
+// Zero-centered RMSNorm for BF16 gain [2048], eps=1e-6. One TG of 256 threads.
+kernel void q4mtp_rmsnorm_bf16_zc(device const float* x [[buffer(0)]],
+                                  device const ushort* gain [[buffer(1)]],
+                                  device float* out [[buffer(2)]],
+                                  uint tid [[thread_index_in_threadgroup]],
+                                  uint lane [[thread_index_in_simdgroup]],
+                                  uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float sums[8];
+    threadgroup float scale_s;
+    float acc = 0.0f;
+    for (uint i = tid; i < 2048u; i += 256u) {
+        float v = x[i];
+        acc += v * v;
+    }
+    acc = simd_sum(acc);
+    if (lane == 0u) sums[sg] = acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float total = 0.0f;
+        for (uint k = 0u; k < 8u; ++k) total += sums[k];
+        scale_s = precise::rsqrt(total * (1.0f / 2048.0f) + 1.0e-6f);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float s = scale_s;
+    for (uint i = tid; i < 2048u; i += 256u) {
+        out[i] = (x[i] * s) * (1.0f + q4mtp_bf16(gain[i]));
+    }
+}
+
+// Zero-centered RMSNorm for F16 gain [8192] as a single 8192-wide group, eps=1e-6.
+kernel void q4mtp_rmsnorm_f16_zc(device const float* x [[buffer(0)]],
+                                 device const half* gain [[buffer(1)]],
+                                 device float* out [[buffer(2)]],
+                                 uint tid [[thread_index_in_threadgroup]],
+                                 uint lane [[thread_index_in_simdgroup]],
+                                 uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float sums[8];
+    threadgroup float scale_s;
+    float acc = 0.0f;
+    for (uint i = tid; i < 8192u; i += 256u) {
+        float v = x[i];
+        acc += v * v;
+    }
+    acc = simd_sum(acc);
+    if (lane == 0u) sums[sg] = acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float total = 0.0f;
+        for (uint k = 0u; k < 8u; ++k) total += sums[k];
+        scale_s = precise::rsqrt(total * (1.0f / 8192.0f) + 1.0e-6f);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float s = scale_s;
+    for (uint i = tid; i < 8192u; i += 256u) {
+        out[i] = (x[i] * s) * (1.0f + float(gain[i]));
+    }
+}
+
+// Broadcast projected embedding [2048] + projected streams [4, 2048] -> [4, 2048].
+kernel void q4mtp_mix_streams(device const float* emb [[buffer(0)]],
+                              device const float* hid [[buffer(1)]],
+                              device float* out [[buffer(2)]],
+                              uint gid [[thread_position_in_grid]]) {
+    if (gid >= 8192u) return;
+    out[gid] = emb[gid & 2047u] + hid[gid];
+}
+
+// Affine Q4 matvec: x[2048] FP32, w[rows, 256] U32 (8 nibbles/word),
+// scales[rows, 32] F16, biases[rows, 32] F16 (group_size=64).
+// 1 SIMD group (32 lanes, 1 group per lane) per row; 4 rows per TG (128 threads).
+kernel void q4mtp_q4_logits(device const float* x [[buffer(0)]],
+                            device const uint* w [[buffer(1)]],
+                            device const half* scales [[buffer(2)]],
+                            device const half* biases [[buffer(3)]],
+                            device float* out [[buffer(4)]],
+                            constant uint& rows [[buffer(5)]],
+                            uint tg [[threadgroup_position_in_grid]],
+                            uint sg [[simdgroup_index_in_threadgroup]],
+                            uint lane [[thread_index_in_simdgroup]]) {
+    uint row = tg * 4u + sg;
+    if (row >= rows) return;
+    const device uint* wr = w + ulong(row) * 256ul + ulong(lane) * 8ul;
+    const device float* xr = x + ulong(lane) * 64ul;
+    float s = float(scales[ulong(row) * 32ul + ulong(lane)]);
+    float b = float(biases[ulong(row) * 32ul + ulong(lane)]);
+    float dot_q = 0.0f;
+    float sum_x = 0.0f;
+    for (uint i = 0u; i < 8u; ++i) {
+        uint word = wr[i];
+        const device float4* x0 = reinterpret_cast<const device float4*>(xr + i * 8u);
+        const device float4* x1 = x0 + 1;
+        float4 a = *x0;
+        float4 c = *x1;
+        sum_x += (a.x + a.y + a.z + a.w) + (c.x + c.y + c.z + c.w);
+        dot_q += float((word >> 0u) & 0xFu) * a.x
+               + float((word >> 4u) & 0xFu) * a.y
+               + float((word >> 8u) & 0xFu) * a.z
+               + float((word >> 12u) & 0xFu) * a.w
+               + float((word >> 16u) & 0xFu) * c.x
+               + float((word >> 20u) & 0xFu) * c.y
+               + float((word >> 24u) & 0xFu) * c.z
+               + float((word >> 28u) & 0xFu) * c.w;
+    }
+    float total = simd_sum(s * dot_q + b * sum_x);
+    if (lane == 0u) out[row] = total;
+}
+
+// Per-row argmax over logits [rows, vocab] FP32 (ties keep lowest index), writing to out[out_idx + row]
+// and top-1 log-probability -log(sum(exp(x - max))) to logprob[out_idx + row].
+kernel void q4mtp_argmax_rows(device const float* logits [[buffer(0)]],
+                              device uint* out [[buffer(1)]],
+                              constant uint& vocab [[buffer(2)]],
+                              constant uint& out_off [[buffer(3)]],
+                              device float* logprob [[buffer(4)]],
+                              constant uint& want_lp [[buffer(5)]],
+                              uint row [[threadgroup_position_in_grid]],
+                              uint tid [[thread_index_in_threadgroup]],
+                              uint lane [[thread_index_in_simdgroup]],
+                              uint sg [[simdgroup_index_in_threadgroup]]) {
+    const device float* r = logits + ulong(row) * ulong(vocab);
+    float best_v = -INFINITY;
+    uint best_i = 0u;
+    for (uint i = tid; i < vocab; i += 256u) {
+        // Match ordinary greedy decode, which rejects any non-finite score.
+        float v = isfinite(r[i]) ? r[i] : INFINITY;
+        if (v > best_v || (v == best_v && i < best_i)) {
+            best_v = v;
+            best_i = i;
+        }
+    }
+    threadgroup float sv[8];
+    // Other SIMD groups can still be reading sv when the first sum is ready.
+    threadgroup float exp_sums[8];
+    threadgroup uint si[8];
+    float wmax = simd_max(best_v);
+    uint cand = (best_v == wmax) ? best_i : 0xFFFFFFFFu;
+    uint widx = simd_min(cand);
+    if (lane == 0u) {
+        sv[sg] = wmax;
+        si[sg] = widx;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float gm = sv[0];
+    uint gi = si[0];
+    for (uint k = 1u; k < 8u; ++k) {
+        if (sv[k] > gm || (sv[k] == gm && si[k] < gi)) {
+            gm = sv[k];
+            gi = si[k];
+        }
+    }
+    if (want_lp == 0u || !isfinite(gm)) {
+        if (tid == 0u) {
+            out[out_off + row] = isfinite(gm) ? gi : 0xFFFFFFFFu;
+            if (want_lp != 0u) logprob[out_off + row] = -INFINITY;
+        }
+        return;
+    }
+    float se = 0.0f;
+    for (uint i = tid; i < vocab; i += 256u) {
+        se += exp(r[i] - gm);
+    }
+    float wse = simd_sum(se);
+    if (lane == 0u) exp_sums[sg] = wse;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float total_se = 0.0f;
+        for (uint k = 0u; k < 8u; ++k) total_se += exp_sums[k];
+        out[out_off + row] = gi;
+        logprob[out_off + row] = (total_se > 0.0f && isfinite(total_se)) ? -log(total_se) : -INFINITY;
+    }
+}
+
+// Copy row `src_row` (width elements) of FP32 matrix into dst[0..width].
+kernel void q4mtp_copy_f32(device const float* src [[buffer(0)]],
+                           device float* dst [[buffer(1)]],
+                           constant uint& src_off [[buffer(2)]],
+                           constant uint& dst_off [[buffer(3)]],
+                           constant uint& count [[buffer(4)]],
+                           uint gid [[thread_position_in_grid]]) {
+    if (gid >= count) return;
+    dst[dst_off + gid] = src[src_off + gid];
+}
+
+// Copy one raw FP32 indexer key row into QSA scratch raw[dst_row] -> used for replay.
+// Wait: q4mtp_copy_f32 already handles any offset/length copy cleanly.
+"""
+
+priv struct Q4MtpExpert {
+    loaded: bool,
+    gate_t: metal.Buffer,
+    gate_h: metal.Buffer,
+    gate_v: metal.Buffer,
+    up_t: metal.Buffer,
+    up_h: metal.Buffer,
+    up_v: metal.Buffer,
+    down_t: metal.Buffer,
+    down_h: metal.Buffer,
+    down_v: metal.Buffer,
+}
+
+priv fn q4mtp_empty_expert() -> Q4MtpExpert {
+    Q4MtpExpert {
+        loaded: false,
+        gate_t: metal.Buffer.empty(),
+        gate_h: metal.Buffer.empty(),
+        gate_v: metal.Buffer.empty(),
+        up_t: metal.Buffer.empty(),
+        up_h: metal.Buffer.empty(),
+        up_v: metal.Buffer.empty(),
+        down_t: metal.Buffer.empty(),
+        down_h: metal.Buffer.empty(),
+        down_v: metal.Buffer.empty(),
+    }
+}
+
+priv fn q4mtp_close_expert(move e: Q4MtpExpert) needs { metal.MetalSys } {
+    if e.loaded {
+        e.down_v.close()
+        e.down_h.close()
+        e.down_t.close()
+        e.up_v.close()
+        e.up_h.close()
+        e.up_t.close()
+        e.gate_v.close()
+        e.gate_h.close()
+        e.gate_t.close()
+    }
+}
+
+priv struct Q4MtpCompactHead {
+    weight: metal.Buffer,
+    scales: metal.Buffer,
+    biases: metal.Buffer,
+    token_ids: Vec<u32>,
+    rows: u64,
+}
+
+priv fn q4mtp_close_compact(move c: Q4MtpCompactHead) needs { metal.MetalSys } {
+    c.biases.close()
+    c.scales.close()
+    c.weight.close()
+}
+
+priv fn q4mtp_close_optional(move head: Option<Q4MtpCompactHead>) needs { metal.MetalSys } {
+    if move head is .Some(c) { q4mtp_close_compact(move c) }
+}
+
+// Record non-retaining handles for rollback during construction only.
+// On success Q4Mtp.close owns the buffers, and the list is just discarded.
+priv fn q4mtp_alloc(dev: metal.Device, mut pending: Vec<metal.Buffer>, bytes: u64)
+    -> metal.Buffer needs { metal.MetalSys } fails { metal.Error } {
+    let buf = dev.new_buffer(bytes)?
+    pending.push(buf.clone())
+    buf
+}
+
+/// Complete built-in MTP head and trunk verification snapshot storage for Qwen4-MoE.
+pub struct Q4Mtp {
+    proj: lfm3_qwen.QwenProjection,
+    lm_batch: MoeProjectionBatch,
+    lm_tmp_in: metal.Buffer,
+    lm_tmp_out: metal.Buffer,
+    queue: metal.Queue,
+    norm_emb_pipe: metal.Pipeline,
+    norm_hid_pipe: metal.Pipeline,
+    mix_pipe: metal.Pipeline,
+    q4_logits_pipe: metal.Pipeline,
+    argmax_pipe: metal.Pipeline,
+    copy_pipe: metal.Pipeline,
+    // Resident weights in own Weights map
+    weights: Weights,
+    tmp_in: metal.Buffer,
+    tmp_out: metal.Buffer,
+    marker: metal.Buffer,
+    // Layer 0 K=4 routed experts loaded lazily on demand
+    experts: Vec<Q4MtpExpert>,
+    gate_mat: exl3.Matrix,
+    down_mat: exl3.Matrix,
+    // Optional compact affine Q4 shortlist head
+    compact: Option<Q4MtpCompactHead>,
+    // Head KV cache + long indexer state
+    long_mode: bool,
+    capacity: u64,
+    pos: u64,
+    kcache: metal.Buffer,
+    vcache: metal.Buffer,
+    blocks: metal.Buffer,
+    itail: metal.Buffer,
+    saved_itail: metal.Buffer,
+    // Activations
+    emb_raw: metal.Buffer,
+    emb_norm: metal.Buffer,
+    emb_proj: metal.Buffer,
+    hid_in: metal.Buffer,
+    hid_norm: metal.Buffer,
+    hid_proj: metal.Buffer,
+    hid_slice_in: metal.Buffer,
+    hid_slice_out: metal.Buffer,
+    streams: metal.Buffer,
+    mixed: metal.Buffer,
+    branch: metal.Buffer,
+    gate_attn: metal.Buffer,
+    gate_mlp: metal.Buffer,
+    mlp_in: metal.Buffer,
+    q: metal.Buffer,
+    k: metal.Buffer,
+    v: metal.Buffer,
+    mix_y: metal.Buffer,
+    scores: metal.Buffer,
+    ids: metal.Buffer,
+    wts: metal.Buffer,
+    shared_gate: metal.Buffer,
+    gate_out: metal.Buffer,
+    up_out: metal.Buffer,
+    expert_out: metal.Buffer,
+    total: metal.Buffer,
+    final_y: metal.Buffer,
+    logits: metal.Buffer,
+    argmax_out: metal.Buffer,
+    logprob_out: metal.Buffer,
+    // Trunk verification state snapshots (30 GDN layers x 3 snapshots, PLE, QSA tails)
+    gdn_state_snaps: Vec<metal.Buffer>,
+    gdn_hist_snaps: Vec<metal.Buffer>,
+    ple_row_buf: metal.Buffer,
+    ple_h0_snaps: Vec<metal.Buffer>,
+    ple_h1_snaps: Vec<metal.Buffer>,
+    qsa_pre_itails: Vec<metal.Buffer>,
+    qsa_raw_snaps: Vec<metal.Buffer>,
+    verify_streams: metal.Buffer,
+    verify_final: metal.Buffer,
+    verify_logits: metal.Buffer,
+    verify_tokens: metal.Buffer,
+    verify_ids: metal.Buffer,
+    // Latest committed trunk hidden streams [4H] (synced after prefill / step / commit)
+    last_hidden: metal.Buffer,
+    has_hidden: bool,
+    // Stats
+    depth: u64,
+    evict: bool,
+    lookup: bool,
+    blocks_run: u64,
+    proposed: u64,
+    accepted: u64,
+    evicted_tokens: u64,
+    lookup_hits: u64,
+}
+
+const Q4MTP_LOOKUP_WINDOW: u64 = 1024u64
+
+/// Q4M-EVICT calibration band for a draft level's top-1 log-probability (edges 0.5, 0.8, 0.95, 0.99).
+pub fn q4mtp_evict_band(log_prob: f32) -> Option<u64> {
+    if !log_prob.is_finite() { return .None }
+    let edges: [f32; 4] = [-0.6931472f32, -0.22314355f32, -0.051293294f32, -0.010050336f32]
+    let band = 0u64
+    for i in 0..4u64 {
+        if log_prob >= edges[i] { band += 1u64 }
+    }
+    .Some(band)
+}
+
+priv fn q4mtp_evict_survival(level: u64, band: u64) -> u64 {
+    if level == 0u64 {
+        if band == 0u64 { 368u64 } else if band == 1u64 { 645u64 } else if band == 2u64 { 905u64 } else if band == 3u64 { 968u64 } else { 998u64 }
+    } else if level == 1u64 {
+        if band == 0u64 { 256u64 } else if band == 1u64 { 631u64 } else if band == 2u64 { 924u64 } else if band == 3u64 { 958u64 } else { 995u64 }
+    } else {
+        if band == 0u64 { 172u64 } else if band == 1u64 { 685u64 } else if band == 2u64 { 864u64 } else if band == 3u64 { 923u64 } else { 986u64 }
+    }
+}
+
+/// Exact integer QWEN4_EVICT prefix selector maximizing (1 + E[accepted]) / cost.
+/// Ties keep the shorter prefix. Falls back to full width on invalid input.
+pub fn q4mtp_evict_width(tops: [f32]) -> u64 {
+    let width = tops.len()
+    if width == 0u64 || width > 3u64 { return width }
+    let draft_us: [u64; 4] = [0u64, 3020u64, 5320u64, 7990u64]
+    let verify_us: [u64; 4] = [30050u64, 32780u64, 40670u64, 52160u64]
+    let tail_us = 750u64
+    let bands: [u64; 3] = [0u64, 0u64, 0u64]
+    for i in 0..width {
+        let .Some(b) = q4mtp_evict_band(tops[i]) else { return width }
+        bands[i] = b
+    }
+    let scale = 1_000_000_000u64
+    let survive = scale
+    let expected = 0u64
+    let best_k = 0u64
+    let best_num = scale
+    let best_cost = draft_us[width] + verify_us[0u64] + tail_us
+    for k in 1..width + 1u64 {
+        survive = (survive / 1000u64) * q4mtp_evict_survival(k - 1u64, bands[k - 1u64])
+        expected += survive
+        let num = scale + expected
+        let cost = draft_us[width] + verify_us[k] + tail_us
+        // Max product <= 4e9 * 61000 = 2.44e14 << u64::MAX.
+        if num * best_cost > best_num * cost {
+            best_k = k
+            best_num = num
+            best_cost = cost
+        }
+    }
+    best_k
+}
+
+/// Q4M-LOOKUP: continue the latest earlier occurrence of the 7 committed tokens
+/// immediately preceding `anchor`, followed by `anchor`. `history` ends with `anchor`.
+pub fn q4mtp_prompt_lookup(history: [u32], anchor: u32, width: u64) -> Vec<u32> {
+    let empty = Vec.new<u32>()
+    if width == 0u64 || history.len() < 9u64 { return empty }
+    let prev_len = history.len() - 1u64
+    if history[prev_len] != anchor { return empty }
+    let start_win = if prev_len > Q4MTP_LOOKUP_WINDOW { prev_len - Q4MTP_LOOKUP_WINDOW } else { 0u64 }
+    let win = history[start_win..prev_len]
+    if win.len() < 8u64 { return empty }
+    let t_off = win.len() - 7u64
+    // Scan backwards for win[pos..pos+7] == tail && win[pos+7] == anchor.
+    let pos = win.len() - 8u64
+    loop {
+        let matched = win[pos + 7u64] == anchor
+        if matched {
+            for j in 0..7u64 {
+                if win[pos + j] != win[t_off + j] { matched = false; break }
+            }
+        }
+        if matched {
+            let end = pos + 8u64
+            let avail = win.len() - end
+            let take = if width < avail { width } else { avail }
+            if take == 0u64 { return empty }
+            let out = Vec.with_capacity<u32>(take)
+            for j in 0..take { out.push(win[end + j]) }
+            return out
+        }
+        if pos == 0u64 { break }
+        pos -= 1u64
+    }
+    empty
+}
+
+priv fn q4mtp_pipe(dev: metal.Device, lib: metal.Library, name: str, min_threads: u64)
+    -> metal.Pipeline needs { metal.MetalSys } fails { metal.Error } {
+    let f = lib.new_function(name)?
+    defer f.close()
+    let p = dev.new_pipeline(f)?
+    if p.max_threads() < min_threads || p.thread_execution_width() != 32u64 {
+        p.close()
+        fail metal.Error { message: "lfm3: q4_mtp pipeline $name requires 32-lane SIMD and $min_threads threads" }
+    }
+    p
+}
+
+priv fn q4mtp_check_config(dir: str, shards: NanoShards) -> bool needs { std.sys.Fs } {
+    let has_marker = try {
+        let _ = shards.shape("mtp.pre_fc_norm_hidden.weight")?
+        true
+    } catch { metal.Error { .. } => false }
+    if !has_marker { return false }
+    let cfg_path = std.path.join(dir, "config.json")
+    let bytes = try {
+        std.sys.Fs.read_regular_bounded(cfg_path, 4 * 1024 * 1024)?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    let root = try {
+        std.json.decode_value_bytes(bytes.view_of(), 16)?
+    } catch {
+        std.json.Bad { .. } => return false,
+    }
+    let .Some(tc) = root.get_view("text_config") else { return false }
+    let layers = tc.get_view("mtp_num_hidden_layers") ?? return false
+    if layers.as_u64() != .Some(1u64) { return false }
+    if tc.get_view("mtp_use_dedicated_embeddings") is .Some(d) {
+        if d.as_bool() == .Some(true) { return false }
+    }
+    let .Some(mb) = tc.get_view("mtp") else { return false }
+    if mb.get_view("mtp_use_hidden_state_from_layer") is .Some(hf) {
+        if !hf.is_null() { return false }
+    }
+    if mb.get_view("num_hidden_layers") is .Some(nl) {
+        if nl.as_u64() != .Some(1u64) { return false }
+    }
+    let .Some(lt) = mb.get_view("layer_types") else { return false }
+    if !lt.is_array() || lt.len() != 1u64 { return false }
+    let .Some(first) = lt.at_view(0u64) else { return false }
+    first.as_str() == .Some("full_attention")
+}
+
+priv fn q4mtp_store_buf(mut w: Weights, key: str, move buf: metal.Buffer) {
+    w.name_index.insert(key.clone(), w.buffers.len())
+    w.buffers.push(buf)
+}
+
+priv fn q4mtp_load_tensor(dev: metal.Device, mut shards: NanoShards, mut w: Weights, name: str, dtype: str, shape: [u64])
+    needs { std.sys.Fs, metal.MetalSys } fails { metal.Error } {
+    shards.require(name, dtype, shape)?
+    let buf = shards.upload(dev, name)?
+    q4mtp_store_buf(mut w, name, move buf)
+}
+
+priv fn q4mtp_load_linear(dev: metal.Device, mut shards: NanoShards, mut w: Weights, marker: metal.Buffer, name: str, rows: u64, cols: u64, rate2: u64)
+    needs { std.sys.Fs, metal.MetalSys } fails { metal.Error } {
+    let m = exl3.Matrix.new(rows, cols, rate2, .Mul1)?
+    shards.require("$name.mul1", "I32", [])?
+    shards.require("$name.suh", "F16", [rows])?
+    shards.require("$name.svh", "F16", [cols])?
+    shards.require("$name.trellis", "I16", [rows / 16u64, cols / 16u64, rate2 * 8u64])?
+    shards.copy_into("$name.mul1", marker)?
+    let raw: [u8; 4] = [0; 4]
+    marker.read(0, mut raw)?
+    if read_u32_le(raw) != 0x83dcd12du32 {
+        fail metal.Error { message: "lfm3: invalid EXL3 Mul1 marker in $name" }
+    }
+    let suh = dev.new_buffer(rows * 2u64)?
+    errdefer suh.close()
+    shards.copy_into("$name.suh", suh)?
+    let svh = dev.new_buffer(cols * 2u64)?
+    errdefer svh.close()
+    shards.copy_into("$name.svh", svh)?
+    let packed = dev.new_buffer(m.packed_bytes())?
+    errdefer packed.close()
+    shards.copy_into("$name.trellis", packed)?
+    q4mtp_store_buf(mut w, "$name.trellis", move packed)
+    q4mtp_store_buf(mut w, "$name.suh", move suh)
+    q4mtp_store_buf(mut w, "$name.svh", move svh)
+    w.matrix_index.insert(name.clone(), w.matrices.len())
+    w.matrices.push(m)
+}
+
+priv fn q4mtp_load_hc(dev: metal.Device, mut shards: NanoShards, mut w: Weights, p: str, combine: bool)
+    needs { std.sys.Fs, metal.MetalSys } fails { metal.Error } {
+    q4mtp_load_tensor(dev, mut shards, mut w, "$p.hc_norm.weight", "F16", [Q4MD_WIDTH])?
+    q4mtp_load_tensor(dev, mut shards, mut w, "$p.input_mix_weight_down.weight", "F16", [256u64, Q4MD_WIDTH])?
+    q4mtp_load_tensor(dev, mut shards, mut w, "$p.input_mix_weight_up.weight", "F16", [Q4MD_WIDTH, 256u64])?
+    if combine {
+        q4mtp_load_tensor(dev, mut shards, mut w, "$p.block_inject_weight.weight", "F16", [Q4MD_HC, Q4MD_WIDTH])?
+    }
+}
+
+priv fn q4mtp_project(mt: Q4Mtp, enc: metal.Encoder, key: str, x: metal.Buffer, y: metal.Buffer)
+    needs { metal.MetalSys } fails { metal.Error } {
+    let m = mt.weights.matrix(key)?
+    mt.proj.project(enc, m, mt.weights.get("$key.trellis")?, mt.weights.get("$key.suh")?, mt.weights.get("$key.svh")?, x, y, mt.tmp_in, mt.tmp_out)?
+}
+
+priv fn q4mtp_ensure_expert(mut mt: Q4Mtp, mut shards: NanoShards, dev: metal.Device, id: u64)
+    needs { std.sys.Fs, metal.MetalSys } fails { metal.Error } {
+    if id >= Q4MTP_EXPERTS {
+        fail metal.Error { message: "lfm3: q4_mtp expert id out of range: $id" }
+    }
+    if mt.experts[id].loaded { return }
+    let p = "$Q4MTP_LAYER.mlp.experts.$id"
+    let gate_t = dev.new_buffer(mt.gate_mat.packed_bytes())?
+    errdefer gate_t.close()
+    let gate_h = dev.new_buffer(Q4MD_HIDDEN * 2u64)?
+    errdefer gate_h.close()
+    let gate_v = dev.new_buffer(Q4MD_EXPERT_DIM * 2u64)?
+    errdefer gate_v.close()
+    let up_t = dev.new_buffer(mt.gate_mat.packed_bytes())?
+    errdefer up_t.close()
+    let up_h = dev.new_buffer(Q4MD_HIDDEN * 2u64)?
+    errdefer up_h.close()
+    let up_v = dev.new_buffer(Q4MD_EXPERT_DIM * 2u64)?
+    errdefer up_v.close()
+    let down_t = dev.new_buffer(mt.down_mat.packed_bytes())?
+    errdefer down_t.close()
+    let down_h = dev.new_buffer(Q4MD_EXPERT_DIM * 2u64)?
+    errdefer down_h.close()
+    let down_v = dev.new_buffer(Q4MD_HIDDEN * 2u64)?
+    errdefer down_v.close()
+
+    shards.copy_into("$p.gate_proj.trellis", gate_t)?
+    shards.copy_into("$p.gate_proj.suh", gate_h)?
+    shards.copy_into("$p.gate_proj.svh", gate_v)?
+    shards.copy_into("$p.up_proj.trellis", up_t)?
+    shards.copy_into("$p.up_proj.suh", up_h)?
+    shards.copy_into("$p.up_proj.svh", up_v)?
+    shards.copy_into("$p.down_proj.trellis", down_t)?
+    shards.copy_into("$p.down_proj.suh", down_h)?
+    shards.copy_into("$p.down_proj.svh", down_v)?
+
+    mt.experts[id] = Q4MtpExpert {
+        loaded: true,
+        gate_t, gate_h, gate_v,
+        up_t, up_h, up_v,
+        down_t, down_h, down_v,
+    }
+}
+
+priv fn q4mtp_compact_ids(path: str) -> Option<Vec<u32>> needs { std.sys.Fs } {
+    let bytes = try { std.sys.Fs.read_regular_bounded(path, 2 * 1024 * 1024)? } catch { std.sys.IoError { .. } => return .None }
+    let r = try { std.json.decode_value_bytes(bytes.view_of(), 16)? } catch { std.json.Bad { .. } => return .None }
+    if !r.is_object() || r.len() != 6 { return .None }
+    let bits = r.get_view("bits") ?? return .None
+    let group = r.get_view("group_size") ?? return .None
+    let input = r.get_view("input") ?? return .None
+    let mode = r.get_view("mode") ?? return .None
+    if bits.as_u64() != .Some(4) || group.as_u64() != .Some(64)
+        || input.as_u64() != .Some(Q4MTP_SHORTLIST_IN) || mode.as_str() != .Some("affine") { return .None }
+    let output = r.get_view("output") ?? return .None
+    let rows = output.as_u64() ?? return .None
+    let ids = r.get_view("token_ids") ?? return .None
+    if !ids.is_array() || ids.len() != rows || rows == 0 || rows >= Q4MD_VOCAB { return .None }
+    let tokens = Vec.with_capacity<u32>(rows)
+    for j in 0..rows {
+        let v = ids.at_view(j) ?? return .None
+        let tid = v.as_u64() ?? return .None
+        if tid >= Q4MD_VOCAB || (j > 0 && tid <= tokens[j - 1].to_u64()) { return .None }
+        tokens.push(tid.to_u32())
+    }
+    .Some(tokens)
+}
+
+// Reader checks the regular file, shape products and exact, disjoint coverage
+// before any compact buffer is allocated. Three tensors leave at most 1 MiB
+// for the header. Keep the same descriptor for all bounded payload reads.
+priv fn q4mtp_open_compact(path: str, rows: u64) -> safetensors.Reader
+    needs { std.sys.Fs } fails { metal.Error } {
+    if rows == 0 || rows >= Q4MD_VOCAB { fail metal.Error { message: "invalid compact row count" } }
+    let row_bytes = Q4MTP_SHORTLIST_WORDS * 4 + Q4MTP_SHORTLIST_GROUPS * 2 * 2
+    let reader = try {
+        safetensors.Reader.open(path, 8 + 1024 * 1024 + rows * row_bytes)?
+    } catch {
+        safetensors.Error { message } => fail metal.Error { message: "draft_head_q4: $message" },
+    }
+    errdefer safetensors.Reader.close(move reader)
+    if reader.len() != 3 { fail metal.Error { message: "expected three compact tensors" } }
+    require_tensor(reader, "lm_head.weight", .U32, [rows, Q4MTP_SHORTLIST_WORDS])?
+    require_tensor(reader, "lm_head.scales", .F16, [rows, Q4MTP_SHORTLIST_GROUPS])?
+    require_tensor(reader, "lm_head.biases", .F16, [rows, Q4MTP_SHORTLIST_GROUPS])?
+    reader
+}
+
+priv fn q4mtp_upload_sf_tensor(dev: metal.Device, mut reader: safetensors.Reader, name: str)
+    -> metal.Buffer needs { std.sys.Fs, metal.MetalSys } fails { metal.Error } {
+    let len = try { reader.byte_len(name)? } catch {
+        safetensors.Error { message } => fail metal.Error { message: "$name: $message" },
+    }
+    let b = dev.new_buffer(len)?
+    errdefer b.close()
+    let done = 0u64
+    while done < len {
+        let chunk = try { reader.chunk(name, done)? } catch {
+            safetensors.Error { message } => fail metal.Error { message: "$name: $message" },
+        }
+        if chunk.len() == 0 { fail metal.Error { message: "$name: truncated tensor" } }
+        b.write(done, chunk)?
+        done += chunk.len()
+    }
+    b
+}
+
+/// Prepare the exact source's compact projection, then retain the normal
+/// numerical sanity check against the trunk (cos > 0.99).
+priv fn q4mtp_find_compact(
+    dev: metal.Device,
+    queue: metal.Queue,
+    bank: MoeBank,
+    q4_logits_pipe: metal.Pipeline,
+    wait_ns: u64,
+    cancelled: () -> bool,
+) -> Option<Q4MtpCompactHead> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc, metal.MetalSys } {
+    let dir = q4mtp_prepare_compact(dev, queue, bank, wait_ns, cancelled) ?? return .None
+    if cancelled() { return .None }
+    // Deterministic unit-scale probe vector in FP32 [2048].
+    let probe = Vec.with_capacity<f32>(Q4MTP_SHORTLIST_IN)
+    let x = 0x9e3779b97f4a7c15u64
+    for _i in 0..Q4MTP_SHORTLIST_IN {
+        x = x.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+        let v = ((x >> 40u64).to_f64() / 8388608.0 - 1.0).to_f32() * 0.25f32
+        probe.push(v)
+    }
+    let probe_buf = try { dev.new_buffer(Q4MTP_SHORTLIST_IN * 4u64)? } catch { metal.Error { .. } => return .None }
+    defer probe_buf.close()
+    let full_buf = try { dev.new_buffer(Q4MD_VOCAB * 4u64)? } catch { metal.Error { .. } => return .None }
+    defer full_buf.close()
+    let ok_write = try { probe_buf.write_f32(0u64, probe.view_of())?; true } catch { metal.Error { .. } => false }
+    if !ok_write { return .None }
+    let cb0 = try { queue.new_command_buffer()? } catch { metal.Error { .. } => return .None }
+    defer cb0.close()
+    let e0 = try { cb0.compute_encoder()? } catch { metal.Error { .. } => return .None }
+    defer e0.close()
+    let ok_full = try {
+        bank.project(e0, "lm_head", probe_buf, full_buf)?
+        e0.end()?
+        cb0.commit()?
+        cb0.wait()?
+        true
+    } catch { metal.Error { .. } => false }
+    if !ok_full { return .None }
+    let full = Vec.filled<f32>(Q4MD_VOCAB, 0.0f32)
+    let fdst = full.slice_mut(0u64, Q4MD_VOCAB)
+    let ok_read = try { full_buf.read_f32(0u64, mut fdst)?; true } catch { metal.Error { .. } => false }
+    if !ok_read { return .None }
+
+    let meta_path = std.path.join(dir, "draft_head_q4.json")
+    let sf_path = std.path.join(dir, "draft_head_q4.safetensors")
+    let .Some(token_ids) = q4mtp_compact_ids(meta_path) else { return .None }
+    let rows = token_ids.len()
+    try {
+        let reader = q4mtp_open_compact(sf_path, rows)?
+        defer safetensors.Reader.close(move reader)
+        let wbuf = q4mtp_upload_sf_tensor(dev, mut reader, "lm_head.weight")?
+        errdefer wbuf.close()
+        let sbuf = q4mtp_upload_sf_tensor(dev, mut reader, "lm_head.scales")?
+        errdefer sbuf.close()
+        let bbuf = q4mtp_upload_sf_tensor(dev, mut reader, "lm_head.biases")?
+        errdefer bbuf.close()
+        let out_buf = dev.new_buffer(rows * 4u64)?
+        defer out_buf.close()
+        let cb = queue.new_command_buffer()?
+        defer cb.close()
+        let e = cb.compute_encoder()?
+        defer e.close()
+        e.set_pipeline(q4_logits_pipe)?
+        e.set_buffer(0u64, probe_buf, 0u64)?
+        e.set_buffer(1u64, wbuf, 0u64)?
+        e.set_buffer(2u64, sbuf, 0u64)?
+        e.set_buffer(3u64, bbuf, 0u64)?
+        e.set_buffer(4u64, out_buf, 0u64)?
+        e.set_u32s(5u64, [rows.to_u32()])?
+        e.dispatch((rows + 3u64) / 4u64, 1u64, 1u64, 128u64, 1u64, 1u64)?
+        e.end()?
+        cb.commit()?
+        cb.wait()?
+        let got = Vec.filled<f32>(rows, 0.0f32)
+        let gdst = got.slice_mut(0u64, rows)
+        out_buf.read_f32(0u64, mut gdst)?
+        let dot = 0.0f64
+        let n1 = 0.0f64
+        let n2 = 0.0f64
+        let step = if rows > 2048u64 { rows / 2048u64 } else { 1u64 }
+        let j = 0u64
+        while j < rows {
+            let a = got[j].to_f64()
+            let b = full[token_ids[j].to_u64()].to_f64()
+            dot += a * b
+            n1 += a * a
+            n2 += b * b
+            j += step
+        }
+        let cos = if n1 > 0.0 && n2 > 0.0 { dot / (n1.sqrt() * n2.sqrt()) } else { 0.0 }
+        if cos > 0.99 {
+            .Some(Q4MtpCompactHead { weight: wbuf, scales: sbuf, biases: bbuf, token_ids, rows })
+        } else {
+            bbuf.close()
+            sbuf.close()
+            wbuf.close()
+            .None
+        }
+    } catch {
+        metal.Error { .. } => .None,
+    }
+}
+
+/// Detect and load the built-in MTP head for a loaded Q4Model.
+/// Opt-in via TB_QWEN4_MTP=1 (returns None cleanly when unset, "0", or unsupported).
+pub fn Q4Mtp.try_load(dev: metal.Device, dir: str, mut bank: MoeBank, capacity: u64, long_mode: bool) -> Option<Q4Mtp>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc, metal.MetalSys } {
+    let enabled = (std.sys.Env.var("TB_QWEN4_MTP") ?? "") == "1"
+    Q4Mtp.try_load_opts(dev, dir, mut bank, capacity, long_mode, enabled, 0u64)
+}
+
+pub fn Q4Mtp.try_load_opts(dev: metal.Device, dir: str, mut bank: MoeBank, capacity: u64, long_mode: bool, enabled: bool, depth_override: u64) -> Option<Q4Mtp>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc, metal.MetalSys } {
+    q4mtp_load_opts(dev, dir, mut bank, capacity, long_mode, enabled, depth_override, 0) { false }
+}
+
+priv fn q4mtp_load_opts(dev: metal.Device, dir: str, mut bank: MoeBank, capacity: u64, long_mode: bool,
+    enabled: bool, depth_override: u64, wait_ns: u64, cancelled: () -> bool) -> Option<Q4Mtp>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc, metal.MetalSys } {
+    if !enabled || cancelled() { return .None }
+    if !q4mtp_check_config(dir, bank.shards) { return .None }
+    let depth = if depth_override >= 1u64 && depth_override <= Q4MTP_MAX_DEPTH {
+        depth_override
+    } else {
+        match std.sys.Env.var("TB_QWEN4_MTP_DEPTH") {
+            .Some(raw) => match try { std.num.parse_u64(raw)? } catch { std.Malformed { .. } => 3u64, std.Overflow { .. } => 3u64 } {
+                d => if d >= 1u64 && d <= Q4MTP_MAX_DEPTH { d } else { 3u64 },
+            },
+            .None => 3u64,
+        }
+    }
+    let result: Option<Q4Mtp> = try {
+        let compact_enabled = q4mtp_compact_enabled()?
+        let opts = metal.CompileOptions.new()
+        defer opts.close()
+        opts.set_fast_math(false)
+        let lib = dev.new_library_with_options(Q4MTP_MSL, opts)?
+        defer lib.close()
+        let norm_emb_pipe = q4mtp_pipe(dev, lib, "q4mtp_rmsnorm_bf16_zc", 256u64)?
+        errdefer norm_emb_pipe.close()
+        let norm_hid_pipe = q4mtp_pipe(dev, lib, "q4mtp_rmsnorm_f16_zc", 256u64)?
+        errdefer norm_hid_pipe.close()
+        let mix_pipe = q4mtp_pipe(dev, lib, "q4mtp_mix_streams", 256u64)?
+        errdefer mix_pipe.close()
+        let q4_logits_pipe = q4mtp_pipe(dev, lib, "q4mtp_q4_logits", 128u64)?
+        errdefer q4_logits_pipe.close()
+        let argmax_pipe = q4mtp_pipe(dev, lib, "q4mtp_argmax_rows", 256u64)?
+        errdefer argmax_pipe.close()
+        let copy_pipe = q4mtp_pipe(dev, lib, "q4mtp_copy_f32", 256u64)?
+        errdefer copy_pipe.close()
+
+        let proj = lfm3_qwen.QwenProjection.new(dev)?
+        errdefer proj.close()
+        let lm_batch = MoeProjectionBatch.new_verify(dev)?
+        errdefer lm_batch.close()
+        let lm_tmp_in = dev.new_buffer(Q4MTP_MAX_VERIFY * Q4MD_HIDDEN * 2u64)?
+        errdefer lm_tmp_in.close()
+        let lm_tmp_out = dev.new_buffer(Q4MTP_MAX_VERIFY * Q4MD_VOCAB * 4u64)?
+        errdefer lm_tmp_out.close()
+        let queue = dev.new_queue()?
+        errdefer queue.close()
+        let tmp_in = dev.new_buffer(12288u64 * 2u64)?
+        errdefer tmp_in.close()
+        let tmp_out = dev.new_buffer(262144u64 * 4u64)?
+        errdefer tmp_out.close()
+        let marker = dev.new_buffer(4u64)?
+        errdefer marker.close()
+        let weights = Weights {
+            name_index: std.Map.with_capacity<str, u64>(128u64),
+            buffers: Vec.with_capacity<metal.Buffer>(128u64),
+            matrix_index: std.Map.with_capacity<str, u64>(32u64),
+            matrices: Vec.with_capacity<exl3.Matrix>(32u64),
+        }
+        errdefer weights.close()
+        q4mtp_load_tensor(dev, mut bank.shards, mut weights, "mtp.pre_fc_norm_embedding.weight", "BF16", [Q4MD_HIDDEN])?
+        q4mtp_load_tensor(dev, mut bank.shards, mut weights, "mtp.pre_fc_norm_hidden.weight", "F16", [Q4MD_WIDTH])?
+        q4mtp_load_linear(dev, mut bank.shards, mut weights, marker, "mtp.fc_embedding", Q4MD_HIDDEN, Q4MD_HIDDEN, 8u64)?
+        q4mtp_load_linear(dev, mut bank.shards, mut weights, marker, "mtp.fc_hidden", Q4MD_HIDDEN, Q4MD_HIDDEN, 8u64)?
+        q4mtp_load_hc(dev, mut bank.shards, mut weights, Q4MTP_MIXER, false)?
+        q4mtp_load_hc(dev, mut bank.shards, mut weights, "$Q4MTP_LAYER.attn_hyper_connection", true)?
+        q4mtp_load_hc(dev, mut bank.shards, mut weights, "$Q4MTP_LAYER.mlp_hyper_connection", true)?
+        let a = "$Q4MTP_LAYER.self_attn"
+        q4mtp_load_linear(dev, mut bank.shards, mut weights, marker, "$a.q_proj", Q4MD_HIDDEN, Q4MD_QSA_Q, 8u64)?
+        q4mtp_load_linear(dev, mut bank.shards, mut weights, marker, "$a.k_proj", Q4MD_HIDDEN, Q4MD_QSA_KV, 8u64)?
+        q4mtp_load_linear(dev, mut bank.shards, mut weights, marker, "$a.v_proj", Q4MD_HIDDEN, Q4MD_QSA_KV, 8u64)?
+        q4mtp_load_linear(dev, mut bank.shards, mut weights, marker, "$a.o_proj", Q4MD_QSA_OUT, Q4MD_HIDDEN, 8u64)?
+        q4mtp_load_tensor(dev, mut bank.shards, mut weights, "$a.q_norm.weight", "BF16", [256u64])?
+        q4mtp_load_tensor(dev, mut bank.shards, mut weights, "$a.k_norm.weight", "BF16", [256u64])?
+        if long_mode {
+            q4mtp_load_linear(dev, mut bank.shards, mut weights, marker, "$a.indexer.index_qk_proj", Q4MD_HIDDEN, Q4MD_INDEX_Q, 8u64)?
+            q4mtp_load_tensor(dev, mut bank.shards, mut weights, "$a.indexer.q_layernorm.weight", "BF16", [Q4MD_INDEX_DIM])?
+            q4mtp_load_tensor(dev, mut bank.shards, mut weights, "$a.indexer.k_layernorm.weight", "BF16", [Q4MD_INDEX_DIM])?
+        }
+        let f = "$Q4MTP_LAYER.mlp"
+        q4mtp_load_tensor(dev, mut bank.shards, mut weights, "$f.gate.weight", "F16", [Q4MD_EXPERTS, Q4MD_HIDDEN])?
+        q4mtp_load_tensor(dev, mut bank.shards, mut weights, "$f.shared_expert_gate.weight", "F16", [1u64, Q4MD_HIDDEN])?
+        q4mtp_load_linear(dev, mut bank.shards, mut weights, marker, "$f.shared_expert.gate_proj", Q4MD_HIDDEN, Q4MD_EXPERT_DIM, 8u64)?
+        q4mtp_load_linear(dev, mut bank.shards, mut weights, marker, "$f.shared_expert.up_proj", Q4MD_HIDDEN, Q4MD_EXPERT_DIM, 8u64)?
+        q4mtp_load_linear(dev, mut bank.shards, mut weights, marker, "$f.shared_expert.down_proj", Q4MD_EXPERT_DIM, Q4MD_HIDDEN, 8u64)?
+
+        let experts = Vec.with_capacity<Q4MtpExpert>(Q4MTP_EXPERTS)
+        for _i in 0..Q4MTP_EXPERTS { experts.push(q4mtp_empty_expert()) }
+        let gate_mat = exl3.Matrix.new(Q4MD_HIDDEN, Q4MD_EXPERT_DIM, 8u64, .Mul1)?
+        let down_mat = exl3.Matrix.new(Q4MD_EXPERT_DIM, Q4MD_HIDDEN, 8u64, .Mul1)?
+
+        let pending = Vec.new<metal.Buffer>()
+        errdefer close_buffers(move pending)
+        let kv_bytes = if long_mode { qwen_long_kv_bytes(capacity) } else { capacity * Q4MD_CACHE_ROW_ELEMS * 4u64 }
+        let kcache = q4mtp_alloc(dev, mut pending, kv_bytes)?
+        let vcache = q4mtp_alloc(dev, mut pending, kv_bytes)?
+        let blocks = if long_mode { q4mtp_alloc(dev, mut pending, qwen_long_blocks_bytes(capacity))? } else { metal.Buffer.empty() }
+        let itail = if long_mode { q4mtp_alloc(dev, mut pending, QL_TAIL_BYTES)? } else { metal.Buffer.empty() }
+        let saved_itail = if long_mode { q4mtp_alloc(dev, mut pending, QL_TAIL_BYTES)? } else { metal.Buffer.empty() }
+
+        let compact: Option<Q4MtpCompactHead> = if compact_enabled {
+            q4mtp_find_compact(dev, queue, bank, q4_logits_pipe, wait_ns, cancelled)
+        } else { .None }
+        errdefer q4mtp_close_optional(move compact)
+        q4mtp_check_cancel(cancelled)?
+        let max_logits = Q4MD_VOCAB
+        let gdn_state_snaps = Vec.with_capacity<metal.Buffer>(30u64)
+        let gdn_hist_snaps = Vec.with_capacity<metal.Buffer>(30u64)
+        for _l in 0..30u64 {
+            gdn_state_snaps.push(q4mtp_alloc(dev, mut pending, Q4MTP_MAX_DEPTH * Q4MD_STATE_ELEMS * 4u64)?)
+            gdn_hist_snaps.push(q4mtp_alloc(dev, mut pending, Q4MTP_MAX_DEPTH * Q4MTP_HISTORY_BYTES)?)
+        }
+        let ple_h0_snaps = Vec.with_capacity<metal.Buffer>(Q4MTP_MAX_VERIFY)
+        let ple_h1_snaps = Vec.with_capacity<metal.Buffer>(Q4MTP_MAX_VERIFY)
+        for _r in 0..Q4MTP_MAX_VERIFY {
+            ple_h0_snaps.push(q4mtp_alloc(dev, mut pending, Q4PLE_HISTORY_BYTES)?)
+            ple_h1_snaps.push(q4mtp_alloc(dev, mut pending, Q4PLE_HISTORY_BYTES)?)
+        }
+        let qsa_pre_itails = Vec.with_capacity<metal.Buffer>(10u64)
+        let qsa_raw_snaps = Vec.with_capacity<metal.Buffer>(10u64)
+        for _q in 0..10u64 {
+            qsa_pre_itails.push(if long_mode { q4mtp_alloc(dev, mut pending, QL_TAIL_BYTES)? } else { metal.Buffer.empty() })
+            qsa_raw_snaps.push(if long_mode { q4mtp_alloc(dev, mut pending, Q4MTP_MAX_VERIFY * 128u64 * 4u64)? } else { metal.Buffer.empty() })
+        }
+
+        let head = Q4Mtp {
+            proj, lm_batch, lm_tmp_in, lm_tmp_out, queue, norm_emb_pipe, norm_hid_pipe, mix_pipe, q4_logits_pipe, argmax_pipe, copy_pipe,
+            weights, tmp_in, tmp_out, marker,
+            experts, gate_mat, down_mat, compact,
+            long_mode, capacity, pos: 0u64,
+            kcache, vcache, blocks, itail, saved_itail,
+            emb_raw: q4mtp_alloc(dev, mut pending, Q4MD_WIDTH * 4u64)?,
+            emb_norm: q4mtp_alloc(dev, mut pending, Q4MD_HIDDEN * 4u64)?,
+            emb_proj: q4mtp_alloc(dev, mut pending, Q4MD_HIDDEN * 4u64)?,
+            hid_in: q4mtp_alloc(dev, mut pending, Q4MD_WIDTH * 4u64)?,
+            hid_norm: q4mtp_alloc(dev, mut pending, Q4MD_WIDTH * 4u64)?,
+            hid_proj: q4mtp_alloc(dev, mut pending, Q4MD_WIDTH * 4u64)?,
+            hid_slice_in: q4mtp_alloc(dev, mut pending, Q4MD_HIDDEN * 4u64)?,
+            hid_slice_out: q4mtp_alloc(dev, mut pending, Q4MD_HIDDEN * 4u64)?,
+            streams: q4mtp_alloc(dev, mut pending, Q4MD_WIDTH * 4u64)?,
+            mixed: q4mtp_alloc(dev, mut pending, Q4MD_HIDDEN * 4u64)?,
+            branch: q4mtp_alloc(dev, mut pending, Q4MD_HIDDEN * 4u64)?,
+            gate_attn: q4mtp_alloc(dev, mut pending, Q4MD_HC * 4u64)?,
+            gate_mlp: q4mtp_alloc(dev, mut pending, Q4MD_HC * 4u64)?,
+            mlp_in: q4mtp_alloc(dev, mut pending, Q4MD_HIDDEN * 4u64)?,
+            q: q4mtp_alloc(dev, mut pending, Q4MD_QSA_Q * 4u64)?,
+            k: q4mtp_alloc(dev, mut pending, Q4MD_QSA_KV * 4u64)?,
+            v: q4mtp_alloc(dev, mut pending, Q4MD_QSA_KV * 4u64)?,
+            mix_y: q4mtp_alloc(dev, mut pending, Q4MD_QSA_OUT * 4u64)?,
+            scores: q4mtp_alloc(dev, mut pending, Q4MD_EXPERTS * 4u64)?,
+            ids: q4mtp_alloc(dev, mut pending, Q4MD_TOP * 4u64)?,
+            wts: q4mtp_alloc(dev, mut pending, Q4MD_TOP * 4u64)?,
+            shared_gate: q4mtp_alloc(dev, mut pending, 4u64)?,
+            gate_out: q4mtp_alloc(dev, mut pending, Q4MD_EXPERT_DIM * 4u64)?,
+            up_out: q4mtp_alloc(dev, mut pending, Q4MD_EXPERT_DIM * 4u64)?,
+            expert_out: q4mtp_alloc(dev, mut pending, Q4MD_HIDDEN * 4u64)?,
+            total: q4mtp_alloc(dev, mut pending, Q4MD_HIDDEN * 4u64)?,
+            final_y: q4mtp_alloc(dev, mut pending, Q4MD_HIDDEN * 4u64)?,
+            logits: q4mtp_alloc(dev, mut pending, max_logits * 4u64)?,
+            argmax_out: q4mtp_alloc(dev, mut pending, Q4MTP_MAX_VERIFY * 4u64)?,
+            logprob_out: q4mtp_alloc(dev, mut pending, Q4MTP_MAX_VERIFY * 4u64)?,
+            gdn_state_snaps, gdn_hist_snaps,
+            ple_row_buf: q4mtp_alloc(dev, mut pending, Q4MTP_MAX_VERIFY * Q4MD_WIDTH * 4u64)?,
+            ple_h0_snaps, ple_h1_snaps,
+            qsa_pre_itails, qsa_raw_snaps,
+            verify_streams: q4mtp_alloc(dev, mut pending, Q4MTP_MAX_VERIFY * Q4MD_WIDTH * 4u64)?,
+            verify_final: q4mtp_alloc(dev, mut pending, Q4MTP_MAX_VERIFY * Q4MD_HIDDEN * 4u64)?,
+            verify_logits: q4mtp_alloc(dev, mut pending, Q4MTP_MAX_VERIFY * Q4MD_VOCAB * 4u64)?,
+            verify_tokens: q4mtp_alloc(dev, mut pending, Q4MTP_MAX_VERIFY * 4u64)?,
+            verify_ids: q4mtp_alloc(dev, mut pending, Q4MTP_MAX_VERIFY * 4u64)?,
+            last_hidden: q4mtp_alloc(dev, mut pending, Q4MD_WIDTH * 4u64)?,
+            has_hidden: false,
+            depth,
+            evict: (std.sys.Env.var("TB_QWEN4_MTP_EVICT") ?? "") != "0",
+            lookup: (std.sys.Env.var("TB_QWEN4_MTP_LOOKUP") ?? "") != "0",
+            blocks_run: 0u64, proposed: 0u64, accepted: 0u64,
+            evicted_tokens: 0u64, lookup_hits: 0u64,
+        }
+        if compact_enabled && !head.compact_active() {
+            std.sys.Stdio.eprintln("lfm3: compact Qwen4 MTP projection unavailable, using the full head")
+        }
+        .Some(head)
+    } catch {
+        metal.Error { message: "projection cancelled" } => .None,
+        metal.Error { message } => {
+            std.sys.Stdio.eprintln("lfm3: Qwen4 MTP disabled: $message")
+            .None
+        }
+    }
+    if (std.sys.Env.var("TB_QWEN4_MTP_WARM") ?? "") != "0" {
+        match move result {
+            .Some(mt) => {
+                for eid in 0..Q4MTP_EXPERTS {
+                    let _ = try { q4mtp_ensure_expert(mut mt, mut bank.shards, dev, eid)?; true } catch { metal.Error { .. } => false }
+                }
+                result = .Some(mt)
+            }
+            .None => { result = .None }
+        }
+    }
+    result
+}
+
+pub fn Q4Mtp.close(move mt: Q4Mtp) needs { metal.MetalSys } {
+    mt.last_hidden.close()
+    mt.verify_ids.close()
+    mt.verify_tokens.close()
+    mt.verify_logits.close()
+    mt.verify_final.close()
+    mt.verify_streams.close()
+    for b in mt.qsa_raw_snaps { b.close() }
+    for b in mt.qsa_pre_itails { b.close() }
+    for b in mt.ple_h1_snaps { b.close() }
+    for b in mt.ple_h0_snaps { b.close() }
+    mt.ple_row_buf.close()
+    for b in mt.gdn_hist_snaps { b.close() }
+    for b in mt.gdn_state_snaps { b.close() }
+    mt.logprob_out.close()
+    mt.argmax_out.close()
+    mt.logits.close()
+    mt.final_y.close()
+    mt.total.close()
+    mt.expert_out.close()
+    mt.up_out.close()
+    mt.gate_out.close()
+    mt.shared_gate.close()
+    mt.wts.close()
+    mt.ids.close()
+    mt.scores.close()
+    mt.mix_y.close()
+    mt.v.close()
+    mt.k.close()
+    mt.q.close()
+    mt.mlp_in.close()
+    mt.gate_mlp.close()
+    mt.gate_attn.close()
+    mt.branch.close()
+    mt.mixed.close()
+    mt.streams.close()
+    mt.hid_slice_out.close()
+    mt.hid_slice_in.close()
+    mt.hid_proj.close()
+    mt.hid_norm.close()
+    mt.hid_in.close()
+    mt.emb_proj.close()
+    mt.emb_norm.close()
+    mt.emb_raw.close()
+    mt.saved_itail.close()
+    mt.itail.close()
+    mt.blocks.close()
+    mt.vcache.close()
+    mt.kcache.close()
+    q4mtp_close_optional(move mt.compact)
+    for e in mt.experts { q4mtp_close_expert(move e) }
+    mt.weights.close()
+    mt.marker.close()
+    mt.tmp_out.close()
+    mt.tmp_in.close()
+    mt.queue.close()
+    mt.lm_tmp_out.close()
+    mt.lm_tmp_in.close()
+    mt.lm_batch.close()
+    mt.proj.close()
+    mt.copy_pipe.close()
+    mt.argmax_pipe.close()
+    mt.q4_logits_pipe.close()
+    mt.mix_pipe.close()
+    mt.norm_hid_pipe.close()
+    mt.norm_emb_pipe.close()
+}
+
+pub fn Q4Mtp.reset(mut mt: Q4Mtp) {
+    mt.pos = 0u64
+    mt.has_hidden = false
+}
+
+pub fn Q4Mtp.reset_stats(mut mt: Q4Mtp) {
+    mt.blocks_run = 0u64
+    mt.proposed = 0u64
+    mt.accepted = 0u64
+}
+
+pub fn Q4Mtp.compact_active(mt: Q4Mtp) -> bool {
+    mt.compact is .Some(_)
+}
+
+pub fn Q4Mtp.stats(mt: Q4Mtp) -> (u64, u64, u64) {
+    (mt.blocks_run, mt.proposed, mt.accepted)
+}
+
+/// Encode mixing (hidden[4H], token) into mt.streams[4H] and attn_hc.read -> mt.mixed.
+priv fn q4mtp_encode_input(
+    mt: Q4Mtp,
+    m: Q4Model,
+    enc: metal.Encoder,
+    hidden_buf: metal.Buffer,
+    hidden_off_elems: u64,
+    token: u32,
+) needs { metal.MetalSys } fails { metal.Error } {
+    // 1. Copy embedding row to mt.emb_raw (embed fills all 4 streams; we read first 2048).
+    m.ops.embed(enc, m.bank.get("model.language_model.embed_tokens.weight")?, mt.emb_raw, token)?
+    // 2. Norm embedding [2048] -> fc_embedding -> mt.emb_proj.
+    enc.set_pipeline(mt.norm_emb_pipe)?
+    enc.set_buffer(0u64, mt.emb_raw, 0u64)?
+    enc.set_buffer(1u64, mt.weights.get("mtp.pre_fc_norm_embedding.weight")?, 0u64)?
+    enc.set_buffer(2u64, mt.emb_norm, 0u64)?
+    enc.dispatch(1u64, 1u64, 1u64, 256u64, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+    q4mtp_project(mt, enc, "mtp.fc_embedding", mt.emb_norm, mt.emb_proj)?
+
+    // 3. Copy hidden_buf[hidden_off_elems..+8192] into mt.hid_in, norm [8192] as 1 group -> fc_hidden on 4 rows.
+    enc.set_pipeline(mt.copy_pipe)?
+    enc.set_buffer(0u64, hidden_buf, 0u64)?
+    enc.set_buffer(1u64, mt.hid_in, 0u64)?
+    enc.set_u32s(2u64, [hidden_off_elems.to_u32()])?
+    enc.set_u32s(3u64, [0u32])?
+    enc.set_u32s(4u64, [Q4MD_WIDTH.to_u32()])?
+    enc.dispatch((Q4MD_WIDTH + 255u64) / 256u64, 1u64, 1u64, 256u64, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+
+    enc.set_pipeline(mt.norm_hid_pipe)?
+    enc.set_buffer(0u64, mt.hid_in, 0u64)?
+    enc.set_buffer(1u64, mt.weights.get("mtp.pre_fc_norm_hidden.weight")?, 0u64)?
+    enc.set_buffer(2u64, mt.hid_norm, 0u64)?
+    enc.dispatch(1u64, 1u64, 1u64, 256u64, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+    for s in 0..Q4MD_HC {
+        enc.set_pipeline(mt.copy_pipe)?
+        enc.set_buffer(0u64, mt.hid_norm, 0u64)?
+        enc.set_buffer(1u64, mt.hid_slice_in, 0u64)?
+        enc.set_u32s(2u64, [(s * Q4MD_HIDDEN).to_u32()])?
+        enc.set_u32s(3u64, [0u32])?
+        enc.set_u32s(4u64, [Q4MD_HIDDEN.to_u32()])?
+        enc.dispatch(Q4MD_HIDDEN / 256u64, 1u64, 1u64, 256u64, 1u64, 1u64)?
+        enc.memory_barrier(.Buffers)?
+        q4mtp_project(mt, enc, "mtp.fc_hidden", mt.hid_slice_in, mt.hid_slice_out)?
+        enc.set_pipeline(mt.copy_pipe)?
+        enc.set_buffer(0u64, mt.hid_slice_out, 0u64)?
+        enc.set_buffer(1u64, mt.hid_proj, 0u64)?
+        enc.set_u32s(2u64, [0u32])?
+        enc.set_u32s(3u64, [(s * Q4MD_HIDDEN).to_u32()])?
+        enc.set_u32s(4u64, [Q4MD_HIDDEN.to_u32()])?
+        enc.dispatch(Q4MD_HIDDEN / 256u64, 1u64, 1u64, 256u64, 1u64, 1u64)?
+        enc.memory_barrier(.Buffers)?
+    }
+
+    // 4. Broadcast add -> mt.streams[4H].
+    enc.set_pipeline(mt.mix_pipe)?
+    enc.set_buffer(0u64, mt.emb_proj, 0u64)?
+    enc.set_buffer(1u64, mt.hid_proj, 0u64)?
+    enc.set_buffer(2u64, mt.streams, 0u64)?
+    enc.dispatch(Q4MD_WIDTH / 256u64, 1u64, 1u64, 256u64, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+
+    // 5. Attn hyper-connection read.
+    let ha = "$Q4MTP_LAYER.attn_hyper_connection"
+    m.ops.read(enc, mt.streams,
+        mt.weights.get("$ha.hc_norm.weight")?,
+        mt.weights.get("$ha.input_mix_weight_down.weight")?,
+        mt.weights.get("$ha.input_mix_weight_up.weight")?,
+        mt.weights.get("$ha.block_inject_weight.weight")?,
+        mt.gate_attn, mt.mixed, false)?
+}
+
+priv fn q4mtp_encode_qsa(mt: Q4Mtp, m: Q4Model, enc: metal.Encoder, pos: u64)
+    needs { metal.MetalSys } fails { metal.Error } {
+    let a = "$Q4MTP_LAYER.self_attn"
+    q4mtp_project(mt, enc, "$a.q_proj", mt.mixed, mt.q)?
+    q4mtp_project(mt, enc, "$a.k_proj", mt.mixed, mt.k)?
+    q4mtp_project(mt, enc, "$a.v_proj", mt.mixed, mt.v)?
+    if mt.long_mode {
+        match m.long {
+            .Some(ql) => {
+                q4mtp_project(mt, enc, "$a.indexer.index_qk_proj", mt.mixed, ql.idx)?
+                m.mixer.attn_long(enc, mt.q, mt.k, mt.v,
+                    mt.weights.get("$a.q_norm.weight")?,
+                    mt.weights.get("$a.k_norm.weight")?,
+                    ql.idx,
+                    mt.weights.get("$a.indexer.q_layernorm.weight")?,
+                    mt.weights.get("$a.indexer.k_layernorm.weight")?,
+                    mt.kcache, mt.vcache, mt.blocks, mt.itail, ql, mt.mix_y, pos)?
+            }
+            .None => fail metal.Error { message: "lfm3: q4_mtp long_mode without QwenLong" },
+        }
+    } else {
+        m.mixer.attn(enc, mt.q, mt.k, mt.v,
+            mt.weights.get("$a.q_norm.weight")?,
+            mt.weights.get("$a.k_norm.weight")?,
+            mt.kcache, mt.vcache, mt.mix_y, pos)?
+    }
+}
+
+/// Append one (hidden_row, token) pair to the MTP QSA cache (no MLP, no head).
+pub fn Q4Mtp.extend_one(mut mt: Q4Mtp, m: Q4Model, hidden_buf: metal.Buffer, hidden_off_elems: u64, token: u32)
+    needs { metal.MetalSys } fails { metal.Error } {
+    let pos = mt.pos
+    if pos >= mt.capacity { return }
+    let cb = mt.queue.new_command_buffer()?
+    defer cb.close()
+    let enc = cb.compute_encoder()?
+    defer enc.close()
+    q4mtp_encode_input(mt, m, enc, hidden_buf, hidden_off_elems, token)?
+    q4mtp_encode_qsa(mt, m, enc, pos)?
+    enc.end()?
+    cb.commit()?
+    cb.wait()?
+    mt.pos = pos + 1u64
+}
+
+/// Run one full MTP step (QSA + routed MoE + shared expert + mixer + draft head argmax).
+/// Updates mt.streams in place and advances mt.pos. Returns (proposed full vocab ID, top-1 log-prob).
+priv fn q4mtp_draft_one(mut mt: Q4Mtp, mut m: Q4Model, hidden_buf: metal.Buffer, token: u32) -> (u32, f32)
+    needs { std.sys.Fs, metal.MetalSys } fails { metal.Error } {
+    let pos = mt.pos
+    let a = "$Q4MTP_LAYER.self_attn"
+    let hm = "$Q4MTP_LAYER.mlp_hyper_connection"
+    let f = "$Q4MTP_LAYER.mlp"
+
+    // Phase 1: input + QSA + o_proj + attn write + mlp_hc read + router.
+    {
+        let cb = mt.queue.new_command_buffer()?
+        defer cb.close()
+        let enc = cb.compute_encoder()?
+        defer enc.close()
+        q4mtp_encode_input(mt, m, enc, hidden_buf, 0u64, token)?
+        q4mtp_encode_qsa(mt, m, enc, pos)?
+        q4mtp_project(mt, enc, "$a.o_proj", mt.mix_y, mt.branch)?
+        m.ops.write(enc, mt.streams, mt.gate_attn, mt.branch)?
+        m.ops.read(enc, mt.streams,
+            mt.weights.get("$hm.hc_norm.weight")?,
+            mt.weights.get("$hm.input_mix_weight_down.weight")?,
+            mt.weights.get("$hm.input_mix_weight_up.weight")?,
+            mt.weights.get("$hm.block_inject_weight.weight")?,
+            mt.gate_mlp, mt.mlp_in, false)?
+        m.ops.dense(enc, mt.mlp_in, mt.weights.get("$f.gate.weight")?, mt.scores, Q4MD_EXPERTS)?
+        m.ops.route(enc, mt.scores, mt.ids, mt.wts)?
+        m.ops.dense(enc, mt.mlp_in, mt.weights.get("$f.shared_expert_gate.weight")?, mt.shared_gate, 1u64)?
+        enc.end()?
+        cb.commit()?
+        cb.wait()?
+    }
+    let id_bytes: [u8; 32] = [0u8; 32]
+    mt.ids.read(0u64, mut id_bytes)?
+    let eids: [u32; 8] = [0u32; 8]
+    for slot in 0..8u64 {
+        let eid = read_u32_le(id_bytes[slot * 4u64..slot * 4u64 + 4u64])
+        eids[slot] = eid
+        q4mtp_ensure_expert(mut mt, mut m.bank.shards, m.bank.dev, eid.to_u64())?
+    }
+
+    // Phase 2: 8 routed experts + shared expert + mixer + draft logits + argmax.
+    let cb2 = mt.queue.new_command_buffer()?
+    defer cb2.close()
+    let e2 = cb2.compute_encoder()?
+    defer e2.close()
+    for slot in 0..8u64 {
+        let ex = mt.experts[eids[slot].to_u64()]
+        mt.proj.project(e2, mt.gate_mat, ex.gate_t, ex.gate_h, ex.gate_v, mt.mlp_in, mt.gate_out, mt.tmp_in, mt.tmp_out)?
+        mt.proj.project(e2, mt.gate_mat, ex.up_t, ex.up_h, ex.up_v, mt.mlp_in, mt.up_out, mt.tmp_in, mt.tmp_out)?
+        m.ops.swiglu(e2, mt.gate_out, mt.up_out)?
+        mt.proj.project(e2, mt.down_mat, ex.down_t, ex.down_h, ex.down_v, mt.gate_out, mt.expert_out, mt.tmp_in, mt.tmp_out)?
+        m.ops.accumulate_at(e2, mt.total, mt.expert_out, mt.wts, slot, 0u64)?
+    }
+    let se = "$f.shared_expert"
+    q4mtp_project(mt, e2, "$se.gate_proj", mt.mlp_in, mt.gate_out)?
+    q4mtp_project(mt, e2, "$se.up_proj", mt.mlp_in, mt.up_out)?
+    m.ops.swiglu(e2, mt.gate_out, mt.up_out)?
+    q4mtp_project(mt, e2, "$se.down_proj", mt.gate_out, mt.expert_out)?
+    m.ops.accumulate(e2, mt.total, mt.expert_out, mt.shared_gate, Q4MD_TOP)?
+    m.ops.write(e2, mt.streams, mt.gate_mlp, mt.total)?
+    m.ops.read(e2, mt.streams,
+        mt.weights.get("$Q4MTP_MIXER.hc_norm.weight")?,
+        mt.weights.get("$Q4MTP_MIXER.input_mix_weight_down.weight")?,
+        mt.weights.get("$Q4MTP_MIXER.input_mix_weight_up.weight")?,
+        mt.weights.get("$hm.block_inject_weight.weight")?,
+        mt.gate_mlp, mt.final_y, true)?
+
+    let vocab = match mt.compact {
+        .Some(c) => {
+            e2.set_pipeline(mt.q4_logits_pipe)?
+            e2.set_buffer(0u64, mt.final_y, 0u64)?
+            e2.set_buffer(1u64, c.weight, 0u64)?
+            e2.set_buffer(2u64, c.scales, 0u64)?
+            e2.set_buffer(3u64, c.biases, 0u64)?
+            e2.set_buffer(4u64, mt.logits, 0u64)?
+            e2.set_u32s(5u64, [c.rows.to_u32()])?
+            e2.dispatch((c.rows + 3u64) / 4u64, 1u64, 1u64, 128u64, 1u64, 1u64)?
+            e2.memory_barrier(.Buffers)?
+            c.rows
+        }
+        .None => {
+            m.bank.project(e2, "lm_head", mt.final_y, mt.logits)?
+            Q4MD_VOCAB
+        }
+    }
+    e2.set_pipeline(mt.argmax_pipe)?
+    e2.set_buffer(0u64, mt.logits, 0u64)?
+    e2.set_buffer(1u64, mt.argmax_out, 0u64)?
+    e2.set_u32s(2u64, [vocab.to_u32()])?
+    e2.set_u32s(3u64, [0u32])?
+    e2.set_buffer(4u64, mt.logprob_out, 0u64)?
+    e2.set_u32s(5u64, [1u32])?
+    e2.dispatch(1u64, 1u64, 1u64, 256u64, 1u64, 1u64)?
+    e2.end()?
+    cb2.commit()?
+    cb2.wait()?
+
+    let top_bytes: [u8; 4] = [0u8; 4]
+    mt.argmax_out.read(0u64, mut top_bytes)?
+    let top_idx = q4mtp_checked_index(read_u32_le(top_bytes), vocab)?
+    let lp_bytes: [u8; 4] = [0u8; 4]
+    mt.logprob_out.read(0u64, mut lp_bytes)?
+    let lp = f32.from_bits(read_u32_le(lp_bytes))
+    let tok_id = match mt.compact {
+        .Some(c) => c.token_ids[top_idx.to_u64()],
+        .None => top_idx,
+    }
+    mt.pos = pos + 1u64
+    (tok_id, lp)
+}
+
+priv fn q4mtp_checked_index(id: u32, rows: u64) -> u32 fails { metal.Error } {
+    if id == 0xffffffffu32 {
+        fail metal.Error { message: "lfm3: non-finite Qwen4 MTP logit" }
+    }
+    if id.to_u64() >= rows {
+        fail metal.Error { message: "lfm3: Qwen4 MTP index $id outside $rows rows" }
+    }
+    id
+}
+
+priv fn q4mtp_rows_fit(pos: u64, capacity: u64, rows: u64) -> bool {
+    rows >= 2 && rows <= Q4MTP_MAX_VERIFY && pos <= capacity && rows <= capacity - pos
+}
+
+/// Verify `t` in 2..=4 tokens on the trunk in one batched pass, returning greedy
+/// argmax IDs per row and saving GDN/PLE/QSA snapshots for partial rollback.
+priv fn q4mtp_verify_rows(mut m: Q4Model, mut mt: Q4Mtp, tokens: [u32]) -> (Vec<u32>, Vec<[u32; 2]>, Vec<u64>)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, metal.MetalSys } fails { metal.Error } {
+    let t = tokens.len()
+    if !q4mtp_rows_fit(m.pos, m.capacity, t) {
+        fail metal.Error { message: "lfm3: invalid Qwen4 verification batch" }
+    }
+    for id in tokens {
+        if id >= Q4MD_VOCAB.to_u32() {
+            fail metal.Error { message: "lfm3: Qwen4 verification token outside vocabulary" }
+        }
+    }
+    let base_pos = m.pos
+    let pf = m.batch
+    let tok_bytes = std.bytes.Bytes.with_capacity(t * 4u64)
+    for tok in tokens { tok_bytes.push_u32_le(tok) }
+    pf.tokens.write(0u64, tok_bytes.view_of())?
+
+    // Save the initial PLE state once. Partial commits replay the retained prefix.
+    let t_v_start = std.perf.now_ns()
+    let (ple_prev0, ple_cur0) = m.ple.snapshot(m.bank.queue, mt.ple_h0_snaps[0u64], mt.ple_h1_snaps[0u64])?
+    let cb0 = m.bank.queue.new_command_buffer()?
+    defer cb0.close()
+    let e0 = cb0.compute_encoder()?
+    defer e0.close()
+    let gdn_idx = 0u64
+    let qsa_idx = 0u64
+    let l0_s = mt.gdn_state_snaps[0u64]
+    let l0_h = mt.gdn_hist_snaps[0u64]
+    q4mtp_route_verify(m, pf, mt, e0, 0u64, base_pos, t, l0_s, l0_h, mt.qsa_pre_itails[0u64], mt.qsa_raw_snaps[0u64], false)?
+    q4pf_experts(m.bank, m.ops, m.grouped, pf, e0, 0u64, 0u64, t, mt.lm_batch, .Verify)?
+    // Save exact layer-0 streams so commit_verified can replay PLE on partial accept.
+    e0.set_pipeline(mt.copy_pipe)?
+    e0.set_buffer(0u64, pf.streams, 0u64)?
+    e0.set_buffer(1u64, mt.ple_row_buf, 0u64)?
+    e0.set_u32s(2u64, [0u32])?
+    e0.set_u32s(3u64, [0u32])?
+    e0.set_u32s(4u64, [(t * Q4MD_WIDTH).to_u32()])?
+    e0.dispatch((t * Q4MD_WIDTH + 255u64) / 256u64, 1u64, 1u64, 256u64, 1u64, 1u64)?
+    e0.end()?
+    cb0.commit()?
+    cb0.wait()?
+
+    let t_ple0 = std.perf.now_ns()
+    m.ple.forward_batch(m.bank.queue, pf.streams, tokens)?
+    let ple_prevs = Vec.with_capacity<[u32; 2]>(1u64)
+    let ple_curs = Vec.with_capacity<u64>(1u64)
+    ple_prevs.push(ple_prev0)
+    ple_curs.push(ple_cur0)
+    let t_mid0 = std.perf.now_ns()
+    gdn_idx = 1u64
+
+    let first = 1u64
+    for layer in m.resident..Q4MD_LAYERS {
+        let part = m.bank.queue.new_command_buffer()?
+        defer part.close()
+        let route = part.compute_encoder()?
+        defer route.close()
+        if layer == m.resident {
+            for i in 1..m.resident {
+                let is_g = q4md_gdn_layer(i)
+                let gs = if is_g { mt.gdn_state_snaps[gdn_idx] } else { mt.gdn_state_snaps[0u64] }
+                let gh = if is_g { mt.gdn_hist_snaps[gdn_idx] } else { mt.gdn_hist_snaps[0u64] }
+                let qi = if is_g { mt.qsa_pre_itails[0u64] } else { mt.qsa_pre_itails[qsa_idx] }
+                let qr = if is_g { mt.qsa_raw_snaps[0u64] } else { mt.qsa_raw_snaps[qsa_idx] }
+                q4mtp_route_verify(m, pf, mt, route, i, base_pos, t, gs, gh, qi, qr, !is_g && mt.long_mode)?
+                q4pf_experts(m.bank, m.ops, m.grouped, pf, route, i, i, t, mt.lm_batch, .Verify)?
+                if is_g { gdn_idx += 1u64 } else { qsa_idx += 1u64 }
+            }
+        } else {
+            q4pf_experts(m.bank, m.ops, m.grouped, pf, route, layer - 1u64, m.resident, t, mt.lm_batch, .Verify)?
+        }
+        let is_g = q4md_gdn_layer(layer)
+        let gs = if is_g { mt.gdn_state_snaps[gdn_idx] } else { mt.gdn_state_snaps[0u64] }
+        let gh = if is_g { mt.gdn_hist_snaps[gdn_idx] } else { mt.gdn_hist_snaps[0u64] }
+        let qi = if is_g { mt.qsa_pre_itails[0u64] } else { mt.qsa_pre_itails[qsa_idx] }
+        let qr = if is_g { mt.qsa_raw_snaps[0u64] } else { mt.qsa_raw_snaps[qsa_idx] }
+        q4mtp_route_verify(m, pf, mt, route, layer, base_pos, t, gs, gh, qi, qr, !is_g && mt.long_mode)?
+        if is_g { gdn_idx += 1u64 } else { qsa_idx += 1u64 }
+        route.end()?
+        part.commit()?
+        part.wait()?
+        qwen_stage_routes(m.bank, m.resident, layer, pf.ids, t)?
+        first = layer + 1u64
+    }
+    let cb = m.bank.queue.new_command_buffer()?
+    defer cb.close()
+    let enc = cb.compute_encoder()?
+    defer enc.close()
+    if first == Q4MD_LAYERS {
+        q4pf_experts(m.bank, m.ops, m.grouped, pf, enc, Q4MD_LAYERS - 1u64, m.resident, t, mt.lm_batch, .Verify)?
+    }
+    let layer = first
+    while layer < Q4MD_LAYERS {
+        let is_g = q4md_gdn_layer(layer)
+        let gs = if is_g { mt.gdn_state_snaps[gdn_idx] } else { mt.gdn_state_snaps[0u64] }
+        let gh = if is_g { mt.gdn_hist_snaps[gdn_idx] } else { mt.gdn_hist_snaps[0u64] }
+        let qi = if is_g { mt.qsa_pre_itails[0u64] } else { mt.qsa_pre_itails[qsa_idx] }
+        let qr = if is_g { mt.qsa_raw_snaps[0u64] } else { mt.qsa_raw_snaps[qsa_idx] }
+        q4mtp_route_verify(m, pf, mt, enc, layer, base_pos, t, gs, gh, qi, qr, !is_g && mt.long_mode)?
+        q4pf_experts(m.bank, m.ops, m.grouped, pf, enc, layer, layer, t, mt.lm_batch, .Verify)?
+        if is_g { gdn_idx += 1u64 } else { qsa_idx += 1u64 }
+        layer += 1u64
+    }
+
+    // Save all `t` post-layer-39 hidden streams [t, 4H], mix readout for all `t` rows, run lm_head + argmax per row.
+    enc.set_pipeline(mt.copy_pipe)?
+    enc.set_buffer(0u64, pf.streams, 0u64)?
+    enc.set_buffer(1u64, mt.verify_streams, 0u64)?
+    enc.set_u32s(2u64, [0u32])?
+    enc.set_u32s(3u64, [0u32])?
+    enc.set_u32s(4u64, [(t * Q4MD_WIDTH).to_u32()])?
+    enc.dispatch((t * Q4MD_WIDTH + 255u64) / 256u64, 1u64, 1u64, 256u64, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+
+    let root = Q4MD_MIXER_ROOT
+    m.ops.read_batch(enc, pf.streams,
+        m.bank.get("$root.hc_norm.weight")?,
+        m.bank.get("$root.input_mix_weight_down.weight")?,
+        m.bank.get("$root.input_mix_weight_up.weight")?,
+        pf.gate_attn, pf.gate_mlp, mt.verify_final, true, t, .Verify)?
+    // Commit layer 1..39 first when profiling so we measure lm_head separately.
+    let prof = (std.sys.Env.var("TB_QWEN4_MTP_PROF") ?? "") == "1"
+    let t_lm0 = t_mid0
+    if prof {
+        enc.end()?
+        cb.commit()?
+        cb.wait()?
+        t_lm0 = std.perf.now_ns()
+        let cbl = m.bank.queue.new_command_buffer()?
+        defer cbl.close()
+        let el = cbl.compute_encoder()?
+        defer el.close()
+        let lm_mat = m.bank.weights.matrix("lm_head")?
+        mt.lm_batch.project_batch(el, lm_mat,
+            m.bank.get("lm_head.trellis")?, m.bank.get("lm_head.suh")?, m.bank.get("lm_head.svh")?,
+            mt.verify_final, mt.verify_logits, mt.lm_tmp_in, mt.lm_tmp_out, t)?
+        el.set_pipeline(mt.argmax_pipe)?
+        el.set_buffer(0u64, mt.verify_logits, 0u64)?
+        el.set_buffer(1u64, mt.verify_ids, 0u64)?
+        el.set_u32s(2u64, [Q4MD_VOCAB.to_u32()])?
+        el.set_u32s(3u64, [0u32])?
+        el.set_buffer(4u64, mt.logprob_out, 0u64)?
+        el.set_u32s(5u64, [0u32])?
+        el.dispatch(t, 1u64, 1u64, 256u64, 1u64, 1u64)?
+        el.memory_barrier(.Buffers)?
+        el.end()?
+        cbl.commit()?
+        cbl.wait()?
+        let t_v_end = std.perf.now_ns()
+        let l0 = (t_ple0 - t_v_start) / 1000u64
+        let pl = (t_mid0 - t_ple0) / 1000u64
+        let l1 = (t_lm0 - t_mid0) / 1000u64
+        let lm = (t_v_end - t_lm0) / 1000u64
+        std.sys.Stdio.eprintln("VERIFY_PROF t=$t l0=${l0}us ple=${pl}us l1_39=${l1}us lm_x$t=${lm}us")
+    } else {
+        let lm_mat = m.bank.weights.matrix("lm_head")?
+        mt.lm_batch.project_batch(enc, lm_mat,
+            m.bank.get("lm_head.trellis")?, m.bank.get("lm_head.suh")?, m.bank.get("lm_head.svh")?,
+            mt.verify_final, mt.verify_logits, mt.lm_tmp_in, mt.lm_tmp_out, t)?
+        enc.set_pipeline(mt.argmax_pipe)?
+        enc.set_buffer(0u64, mt.verify_logits, 0u64)?
+        enc.set_buffer(1u64, mt.verify_ids, 0u64)?
+        enc.set_u32s(2u64, [Q4MD_VOCAB.to_u32()])?
+        enc.set_u32s(3u64, [0u32])?
+        enc.set_buffer(4u64, mt.logprob_out, 0u64)?
+        enc.set_u32s(5u64, [0u32])?
+        enc.dispatch(t, 1u64, 1u64, 256u64, 1u64, 1u64)?
+        enc.memory_barrier(.Buffers)?
+        enc.end()?
+        cb.commit()?
+        cb.wait()?
+    }
+
+    let raw = Vec.filled<u8>(t * 4u64, 0u8)
+    let rdst = raw.slice_mut(0u64, t * 4u64)
+    mt.verify_ids.read(0u64, mut rdst)?
+    let greedy = Vec.with_capacity<u32>(t)
+    for r in 0..t {
+        let id = read_u32_le(raw[r * 4u64..r * 4u64 + 4u64])
+        greedy.push(q4mtp_checked_index(id, Q4MD_VOCAB)?)
+    }
+    (greedy, ple_prevs, ple_curs)
+}
+
+priv fn q4mtp_route_verify(
+    m: Q4Model, pf: Q4Batch, mt: Q4Mtp, enc: metal.Encoder, layer: u64,
+    base_pos: u64, t: u64,
+    gdn_state_snap: metal.Buffer, gdn_hist_snap: metal.Buffer,
+    qsa_pre_itail: metal.Buffer, qsa_raw_snap: metal.Buffer,
+    save_qsa_snap: bool,
+) needs { metal.MetalSys } fails { metal.Error } {
+    let p = "model.language_model.layers.$layer"
+    if layer == 0u64 {
+        m.ops.embed_batch(enc, m.bank.get("model.language_model.embed_tokens.weight")?, pf.streams, pf.tokens, t)?
+    }
+    let ha = "$p.attn_hyper_connection"
+    let hm = "$p.mlp_hyper_connection"
+    m.ops.read_batch(enc, pf.streams,
+        m.bank.get("$ha.hc_norm.weight")?,
+        m.bank.get("$ha.input_mix_weight_down.weight")?,
+        m.bank.get("$ha.input_mix_weight_up.weight")?,
+        m.bank.get("$ha.block_inject_weight.weight")?,
+        pf.gate_attn, pf.mixed_attn, false, t, .Verify)?
+    if q4md_gdn_layer(layer) {
+        let a = "$p.linear_attn"
+        q4pf_project(m.bank, pf, enc, "$a.in_proj_qkv", pf.mixed_attn, pf.qkv, t, mt.lm_batch, .Verify)?
+        q4pf_project(m.bank, pf, enc, "$a.in_proj_z", pf.mixed_attn, pf.z, t, mt.lm_batch, .Verify)?
+        m.ops.dense_batch(enc, pf.mixed_attn, m.bank.get("$a.in_proj_a.weight")?, pf.ab_a, Q4MD_GDN_AB, t)?
+        m.ops.dense_batch(enc, pf.mixed_attn, m.bank.get("$a.in_proj_b.weight")?, pf.ab_b, Q4MD_GDN_AB, t)?
+        m.mixer.gdn_batch_verify(enc, pf.qkv, pf.z, pf.ab_a, pf.ab_b,
+            m.bank.get("$a.conv1d.weight")?, m.bank.get("$a.A_log")?, m.bank.get("$a.dt_bias")?,
+            m.bank.get("$a.norm.weight")?, m.bank.get("q4.l$layer.history")?, m.bank.get("q4.l$layer.state")?,
+            gdn_state_snap, gdn_hist_snap, pf.mix_y, t)?
+        q4pf_project(m.bank, pf, enc, "$a.out_proj", pf.mix_y, pf.branch, t, mt.lm_batch, .Verify)?
+    } else {
+        let a = "$p.self_attn"
+        q4pf_project(m.bank, pf, enc, "$a.q_proj", pf.mixed_attn, pf.q, t, mt.lm_batch, .Verify)?
+        q4pf_project(m.bank, pf, enc, "$a.k_proj", pf.mixed_attn, pf.k, t, mt.lm_batch, .Verify)?
+        q4pf_project(m.bank, pf, enc, "$a.v_proj", pf.mixed_attn, pf.v, t, mt.lm_batch, .Verify)?
+        match m.long {
+            .Some(ql) => {
+                if save_qsa_snap {
+                    let it = m.bank.get("q4.l$layer.itail")?
+                    enc.set_pipeline(mt.copy_pipe)?
+                    enc.set_buffer(0u64, it, 0u64)?
+                    enc.set_buffer(1u64, qsa_pre_itail, 0u64)?
+                    enc.set_u32s(2u64, [0u32])?
+                    enc.set_u32s(3u64, [0u32])?
+                    enc.set_u32s(4u64, [(QL_TAIL_BYTES / 4u64).to_u32()])?
+                    enc.dispatch((QL_TAIL_BYTES / 4u64 + 255u64) / 256u64, 1u64, 1u64, 256u64, 1u64, 1u64)?
+                    enc.memory_barrier(.Buffers)?
+                }
+                q4pf_project_indexer(m.bank, pf, enc, "$a.indexer.index_qk_proj", pf.mixed_attn, ql.idx, t, ql.index_proj)?
+                m.mixer.attn_batch_long(enc, pf.q, pf.k, pf.v,
+                    m.bank.get("$a.q_norm.weight")?, m.bank.get("$a.k_norm.weight")?,
+                    ql.idx, m.bank.get("$a.indexer.q_layernorm.weight")?, m.bank.get("$a.indexer.k_layernorm.weight")?,
+                    m.bank.get("q4.l$layer.kcache")?, m.bank.get("q4.l$layer.vcache")?,
+                    m.bank.get("q4.l$layer.blocks")?, m.bank.get("q4.l$layer.itail")?,
+                    ql, pf.mix_y, base_pos, t)?
+                if save_qsa_snap {
+                    enc.set_pipeline(mt.copy_pipe)?
+                    enc.set_buffer(0u64, ql.raw, 0u64)?
+                    enc.set_buffer(1u64, qsa_raw_snap, 0u64)?
+                    enc.set_u32s(2u64, [0u32])?
+                    enc.set_u32s(3u64, [0u32])?
+                    enc.set_u32s(4u64, [(t * 128u64).to_u32()])?
+                    enc.dispatch((t * 128u64 + 255u64) / 256u64, 1u64, 1u64, 256u64, 1u64, 1u64)?
+                    enc.memory_barrier(.Buffers)?
+                }
+            }
+            .None => {
+                m.mixer.attn_batch(enc, pf.q, pf.k, pf.v,
+                    m.bank.get("$a.q_norm.weight")?, m.bank.get("$a.k_norm.weight")?,
+                    m.bank.get("q4.l$layer.kcache")?, m.bank.get("q4.l$layer.vcache")?,
+                    pf.mix_y, base_pos, t)?
+            }
+        }
+        q4pf_project(m.bank, pf, enc, "$a.o_proj", pf.mix_y, pf.branch, t, mt.lm_batch, .Verify)?
+    }
+    m.ops.read_batch_write(enc, pf.streams, pf.gate_attn, pf.branch,
+        m.bank.get("$hm.hc_norm.weight")?,
+        m.bank.get("$hm.input_mix_weight_down.weight")?,
+        m.bank.get("$hm.input_mix_weight_up.weight")?,
+        m.bank.get("$hm.block_inject_weight.weight")?,
+        pf.gate_mlp, pf.mixed_mlp, false, t, .Verify)?
+    let f = "$p.mlp"
+    m.ops.dense_router_batch(enc, pf.mixed_mlp, m.bank.get("$f.gate.weight")?,
+        m.bank.get("$f.shared_expert_gate.weight")?, pf.scores, pf.shared_gate, t)?
+    m.ops.route_batch(enc, pf.scores, pf.ids, pf.weights, t)?
+}
+
+/// Commit `retained` (1..=total) rows from verify_rows, rolling back GDN, PLE and QSA indexer state.
+priv fn q4mtp_commit_verified(
+    mut m: Q4Model,
+    mut mt: Q4Mtp,
+    base_pos: u64,
+    total: u64,
+    retained: u64,
+    tokens: [u32],
+    ple_prev0: [u32; 2],
+    ple_cur0: u64,
+) needs { std.sys.Fs, std.os.Libc, metal.MetalSys } fails { metal.Error } {
+    if base_pos != m.pos || !q4mtp_rows_fit(base_pos, m.capacity, total)
+        || retained == 0 || retained > total || tokens.len() != total {
+        fail metal.Error { message: "lfm3: invalid Qwen4 verification commit" }
+    }
+    if retained < total {
+        let snap = retained - 1u64
+        let cb = m.bank.queue.new_command_buffer()?
+        defer cb.close()
+        let blit = cb.blit_encoder()?
+        defer blit.close()
+        let gdn_idx = 0u64
+        let qsa_idx = 0u64
+        for layer in 0..Q4MD_LAYERS {
+            if q4md_gdn_layer(layer) {
+                blit.copy_buffer(mt.gdn_state_snaps[gdn_idx], snap * Q4MD_STATE_ELEMS * 4u64,
+                    m.bank.get("q4.l$layer.state")?, 0u64, Q4MD_STATE_ELEMS * 4u64)?
+                blit.copy_buffer(mt.gdn_hist_snaps[gdn_idx], snap * Q4MTP_HISTORY_BYTES,
+                    m.bank.get("q4.l$layer.history")?, 0u64, Q4MTP_HISTORY_BYTES)?
+                gdn_idx += 1u64
+            } else if mt.long_mode {
+                blit.copy_buffer(mt.qsa_pre_itails[qsa_idx], 0u64,
+                    m.bank.get("q4.l$layer.itail")?, 0u64, QL_TAIL_BYTES)?
+                qsa_idx += 1u64
+            }
+        }
+        blit.end()?
+        cb.commit()?
+        cb.wait()?
+        m.ple.restore(m.bank.queue, mt.ple_h0_snaps[0u64], mt.ple_h1_snaps[0u64], ple_prev0, ple_cur0)?
+        m.ple.forward_batch(m.bank.queue, mt.ple_row_buf, tokens[0..retained])?
+        if mt.long_mode {
+            let cb2 = m.bank.queue.new_command_buffer()?
+            defer cb2.close()
+            let e2 = cb2.compute_encoder()?
+            defer e2.close()
+            let qi = 0u64
+            for layer in 0..Q4MD_LAYERS {
+                if !q4md_gdn_layer(layer) {
+                    let a = "model.language_model.layers.$layer.self_attn"
+                    m.mixer.replay_index_tail(e2, mt.qsa_raw_snaps[qi],
+                        m.bank.get("$a.indexer.k_layernorm.weight")?,
+                        m.bank.get("q4.l$layer.itail")?,
+                        m.bank.get("q4.l$layer.blocks")?,
+                        base_pos, retained)?
+                    qi += 1u64
+                }
+            }
+            e2.end()?
+            cb2.commit()?
+            cb2.wait()?
+        }
+    }
+    m.pos = base_pos + retained
+    // Save trunk row `retained - 1` into mt.last_hidden for the next draft cycle.
+    let cb3 = mt.queue.new_command_buffer()?
+    defer cb3.close()
+    let bl3 = cb3.blit_encoder()?
+    defer bl3.close()
+    bl3.copy_buffer(mt.verify_streams, (retained - 1u64) * Q4MD_WIDTH * 4u64, mt.last_hidden, 0u64, Q4MD_WIDTH * 4u64)?
+    bl3.end()?
+    cb3.commit()?
+    cb3.wait()?
+    mt.has_hidden = true
+}
+
+/// Append `count` (hidden_row, token) pairs to the MTP QSA cache in one command buffer.
+priv fn q4mtp_extend_many(mut mt: Q4Mtp, m: Q4Model, hidden_buf: metal.Buffer, base_row: u64, tokens: [u32])
+    needs { metal.MetalSys } fails { metal.Error } {
+    if tokens.len() == 0u64 { return }
+    let pos = mt.pos
+    let cb = mt.queue.new_command_buffer()?
+    defer cb.close()
+    let enc = cb.compute_encoder()?
+    defer enc.close()
+    for i in 0..tokens.len() {
+        if pos + i >= mt.capacity { break }
+        q4mtp_encode_input(mt, m, enc, hidden_buf, (base_row + i) * Q4MD_WIDTH, tokens[i])?
+        q4mtp_encode_qsa(mt, m, enc, pos + i)?
+    }
+    enc.end()?
+    cb.commit()?
+    cb.wait()?
+    let adv = if pos + tokens.len() <= mt.capacity { tokens.len() } else { mt.capacity - pos }
+    mt.pos = pos + adv
+}
+
+/// Sync MTP cache during prefill: called right after each Q4Model.prefill chunk (before m.pos advances).
+pub fn Q4Mtp.capture_prefill_hidden(mut mt: Q4Mtp, m: Q4Model, ids: [u32], start_pos: u64, chunk_len: u64)
+    needs { metal.MetalSys } fails { metal.Error } {
+    if start_pos > 0u64 && mt.has_hidden {
+        mt.extend_one(m, mt.last_hidden, 0u64, ids[0])?
+    }
+    if chunk_len > 1u64 {
+        q4mtp_extend_many(mut mt, m, m.batch.streams, 0u64, ids[1..chunk_len])?
+    }
+    let cb = mt.queue.new_command_buffer()?
+    defer cb.close()
+    let bl = cb.blit_encoder()?
+    defer bl.close()
+    bl.copy_buffer(m.batch.streams, (chunk_len - 1u64) * Q4MD_WIDTH * 4u64, mt.last_hidden, 0u64, Q4MD_WIDTH * 4u64)?
+    bl.end()?
+    cb.commit()?
+    cb.wait()?
+    mt.has_hidden = true
+}
+
+priv fn q4mtp_accept_row(proposals: [u32], row: u64, id: u32) -> bool {
+    row < proposals.len() && id == proposals[row] && !nb_is_eos("qwen4_moe", id)
+}
+
+// Draw only until the first mismatch. Later rows were conditioned on a
+// rejected proposal, so sampling them would corrupt both the RNG and history.
+priv fn q4mtp_sample_rows(mt: Q4Mtp, proposals: [u32], mut history: Vec<u32>, prompt_len: u64,
+    mut draw: TargetDraw) -> Vec<u32> needs { metal.MetalSys } fails { metal.Error } {
+    let n = history.len()
+    let picks = Vec.with_capacity<u32>(1u64 + proposals.len())
+    let logits = Vec.filled<f32>(Q4MD_VOCAB, 0.0f32)
+    for row in 0..proposals.len() + 1u64 {
+        let dst = logits.slice_mut(0u64, Q4MD_VOCAB)
+        mt.verify_logits.read_f32(row * Q4MD_VOCAB, mut dst)?
+        let id = target_pick(mut draw, mut logits, history[prompt_len..])?
+        picks.push(id)
+        if !q4mtp_accept_row(proposals, row, id) { break }
+        history.push(id)
+    }
+    history.truncate(n)
+    picks
+}
+
+/// One complete speculative decode cycle: draft `width` tokens (via prompt
+/// lookup or MTP head with Q4M-EVICT confidence truncation), verify `[anchor, drafts...]`
+/// in one trunk pass, commit accepted prefix + bonus token.
+fn Q4Mtp.cycle(mut mt: Q4Mtp, mut m: Q4Model, anchor: u32, max_emit: u64, mut history: Vec<u32>, prompt_len: u64, mut draw: TargetDraw) -> Vec<u32>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, metal.MetalSys } fails { metal.Error } {
+    let remaining = if m.capacity > m.pos { m.capacity - m.pos } else { 0u64 }
+    let width = mt.depth
+    if max_emit < width + 1u64 { width = if max_emit > 1u64 { max_emit - 1u64 } else { 0u64 } }
+    if remaining < width + 1u64 { width = if remaining > 1u64 { remaining - 1u64 } else { 0u64 } }
+    if width == 0u64 || !mt.has_hidden || mt.pos + 1u64 != m.pos {
+        // Keep the draft and trunk aligned for a cached next turn even when
+        // this turn has room for only the final ordinary token.
+        if mt.has_hidden && mt.pos + 1u64 == m.pos {
+            mt.extend_one(m, mt.last_hidden, 0u64, anchor)?
+        }
+        let logits = m.step(anchor, true)?
+        let best = target_pick(mut draw, mut logits, history[prompt_len..])?
+        let cb = mt.queue.new_command_buffer()?
+        defer cb.close()
+        let bl = cb.blit_encoder()?
+        defer bl.close()
+        bl.copy_buffer(m.bank.get("q4.streams")?, 0u64, mt.last_hidden, 0u64, Q4MD_WIDTH * 4u64)?
+        bl.end()?
+        cb.commit()?
+        cb.wait()?
+        return [best]
+    }
+
+    let t_d0 = std.perf.now_ns()
+    // 1a. Try prompt lookup first (zero MTP head compute on repeated code/text spans).
+    let proposals = if mt.lookup { q4mtp_prompt_lookup(history.view_of(), anchor, width) } else { Vec.new<u32>() }
+    let used_lookup = proposals.len() > 0u64
+    if used_lookup {
+        mt.lookup_hits += 1u64
+        mt.extend_one(m, mt.last_hidden, 0u64, anchor)?
+        width = proposals.len()
+    } else {
+        // 1b. Draft `width` proposals on the MTP head. First step stays in mt cache;
+        // steps 1..width-1 are rolled back (mt.pos restored to start_mt_pos + 1).
+        let start_mt_pos = mt.pos
+        let tops = Vec.with_capacity<f32>(width)
+        let cur_tok = anchor
+        let saved_itail = mt.saved_itail
+        if mt.long_mode && width > 1u64 {
+            let cb = mt.queue.new_command_buffer()?
+            defer cb.close()
+            let bl = cb.blit_encoder()?
+            defer bl.close()
+            bl.copy_buffer(mt.itail, 0u64, saved_itail, 0u64, QL_TAIL_BYTES)?
+            bl.end()?
+            cb.commit()?
+            cb.wait()?
+        }
+        for d in 0..width {
+            let src_hid = if d == 0u64 { mt.last_hidden } else { mt.streams }
+            let (prop, lp) = q4mtp_draft_one(mut mt, mut m, src_hid, cur_tok)?
+            proposals.push(prop)
+            tops.push(lp)
+            cur_tok = prop
+            if d == 0u64 && mt.long_mode && width > 1u64 {
+                // Save itail AFTER step 0 (anchor pair) so we roll back steps 1..width-1 cleanly.
+                let cb = mt.queue.new_command_buffer()?
+                defer cb.close()
+                let bl = cb.blit_encoder()?
+                defer bl.close()
+                bl.copy_buffer(mt.itail, 0u64, saved_itail, 0u64, QL_TAIL_BYTES)?
+                bl.end()?
+                cb.commit()?
+                cb.wait()?
+            }
+        }
+        if width > 1u64 {
+            mt.pos = start_mt_pos + 1u64
+            if mt.long_mode {
+                let cb = mt.queue.new_command_buffer()?
+                defer cb.close()
+                let bl = cb.blit_encoder()?
+                defer bl.close()
+                bl.copy_buffer(saved_itail, 0u64, mt.itail, 0u64, QL_TAIL_BYTES)?
+                bl.end()?
+                cb.commit()?
+                cb.wait()?
+            }
+        }
+        if mt.evict {
+            let kept = q4mtp_evict_width(tops.view_of())
+            if kept < width {
+                mt.evicted_tokens += width - kept
+                let kept_p = Vec.with_capacity<u32>(kept)
+                for j in 0..kept { kept_p.push(proposals[j]) }
+                proposals = kept_p
+                width = kept
+            }
+        }
+    }
+
+    if width == 0u64 {
+        let logits = m.step(anchor, true)?
+        let best = target_pick(mut draw, mut logits, history[prompt_len..])?
+        let cb = mt.queue.new_command_buffer()?
+        defer cb.close()
+        let bl = cb.blit_encoder()?
+        defer bl.close()
+        bl.copy_buffer(m.bank.get("q4.streams")?, 0u64, mt.last_hidden, 0u64, Q4MD_WIDTH * 4u64)?
+        bl.end()?
+        cb.commit()?
+        cb.wait()?
+        mt.blocks_run += 1u64
+        return [best]
+    }
+
+    let t_v0 = std.perf.now_ns()
+    // 2. Verify [anchor, proposals...] on trunk in one pass.
+    let ver = Vec.with_capacity<u32>(1u64 + width)
+    ver.push(anchor)
+    for p in proposals { ver.push(p) }
+    let base_pos = m.pos
+    let (greedy, ple_prevs, ple_curs) = q4mtp_verify_rows(mut m, mut mt, ver.view_of())?
+    let picks = if sampling_mode(draw.settings) is .Greedy { move greedy } else {
+        q4mtp_sample_rows(mt, proposals.view_of(), mut history, prompt_len, mut draw)?
+    }
+    let t_c0 = std.perf.now_ns()
+    let accepted = 0u64
+    while accepted + 1u64 < picks.len() && q4mtp_accept_row(proposals.view_of(), accepted, picks[accepted]) {
+        accepted += 1u64
+    }
+    let retained = 1u64 + accepted
+    q4mtp_commit_verified(mut m, mut mt, base_pos, 1u64 + width, retained, ver.view_of(), ple_prevs[0u64], ple_curs[0u64])?
+
+    let t_e0 = std.perf.now_ns()
+    // 3. Extend MTP cache with (verify_streams[0..accepted], proposals[0..accepted]) in one CB.
+    if accepted > 0u64 {
+        q4mtp_extend_many(mut mt, m, mt.verify_streams, 0u64, proposals[0..accepted])?
+    }
+    let t_end = std.perf.now_ns()
+    if (std.sys.Env.var("TB_QWEN4_MTP_PROF") ?? "") == "1" {
+        let dm = (t_v0 - t_d0) / 1000u64
+        let vm = (t_c0 - t_v0) / 1000u64
+        let cm = (t_e0 - t_c0) / 1000u64
+        let em = (t_end - t_e0) / 1000u64
+        std.sys.Stdio.eprintln("MTP_PROF w=$width acc=$accepted draft=${dm}us verify=${vm}us commit=${cm}us extend=${em}us")
+    }
+
+    mt.blocks_run += 1u64
+    mt.proposed += width
+    mt.accepted += accepted
+    let out = Vec.with_capacity<u32>(retained)
+    for i in 0..accepted { out.push(proposals[i]) }
+    out.push(picks[accepted])
+    out
+}

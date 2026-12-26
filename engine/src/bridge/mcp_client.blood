@@ -1,0 +1,690 @@
+/// Stdio JSON-RPC 2.0 MCP client for `lfm3_blood bridge` (protocol 2025-11-25).
+/// Zero external runtime deps: uses Blood's `std.sys.ProcSys`, `std.os.Libc`,
+/// `std.sys.Process` and `std.sys.Clock` directly, mirroring `desktop/app/agent/mcp_client.blood`.
+namespace lfm3
+
+pub const MCP_STDIO_PROTOCOL: str = "2025-11-25"
+const MCP_STDIO_MAX_RESPONSE: u64 = 8_388_608u64
+const MCP_STDIO_MAX_TOOLS: u64 = 512u64
+const MCP_STDIO_MAX_PAGES: u64 = 64u64
+const MCP_STDIO_POLL_NS: u64 = 5_000_000u64
+const MCP_STDIO_DEFAULT_TIMEOUT_S: u64 = 12u64
+const MCP_STDIO_MAX_TIMEOUT_S: u64 = 120u64
+
+pub struct McpStdioServer {
+    pub name: str = "",
+    pub command: str = "",
+    pub args: Vec<str> = [],
+    pub env: Vec<(str, str)> = [],
+    pub cwd: str = "",
+    pub timeout_s: u64 = MCP_STDIO_DEFAULT_TIMEOUT_S,
+}
+
+pub struct McpStdioTool {
+    pub server: str = "",
+    pub name: str = "",
+    pub public_name: str = "",
+    pub description: str = "",
+    pub input_schema_json: str = "{\"type\":\"object\",\"properties\":{}}",
+}
+
+pub struct McpStdioConn {
+    pub name: str = "",
+    pub cfg: McpStdioServer = McpStdioServer {},
+    priv pid: u32 = 0u32,
+    priv in_fd: i32 = -1i32,
+    priv out_fd: i32 = -1i32,
+    priv err_fd: i32 = -1i32,
+    priv inbox: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv in_pos: u64 = 0u64,
+    priv eof: bool = false,
+    pub next_id: u64 = 1u64,
+    pub alive: bool = false,
+}
+
+pub struct McpStdioHub {
+    pub enabled: bool = false,
+    pub conns: Vec<McpStdioConn> = [],
+    pub tools: Vec<McpStdioTool> = [],
+    pub errors: Vec<(str, str)> = [],
+}
+
+pub fn mcp_hub_new() -> McpStdioHub {
+    McpStdioHub {}
+}
+
+priv fn mc_close_fd(fd: i32) needs { std.os.Libc } {
+    if fd >= 0i32 { std.os.close_quiet(std.os.from_raw(fd)) }
+}
+
+priv fn mc_set_cloexec(fd: i32) -> bool needs { std.os.Libc } {
+    let rc: std.Result<i32, i32> = try {
+        .Ok(std.os.Libc.fcntl(fd, std.os.F_SETFD, std.os.FD_CLOEXEC)?)
+    } catch {
+        std.os.Errno { code } => .Err(code),
+    }
+    match rc { .Ok(v) => v == 0i32, .Err(_) => false }
+}
+
+priv fn mc_set_nonblocking(fd: i32) -> bool needs { std.os.Libc } {
+    let failed: bool = try {
+        std.os.fcntl_nonblocking(fd, true)?
+        false
+    } catch {
+        std.os.Errno { .. } => true,
+    }
+    !failed
+}
+
+priv fn mc_env(extra: Vec<(str, str)>) -> Vec<str> needs { std.sys.ProcSys } {
+    let parent = std.sys.inherited_env()
+    let out: Vec<str> = []
+    for i in 0..parent.len() {
+        let entry = parent[i].clone()
+        if !(entry.starts_with("PATH=") || entry.starts_with("HOME=") || entry.starts_with("USER=")
+            || entry.starts_with("TMPDIR=") || entry.starts_with("LANG=") || entry.starts_with("LC_")) { continue }
+        let replaced = false
+        for j in 0..extra.len() {
+            if entry.starts_with("${extra[j].0}=") { replaced = true }
+        }
+        if !replaced { out.push(entry) }
+    }
+    for j in 0..extra.len() {
+        out.push("${extra[j].0}=${extra[j].1}")
+    }
+    out
+}
+
+priv fn mc_close_all_pipes(in_p: std.sys.PipePair, out_p: std.sys.PipePair, err_p: std.sys.PipePair) needs { std.os.Libc } {
+    mc_close_fd(in_p.read)
+    mc_close_fd(in_p.write)
+    mc_close_fd(out_p.read)
+    mc_close_fd(out_p.write)
+    mc_close_fd(err_p.read)
+    mc_close_fd(err_p.write)
+}
+
+pub fn mcp_conn_close(mut c: McpStdioConn) needs { std.os.Libc, std.sys.ProcSys, std.sys.Clock } {
+    if c.pid != 0u32 {
+        let pid = c.pid.to_i32()
+        let group = -pid
+        let _: std.Result<i32, i32> = try { .Ok(std.sys.ProcSys.send_signal(group, std.sys.SIGKILL)?) } catch { std.os.Errno { .. } => .Err(0i32) }
+        let _ = std.sys.ProcSys.kill(pid, std.sys.SIGKILL)
+        let status = std.sys.SpawnStatus { value: 0i32 }
+        let deadline = std.perf.now_ns() + 1_000_000_000u64
+        while std.perf.now_ns() < deadline {
+            let res: std.Result<i32, i32> = try {
+                .Ok(std.sys.ProcSys.wait(pid, mut status, std.sys.WNOHANG)?)
+            } catch {
+                std.os.Errno { code } => .Err(code),
+            }
+            match res {
+                .Ok(rc) => if rc == pid || rc < 0i32 { break },
+                .Err(code) => if code != std.os.EINTR { break },
+            }
+            std.time.sleep(std.time.nanos(MCP_STDIO_POLL_NS))
+        }
+        c.pid = 0u32
+    }
+    mc_close_fd(c.in_fd); c.in_fd = -1i32
+    mc_close_fd(c.out_fd); c.out_fd = -1i32
+    mc_close_fd(c.err_fd); c.err_fd = -1i32
+    c.inbox.clear()
+    c.in_pos = 0u64
+    c.eof = false
+    c.alive = false
+}
+
+pub fn mcp_hub_close(mut hub: McpStdioHub) needs { std.os.Libc, std.sys.ProcSys, std.sys.Clock } {
+    for i in 0..hub.conns.len() {
+        mcp_conn_close(mut hub.conns[i])
+    }
+    hub.conns = []
+    hub.tools = []
+    hub.errors = []
+    hub.enabled = false
+}
+
+priv fn mc_spawn(cfg: McpStdioServer) -> std.Result<McpStdioConn, str> needs { std.os.Libc, std.sys.ProcSys, std.sys.Process } {
+    if cfg.command.trim().is_empty() { return .Err("empty MCP command".clone()) }
+    let in_p = std.sys.PipePair { read: -1i32, write: -1i32 }
+    let out_p = std.sys.PipePair { read: -1i32, write: -1i32 }
+    let err_p = std.sys.PipePair { read: -1i32, write: -1i32 }
+    let ok1: bool = try { std.sys.ProcSys.pipe(mut in_p)?; true } catch { std.os.Errno { .. } => false }
+    if !ok1 { return .Err("cannot create MCP stdin pipe".clone()) }
+    let ok2: bool = try { std.sys.ProcSys.pipe(mut out_p)?; true } catch { std.os.Errno { .. } => false }
+    if !ok2 { mc_close_all_pipes(in_p, out_p, err_p); return .Err("cannot create MCP stdout pipe".clone()) }
+    let ok3: bool = try { std.sys.ProcSys.pipe(mut err_p)?; true } catch { std.os.Errno { .. } => false }
+    if !ok3 { mc_close_all_pipes(in_p, out_p, err_p); return .Err("cannot create MCP stderr pipe".clone()) }
+    let flags_ok = mc_set_cloexec(in_p.read) && mc_set_cloexec(in_p.write)
+        && mc_set_cloexec(out_p.read) && mc_set_cloexec(out_p.write)
+        && mc_set_cloexec(err_p.read) && mc_set_cloexec(err_p.write)
+        && mc_set_nonblocking(in_p.write) && mc_set_nonblocking(out_p.read) && mc_set_nonblocking(err_p.read)
+    if !flags_ok { mc_close_all_pipes(in_p, out_p, err_p); return .Err("cannot configure MCP pipes".clone()) }
+
+    let actions = std.sys.SpawnActions { words: [0u64; 12] }
+    if std.sys.ProcSys.actions_init(mut actions) != 0i32 {
+        mc_close_all_pipes(in_p, out_p, err_p)
+        return .Err("cannot initialize MCP spawn actions".clone())
+    }
+    defer { let _ = std.sys.ProcSys.actions_destroy(mut actions) }
+    let d0 = std.sys.ProcSys.actions_dup(mut actions, in_p.read, 0i32)
+    let d1 = std.sys.ProcSys.actions_dup(mut actions, out_p.write, 1i32)
+    let d2 = std.sys.ProcSys.actions_dup(mut actions, err_p.write, 2i32)
+    let cwd_rc = if cfg.cwd.is_empty() { 0i32 } else { std.sys.actions_dir(mut actions, cfg.cwd.clone()) }
+    if d0 != 0i32 || d1 != 0i32 || d2 != 0i32 || cwd_rc != 0i32 {
+        mc_close_all_pipes(in_p, out_p, err_p)
+        return .Err("cannot route MCP child stdio".clone())
+    }
+    let attrs = std.sys.SpawnAttrs { words: [0u64; 48] }
+    if std.sys.ProcSys.attrs_init(mut attrs) != 0i32 {
+        mc_close_all_pipes(in_p, out_p, err_p)
+        return .Err("cannot initialize MCP spawn attrs".clone())
+    }
+    defer { let _ = std.sys.ProcSys.attrs_destroy(mut attrs) }
+    let _ = std.sys.ProcSys.attrs_flags(mut attrs, std.sys.SPAWN_SETPGROUP)
+    let _ = std.sys.ProcSys.attrs_pgroup(mut attrs, 0i32)
+
+    let argv: Vec<str> = [cfg.command.clone()]
+    for a in cfg.args { argv.push(a.clone()) }
+    let envp = mc_env(cfg.env.clone())
+    let child_pid = std.sys.SpawnPid { value: 0i32 }
+    let rc: i32 = try {
+        std.sys.ProcSys.spawn_attrs(mut child_pid, cfg.command.clone(), .Some(actions), .Some(attrs), argv, envp)?
+    } catch {
+        std.os.Errno { code } => code,
+    }
+    if rc != 0i32 || child_pid.value <= 0i32 {
+        mc_close_all_pipes(in_p, out_p, err_p)
+        return .Err("cannot start MCP server ${cfg.command} (errno ${rc})")
+    }
+    mc_close_fd(in_p.read)
+    mc_close_fd(out_p.write)
+    mc_close_fd(err_p.write)
+    std.sys.Process.ignore_sigpipe()
+    .Ok(McpStdioConn {
+        name: cfg.name.clone(),
+        cfg: cfg.clone(),
+        pid: child_pid.value.to_u32(),
+        in_fd: in_p.write,
+        out_fd: out_p.read,
+        err_fd: err_p.read,
+        alive: true,
+    })
+}
+
+priv fn mc_drain_stderr(mut c: McpStdioConn) needs { std.os.Libc } {
+    if c.err_fd < 0i32 { return }
+    let scratch: [u8; 4096] = [0u8; 4096]
+    for _ in 0..4 {
+        let res: std.Result<i64, i32> = try { .Ok(std.os.Libc.read(c.err_fd, mut scratch)?) } catch { std.os.Errno { code } => .Err(code) }
+        match res {
+            .Ok(n) => if n <= 0i64 { break },
+            .Err(code) => if code == std.os.EAGAIN { break } else if code != std.os.EINTR { break },
+        }
+    }
+}
+
+priv fn mc_write_all(mut c: McpStdioConn, line: str, deadline: u64) -> std.Result<(), str> needs { std.os.Libc, std.sys.Clock } {
+    if c.in_fd < 0i32 { return .Err("MCP stdin closed".clone()) }
+    let bytes = std.bytes.of_str(line)
+    let view = bytes.view_of()
+    let off = 0u64
+    while off < view.len() {
+        if std.perf.now_ns() >= deadline { return .Err("MCP request timed out".clone()) }
+        mc_drain_stderr(mut c)
+        let res: std.Result<i64, i32> = try { .Ok(std.os.Libc.write(c.in_fd, view[off..view.len()])?) } catch { std.os.Errno { code } => .Err(code) }
+        match res {
+            .Ok(n) => {
+                if n <= 0i64 { return .Err("MCP stdin closed".clone()) }
+                off += n.to_u64()
+            }
+            .Err(code) => {
+                if code == std.os.EINTR { continue }
+                if code == std.os.EAGAIN { std.time.sleep(std.time.nanos(MCP_STDIO_POLL_NS)); continue }
+                return .Err("MCP stdin write failed (errno ${code})")
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn mc_pump_stdout(mut c: McpStdioConn) -> std.Result<(), str> needs { std.os.Libc } {
+    if c.out_fd < 0i32 { return .Ok(()) }
+    let scratch: [u8; 16_384] = [0u8; 16_384]
+    for _ in 0..8 {
+        let res: std.Result<i64, i32> = try { .Ok(std.os.Libc.read(c.out_fd, mut scratch)?) } catch { std.os.Errno { code } => .Err(code) }
+        match res {
+            .Ok(n) => {
+                if n == 0i64 { c.eof = true; return .Ok(()) }
+                if n < 0i64 { continue }
+                let got = n.to_u64()
+                c.inbox.push_bytes(scratch[0..got])
+                if c.inbox.len() > MCP_STDIO_MAX_RESPONSE {
+                    return .Err("MCP response exceeds 8 MiB".clone())
+                }
+            }
+            .Err(code) => {
+                if code == std.os.EINTR { continue }
+                if code == std.os.EAGAIN { break }
+                return .Err("MCP stdout read failed (errno ${code})")
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn mc_take_line(mut c: McpStdioConn) -> std.Result<Option<str>, str> {
+    let end = c.inbox.len()
+    let start = c.in_pos
+    if start >= end {
+        if end > 0u64 { c.inbox.clear() }
+        c.in_pos = 0u64
+        return .Ok(.None)
+    }
+    let nl = std.bytes.find_byte(c.inbox, start, end, 10u8)
+    if nl == end {
+        if end - start > MCP_STDIO_MAX_RESPONSE { return .Err("MCP line exceeds 8 MiB".clone()) }
+        return .Ok(.None)
+    }
+    let raw = try { c.inbox.to_str_range(start, nl)? } catch {
+        std.Malformed { .. } => return .Err("MCP line is not valid UTF-8".clone()),
+    }
+    c.in_pos = nl + 1u64
+    if c.in_pos >= c.inbox.len() {
+        c.inbox.clear()
+        c.in_pos = 0u64
+    } else if c.in_pos > 65_536u64 {
+        c.inbox.consume(c.in_pos)
+        c.in_pos = 0u64
+    }
+    if raw.ends_with("\r") { return .Ok(.Some(raw[0..raw.len() - 1u64].clone())) }
+    .Ok(.Some(raw))
+}
+
+priv fn mc_rpc_id(v: std.json.Value) -> Option<u64> {
+    match v.get_view("id") {
+        .Some(idv) => match idv.as_u64() {
+            .Some(n) => .Some(n),
+            .None => match idv.as_str() {
+                .Some(s) => try { .Some(std.num.parse_u64(s)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None },
+                .None => .None,
+            },
+        },
+        .None => .None,
+    }
+}
+
+priv fn mc_request(mut c: McpStdioConn, method: str, params: std.json.Value, timeout_s: u64) -> std.Result<std.json.Value, str> needs { std.os.Libc, std.sys.Clock } {
+    let id = c.next_id
+    c.next_id += 1u64
+    let req = std.json.object()
+    req.push("jsonrpc", std.json.Value.Str { value: "2.0" })
+    req.push("id", std.json.Value.from_u64(id))
+    req.push("method", std.json.Value.Str { value: method.clone() })
+    req.push("params", params)
+    let line = std.json.encode<std.json.Value>(req.finish())
+    line.push("\n")
+    let secs = if timeout_s < 1u64 { MCP_STDIO_DEFAULT_TIMEOUT_S } else if timeout_s > MCP_STDIO_MAX_TIMEOUT_S { MCP_STDIO_MAX_TIMEOUT_S } else { timeout_s }
+    let deadline = std.perf.now_ns() + secs * 1_000_000_000u64
+    match mc_write_all(mut c, line, deadline) {
+        .Ok(_) => {},
+        .Err(e) => { c.alive = false; return .Err(e) },
+    }
+    loop {
+        if std.perf.now_ns() >= deadline {
+            c.alive = false
+            return .Err("MCP request timed out after ${secs}s")
+        }
+        let line_opt = match mc_take_line(mut c) {
+            .Ok(v) => v,
+            .Err(e) => { c.alive = false; return .Err(e) },
+        }
+        if line_opt is .Some(msg_line) {
+            if msg_line.trim().is_empty() { continue }
+            let msg = try { std.json.decode<std.json.Value>(msg_line)? } catch {
+                std.json.Bad { .. } => { c.alive = false; return .Err("invalid MCP JSON-RPC response".clone()) },
+            }
+            // Ignore server notifications; reject server-initiated requests cleanly.
+            if msg.get_view("method") is .Some(mv) && mv.as_str().is_some() {
+                if msg.get_view("id") is .Some(raw) {
+                    // This is the peer's identifier. "07", 7 and -7 are distinct.
+                    let srid = raw.to_owned()
+                    if !(srid is .Str { .. }) && !(srid is .Number { .. }) { continue }
+                    let rep = std.json.object()
+                    rep.push("jsonrpc", std.json.Value.Str { value: "2.0" })
+                    rep.push("id", srid)
+                    let eo = std.json.object()
+                    eo.push("code", std.json.Value.Number { value: std.json.Number { text: "-32601" } })
+                    eo.push("message", std.json.Value.Str { value: "client method not supported" })
+                    rep.push("error", eo.finish())
+                    let rl = std.json.encode<std.json.Value>(rep.finish())
+                    rl.push("\n")
+                    match mc_write_all(mut c, rl, deadline) {
+                        .Ok(_) => {},
+                        .Err(e) => { c.alive = false; return .Err(e) },
+                    }
+                }
+                continue
+            }
+            if mc_rpc_id(msg.clone()) == .Some(id) {
+                if msg.get_view("error") is .Some(ev) {
+                    let emsg = match ev.get_view("message") {
+                        .Some(msv) => msv.as_str() ?? "request failed",
+                        .None => "request failed",
+                    }
+                    return .Err("MCP error: ${emsg}")
+                }
+                match msg.get_view("result") {
+                    .Some(res) => return .Ok(res.to_owned()),
+                    .None => { c.alive = false; return .Err("MCP response missing result".clone()) },
+                }
+            }
+            continue
+        }
+        let prev = c.inbox.len()
+        match mc_pump_stdout(mut c) {
+            .Ok(_) => {},
+            .Err(e) => { c.alive = false; return .Err(e) },
+        }
+        if c.inbox.len() == prev {
+            mc_drain_stderr(mut c)
+            if c.eof {
+                c.alive = false
+                return .Err("MCP stdout closed before response".clone())
+            }
+            std.time.sleep(std.time.nanos(MCP_STDIO_POLL_NS))
+        }
+    }
+}
+
+priv fn mc_initialize(mut c: McpStdioConn) -> std.Result<Vec<McpStdioTool>, str> needs { std.os.Libc, std.sys.Clock } {
+    let init = std.json.object()
+    init.push("protocolVersion", std.json.Value.Str { value: MCP_STDIO_PROTOCOL.clone() })
+    init.push("capabilities", std.json.object().finish())
+    let ci = std.json.object()
+    ci.push("name", std.json.Value.Str { value: "trellis-blood" })
+    ci.push("version", std.json.Value.Str { value: "0.1.0" })
+    init.push("clientInfo", ci.finish())
+    let _ = match mc_request(mut c, "initialize", init.finish(), c.cfg.timeout_s) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(e),
+    }
+    let notif = std.json.object()
+    notif.push("jsonrpc", std.json.Value.Str { value: "2.0" })
+    notif.push("method", std.json.Value.Str { value: "notifications/initialized" })
+    let nl = std.json.encode<std.json.Value>(notif.finish())
+    nl.push("\n")
+    let deadline = std.perf.now_ns() + c.cfg.timeout_s * 1_000_000_000u64
+    let _ = mc_write_all(mut c, nl, deadline)
+
+    let tools: Vec<McpStdioTool> = []
+    let cursor = ""
+    for _ in 0..MCP_STDIO_MAX_PAGES {
+        let p = std.json.object()
+        if !cursor.is_empty() { p.push("cursor", std.json.Value.Str { value: cursor.clone() }) }
+        let res = match mc_request(mut c, "tools/list", p.finish(), c.cfg.timeout_s) {
+            .Ok(r) => r,
+            .Err(e) => return .Err(e),
+        }
+        if res.get_view("tools") is .Some(list) && list.is_array() {
+            for i in 0..list.len() {
+                if tools.len() >= MCP_STDIO_MAX_TOOLS { break }
+                let .Some(item) = list.at_view(i) else { continue }
+                let .Some(nv) = item.get_view("name") else { continue }
+                let .Some(tname) = nv.as_str() else { continue }
+                if tname.trim().is_empty() { continue }
+                let desc = match item.get_view("description") {
+                    .Some(dv) => dv.as_str() ?? "",
+                    .None => "",
+                }
+                let schema_json = match item.get_view("inputSchema") {
+                    .Some(sv) => std.json.encode<std.json.Value>(sv.clone()),
+                    .None => "{\"type\":\"object\",\"properties\":{}}".clone(),
+                }
+                tools.push(McpStdioTool {
+                    server: c.name.clone(),
+                    name: tname.clone(),
+                    public_name: "${c.name}.${tname}",
+                    description: desc.clone(),
+                    input_schema_json: schema_json,
+                })
+            }
+        }
+        let next_cur = match res.get_view("nextCursor") {
+            .Some(cv) => cv.as_str() ?? "",
+            .None => "",
+        }
+        if next_cur.is_empty() || next_cur == cursor { break }
+        cursor = next_cur.clone()
+    }
+    .Ok(tools)
+}
+
+priv fn mc_parse_server_obj(name: str, obj: std.json.Value) -> Option<McpStdioServer> {
+    if obj.get_view("enabled") is .Some(ev) && ev.as_bool() == .Some(false) { return .None }
+    let .Some(cmd_v) = obj.get_view("command") else { return .None }
+    let .Some(command) = cmd_v.as_str() else { return .None }
+    if command.trim().is_empty() { return .None }
+    let args: Vec<str> = []
+    if obj.get_view("args") is .Some(av) && av.is_array() {
+        for i in 0..av.len() {
+            if av.at_view(i) is .Some(sv) && sv.as_str() is .Some(s) { args.push(s.clone()) }
+        }
+    }
+    let env: Vec<(str, str)> = []
+    if obj.get_view("env") is .Some(ev) {
+        match ev {
+            .Object { keys, values } => {
+                for i in 0..keys.len() {
+                    if values[i].as_str() is .Some(val) { env.push((keys[i].clone(), val.clone())) }
+                }
+            }
+            _ => {},
+        }
+    }
+    let cwd = match obj.get_view("cwd") {
+        .Some(cv) => cv.as_str() ?? "",
+        .None => "",
+    }
+    let timeout_s = match obj.get_view("callTimeoutSeconds") {
+        .Some(tv) => match tv.as_u64() {
+            .Some(v) => if v >= 1u64 && v <= MCP_STDIO_MAX_TIMEOUT_S { v } else { MCP_STDIO_DEFAULT_TIMEOUT_S },
+            .None => MCP_STDIO_DEFAULT_TIMEOUT_S,
+        },
+        .None => MCP_STDIO_DEFAULT_TIMEOUT_S,
+    }
+    .Some(McpStdioServer { name: name.clone(), command: command.clone(), args, env, cwd: cwd.clone(), timeout_s })
+}
+
+/// Returns `Some(servers)` if `set_mcp` explicitly supplied `servers` or
+/// `config_path`; returns `None` for bare desktop status pings.
+pub fn mcp_parse_set_request(request: std.json.Value) -> Option<Vec<McpStdioServer>> needs { std.sys.Fs } {
+    if request.get_view("servers") is .Some(sv) && sv.is_array() {
+        let out: Vec<McpStdioServer> = []
+        for i in 0..sv.len() {
+            let .Some(item) = sv.at_view(i) else { continue }
+            let name = match item.get_view("name") {
+                .Some(nv) => nv.as_str() ?? "srv${i}",
+                .None => "srv${i}",
+            }
+            if mc_parse_server_obj(name.clone(), item.clone()) is .Some(cfg) { out.push(cfg) }
+        }
+        return .Some(out)
+    }
+    if request.get_view("config_path") is .Some(cpv) && cpv.as_str() is .Some(path) && !path.trim().is_empty() {
+        let text = try { std.sys.Fs.read_text(path.clone())? } catch { std.sys.IoError { .. } => return .Some([]), std.Malformed { .. } => return .Some([]) }
+        let root = try { std.json.decode<std.json.Value>(text)? } catch { std.json.Bad { .. } => return .Some([]) }
+        let out: Vec<McpStdioServer> = []
+        if root.get_view("mcpServers") is .Some(servers_v) {
+            match servers_v {
+                .Object { keys, values } => {
+                    for i in 0..keys.len() {
+                        if mc_parse_server_obj(keys[i].clone(), values[i].clone()) is .Some(cfg) { out.push(cfg) }
+                    }
+                }
+                _ => {},
+            }
+        }
+        return .Some(out)
+    }
+    .None
+}
+
+pub fn mcp_hub_connect(mut hub: McpStdioHub, servers: Vec<McpStdioServer>) needs { std.os.Libc, std.sys.ProcSys, std.sys.Process, std.sys.Clock } {
+    mcp_hub_close(mut hub)
+    hub.enabled = true
+    for i in 0..servers.len() {
+        let cfg = servers[i].clone()
+        let sname = cfg.name.clone()
+        match mc_spawn(cfg) {
+            .Ok(conn) => {
+                match mc_initialize(mut conn) {
+                    .Ok(tools) => {
+                        for j in 0..tools.len() { hub.tools.push(tools[j].clone()) }
+                        hub.conns.push(conn)
+                    }
+                    .Err(e) => {
+                        mcp_conn_close(mut conn)
+                        hub.errors.push((sname, e))
+                    }
+                }
+            }
+            .Err(e) => hub.errors.push((sname, e)),
+        }
+    }
+}
+
+pub fn mcp_hub_configure(mut hub: McpStdioHub, request: std.json.Value) needs { std.sys.Fs, std.os.Libc, std.sys.ProcSys, std.sys.Process, std.sys.Clock } {
+    let want_on = match request.get_view("enabled") {
+        .Some(ev) => ev.as_bool() ?? hub.enabled,
+        .None => true,
+    }
+    if !want_on {
+        mcp_hub_close(mut hub)
+        return
+    }
+    if mcp_parse_set_request(request) is .Some(servers) {
+        mcp_hub_connect(mut hub, servers)
+    } else {
+        hub.enabled = true
+    }
+}
+
+pub fn mcp_hub_call(mut hub: McpStdioHub, tool_name: str, arguments_json: str) -> std.Result<str, str> needs { std.os.Libc, std.sys.ProcSys, std.sys.Process, std.sys.Clock } {
+    let found_idx = std.u64.MAX
+    let raw_name = "".clone()
+    let srv_name = "".clone()
+    for i in 0..hub.tools.len() {
+        if hub.tools[i].public_name == tool_name || hub.tools[i].name == tool_name {
+            found_idx = i
+            raw_name = hub.tools[i].name.clone()
+            srv_name = hub.tools[i].server.clone()
+            if hub.tools[i].public_name == tool_name { break }
+        }
+    }
+    if found_idx == std.u64.MAX { return .Err("unknown MCP tool: ${tool_name}") }
+    let conn_idx = std.u64.MAX
+    for i in 0..hub.conns.len() {
+        if hub.conns[i].name == srv_name { conn_idx = i; break }
+    }
+    if conn_idx == std.u64.MAX { return .Err("MCP server not connected: ${srv_name}") }
+    let args_val = if arguments_json.trim().is_empty() {
+        std.json.object().finish()
+    } else {
+        try { std.json.decode<std.json.Value>(arguments_json.clone())? } catch {
+            std.json.Bad { .. } => return .Err("MCP tool arguments must be valid JSON".clone()),
+        }
+    }
+    let params = std.json.object()
+    params.push("name", std.json.Value.Str { value: raw_name })
+    params.push("arguments", args_val)
+    let res = match mc_request(mut hub.conns[conn_idx], "tools/call", params.finish(), hub.conns[conn_idx].cfg.timeout_s) {
+        .Ok(r) => r,
+        .Err(e) => {
+            if !hub.conns[conn_idx].alive { mcp_conn_close(mut hub.conns[conn_idx]) }
+            return .Err(e)
+        }
+    }
+    let out = ""
+    if res.get_view("content") is .Some(cv) && cv.is_array() {
+        for i in 0..cv.len() {
+            let .Some(item) = cv.at_view(i) else { continue }
+            if item.get_view("text") is .Some(tv) && tv.as_str() is .Some(txt) {
+                if !out.is_empty() { out.push("\n") }
+                out.push(txt.clone())
+            }
+        }
+    }
+    if out.is_empty() { out = std.json.encode<std.json.Value>(res.clone()) }
+    if res.get_view("isError") is .Some(iev) && iev.as_bool() == .Some(true) {
+        return .Err(out)
+    }
+    .Ok(out)
+}
+
+pub fn mcp_hub_status_event(hub: McpStdioHub, move request_id: Option<str>) -> std.json.Value {
+    let o = std.json.object()
+    o.push("type", bridge_json_str("mcp_status"))
+    match request_id {
+        .Some(id) => o.push("request_id", std.json.Value.Str { value: id }),
+        .None => {},
+    }
+    let live_servers = 0u64
+    for i in 0..hub.conns.len() { if hub.conns[i].alive { live_servers += 1u64 } }
+    o.push("mcp_servers", std.json.Value.from_u64(live_servers))
+    o.push("mcp_tools", std.json.Value.from_u64(hub.tools.len()))
+    let errs = std.json.object()
+    for i in 0..hub.errors.len() {
+        errs.push(hub.errors[i].0.clone(), bridge_json_str(hub.errors[i].1.clone()))
+    }
+    o.push("mcp_errors", errs.finish())
+    o.finish()
+}
+
+pub fn mcp_hub_catalog_event(hub: McpStdioHub, move request_id: Option<str>) -> std.json.Value {
+    let o = std.json.object()
+    o.push("type", bridge_json_str("mcp_tool_catalog"))
+    match request_id {
+        .Some(id) => o.push("request_id", std.json.Value.Str { value: id }),
+        .None => {},
+    }
+    let items = std.buf.new<std.json.Value>()
+    for i in 0..hub.tools.len() {
+        let t = hub.tools[i].clone()
+        let entry = std.json.object()
+        entry.push("name", bridge_json_str(t.public_name))
+        entry.push("server", bridge_json_str(t.server))
+        entry.push("tool", bridge_json_str(t.name))
+        entry.push("description", bridge_json_str(t.description))
+        let schema = try { std.json.decode<std.json.Value>(t.input_schema_json)? } catch {
+            std.json.Bad { .. } => bridge_empty_object(),
+        }
+        entry.push("input_schema", schema)
+        items.push(entry.finish())
+    }
+    o.push("tools", std.json.Value.List { items })
+    o.finish()
+}
+
+pub fn mcp_hub_tool_defs(hub: McpStdioHub, allowed: Vec<str>) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    for i in 0..hub.tools.len() {
+        let t = hub.tools[i].clone()
+        if !allowed.is_empty() && !allowed.contains(t.public_name.clone()) && !allowed.contains(t.name.clone()) {
+            continue
+        }
+        let fn_obj = std.json.object()
+        fn_obj.push("name", bridge_json_str(t.public_name))
+        fn_obj.push("description", bridge_json_str(t.description))
+        let params = try { std.json.decode<std.json.Value>(t.input_schema_json)? } catch {
+            std.json.Bad { .. } => bridge_empty_object(),
+        }
+        fn_obj.push("parameters", params)
+        let wrap = std.json.object()
+        wrap.push("type", bridge_json_str("function"))
+        wrap.push("function", fn_obj.finish())
+        items.push(wrap.finish())
+    }
+    std.json.Value.List { items }
+}

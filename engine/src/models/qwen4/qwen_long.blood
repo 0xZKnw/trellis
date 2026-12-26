@@ -1,0 +1,480 @@
+/// Long-context overlay for Qwen4-35B-A3B / Cyber-Frost-35B (qwen4_moe).
+///
+/// Rust reference (native/src/qwen4_moe.rs + qwen4_mask.rs + shaders):
+///   * MAX_CONTEXT = 262144; Dims::dims clamps config.json
+///     text_config.max_position_embeddings (1048576 in both installed
+///     checkpoints) into 1..=262144. Real reference ceiling = 262144 tokens.
+///   * QSA is sparse GQA: indexer_budget = 2048, indexer_compress_ratio = 4,
+///     indexer_n_heads = 4, indexer_head_dim = 128, indexer budget in blocks
+///     = 2048 / 4 = 512 complete blocks of 4 tokens. visible blocks at token
+///     position p are floor((p + 1) / 4); QSA switches to the sparse path when
+///     end / 4 > 512 (chunk end >= 2052). Below that it is dense causal GQA.
+///   * Sparse row (p >= 2051): top 512 complete blocks strictly before the
+///     row's partial block, each contributing its 4 tokens (max 2048 tokens),
+///     plus the row's own partial block tokens [4*visible, p] (0..3 tokens,
+///     kept unconditionally by the Rust mask rule block >= visible and by the
+///     decode tail [count*4, end)). Maximum attended K/V tokens per row = 2051.
+///   * No separate sliding window: the 2048-token budget is the top-512 blocks
+///     of the indexer, not the last 2048 positions.
+///   * KV caches are F16 keys/values [2, T, 256] and indexer blocks are F16
+///     [T/4, 128], growing with T (Rust stores both in F16). Blood legacy
+///     (capacity <= 2048) stays FP32 and untouched; the long path (capacity
+///     > 2048) allocates exactly the requested capacity in F16.
+///   * GDN state [32,128,128] and conv history [3,8192] are recurrent and do
+///     not grow with context; PLE uses the token/ngram state only.
+///
+/// Activation (no env needed):
+///   * capacity > 2048 automatically takes the long path.
+///   * TB_QWEN_LONG_CONTEXT is optional: absent/invalid = automatic maximum,
+///     "0" disables long context (2048 legacy only), "1".."4" cap the tier to
+///     8192 / 32768 / 131072 / 262144 (then clamped to the memory-safe cap).
+///   * The ceiling is 262144. Above 61440 a bounded pool streams routed
+///     experts from the checkpoint; see qwen_resident_layers.
+namespace lfm3
+
+pub const QL_RUST_MAX_CONTEXT: u64 = 262144u64
+pub const QL_CONFIG_MAX_POSITIONS: u64 = 1048576u64
+pub const QL_LEGACY_CONTEXT: u64 = 2048u64
+pub const QL_INDEX_BUDGET: u64 = 2048u64
+pub const QL_INDEX_RATIO: u64 = 4u64
+pub const QL_INDEX_BLOCKS: u64 = 512u64
+pub const QL_INDEX_HEADS: u64 = 4u64
+pub const QL_INDEX_DIM: u64 = 128u64
+pub const QL_INDEX_Q: u64 = 640u64
+pub const QL_INDEX_ROPE_DIMS: u64 = 64u64
+pub const QL_CACHE_ROW_ELEMS: u64 = 512u64
+pub const QL_CACHE_ELEM_BYTES: u64 = 2u64
+pub const QL_BLOCK_ELEM_BYTES: u64 = 2u64
+pub const QL_TAIL_BYTES: u64 = 4u64 * QL_INDEX_DIM * 4u64
+pub const QL_MAX_ATTEND: u64 = 2051u64
+pub const QL_DENSE_LAST_POS: u64 = 2050u64
+pub const QL_SPARSE_FIRST_END: u64 = 2052u64
+pub const QL_MAX_ROWS: u64 = 128u64
+pub const QL_TIER1_MAX: u64 = 8192u64
+pub const QL_TIER2_MAX: u64 = 32768u64
+pub const QL_TIER3_MAX: u64 = 131072u64
+pub const QL_TIER4_MAX: u64 = 262144u64
+
+/// 12 GiB committed-buffer/RSS budget (12,288 MiB) and a 128 MiB reserve for
+/// Metal/OS allocator overhead not itemised in the buffer arithmetic.
+pub const QL_MEMORY_BUDGET_BYTES: u64 = 12288u64 * 1024u64 * 1024u64
+pub const QL_SAFE_RESERVE_BYTES: u64 = 128u64 * 1024u64 * 1024u64
+/// Historical cutoff for the fully resident implementation.
+pub const QL_RESIDENT_MAX_CONTEXT: u64 = 61440u64
+pub const QL_SAFE_MAX_CONTEXT: u64 = QL_RUST_MAX_CONTEXT
+
+// Resident weight/buffer accounting (identical Qwen4/Cyber-Frost geometry):
+// dense weights loaded by Q4Model.load (including PLE) 3,059,682,540 B,
+// long indexer weights (10 layers index_qk_proj + layernorms) 9,889,320 B,
+// 40 x 256 preloaded expert records 8,210,472,960 B, slot maps 40x1024 +
+// pool.ids 32 = 40,992 B, fixed activations/caches excluding QSA kv/blocks/
+// itail 112,337,544 B (196,223,624 B total fixed buffers - 83,886,080 B
+// legacy FP32 QSA caches).
+pub const QL_DENSE_WEIGHTS_BYTES: u64 = 3059682540u64
+pub const QL_INDEXER_WEIGHTS_BYTES: u64 = 9889320u64
+pub const QL_EXPERT_RECORDS_BYTES: u64 = 8210472960u64
+pub const QL_SLOT_MAPS_BYTES: u64 = 40992u64
+pub const QL_FIXED_BUFFERS_NO_QSA_BYTES: u64 = 112337544u64
+
+/// Parse TB_QWEN_LONG_CONTEXT: absent/invalid -> 4 (automatic maximum),
+/// "0" -> 0 (legacy 2048 only), "1".."4" select that tier cap.
+pub fn qwen_long_tier_parse(raw: Option<str>) -> u64 {
+    match raw {
+        .None => 4u64,
+        .Some(text) => {
+            let parsed = std.num.parse_u64(text.trim()) ?? 4u64
+            if parsed == 0u64 { 0u64 }
+            else if parsed >= 1u64 && parsed <= 4u64 { parsed }
+            else { 4u64 }
+        }
+    }
+}
+
+pub fn qwen_long_tier_limit(tier: u64) -> u64 {
+    if tier == 1u64 { QL_TIER1_MAX }
+    else if tier == 2u64 { QL_TIER2_MAX }
+    else if tier == 3u64 { QL_TIER3_MAX }
+    else if tier == 4u64 { QL_TIER4_MAX }
+    else { QL_LEGACY_CONTEXT }
+}
+
+/// API/config hard ceiling: 262144 by default, tier-capped when env sets 1..4
+/// or 2048 when env sets 0.
+pub fn qwen_long_hard_limit(raw: Option<str>) -> u64 {
+    qwen_long_tier_limit(qwen_long_tier_parse(raw))
+}
+
+pub fn qwen_long_hard_limit_env() -> u64 needs { std.sys.Env } {
+    qwen_long_hard_limit(std.sys.Env.var("TB_QWEN_LONG_CONTEXT"))
+}
+
+/// Clamp a capability/tier limit to the memory-safe effective ceiling.
+pub fn qwen_long_safe_limit(limit: u64) -> u64 {
+    if limit > QL_SAFE_MAX_CONTEXT { QL_SAFE_MAX_CONTEXT } else { limit }
+}
+
+/// Effective model capacity ceiling: min(env tier cap, memory-safe max).
+pub fn qwen_long_effective_limit(raw: Option<str>) -> u64 {
+    qwen_long_safe_limit(qwen_long_hard_limit(raw))
+}
+
+pub fn qwen_long_effective_limit_env() -> u64 needs { std.sys.Env } {
+    qwen_long_effective_limit(std.sys.Env.var("TB_QWEN_LONG_CONTEXT"))
+}
+
+/// Architecture-aware API ceiling: Nano DSA 327680, Qwen4/Cyber 262144 max.
+pub fn qwen_long_arch_hard_limit(arch: str, raw: Option<str>) -> u64 {
+    if arch == "muse_glimmer" { return MUSE_LIMIT }
+    if arch == "nemochonk" { return NANO_LONG_TEXT_CONTEXT }
+    if arch == "qwen4_moe" { qwen_long_hard_limit(raw) } else { QL_LEGACY_CONTEXT }
+}
+
+/// Architecture-aware effective cap: Nano 327680, Qwen4/Cyber memory-safe
+/// (262144 default, reduced by env tier).
+pub fn qwen_long_arch_limit(arch: str, raw: Option<str>) -> u64 {
+    if arch == "qwen4_moe" { qwen_long_effective_limit(raw) } else { qwen_long_arch_hard_limit(arch, raw) }
+}
+
+pub fn qwen_long_clamp_bridge_capacity(arch: str, capacity: u64, raw: Option<str>) -> u64 {
+    let limit = qwen_long_arch_limit(arch, raw)
+    if capacity == 0u64 || capacity > limit { limit } else { capacity }
+}
+
+/// Rust clamp of max_position_embeddings into 0..=262144 (0: invalid).
+pub fn qwen_long_config_limit_value(max_positions: i64) -> u64 {
+    if max_positions <= 0i64 { return 0u64 }
+    let value = max_positions.to_u64()
+    if value > QL_RUST_MAX_CONTEXT { QL_RUST_MAX_CONTEXT } else { value }
+}
+
+/// Read text_config.max_position_embeddings from config.json and clamp it
+/// exactly like qwen4_moe.rs::Dims::dims (the installed 1048576 -> 262144).
+pub fn qwen_long_config_limit(dir: str) -> u64 needs { std.sys.Fs } fails { metal.Error } {
+    let data = try {
+        std.sys.Fs.read_regular_bounded(std.path.join(dir, "config.json"), 1048576u64)?
+    } catch {
+        std.sys.IoError { .. } => fail metal.Error { message: "lfm3: cannot read Qwen config.json for context limit" },
+    }
+    let cfg = try {
+        std.json.decode_value_bytes(data.view_of(), 32)?
+    } catch {
+        std.json.Bad { .. } => fail metal.Error { message: "lfm3: invalid Qwen config.json" },
+    }
+    let .Some(t) = cfg.get_view("text_config") else {
+        fail metal.Error { message: "lfm3: Qwen config missing text_config" }
+    }
+    let .Some(field) = t.get_view("max_position_embeddings") else {
+        fail metal.Error { message: "lfm3: Qwen config missing max_position_embeddings" }
+    }
+    let .Some(n) = field.as_i64() else {
+        fail metal.Error { message: "lfm3: invalid Qwen max_position_embeddings" }
+    }
+    let limit = qwen_long_config_limit_value(n)
+    if limit == 0u64 {
+        fail metal.Error { message: "lfm3: invalid Qwen max_position_embeddings" }
+    }
+    limit
+}
+
+pub fn qwen_long_is_extended(capacity: u64) -> bool {
+    capacity > QL_LEGACY_CONTEXT
+}
+
+/// Buffer/geometry bounds for a capacity. Only called on the >2048 path.
+pub fn qwen_long_max_blocks(capacity: u64) -> u64 {
+    capacity / QL_INDEX_RATIO
+}
+
+pub fn qwen_long_blocks_alloc(capacity: u64) -> u64 {
+    capacity / QL_INDEX_RATIO + 1u64
+}
+
+/// One F16 kcache/vcache buffer: [2, capacity, 256] F16 = capacity*1024 B.
+pub fn qwen_long_kv_bytes(capacity: u64) -> u64 {
+    capacity * QL_CACHE_ROW_ELEMS * QL_CACHE_ELEM_BYTES
+}
+
+/// F16 indexer blocks: [ceil(capacity/4)+1, 128] F16.
+pub fn qwen_long_blocks_bytes(capacity: u64) -> u64 {
+    qwen_long_blocks_alloc(capacity) * QL_INDEX_DIM * QL_BLOCK_ELEM_BYTES
+}
+
+pub fn qwen_long_scores_bytes(capacity: u64, max_rows: u64) -> u64 {
+    max_rows * qwen_long_blocks_alloc(capacity) * 4u64
+}
+
+pub fn qwen_long_idx_bytes(max_rows: u64) -> u64 {
+    max_rows * QL_INDEX_Q * 4u64
+}
+
+pub fn qwen_long_iq_bytes(max_rows: u64) -> u64 {
+    max_rows * QL_INDEX_HEADS * QL_INDEX_DIM * 4u64
+}
+
+pub fn qwen_long_raw_bytes(max_rows: u64) -> u64 {
+    max_rows * QL_INDEX_DIM * 4u64
+}
+
+pub fn qwen_long_sel_pos_bytes(max_rows: u64) -> u64 {
+    max_rows * QL_MAX_ATTEND * 4u64
+}
+
+pub fn qwen_long_sel_len_bytes(max_rows: u64) -> u64 {
+    max_rows * 4u64
+}
+
+pub fn qwen_long_scratch_bytes(capacity: u64, max_rows: u64) -> u64 {
+    qwen_long_idx_bytes(max_rows)
+        + qwen_long_iq_bytes(max_rows)
+        + qwen_long_raw_bytes(max_rows)
+        + qwen_long_scores_bytes(capacity, max_rows)
+        + qwen_long_sel_pos_bytes(max_rows)
+        + qwen_long_sel_len_bytes(max_rows)
+}
+
+/// Exact byte totals for all 10 QSA layers at a capacity (F16 kcache+vcache,
+/// F16 blocks, FP32 raw indexer tail). GDN state/history do not depend on
+/// capacity.
+pub fn qwen_long_qsa_layers_bytes(capacity: u64) -> u64 {
+    10u64 * (2u64 * qwen_long_kv_bytes(capacity)
+        + qwen_long_blocks_bytes(capacity)
+        + QL_TAIL_BYTES)
+}
+
+pub fn qwen_long_resident_bytes() -> u64 {
+    QL_DENSE_WEIGHTS_BYTES + QL_INDEXER_WEIGHTS_BYTES
+        + QL_EXPERT_RECORDS_BYTES + QL_SLOT_MAPS_BYTES
+        + QL_FIXED_BUFFERS_NO_QSA_BYTES
+}
+
+/// Fully resident comparison: estimated committed GPU buffers/weights for a long-model capacity (exact
+/// arithmetic; excludes OS/driver overhead, covered by QL_SAFE_RESERVE_BYTES).
+pub fn qwen_long_committed_bytes(capacity: u64) -> u64 {
+    qwen_long_resident_bytes()
+        + qwen_long_qsa_layers_bytes(capacity)
+        + qwen_long_scratch_bytes(capacity, QL_MAX_ROWS)
+}
+
+pub fn qwen_long_budget_ok(capacity: u64) -> bool {
+    qwen_long_committed_bytes(capacity) + QL_SAFE_RESERVE_BYTES <= QL_MEMORY_BUDGET_BYTES
+}
+
+/// Long QSA: leave room for file I/O, pipeline objects and process overhead
+/// when switching to streamed experts. Keep layer zero resident for PLE and
+/// warm-up. Every streamed layer shares ONE full 256-record scratch buffer:
+/// even 128 rows with disjoint top-8 routes can never exhaust it.
+pub const QL_STREAM_RESERVE_BYTES: u64 = 768u64 * 1024u64 * 1024u64
+
+pub fn qwen_resident_layers_budget(capacity: u64, budget: u64) -> u64 {
+    if capacity == 0u64 || capacity > QL_RUST_MAX_CONTEXT { return 0u64 }
+    if qwen_long_committed_bytes(capacity) + QL_SAFE_RESERVE_BYTES <= budget { return Q4MD_LAYERS }
+    if capacity <= QL_RESIDENT_MAX_CONTEXT && budget >= QL_MEMORY_BUDGET_BYTES { return Q4MD_LAYERS }
+    let base = qwen_long_committed_bytes(capacity) - QL_EXPERT_RECORDS_BYTES
+    if base + QL_STREAM_RESERVE_BYTES >= budget { return 0u64 }
+    let buffers = (budget - base - QL_STREAM_RESERVE_BYTES) / (QWEN_RECORD_SLOTS * QWEN_RECORD_STRIDE)
+    if buffers <= 1u64 { return 0u64 }
+    if buffers >= Q4MD_LAYERS { Q4MD_LAYERS } else { buffers - 1u64 }
+}
+
+pub fn qwen_planned_bytes_budget(capacity: u64, budget: u64) -> u64 {
+    let resident = qwen_resident_layers_budget(capacity, budget)
+    let buffers = if resident == Q4MD_LAYERS { resident } else { resident + 1u64 }
+    qwen_long_committed_bytes(capacity) - (Q4MD_LAYERS - buffers) * QWEN_RECORD_STRIDE * QWEN_RECORD_SLOTS
+}
+
+pub fn qwen_plan_ok_budget(capacity: u64, budget: u64) -> bool {
+    if capacity == 0u64 || capacity > QL_RUST_MAX_CONTEXT { return false }
+    let resident = qwen_resident_layers_budget(capacity, budget)
+    if resident == 0u64 { return false }
+    let reserve = if resident == Q4MD_LAYERS { QL_SAFE_RESERVE_BYTES } else { QL_STREAM_RESERVE_BYTES }
+    qwen_planned_bytes_budget(capacity, budget) + reserve <= budget
+}
+
+/// Choose the Qwen4 buffer budget from Metal's recommendedMaxWorkingSetSize
+/// (and optional TB_QWEN_RAM_BUDGET_MIB override). Macs with >= 16 GiB
+/// recommended working set (e.g. 24 GiB M5) keep all 40 expert layers resident
+/// up to 262,144 tokens (15.80 GiB committed, zero SSD expert streaming).
+pub fn qwen_ram_budget_bytes(recommended_ws: u64, env_override: Option<str>) -> u64 {
+    let cap_max = 20480u64 * 1024u64 * 1024u64
+    if env_override is .Some(raw) {
+        let t = raw.trim()
+        if t == "12g" || t == "12G" { return QL_MEMORY_BUDGET_BYTES }
+        let mib = std.num.parse_u64(t) ?? 0u64
+        if mib >= 4096u64 {
+            let bytes = mib * 1024u64 * 1024u64
+            return if bytes > cap_max { cap_max } else { bytes }
+        }
+    }
+    let min_all_262k = 16384u64 * 1024u64 * 1024u64
+    let auto_cap = 18432u64 * 1024u64 * 1024u64
+    if recommended_ws >= min_all_262k {
+        if recommended_ws > auto_cap { auto_cap } else { recommended_ws }
+    } else {
+        QL_MEMORY_BUDGET_BYTES
+    }
+}
+
+pub fn qwen_resident_layers(capacity: u64) -> u64 {
+    if capacity <= QL_RESIDENT_MAX_CONTEXT { return Q4MD_LAYERS }
+    if capacity > QL_RUST_MAX_CONTEXT { return 0u64 }
+    let base = qwen_long_committed_bytes(capacity) - QL_EXPERT_RECORDS_BYTES
+    if base + QL_STREAM_RESERVE_BYTES >= QL_MEMORY_BUDGET_BYTES { return 0u64 }
+    let buffers = (QL_MEMORY_BUDGET_BYTES - base - QL_STREAM_RESERVE_BYTES) / (QWEN_RECORD_SLOTS * QWEN_RECORD_STRIDE)
+    if buffers <= 1u64 { return 0u64 }
+    if buffers >= Q4MD_LAYERS { Q4MD_LAYERS } else { buffers - 1u64 }
+}
+
+pub fn qwen_planned_bytes(capacity: u64) -> u64 {
+    let resident = qwen_resident_layers(capacity)
+    let buffers = if resident == Q4MD_LAYERS { resident } else { resident + 1u64 }
+    // Count all 40 slot maps even though streamed layers share one map.
+    qwen_long_committed_bytes(capacity) - (Q4MD_LAYERS - buffers) * QWEN_RECORD_STRIDE * QWEN_RECORD_SLOTS
+}
+
+pub fn qwen_plan_ok(capacity: u64) -> bool {
+    if capacity == 0u64 || capacity > QL_RUST_MAX_CONTEXT || qwen_resident_layers(capacity) == 0u64 { return false }
+    let reserve = if capacity > QL_RESIDENT_MAX_CONTEXT { QL_STREAM_RESERVE_BYTES } else { QL_SAFE_RESERVE_BYTES }
+    qwen_planned_bytes(capacity) + reserve <= QL_MEMORY_BUDGET_BYTES
+}
+
+// ---- indexer block maintenance plan (pure, mirrors Rust append_index) ----
+
+pub fn qwen_long_pending(pos: u64) -> u64 {
+    pos % QL_INDEX_RATIO
+}
+
+pub fn qwen_long_first_block(pos: u64) -> u64 {
+    pos / QL_INDEX_RATIO
+}
+
+/// Complete blocks produced by appending rows tokens starting at pos.
+pub fn qwen_long_new_blocks(pos: u64, rows: u64) -> u64 {
+    (qwen_long_pending(pos) + rows) / QL_INDEX_RATIO
+}
+
+/// Raw indexer keys left in the partial block after appending rows tokens.
+pub fn qwen_long_new_tail(pos: u64, rows: u64) -> u64 {
+    (qwen_long_pending(pos) + rows) % QL_INDEX_RATIO
+}
+
+/// Complete blocks available at the end of a chunk [pos, pos + rows).
+pub fn qwen_long_blocks_total(pos: u64, rows: u64) -> u64 {
+    (pos + rows) / QL_INDEX_RATIO
+}
+
+pub fn qwen_long_visible(pos: u64) -> u64 {
+    (pos + 1u64) / QL_INDEX_RATIO
+}
+
+/// Size of the row's own partial block kept after the top-512 blocks.
+pub fn qwen_long_partial(pos: u64) -> u64 {
+    (pos + 1u64) % QL_INDEX_RATIO
+}
+
+/// Row-level dense/sparse rule: visible <= 512, i.e. position <= 2050.
+pub fn qwen_long_row_dense(pos: u64) -> bool {
+    qwen_long_visible(pos) <= QL_INDEX_BLOCKS
+}
+
+/// Chunk-level kernel choice: end / 4 > 512, i.e. end >= 2052.
+pub fn qwen_long_chunk_sparse(pos: u64, rows: u64) -> bool {
+    qwen_long_blocks_total(pos, rows) > QL_INDEX_BLOCKS
+}
+
+/// Attended K/V count for one row: dense p+1 (p <= 2050, max 2051) or
+/// 2048 + partial (sparse, max 2051).
+pub fn qwen_long_row_attend_count(pos: u64) -> u64 {
+    if qwen_long_row_dense(pos) {
+        pos + 1u64
+    } else {
+        QL_INDEX_BLOCKS * QL_INDEX_RATIO + qwen_long_partial(pos)
+    }
+}
+
+/// Number of top-scoring complete blocks a sparse row selects (0 when dense).
+pub fn qwen_long_row_top_blocks(pos: u64) -> u64 {
+    if qwen_long_row_dense(pos) { 0u64 } else { QL_INDEX_BLOCKS }
+}
+
+/// First 4-token position appended after the top-512 blocks for a sparse row.
+pub fn qwen_long_row_partial_first(pos: u64) -> u64 {
+    QL_INDEX_RATIO * qwen_long_visible(pos)
+}
+
+/// Sortable key of a finite non-negative score bit pattern (reduced QSA
+/// block scores are relu sums scaled by 1/sqrt(128), always >= 0).
+pub fn qwen_long_score_key(bits: u32) -> u32 {
+    bits | 0x80000000u32
+}
+
+/// Capacity accepted by Q4Model.load: >2048 needs the effective tier cap
+/// (env tier clamped to the memory-safe max), checkpoint limit and the Rust
+/// 262144 clamp.
+pub fn qwen_long_capacity_ok(capacity: u64, tier_limit: u64, config_limit: u64) -> bool {
+    capacity >= 1u64
+        && capacity <= tier_limit
+        && capacity <= config_limit
+        && capacity <= QL_RUST_MAX_CONTEXT
+}
+
+/// Scratch buffers owned by one long-context Q4Model (also passed into
+/// Q4Mix.attn_long / attn_batch_long). Row stride for sel_pos is QL_MAX_ATTEND.
+pub struct QwenLong {
+    capacity: u64,
+    blocks_alloc: u64,
+    idx: metal.Buffer,
+    iq: metal.Buffer,
+    raw: metal.Buffer,
+    scores: metal.Buffer,
+    sel_pos: metal.Buffer,
+    sel_len: metal.Buffer,
+    /// Full SIMT Mul1 batch projection (K=2..6) used only for the QSA
+    /// indexer's rate2 12 in long prefill; the Qwen K=5-only MPP/SIMT
+    /// instances of the legacy prefill never compile rate2 12.
+    index_proj: MoeProjectionBatch,
+}
+
+pub fn QwenLong.new(dev: metal.Device, capacity: u64) -> QwenLong needs { metal.MetalSys } fails { metal.Error } {
+    if !qwen_long_is_extended(capacity) || capacity > QL_SAFE_MAX_CONTEXT {
+        fail metal.Error { message: "lfm3: invalid Qwen long scratch capacity" }
+    }
+    let idx = dev.new_buffer(qwen_long_idx_bytes(QL_MAX_ROWS))?
+    errdefer idx.close()
+    let iq = dev.new_buffer(qwen_long_iq_bytes(QL_MAX_ROWS))?
+    errdefer iq.close()
+    let raw = dev.new_buffer(qwen_long_raw_bytes(QL_MAX_ROWS))?
+    errdefer raw.close()
+    let scores = dev.new_buffer(qwen_long_scores_bytes(capacity, QL_MAX_ROWS))?
+    errdefer scores.close()
+    let sel_pos = dev.new_buffer(qwen_long_sel_pos_bytes(QL_MAX_ROWS))?
+    errdefer sel_pos.close()
+    let sel_len = dev.new_buffer(qwen_long_sel_len_bytes(QL_MAX_ROWS))?
+    errdefer sel_len.close()
+    let index_proj = MoeProjectionBatch.new(dev)?
+    errdefer index_proj.close()
+    QwenLong {
+        capacity,
+        blocks_alloc: qwen_long_blocks_alloc(capacity),
+        idx, iq, raw, scores, sel_pos, sel_len, index_proj,
+    }
+}
+
+pub fn QwenLong.close(move q: QwenLong) needs { metal.MetalSys } {
+    q.index_proj.close()
+    q.sel_len.close()
+    q.sel_pos.close()
+    q.scores.close()
+    q.raw.close()
+    q.iq.close()
+    q.idx.close()
+}
+
+/// Accessors so other files in the namespace can pass buffers explicitly.
+pub fn QwenLong.capacity(q: QwenLong) -> u64 { q.capacity }
+pub fn QwenLong.blocks_alloc(q: QwenLong) -> u64 { q.blocks_alloc }
+pub fn QwenLong.idx_buf(q: QwenLong) -> metal.Buffer { q.idx }
+pub fn QwenLong.iq_buf(q: QwenLong) -> metal.Buffer { q.iq }
+pub fn QwenLong.raw_buf(q: QwenLong) -> metal.Buffer { q.raw }
+pub fn QwenLong.scores_buf(q: QwenLong) -> metal.Buffer { q.scores }
+pub fn QwenLong.sel_pos_buf(q: QwenLong) -> metal.Buffer { q.sel_pos }
+pub fn QwenLong.sel_len_buf(q: QwenLong) -> metal.Buffer { q.sel_len }

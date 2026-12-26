@@ -1,0 +1,224 @@
+/// Rebuild the 2048-wide, K6 Mul1 Qwen4 draft projection on first use.
+/// Only the speculative head is quantized. The verifier retains all 248320 rows.
+namespace lfm3
+
+priv const Q4P_CHUNK: u64 = 2048
+priv const Q4P_MSL: str = """
+#include <metal_stdlib>
+using namespace metal;
+
+// Same 1,2,4,...,64 butterflies and final normalization on both axes.
+inline float q4p_rotate(float x, uint t, threadgroup float *work) {
+    for (ushort bit = 1; bit < 32; bit <<= 1) {
+        const float other = simd_shuffle_xor(x, bit);
+        x = (t & bit) ? other - x : x + other;
+    }
+    work[t] = x;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint k = t & 31u;
+    const float a = (t & 32u) ? work[k] - work[k + 32u] : work[k] + work[k + 32u];
+    const float b = (t & 32u) ? work[k + 64u] - work[k + 96u] : work[k + 64u] + work[k + 96u];
+    return ((t & 64u) ? a - b : a + b) / precise::sqrt(128.0f);
+}
+
+// One group reads one input row and 128 consecutive vocabulary columns.
+// K6 packs 256 states into 48 words per 16x16 tile.
+kernel void q4p_inner(device const uint* packed [[buffer(0)]],
+                      device float* inner [[buffer(1)]],
+                      constant uint& start [[buffer(2)]],
+                      uint2 group [[threadgroup_position_in_grid]],
+                      uint t [[thread_index_in_threadgroup]]) {
+    const uint input = group.y, col = start + 128u * group.x + t;
+    const uint lane = 4u * (col & 7u) + ((input & 7u) >> 1);
+    const uint state = 8u * lane + ((col & 8u) >> 1) + ((input & 8u) >> 2) + (input & 1u);
+    const uint end = 1536u + (state + 1u) * 6u;
+    const uint a = (end - 16u) / 32u, b = (end - 1u) / 32u;
+    const uint shift = (b + 1u) * 32u - end;
+    const uint tile = (input / 16u * 15520u + col / 16u) * 48u;
+    const ulong pair = (ulong(packed[tile + a % 48u]) << 32) | packed[tile + b % 48u];
+    const uint code = uint(ushort(pair >> shift)) * 0x83dcd12du;
+    const ushort sum = ushort(0x6400u + (code & 255u) + ((code >> 8) & 255u)
+                             + ((code >> 16) & 255u) + (code >> 24));
+    const half x = fma(as_type<half>(sum), as_type<half>(ushort(0x1eee)), as_type<half>(ushort(0xc931)));
+    threadgroup float work[128];
+    inner[(col - start) * 2048u + input] = q4p_rotate(float(x), t, work);
+}
+
+// After the input rotation each SIMD group encodes a block of 64 half weights.
+// Validate all output factors, including tokens absent from the draft shortlist.
+// Row zero alone covers the full vocabulary in 2048 parallel, disjoint slices.
+inline void q4p_check_scales(device const half* factors, device atomic_uint* invalid, uint row, uint input) {
+    if (row != 0u) return;
+    for (uint i = input; i < 248320u; i += 2048u) {
+        if (!isfinite(factors[i])) atomic_store_explicit(invalid, 1u, memory_order_relaxed);
+    }
+}
+
+// Use the FP32 affine scale to round codes, then store the scale and edge as FP16.
+kernel void q4p_pack(device const float* inner [[buffer(0)]],
+                     device const half* su [[buffer(1)]],
+                     device const half* sv [[buffer(2)]],
+                     device const uint* ids [[buffer(3)]],
+                     device uchar* weights [[buffer(4)]],
+                     device half* scales [[buffer(5)]],
+                     device half* biases [[buffer(6)]],
+                     device atomic_uint* invalid [[buffer(7)]],
+                     constant uint2& range [[buffer(8)]],
+                     uint2 group [[threadgroup_position_in_grid]],
+                     uint t [[thread_index_in_threadgroup]]) {
+    const uint row = range.y + group.y, id = ids[row];
+    const uint input = group.x * 128u + t;
+    q4p_check_scales(sv, invalid, row, input);
+    threadgroup float work[128];
+    const float value = q4p_rotate(inner[(id - range.x) * 2048u + input], t, work);
+    const half x = half(value * float(su[input]) * float(sv[id]));
+    if (!isfinite(x)) atomic_store_explicit(invalid, 1u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    work[t] = isfinite(x) ? float(x) : 0.0f;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (t >= 64u) return;
+    const float2 pair = float2(work[t * 2u], work[t * 2u + 1u]);
+    const float low = simd_min(min(pair.x, pair.y));
+    const float high = simd_max(max(0.0f, max(pair.x, pair.y)));
+    const bool negative = abs(low) > abs(high);
+    const float edge = negative ? low : high;
+    const float initial = max((high - low) / 15.0f, 1e-7f) * (negative ? 1.0f : -1.0f);
+    const float zero = round(edge / initial);
+    const float step = zero == 0.0f ? initial : edge / zero;
+    const float bias = zero == 0.0f ? 0.0f : edge;
+    const uint byte = row * 1024u + group.x * 64u + t;
+    if ((t & 31u) == 0u) {
+        scales[byte / 32u] = half(step);
+        biases[byte / 32u] = half(bias);
+    }
+    const uchar2 code = uchar2(clamp(round((pair - bias) / step), 0.0f, 15.0f));
+    weights[byte] = code.x | (code.y << 4);
+}
+"""
+
+priv fn q4p_tensor(lo: u64, hi: u64, dtype: str, rows: u64, width: u64) -> std.json.Value {
+    let v = std.json.object()
+    v.push("data_offsets", qc_dims([lo, hi]))
+    v.push("dtype", bridge_json_str(dtype))
+    v.push("shape", qc_dims([rows, width]))
+    v.finish()
+}
+
+priv fn q4p_header(rows: u64) -> std.bytes.Bytes {
+    let weights = rows * Q4MTP_SHORTLIST_WORDS * 4
+    let scales = rows * Q4MTP_SHORTLIST_GROUPS * 2
+    let h = std.json.object()
+    h.push("lm_head.biases", q4p_tensor(weights + scales, weights + 2 * scales, "F16", rows, Q4MTP_SHORTLIST_GROUPS))
+    h.push("lm_head.scales", q4p_tensor(weights, weights + scales, "F16", rows, Q4MTP_SHORTLIST_GROUPS))
+    h.push("lm_head.weight", q4p_tensor(0, weights, "U32", rows, Q4MTP_SHORTLIST_WORDS))
+    qc_header(move h)
+}
+
+priv fn q4p_copy(fd: std.os.Fd, b: metal.Buffer, cancelled: () -> bool)
+    needs { std.sys.Fs, metal.MetalSys } fails { metal.Error, std.sys.IoError } {
+    let len = b.length()
+    let bytes = Vec.filled<u8>(1024 * 1024, 0)
+    let off = 0u64
+    while off < len {
+        if cancelled() { fail metal.Error { message: "Qwen4 MTP projection cancelled" } }
+        let n = if len - off < bytes.len() { len - off } else { bytes.len() }
+        {
+            let dst = bytes.slice_mut(0, n)
+            b.read(off, mut dst)?
+        }
+        std.sys.Fs.write_all(fd, bytes.view_of()[0..n])?
+        off += n
+    }
+}
+
+// Both buffers are sized from validated shapes in MoeBank. The compact path
+// is specific to the K6 Mul1 output head of supported Qwen4 checkpoints.
+priv fn q4mtp_write_projection(dev: metal.Device, queue: metal.Queue, bank: MoeBank,
+                              ids: [u32], path: str, cancelled: () -> bool)
+    needs { std.sys.Fs, std.os.Libc, metal.MetalSys } fails { metal.Error } {
+    let rows = ids.len()
+    let m = bank.weights.matrix("lm_head")?
+    if rows == 0 || rows >= Q4MD_VOCAB || m.rows != 2048 || m.cols != 248320 || m.rate2 != 12 {
+        fail metal.Error { message: "Qwen4 MTP projection requires a K6 2048 by 248320 output head" }
+    }
+    let raw = std.bytes.Bytes.with_capacity(rows * 4)
+    for i in 0..rows {
+        if ids[i].to_u64() >= Q4MD_VOCAB || (i > 0 && ids[i - 1] >= ids[i]) {
+            fail metal.Error { message: "Qwen4 MTP projection requires sorted unique token IDs" }
+        }
+        raw.push_u32_le(ids[i])
+    }
+    let options = metal.CompileOptions.new()
+    defer options.close()
+    options.set_fast_math(false)
+    let lib = dev.new_library_with_options(Q4P_MSL, options)?
+    defer lib.close()
+    let expand = q4mtp_pipe(dev, lib, "q4p_inner", 128)?
+    defer expand.close()
+    let pack = q4mtp_pipe(dev, lib, "q4p_pack", 128)?
+    defer pack.close()
+    let inner = dev.new_buffer(Q4P_CHUNK * Q4MD_HIDDEN * 4)?
+    defer inner.close()
+    let tokens = dev.new_buffer(rows * 4)?
+    defer tokens.close()
+    tokens.write(0, raw.view_of())?
+    let weights = dev.new_buffer(rows * Q4MTP_SHORTLIST_WORDS * 4)?
+    defer weights.close()
+    let scales = dev.new_buffer(rows * Q4MTP_SHORTLIST_GROUPS * 2)?
+    defer scales.close()
+    let biases = dev.new_buffer(rows * Q4MTP_SHORTLIST_GROUPS * 2)?
+    defer biases.close()
+    let invalid = dev.new_buffer(4)?
+    defer invalid.close()
+    invalid.write(0, [0u8; 4])?
+
+    let first = 0u64
+    while first < rows {
+        if cancelled() { fail metal.Error { message: "Qwen4 MTP projection cancelled" } }
+        let start = ids[first].to_u64() / Q4P_CHUNK * Q4P_CHUNK
+        let cols = if Q4MD_VOCAB - start < Q4P_CHUNK { Q4MD_VOCAB - start } else { Q4P_CHUNK }
+        let last = first + 1
+        while last < rows && ids[last].to_u64() < start + cols { last += 1 }
+        let cb = queue.new_command_buffer()?
+        defer cb.close()
+        let enc = cb.compute_encoder()?
+        defer enc.close()
+        enc.set_pipeline(expand)?
+        enc.set_buffer(0, bank.get("lm_head.trellis")?, 0)?
+        enc.set_buffer(1, inner, 0)?
+        enc.set_u32s(2, [start.to_u32()])?
+        enc.dispatch(cols / 128, Q4MD_HIDDEN, 1, 128, 1, 1)?
+        enc.memory_barrier(.Buffers)?
+        enc.set_pipeline(pack)?
+        enc.set_buffer(0, inner, 0)?
+        enc.set_buffer(1, bank.get("lm_head.suh")?, 0)?
+        enc.set_buffer(2, bank.get("lm_head.svh")?, 0)?
+        enc.set_buffer(3, tokens, 0)?
+        enc.set_buffer(4, weights, 0)?
+        enc.set_buffer(5, scales, 0)?
+        enc.set_buffer(6, biases, 0)?
+        enc.set_buffer(7, invalid, 0)?
+        enc.set_u32s(8, [start.to_u32(), first.to_u32()])?
+        enc.dispatch(Q4MD_HIDDEN / 128, last - first, 1, 128, 1, 1)?
+        enc.end()?
+        cb.commit()?
+        cb.wait()?
+        first = last
+    }
+    let error: [u8; 4] = [0u8; 4]
+    invalid.read(0, mut error)?
+    if read_u32_le(error) != 0 { fail metal.Error { message: "Non-finite Qwen4 MTP projection" } }
+    try {
+        let header = q4p_header(rows)
+        let fd = std.sys.Fs.open(path, .CreateNew)?
+        defer std.sys.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, header.view_of())?
+        q4p_copy(fd, weights, cancelled)?
+        q4p_copy(fd, scales, cancelled)?
+        q4p_copy(fd, biases, cancelled)?
+        std.sys.Fs.sync(fd, std.os.SyncMode.Ordered)?
+    } catch {
+        std.sys.IoError { .. } => fail metal.Error { message: "Cannot write compact MTP projection" },
+        _ => ?,
+    }
+}

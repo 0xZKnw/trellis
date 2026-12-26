@@ -1,0 +1,193 @@
+namespace lfm3
+
+test "native conversion rejects invalid dimensions, overlap and partial prefixes" {
+    let count = 0u64
+    for bits in ["1.99", "2", "3.75", "8", "8.01"] {
+        for rows in [31u64, 32u64, 8192u64, 8193u64] {
+            for seq in [31u64, 32u64, 4096u64, 4097u64] {
+                let v = std.json.Value.parse("{\"bits\":$bits,\"rows\":$rows,\"sequence\":$seq}")?
+                let accepted = try { let _ = qc_settings(v)?; true } catch { metal.Error { .. } => false }
+                let ok = bits != "1.99" && bits != "8.01" && rows >= 32 && rows <= 8192 && seq >= 32 && seq <= 4096
+                assert accepted == ok
+                if ok { count += 1 }
+            }
+        }
+    }
+    assert count == 12
+    let bad = std.json.Value.parse(r#"{"bits":5,"rows":32,"sequence":32,"calibration":"a","validation":"a"}"#)?
+    let overlap = try { let _ = qc_settings(bad)?; false } catch { metal.Error { .. } => true }
+    assert overlap
+    for i in 0..24 {
+        let key = "model.layers.$i.feed_forward.w3"
+        assert qc_excluded(key, [key.clone()])
+        assert !qc_excluded(key, ["model.layers.$i.feed_forward.w", "$key.weight"])
+        for j in 0..24 {
+            assert qc_excluded(key, ["model.layers.$j"]) == (i == j)
+        }
+    }
+}
+
+test "native plain tensor conversion agrees with finite F16 rounding over every BF16 word" {
+    for word in 0u32..65536u32 {
+        let v = std.f32.from_bits(word << 16u32)
+        let raw = std.bytes.Bytes.with_capacity(2)
+        raw.push_u16_le(word.to_u16())
+        let rounded = try { qc_half(raw.view_of())? } catch {
+            metal.Error { .. } => {
+                assert !v.to_f16().to_f32().is_finite()
+                continue
+            }
+        }
+        let restored = wt_restore_bf16(rounded.view_of())?
+        let rd = std.bytes.Reader.new(restored.view_of())
+        let bits = rd.u16_le() ?? 0u16
+        assert bits.to_u32() << 16u32 == v.to_f16().to_f32().to_bits()
+    }
+    let odd = try { let _ = qc_half([0u8])?; false } catch { metal.Error { .. } => true }
+    assert odd
+}
+
+test "native validation measures teacher to candidate KL and clips at 256 predictions" {
+    let a: [f32; 2] = [1000.0f32, 1000.0f32]
+    let b: [f32; 2] = [1001.0f32, 1000.0f32]
+    let (teacher, candidate, kl) = qc_loss(a, b, 0)?
+    assert (teacher.exp() - 2.0).abs() < 1.0e-10
+    assert (candidate - 0.31326168751822286).abs() < 1.0e-10
+    assert (kl - 0.1201145069582775).abs() < 1.0e-10
+    let (_, _, same) = qc_loss(b, b, 1)?
+    assert same == 0.0
+    let invalid = try { let _ = qc_loss(a, b, 2)?; false } catch { metal.Error { .. } => true }
+    assert invalid
+    let nan = try { let _ = qc_loss(a, [0.0f32, std.f32.from_bits(0x7fc00000u32)], 0)?; false } catch { metal.Error { .. } => true }
+    assert nan
+    let ids = std.Vec.filled<u32>(258, 3u32)
+    let short = try { let _ = qc_window(ids[0..32])?; false } catch { metal.Error { .. } => true }
+    assert short && qc_window(ids[0..33])?.len() == 33 && qc_window(ids.view_of())?.len() == 257
+}
+
+test "native writer round trips all K values through the inference reader and refuses a late collision" {
+    provide { std.sys.Host, QcInstall, std.mem.Arena } {
+        let td = std.r#test.TempDir.with_prefix("lfm3-qc")?
+        defer td.close_quiet()
+        let root = td.path()
+        let path = "$root/input"
+        let header = r#"{"n.weight":{"dtype":"BF16","shape":[2],"data_offsets":[0,4]}}"#
+        let src = std.bytes.Bytes.with_capacity(256)
+        src.push_u64_le(header.len())
+        src.push_str(header)
+        src.push_u16_le(0x3f80u16)
+        src.push_u16_le(0xbf00u16)
+        std.sys.Fs.write(path, src.into_vec())?
+        let reader = safetensors.Reader.open(path, 256)?
+        defer reader.close()
+        let stage = "$root/stage"
+        std.sys.Fs.create_dir(stage)?
+        let fd = std.sys.Fs.open("$root/work", .ReadWriteCreateNew)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.remove("$root/work")?
+        let items: Vec<QcItem> = [QcItem { key: "n", shape: [2u64], index: 0, k: 0 }]
+        std.sys.Fs.write_all(fd, [1u8, 2u8, 3u8])?
+        for k in 2u64..9u64 {
+            let item = QcItem { key: "p$k", shape: [256u64, 128u64], k, index: k - 2, offset: std.sys.Fs.size(fd)? }
+            items.push(item)
+            let module = QcModule { suh: std.Vec.filled<f32>(128, 1.0f32), svh: std.Vec.filled<f32>(256, 2.0f32),
+                packed: std.bytes.Bytes.zeroed(128 * 256 * k / 8) }
+            let bytes = qc_payload(module, 128, 256, k)?
+            std.sys.Fs.write_all(fd, bytes.view_of())?
+        }
+        let layout = qc_layout(items.view_of())
+        let head = qc_header(move layout.header)
+        assert head.len() % 8 == 0
+        qc_write_shard(mut reader, stage, items.view_of(), fd, head.view_of())?
+        let existing = "$root/existing"
+        std.sys.Fs.create_dir(existing)?
+        let collision = try { qc_install(stage, existing)?; false } catch { metal.Error { .. } => true, _ => ? }
+        assert collision && registry_exists(stage)
+        let output = "$root/export"
+        qc_install(stage, output)?
+        let dst = safetensors.Reader.open("$output/$WT_CONVERTED_SHARD", 200000)?
+        defer dst.close()
+        assert dst.len() == 29 && dst.file_size() == head.len() + layout.offset
+        let plain = dst.chunk("n.weight", 0)?
+        assert read_u32_le(plain) == 0xb8003c00u32
+        let matrices: Vec<exl3.Matrix> = []
+        let ids = std.Map.new<str, u64>()
+        let count = 1u64
+        for k in 2u64..9u64 {
+            expect_quantized(mut dst, "p$k", 128, 256, mut matrices, mut ids, mut count, .U16, false)?
+            assert matrices[k - 2].rate2 == k * 2
+        }
+        assert count == dst.len()
+    }
+}
+
+test "Studio defaults match Trellis and malformed settings never silently disable quality checks" {
+    let q = qc_settings(std.json.Value.parse("{}")?)?
+    assert q.bits == 4.0 && q.rows == 1024 && q.sequence == 1024
+    for raw in [r#"{"bits":null}"#, r#"{"rows":true}"#, r#"{"sequence":"1024"}"#,
+        r#"{"head_bits":1}"#, r#"{"keep_head":1}"#, r#"{"validation":false}"#,
+        r#"{"calibration":24}"#, r#"{"excluded":["model..abc"]}"#, r#"{"excluded":["path/name"]}"#] {
+        let v = std.json.Value.parse(raw)?
+        let invalid = try { let _ = qc_settings(v)?; false } catch { metal.Error { .. } => true }
+        assert invalid
+    }
+    assert qc_same_tokens([3u32, 4u32], [3u32, 4u32])
+    assert !qc_same_tokens([3u32, 4u32], [3u32, 5u32])
+    assert !qc_same_tokens([3u32], [3u32, 4u32])
+}
+
+test "EXL3 report describes plain tensors and exclusions without local paths" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("lfm3-report")?
+        defer td.close_quiet()
+        let root = td.path()
+        let header = r#"{"norm.weight":{"dtype":"BF16","shape":[2],"data_offsets":[0,4]},"skip.weight":{"dtype":"BF16","shape":[128,128],"data_offsets":[4,32772]},"proj.weight":{"dtype":"BF16","shape":[128,128],"data_offsets":[32772,65540]}}"#
+        let src = std.bytes.Bytes.with_capacity(66000)
+        src.push_u64_le(header.len())
+        src.push_str(header)
+        src.push_bytes(std.bytes.Bytes.zeroed(65540).view_of())
+        std.sys.Fs.write("$root/input", src.into_vec())?
+        let reader = safetensors.Reader.open("$root/input", 66000)?
+        defer reader.close()
+        let fd = std.sys.Fs.open("$root/work", .ReadWriteCreateNew)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let module = QcModule { suh: std.Vec.filled<f32>(128, 1.0f32), svh: std.Vec.filled<f32>(128, 1.0f32),
+            packed: std.bytes.Bytes.zeroed(128 * 128 * 4 / 8) }
+        let bytes = qc_payload(module, 128, 128, 4)?
+        std.sys.Fs.write_all(fd, bytes.view_of())?
+        let q = qc_settings(std.json.Value.parse(r#"{"bits":4,"excluded":["skip"],"calibration":"/private/train","validation":"/private/test"}"#)?)?
+        let items: Vec<QcItem> = [
+            QcItem { key: "norm", shape: [2u64], k: 0, index: 0 },
+            QcItem { key: "skip", shape: [128u64, 128u64], k: 0, index: 0 },
+            QcItem { key: "proj", shape: [128u64, 128u64], k: 4, index: 0 },
+        ]
+        let dir = "$root/export"
+        std.sys.Fs.create_dir(dir)?
+        std.sys.write_text("$root/config.json", r#"{"model_type":"lfm3","dtype":"bfloat16","tie_word_embeddings":true}"#)?
+        std.sys.write_text("$root/tokenizer.json", r#"{"version":"1.0","model":{"type":"BPE","vocab":{"a":0,"b":1,"ab":2},"merges":["a b"]}}"#)?
+        std.sys.write_text("$root/chat_template.jinja", "{{ messages }}")?
+        std.sys.write_text("$root/local-notes.txt", "private")?
+        let summary = qc_export(mut reader, root, dir, items.view_of(), fd, q)?
+        assert registry_lfm3_conversion_bits(dir) == .Some(4.0)
+        wt_check_tied(read_checkpoint_config(dir)?)?
+        let tokenizer = load_tokenizer("$dir/tokenizer.json")?
+        let ids = tokenizer.encode("ab")?
+        assert ids.len() == 1 && ids[0] == 2u32
+        assert std.sys.Fs.read_text("$dir/chat_template.jinja")? == "{{ messages }}"
+        assert !registry_exists("$dir/local-notes.txt")
+        let raw = std.sys.Fs.read_text("$dir/mlxl3_convert_report.json")?
+        assert !raw.contains("/private") && !raw.contains(root)
+        let report = std.json.Value.parse(raw)?
+        assert report.get_view("assets") is .Some(files)
+            && files.encode() == r#"["config.json","tokenizer.json","chat_template.jinja"]"#
+        assert registry_u64_field(report, "schema") == 1
+        assert registry_u64_field(report, "plain_tensors") == 2
+        assert report.get_view("exclude") is .Some(exclude) && exclude.encode() == r#"["skip"]"#
+        assert report.get_view("modules") is .Some(modules) && modules.encode() == r#"["proj"]"#
+        let dst = safetensors.Reader.open("$dir/$WT_CONVERTED_SHARD", 66000)?
+        defer dst.close()
+        assert dst.len() == 6 && dst.dtype("skip.weight")? is .F16 && dst.dtype("norm.weight")? is .F16
+        assert dst.contains("proj.trellis") && registry_u64_field(summary, "modules") == 1
+        assert dst.file_size() == registry_u64_field(report, "total_size")
+    }
+}

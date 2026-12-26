@@ -1,0 +1,868 @@
+/// O(1)-lookup index over a sharded Hugging Face safetensors checkpoint.
+///
+/// `model.safetensors.index.json` is read once with a 64 MB bound; each shard
+/// header is parsed once in O(header tokens) through `std.json.Doc` (payload
+/// stays on disk), and tensor payloads are fetched with bounded `pread`
+/// chunks from descriptors kept open for the lifetime of the index. Supports
+/// any number of shards (NemoChonk Nano 4-shard checkpoints and the Qwen4
+/// 2-shard checkpoint alike).
+namespace lfm3
+
+const NS_MAX_SHARD_BYTES: u64 = 64 * 1024 * 1024 * 1024
+
+struct NanoShardEntry {
+    shard: u64,
+    dtype: safetensors.DType,
+    file_off: u64,
+    byte_len: u64,
+    dim_off: u64,
+    rank: u64,
+    filled: bool,
+}
+
+struct NanoShardFile {
+    fd_raw: i32,
+}
+
+struct NanoShardSpec {
+    name: str,
+}
+
+struct NanoShardSpan {
+    start: u64,
+    end: u64,
+}
+
+/// Open sharded safetensors index. Owns one descriptor per shard; release with
+/// `close`.
+pub struct NanoShards {
+    name_index: std.Map<str, u64>,
+    entries: Vec<NanoShardEntry>,
+    dims: Vec<u64>,
+    shards: Vec<NanoShardFile>,
+    buf: std.bytes.Bytes,
+}
+
+priv fn ns_duplicate_message(name: str) -> str {
+    let msg = "duplicate tensor name: "
+    msg.push(name)
+    msg
+}
+
+priv fn ns_segment_is_dot(path: str, start: u64, end: u64) -> bool {
+    let n = end - start
+    if n == 1 && path.byte(start) == '.' {
+        true
+    } else if n == 2 && path.byte(start) == '.' && path.byte(start + 1) == '.' {
+        true
+    } else {
+        false
+    }
+}
+
+/// Shard names in an index must be plain relative paths with no traversal.
+priv fn ns_safe_shard_path(path: str) -> bool {
+    let n = path.len()
+    if n == 0 {
+        return false
+    }
+    loop (i: u64 = 0, seg_start: u64 = 0) {
+        if i == n {
+            if i == seg_start || ns_segment_is_dot(path, seg_start, i) {
+                break false
+            }
+            break true
+        }
+        let b = path.byte(i)
+        if b == '/' {
+            if i == seg_start || ns_segment_is_dot(path, seg_start, i) {
+                break false
+            }
+            continue(i + 1, i + 1)
+        }
+        if b == '\\' || b == ':' || b == 0 || b < 0x20 || b == 0x7f {
+            break false
+        }
+        continue(i + 1, seg_start)
+    }
+}
+
+priv fn ns_checked_mul(a: u64, b: u64) -> Option<u64> {
+    if a == 0 || b == 0 {
+        .Some(0)
+    } else if a > std.u64.MAX / b {
+        .None
+    } else {
+        .Some(a * b)
+    }
+}
+
+priv fn ns_validate_metadata(node: std.json.DocNode) fails { metal.Error } {
+    if !node.is_object() {
+        fail metal.Error { message: "index metadata must be a JSON object" }
+    }
+    let seen_total = false
+    let fields = node.fields()
+    loop {
+        let field = fields.next(node) ?? break
+        if field.key_eq("total_size") {
+            if seen_total {
+                fail metal.Error { message: "duplicate total_size in index metadata" }
+            }
+            match field.value.as_u64() {
+                .Some(_) => {}
+                .None => fail metal.Error {
+                    message: "index metadata total_size must be a non-negative integer",
+                },
+            }
+            seen_total = true
+        }
+    }
+}
+
+priv fn ns_parse_index(
+    data: [u8],
+) -> (Vec<NanoShardEntry>, std.Map<str, u64>, Vec<NanoShardSpec>) fails { metal.Error } {
+    if data.len() > safetensors.MAX_INDEX_BYTES {
+        fail metal.Error { message: "index JSON exceeds the 64 MB safety limit" }
+    }
+    let doc = try {
+        std.json.Doc.parse_bytes(data)?
+    } catch {
+        std.json.Bad { .. } => fail metal.Error { message: "index is not valid UTF-8 JSON" },
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        fail metal.Error { message: "index root must be a JSON object" }
+    }
+    let entries: Vec<NanoShardEntry> = []
+    let name_index: std.Map<str, u64> = std.Map.new<str, u64>()
+    let shard_specs: Vec<NanoShardSpec> = []
+    let seen_weight_map = false
+    let seen_metadata = false
+    let fields = root.fields()
+    loop {
+        let field = fields.next(root) ?? break
+        if field.key_eq("weight_map") {
+            if seen_weight_map {
+                fail metal.Error { message: "duplicate weight_map in index" }
+            }
+            let wm = field.value
+            if !wm.is_object() {
+                fail metal.Error { message: "index weight_map must be a JSON object" }
+            }
+            let count = wm.len()
+            entries = Vec.with_capacity<NanoShardEntry>(count)
+            name_index = std.Map.with_capacity<str, u64>(count)
+            let shard_by_name: std.Map<str, u64> = std.Map.with_capacity<str, u64>(8)
+            let wfields = wm.fields()
+            loop {
+                let wf = wfields.next(wm) ?? break
+                let tensor = wf.key_str()
+                if tensor == "" {
+                    fail metal.Error { message: "weight_map tensor name must not be empty" }
+                }
+                if name_index.contains_str(tensor) {
+                    fail metal.Error { message: ns_duplicate_message(tensor) }
+                }
+                let shard = match wf.value.as_str() {
+                    .Some(s) => s,
+                    .None => fail metal.Error { message: "weight_map shard names must be strings" },
+                }
+                if !ns_safe_shard_path(shard) {
+                    fail metal.Error { message: "weight_map shard path is not a safe relative path" }
+                }
+                let shard_id = match shard_by_name.lookup_str(shard) {
+                    .Some(id) => id,
+                    .None => {
+                        let id = shard_specs.len()
+                        shard_by_name.insert(shard.clone(), id)
+                        shard_specs.push(NanoShardSpec { name: shard })
+                        id
+                    },
+                }
+                let id = entries.len()
+                entries.push(NanoShardEntry {
+                    shard: shard_id,
+                    dtype: safetensors.DType.U8,
+                    file_off: 0,
+                    byte_len: 0,
+                    dim_off: 0,
+                    rank: 0,
+                    filled: false,
+                })
+                name_index.insert(tensor, id)
+            }
+            seen_weight_map = true
+        } else if field.key_eq("metadata") {
+            if seen_metadata {
+                fail metal.Error { message: "duplicate metadata in index" }
+            }
+            ns_validate_metadata(field.value)?
+            seen_metadata = true
+        } else {
+            fail metal.Error { message: "unexpected field in index root" }
+        }
+    }
+    if !seen_weight_map {
+        fail metal.Error { message: "index is missing weight_map" }
+    }
+    (entries, name_index, shard_specs)
+}
+
+priv fn ns_load_index(
+    index_path: str,
+) -> (Vec<NanoShardEntry>, std.Map<str, u64>, Vec<NanoShardSpec>) needs { std.sys.Fs } fails { metal.Error } {
+    let raw = try {
+        std.sys.Fs.read_regular_bounded(index_path, safetensors.MAX_INDEX_BYTES)?
+    } catch {
+        std.sys.IoError { .. } => fail metal.Error {
+            message: "cannot read safetensors index: $index_path",
+        },
+    }
+    ns_parse_index(raw.view_of())?
+}
+
+priv fn ns_close_raw(fd_raw: i32) needs { std.sys.Fs } {
+    let fd = std.os.from_raw(fd_raw)
+    std.sys.close_quiet(move fd)
+}
+
+/// Open a shard descriptor, prove it is a bounded regular file and read the
+/// 8-byte header-length prefix. Returns `(raw fd, data_start, data_len)`.
+priv fn ns_open_shard_fd(path: str) -> (i32, u64, u64) needs { std.sys.Fs } fails { metal.Error } {
+    let fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlock)?
+    } catch {
+        std.sys.IoError { .. } => fail metal.Error { message: "cannot open shard: $path" },
+    }
+    let st = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.close_quiet(move fd)
+            fail metal.Error { message: "cannot stat shard: $path" }
+        },
+    }
+    if st.kind != std.sys.FileKind.File {
+        std.sys.close_quiet(move fd)
+        fail metal.Error { message: "shard is not a regular file: $path" }
+    }
+    if st.len < 8 {
+        std.sys.close_quiet(move fd)
+        fail metal.Error { message: "shard is too short for a safetensors header: $path" }
+    }
+    if st.len > NS_MAX_SHARD_BYTES {
+        std.sys.close_quiet(move fd)
+        fail metal.Error { message: "shard exceeds the bounded size limit: $path" }
+    }
+    let prefix = try {
+        std.sys.Fs.read_exact_at(fd, 0, 8)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.close_quiet(move fd)
+            fail metal.Error { message: "cannot read shard header prefix: $path" }
+        },
+    }
+    if prefix.len() != 8 {
+        std.sys.close_quiet(move fd)
+        fail metal.Error { message: "cannot read shard header prefix: $path" }
+    }
+    let header_len = std.bytes.load_u64_le(prefix, 0)
+    if header_len == 0 || header_len > safetensors.MAX_HEADER_BYTES || header_len > st.len - 8 {
+        std.sys.close_quiet(move fd)
+        fail metal.Error { message: "invalid safetensors header length in shard: $path" }
+    }
+    let data_start = 8 + header_len
+    let data_len = st.len - data_start
+    let raw = std.os.into_raw(move fd)
+    (raw, data_start, data_len)
+}
+
+priv fn ns_read_raw(fd_raw: i32, at: u64, len: u64) -> Vec<u8> needs { std.sys.Fs } fails { metal.Error } {
+    let fd = std.os.from_raw(fd_raw)
+    let bytes = try {
+        std.sys.Fs.read_exact_at(fd, at, len)?
+    } catch {
+        std.sys.IoError { .. } => {
+            let _ = std.os.into_raw(move fd)
+            fail metal.Error { message: "cannot read shard header" }
+        },
+    }
+    let _ = std.os.into_raw(move fd)
+    bytes
+}
+
+priv fn ns_validate_header_metadata(node: std.json.DocNode, path: str) fails { metal.Error } {
+    if !node.is_object() {
+        fail metal.Error { message: "$path: __metadata__ must be a JSON object of strings" }
+    }
+    let seen: std.Map<str, u64> = std.Map.with_capacity<str, u64>(8)
+    let fields = node.fields()
+    loop {
+        let f = fields.next(node) ?? break
+        match f.value.as_str() {
+            .Some(_) => {}
+            .None => fail metal.Error { message: "$path: __metadata__ values must be strings" },
+        }
+        let k = f.key_str()
+        if seen.contains_str(k) {
+            fail metal.Error { message: "$path: duplicate __metadata__ key: $k" }
+        }
+        seen.insert(k, 0u64)
+    }
+}
+
+/// Parse one shard header from its already-open descriptor (bounded header
+/// read, O(tokens) Doc walk using `field.value` directly), validate tensor
+/// layout/coverage, and fill metadata for every indexed tensor.
+priv fn ns_index_shard(
+    fd_raw: i32,
+    data_start: u64,
+    data_len: u64,
+    path: str,
+    shard_id: u64,
+    mut entries: Vec<NanoShardEntry>,
+    mut name_index: std.Map<str, u64>,
+    mut dims: Vec<u64>,
+) needs { std.sys.Fs } fails { metal.Error } {
+    let header_len = data_start - 8
+    let header = try {
+        ns_read_raw(fd_raw, 8, header_len)?
+    } catch {
+        metal.Error { message } => fail metal.Error { message: "$path: $message" },
+    }
+    if header.len() != header_len || header.len() == 0 || header[0] != '{' {
+        fail metal.Error {
+            message: "$path: header must start immediately with '{' and fill its declared length",
+        }
+    }
+    let doc = try {
+        std.json.Doc.parse_bytes(header.view_of())?
+    } catch {
+        std.json.Bad { .. } => fail metal.Error { message: "$path: header is not valid UTF-8 JSON" },
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        fail metal.Error { message: "$path: header root must be a JSON object" }
+    }
+    let spans: Vec<NanoShardSpan> = Vec.with_capacity(root.len())
+    let bool_spans: Vec<NanoShardSpan> = []
+    let seen_metadata = false
+    let fields = root.fields()
+    loop {
+        let field = fields.next(root) ?? break
+        if field.key_eq("__metadata__") {
+            if seen_metadata {
+                fail metal.Error { message: "$path: duplicate __metadata__ entry in header" }
+            }
+            ns_validate_header_metadata(field.value, path)?
+            seen_metadata = true
+            continue
+        }
+        let key = field.key()
+        if key.len() == 0 {
+            fail metal.Error { message: "$path: tensor name must not be empty" }
+        }
+        let i = match name_index.lookup_bytes(key) {
+            .Some(i) => i,
+            .None => fail metal.Error {
+                message: "$path: tensor not listed in index: ${field.key_str()}",
+            },
+        }
+        if entries[i].shard != shard_id {
+            fail metal.Error {
+                message: "$path: index maps tensor ${field.key_str()} to another shard",
+            }
+        }
+        if entries[i].filled {
+            fail metal.Error {
+                message: "$path: duplicate tensor across shards: ${field.key_str()}",
+            }
+        }
+        let node = field.value
+        if !node.is_object() {
+            fail metal.Error { message: "$path: tensor entry must be a JSON object" }
+        }
+        let dtype = safetensors.DType.U8
+        let seen_dtype = false
+        let seen_shape = false
+        let seen_offsets = false
+        let begin = 0u64
+        let end = 0u64
+        let numel = 1u64
+        let dim_start = dims.len()
+        let tfields = node.fields()
+        loop {
+            let tf = tfields.next(node) ?? break
+            if tf.key_eq("dtype") {
+                if seen_dtype {
+                    fail metal.Error { message: "$path: duplicate dtype field in tensor entry" }
+                }
+                let dname = match tf.value.as_str() {
+                    .Some(s) => s,
+                    .None => fail metal.Error { message: "$path: tensor dtype must be a string" },
+                }
+                dtype = try {
+                    safetensors.DType.parse(dname)?
+                } catch {
+                    safetensors.Error { message } => fail metal.Error { message: "$path: $message" },
+                }
+                seen_dtype = true
+            } else if tf.key_eq("shape") {
+                if seen_shape {
+                    fail metal.Error { message: "$path: duplicate shape field in tensor entry" }
+                }
+                let snode = tf.value
+                if !snode.is_array() {
+                    fail metal.Error { message: "$path: tensor shape must be an array" }
+                }
+                let elems = snode.elems()
+                loop {
+                    let elem = elems.next(snode) ?? break
+                    let d = match elem.as_u64() {
+                        .Some(v) => v,
+                        .None => fail metal.Error {
+                            message: "$path: tensor shape dimensions must be non-negative integers",
+                        },
+                    }
+                    numel = match ns_checked_mul(numel, d) {
+                        .Some(v) => v,
+                        .None => fail metal.Error { message: "$path: tensor element count overflows u64" },
+                    }
+                    dims.push(d)
+                }
+                seen_shape = true
+            } else if tf.key_eq("data_offsets") {
+                if seen_offsets {
+                    fail metal.Error { message: "$path: duplicate data_offsets field in tensor entry" }
+                }
+                let onode = tf.value
+                if !onode.is_array() || onode.len() != 2 {
+                    fail metal.Error {
+                        message: "$path: data_offsets must be an array of two integers",
+                    }
+                }
+                let first = match onode.at(0) {
+                    .Some(v) => v,
+                    .None => fail metal.Error { message: "$path: data_offsets must contain two integers" },
+                }
+                let second = match onode.at(1) {
+                    .Some(v) => v,
+                    .None => fail metal.Error { message: "$path: data_offsets must contain two integers" },
+                }
+                begin = match first.as_u64() {
+                    .Some(v) => v,
+                    .None => fail metal.Error { message: "$path: data_offsets must be non-negative integers" },
+                }
+                end = match second.as_u64() {
+                    .Some(v) => v,
+                    .None => fail metal.Error { message: "$path: data_offsets must be non-negative integers" },
+                }
+                seen_offsets = true
+            } else {
+                fail metal.Error { message: "$path: unexpected field in tensor entry" }
+            }
+        }
+        if !seen_dtype || !seen_shape || !seen_offsets {
+            fail metal.Error { message: "$path: tensor entry is missing dtype, shape or data_offsets" }
+        }
+        let byte_len = match ns_checked_mul(numel, dtype.size()) {
+            .Some(v) => v,
+            .None => fail metal.Error { message: "$path: tensor byte size overflows u64" },
+        }
+        if begin > end {
+            fail metal.Error { message: "$path: tensor data_offsets begin is greater than end" }
+        }
+        if end > data_len {
+            fail metal.Error { message: "$path: tensor data_offsets exceed the data section" }
+        }
+        if end - begin != byte_len {
+            fail metal.Error {
+                message: "$path: tensor data_offsets do not match dtype and shape",
+            }
+        }
+        entries[i].dtype = dtype
+        entries[i].file_off = data_start + begin
+        entries[i].byte_len = byte_len
+        entries[i].dim_off = dim_start
+        entries[i].rank = dims.len() - dim_start
+        entries[i].filled = true
+        spans.push(NanoShardSpan { start: begin, end })
+        if byte_len > 0 && dtype == safetensors.DType.Bool {
+            bool_spans.push(NanoShardSpan { start: begin, end })
+        }
+    }
+    spans.sort_by { a, b => match a.start.cmp(b.start) {
+        .Equal => a.end.cmp(b.end),
+        .Less => .Less,
+        .Greater => .Greater,
+    } }
+    let covered = 0u64
+    for s in spans {
+        if s.start > covered {
+            fail metal.Error { message: "$path: tensor data offsets leave a hole" }
+        }
+        if s.start < covered {
+            fail metal.Error { message: "$path: tensor data offsets overlap" }
+        }
+        covered = s.end
+    }
+    if covered != data_len {
+        fail metal.Error { message: "$path: tensor data offsets do not cover the data section" }
+    }
+    if !bool_spans.is_empty() {
+        let buf = std.bytes.Bytes.with_capacity(safetensors.READ_CHUNK_BYTES)
+        for s in bool_spans {
+            let len = s.end - s.start
+            let at = 0u64
+            while at < len {
+                let want = std.num.min<u64>(safetensors.READ_CHUNK_BYTES, len - at)
+                buf.clear()
+                let got = ns_read_at(fd_raw, data_start + s.start + at, want, mut buf)?
+                if got == 0 {
+                    fail metal.Error { message: "$path: truncated BOOL tensor data" }
+                }
+                for b in buf.view_of() {
+                    if b > 1 {
+                        fail metal.Error { message: "$path: BOOL tensor contains a byte other than 0 or 1" }
+                    }
+                }
+                at += got
+            }
+        }
+    }
+}
+
+/// Open the sharded checkpoint in `dir`. Reads `model.safetensors.index.json`
+/// (64 MB bound), validates every shard header with bounded reads, and keeps
+/// one read-only descriptor per shard open for payload copies.
+pub fn NanoShards.open(dir: str) -> NanoShards needs { std.sys.Fs } fails { metal.Error } {
+    let index_path = std.path.join(dir, "model.safetensors.index.json")
+    let (entries, name_index, shard_specs) = ns_load_index(index_path)?
+    let dims: Vec<u64> = Vec.with_capacity(entries.len() * 2)
+    let shards: Vec<NanoShardFile> = Vec.with_capacity(shard_specs.len())
+    try {
+        let shard_id = 0u64
+        for spec in shard_specs {
+            let path = std.path.join(dir, spec.name)
+            let (fd_raw, data_start, data_len) = ns_open_shard_fd(path)?
+            try {
+                ns_index_shard(
+                    fd_raw,
+                    data_start,
+                    data_len,
+                    path,
+                    shard_id,
+                    mut entries,
+                    mut name_index,
+                    mut dims,
+                )?
+            } catch {
+                metal.Error { message } => {
+                    ns_close_raw(fd_raw)
+                    fail metal.Error { message }
+                },
+            }
+            shards.push(NanoShardFile { fd_raw })
+            shard_id += 1
+        }
+        for i in 0..entries.len() {
+            if !entries[i].filled {
+                fail metal.Error {
+                    message: "index lists a tensor that is missing from its shard",
+                }
+            }
+        }
+    } catch {
+        metal.Error { message } => {
+            for j in 0..shards.len() {
+                ns_close_raw(shards[j].fd_raw)
+            }
+            fail metal.Error { message }
+        },
+    }
+    NanoShards {
+        name_index,
+        entries,
+        dims,
+        shards,
+        buf: std.bytes.Bytes.with_capacity(safetensors.READ_CHUNK_BYTES),
+    }
+}
+
+/// Close every shard descriptor. Consumes the index; no further lookups or
+/// copies are possible.
+pub fn NanoShards.close(move s: NanoShards) needs { std.sys.Fs } {
+    for sh in move s.shards {
+        ns_close_raw(sh.fd_raw)
+    }
+}
+
+priv fn ns_lookup(s: NanoShards, name: str) -> u64 fails { metal.Error } {
+    match s.name_index.lookup_str(name) {
+        .Some(i) => i,
+        .None => fail metal.Error { message: "unknown tensor: $name" },
+    }
+}
+
+/// Tensor shape; `[]` for a scalar. O(1) lookup into the in-memory header
+/// index, with no file I/O.
+pub fn NanoShards.shape(s: NanoShards, name: str) -> Vec<u64> fails { metal.Error } {
+    let i = ns_lookup(s, name)?
+    let e = s.entries[i]
+    let out = Vec.with_capacity(e.rank)
+    for j in 0..e.rank {
+        out.push(s.dims[e.dim_off + j])
+    }
+    out
+}
+
+/// Canonical safetensors dtype name of `name` (for DSA indexer FP32 promotion).
+pub fn NanoShards.dtype_name(s: NanoShards, name: str) -> str fails { metal.Error } {
+    let i = ns_lookup(s, name)?
+    s.entries[i].dtype.name()
+}
+
+priv fn ns_describe_shape(shape: [u64]) -> str {
+    let out = "["
+    for i in 0..shape.len() {
+        if i > 0 {
+            out.push(", ")
+        }
+        out.push_u64(shape[i])
+    }
+    out.push("]")
+    out
+}
+
+/// Raw payload location for fast bulk preload: (shard fd, file offset, byte length).
+pub fn NanoShards.payload_info(s: NanoShards, name: str) -> (i32, u64, u64) fails { metal.Error } {
+    let i = ns_lookup(s, name)?
+    let e = s.entries[i]
+    (s.shards[e.shard].fd_raw, e.file_off, e.byte_len)
+}
+
+/// Require `name` to exist with exactly `dtype` (canonical safetensors name,
+/// e.g. `"I16"`) and `shape`. Fails with a diagnostic without any file I/O.
+pub fn NanoShards.require(
+    s: NanoShards,
+    name: str,
+    dtype: str,
+    shape: [u64],
+) fails { metal.Error } {
+    let want = try {
+        safetensors.DType.parse(dtype)?
+    } catch {
+        safetensors.Error { message } => fail metal.Error { message: "$name: $message" },
+    }
+    let i = ns_lookup(s, name)?
+    let e = s.entries[i]
+    if e.dtype != want {
+        fail metal.Error {
+            message: "$name: expected dtype ${want.name()}, got ${e.dtype.name()}",
+        }
+    }
+    let mismatch = e.rank != shape.len()
+    if !mismatch {
+        for j in 0..e.rank {
+            if s.dims[e.dim_off + j] != shape[j] {
+                mismatch = true
+            }
+        }
+    }
+    if mismatch {
+        let actual = Vec.with_capacity(e.rank)
+        for j in 0..e.rank {
+            actual.push(s.dims[e.dim_off + j])
+        }
+        fail metal.Error {
+            message: "$name: expected shape ${ns_describe_shape(shape)}, got ${ns_describe_shape(actual.view_of())}",
+        }
+    }
+}
+
+priv fn ns_read_at(
+    fd_raw: i32,
+    at: u64,
+    len: u64,
+    mut into: std.bytes.Bytes,
+) -> u64 needs { std.sys.Fs } fails { metal.Error } {
+    let fd = std.os.from_raw(fd_raw)
+    let n = try {
+        std.sys.Fs.read_at(fd, at, len, mut into)?
+    } catch {
+        std.sys.IoError { .. } => {
+            let _ = std.os.into_raw(move fd)
+            fail metal.Error { message: "cannot read tensor data from shard" }
+        },
+    }
+    let _ = std.os.into_raw(move fd)
+    n
+}
+
+/// Direct bounded pread into the shared Metal destination buffer: one shim
+/// call loops pread to completion, avoiding the 1 MiB host chunk copy.
+/// `dst` must be at least `byte_len` bytes; extra tail bytes are left untouched.
+priv fn ns_copy_payload(
+    mut buf: std.bytes.Bytes,
+    fd_raw: i32,
+    file_off: u64,
+    byte_len: u64,
+    dst: metal.Buffer,
+    dst_off: u64,
+) needs { std.sys.Fs, metal.MetalSys } fails { metal.Error } {
+    let _ = buf
+    try {
+        metal.Buffer.read_file_at(dst, dst_off, fd_raw, file_off, byte_len)?
+    } catch {
+        metal.Error { message } => fail metal.Error { message: "cannot read tensor data from shard: $message" },
+    }
+}
+
+/// Allocate a fresh shared Metal buffer of exactly the tensor's byte length and
+/// copy the tensor payload into it from disk. Caller owns (and closes) the
+/// returned buffer.
+pub fn NanoShards.upload(
+    mut s: NanoShards,
+    dev: metal.Device,
+    name: str,
+) -> metal.Buffer needs { std.sys.Fs, metal.MetalSys } fails { metal.Error } {
+    let i = ns_lookup(s, name)?
+    let e = s.entries[i]
+    let fd_raw = s.shards[e.shard].fd_raw
+    let dst = dev.new_buffer(e.byte_len)?
+    try {
+        ns_copy_payload(mut s.buf, fd_raw, e.file_off, e.byte_len, dst, 0)?
+    } catch {
+        metal.Error { message } => {
+            metal.Buffer.close(move dst)
+            fail metal.Error { message }
+        },
+    }
+    dst
+}
+
+/// Copy a tensor payload into an existing buffer at offset 0. The destination
+/// may be larger than the tensor (its tail is untouched); smaller buffers fail
+/// before any read or write.
+pub fn NanoShards.copy_into(
+    mut s: NanoShards,
+    name: str,
+    dst: metal.Buffer,
+) needs { std.sys.Fs, metal.MetalSys } fails { metal.Error } {
+    let i = ns_lookup(s, name)?
+    let e = s.entries[i]
+    let dst_len = metal.Buffer.length(dst)
+    if dst_len < e.byte_len {
+        fail metal.Error {
+            message: "$name: destination buffer is smaller than tensor payload (${e.byte_len} bytes)",
+        }
+    }
+    let fd_raw = s.shards[e.shard].fd_raw
+    ns_copy_payload(mut s.buf, fd_raw, e.file_off, e.byte_len, dst, 0)?
+}
+
+pub fn NanoShards.copy_at(
+    mut s: NanoShards,
+    name: str,
+    dst: metal.Buffer,
+    dst_off: u64,
+) needs { std.sys.Fs, metal.MetalSys } fails { metal.Error } {
+    let i = ns_lookup(s, name)?
+    let e = s.entries[i]
+    let dst_len = metal.Buffer.length(dst)
+    if dst_off > dst_len || dst_len - dst_off < e.byte_len {
+        fail metal.Error {
+            message: "$name: destination buffer is smaller than tensor payload (${e.byte_len} bytes)",
+        }
+    }
+    let fd_raw = s.shards[e.shard].fd_raw
+    ns_copy_payload(mut s.buf, fd_raw, e.file_off, e.byte_len, dst, dst_off)?
+}
+
+/// Location of a validated tensor payload inside the open shard files.
+/// Used by the expert pool to coalesce several adjacent expert tensors into
+/// one bounded contiguous pread while keeping the same dtype/shape checks.
+/// Raw read-only shard descriptor for direct Buffer.read_file_at preloads.
+pub fn NanoShards.shard_fd(s: NanoShards, shard: u64) -> i32 fails { metal.Error } {
+    if shard >= s.shards.len() {
+        fail metal.Error { message: "shard index out of range" }
+    }
+    s.shards[shard].fd_raw
+}
+
+pub struct NanoTensorLoc {
+    pub shard: u64,
+    pub file_off: u64,
+    pub byte_len: u64,
+}
+
+/// Validate dtype and shape exactly like `require` and return the payload
+/// location for callers that read several tensors together.
+pub fn NanoShards.locate(s: NanoShards, name: str, dtype: str, shape: [u64]) -> NanoTensorLoc fails { metal.Error } {
+    let want = try {
+        safetensors.DType.parse(dtype)?
+    } catch {
+        safetensors.Error { message } => fail metal.Error { message: "$name: $message" },
+    }
+    let i = ns_lookup(s, name)?
+    let e = s.entries[i]
+    if e.dtype != want {
+        fail metal.Error { message: "$name: expected dtype ${want.name()}, got ${e.dtype.name()}" }
+    }
+    let mismatch = e.rank != shape.len()
+    if !mismatch {
+        for j in 0..e.rank {
+            if s.dims[e.dim_off + j] != shape[j] { mismatch = true }
+        }
+    }
+    if mismatch {
+        let actual = Vec.with_capacity(e.rank)
+        for j in 0..e.rank { actual.push(s.dims[e.dim_off + j]) }
+        fail metal.Error {
+            message: "$name: expected shape ${ns_describe_shape(shape)}, got ${ns_describe_shape(actual.view_of())}",
+        }
+    }
+    NanoTensorLoc { shard: e.shard, file_off: e.file_off, byte_len: e.byte_len }
+}
+
+priv fn ns_read_bulk(
+    fd_raw: i32,
+    at: u64,
+    len: u64,
+    mut into: std.bytes.Bytes,
+) -> u64 needs { std.os.Libc } fails { metal.Error } {
+    into.clear()
+    let n = try {
+        std.bytes.Bytes.read_at(mut into, fd_raw, at, len)?
+    } catch {
+        std.os.Errno { .. } => {
+            into.clear()
+            fail metal.Error { message: "cannot read tensor data from shard" }
+        },
+    }
+    n
+}
+
+/// Clear `into` and read exactly `byte_len` bytes at `file_off` from shard
+/// `shard`. The reusable buffer keeps its capacity; the same descriptor and
+/// byte validation as `copy_at` apply.
+pub fn NanoShards.read_span_into(
+    mut s: NanoShards,
+    shard: u64,
+    file_off: u64,
+    byte_len: u64,
+    mut into: std.bytes.Bytes,
+) -> u64 needs { std.sys.Fs, std.os.Libc } fails { metal.Error } {
+    if shard >= s.shards.len() {
+        fail metal.Error { message: "shard index outside open shard list" }
+    }
+    into.clear()
+    let fd_raw = s.shards[shard].fd_raw
+    let n = ns_read_bulk(fd_raw, file_off, byte_len, mut into)?
+    if n != byte_len || into.len() != byte_len {
+        fail metal.Error { message: "truncated expert tensor data in shard" }
+    }
+    n
+}

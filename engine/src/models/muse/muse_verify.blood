@@ -1,0 +1,218 @@
+/// Muse DFlash2 uses a 16-row target pass, including the already emitted
+/// anchor. Proposed rows never become visible to the assistant until verified.
+namespace lfm3
+
+priv const MUSE_VERIFY_MSL: str = """
+#include <metal_stdlib>
+using namespace metal;
+kernel void muse_capture(device const float *x [[buffer(0)]], device float *taps [[buffer(1)]],
+                         constant uint& tap [[buffer(2)]], uint2 id [[thread_position_in_grid]]) {
+    taps[(id.y*5u+tap)*6656u+id.x]=x[id.y*6656u+id.x];
+}
+
+// Only 202048 out of 202112 output rows are tokens. Break ties in favor
+// of the smallest vocabulary ID and propagate non-finite rows as an error.
+kernel void muse_vote(device const float *logits [[buffer(0)]], device uint *out [[buffer(1)]],
+                      uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                      uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    logits+=row*202112u;
+    float best=-INFINITY;
+    uint token=0xffffffffu;
+    for(uint i=tid;i<202048u;i+=256u) {
+        float raw=logits[i];
+        float score=isfinite(raw)?20.f*tanh(raw*(0.19611613513818404f/20.f)):INFINITY;
+        if(score>best) { best=score;token=i; }
+    }
+    float high=simd_max(best);
+    uint id=simd_min(high==best?token:0xffffffffu);
+    threadgroup float partial[8]; threadgroup uint ids[8];
+    if(lane==0) { partial[sg]=high;ids[sg]=id; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if(sg==0) {
+        float a=lane<8u?partial[lane]:-INFINITY;
+        float b=simd_max(a);
+        uint pick=simd_min(lane<8u && a==b?ids[lane]:0xffffffffu);
+        if(lane==0) out[row]=isfinite(b)?pick:0xffffffffu;
+    }
+}
+"""
+
+struct MuseAssist {
+    draft: MuseDraft,
+    capture: metal.Pipeline,
+    vote: metal.Pipeline,
+    taps: metal.Buffer,
+    dir: str,
+    width: u64,
+    enabled: bool,
+}
+
+fn MuseAssist.load(dev: metal.Device, dir: str, width: u64) -> MuseAssist
+    needs { std.sys.Fs, metal.MetalSys } fails { metal.Error } {
+    if width == 0 || width >= MD_BLOCK { fail metal.Error { message: "Invalid Muse DFlash2 width" } }
+    let opts = metal.CompileOptions.new()
+    defer opts.close()
+    opts.set_fast_math(false)
+    let lib = dev.new_library_with_options(MUSE_VERIFY_MSL, opts)?
+    defer lib.close()
+    let capture = q4_ops_pipeline(dev, lib, "muse_capture", 256)?
+    errdefer capture.close()
+    let vote = q4_ops_pipeline(dev, lib, "muse_vote", 256)?
+    errdefer vote.close()
+    let taps = dev.new_buffer(MUSE_BATCH * MD_TAP_DIM * 4)?
+    errdefer taps.close()
+    let draft = MuseDraft.load(dev, dir)?
+    MuseAssist { draft, capture, vote, taps, dir: dir.clone(), width, enabled: true }
+}
+
+fn MuseAssist.close(move a: MuseAssist) needs { std.sys.Fs, metal.MetalSys } {
+    a.draft.close()
+    a.capture.close()
+    a.vote.close()
+    a.taps.close()
+}
+
+fn muse_capture_layer(a: MuseAssist, e: metal.Encoder, state: metal.Buffer, layer: u64, count: u64)
+    needs { metal.MetalSys } fails { metal.Error } {
+    for slot in 0u64..5 {
+        if MD_TAPS[slot] != layer { continue }
+        e.set_pipeline(a.capture)?
+        e.set_buffer(0, state, 0)?
+        e.set_buffer(1, a.taps, 0)?
+        e.set_u32s(2, [slot.to_u32()])?
+        e.dispatch(26, count, 1, 256, 1, 1)?
+        e.memory_barrier(.Buffers)?
+        return
+    }
+}
+
+/// Packed activations use the same buffer as the proposal head. The proposal
+/// command has completed before encoding verification.
+priv fn muse_vote_rows(m: MuseModel, a: MuseAssist, e: metal.Encoder, count: u64)
+    needs { metal.MetalSys } fails { metal.Error } {
+    let .Some(qmm) = m.qmm else { fail metal.Error { message: "Muse verifier needs TensorOps" } }
+    let norm = m.bank.get("norm")?
+    e.set_pipeline(m.norm)?
+    e.set_buffer(0, m.bank.get("state")?, 0)?
+    e.set_buffer(1, m.bank.get("$MUSE_ROOT.norm.weight")?, 0)?
+    e.set_buffer(2, norm, 0)?
+    e.set_u32s(3, [3u32])?
+    e.dispatch(count, 1, 1, 256, 1, 1)?
+    e.memory_barrier(.Buffers)?
+    let logits = a.draft.w.get("logits")?
+    qmm.project_batch_ordered(e, m.bank.weights.matrix("lm_head")?, m.bank.get("lm_head.trellis")?,
+        m.bank.get("lm_head.suh")?, m.bank.get("lm_head.svh")?, norm, logits,
+        m.bank.get("wide_input")?, a.draft.w.get("tmp_out")?, count, m.ordered)?
+    e.memory_barrier(.Buffers)?
+    e.set_pipeline(a.vote)?
+    e.set_buffer(0, logits, 0)?
+    e.set_buffer(1, a.draft.w.get("tokens")?, 0)?
+    e.dispatch(count, 1, 1, 256, 1, 1)?
+}
+
+priv fn muse_verify_rows(m: MuseModel, a: MuseAssist, ids: [u32]) -> Vec<u32>
+    needs { metal.MetalSys } fails { metal.Error } {
+    let count = ids.len()
+    if count < 2 || count > MD_BLOCK || count > m.limit - m.pos {
+        fail metal.Error { message: "Invalid Muse verification length" }
+    }
+    let cb = m.bank.queue.new_command_buffer()?
+    defer cb.close()
+    let e = cb.compute_encoder()?
+    defer e.close()
+    m.normalize(e, "embedding", 0, count)?
+    for i in 0u64..52 { m.block(e, i, count)? }
+    muse_vote_rows(m, a, e, count)?
+    e.end()?
+    cb.commit()?
+    cb.wait()?
+    let raw: [f32; 16] = [0.0f32; 16]
+    a.draft.w.get("tokens")?.read_f32(0, mut raw)?
+    let out = Vec.with_capacity<u32>(count)
+    for i in 0u64..count {
+        let id = raw[i].to_bits()
+        if id.to_u64() >= MUSE_VOCAB { fail metal.Error { message: "Non-finite Muse verification logits" } }
+        out.push(id)
+    }
+    out
+}
+
+/// The validated prefix and first correction (or the bonus on a full match)
+/// are exactly the target's decisions. The anchor occupies row zero, so the
+/// next output includes a bonus or correction whenever the budget permits.
+fn muse_matches(proposals: [u32], target: [u32]) -> u64 fails { metal.Error } {
+    if proposals.is_empty() || proposals.len() >= MD_BLOCK || target.len() != proposals.len() + 1 {
+        fail metal.Error { message: "Invalid Muse DFlash2 verification shape" }
+    }
+    let n = 0u64
+    while n < proposals.len() && proposals[n] == target[n] { n += 1 }
+    n
+}
+
+fn muse_proposal_count(width: u64, remaining: u64, room: u64) -> u64 {
+    if room <= 1 || width == 0 || width >= MD_BLOCK { return 0 }
+    let n = if width < remaining { width } else { remaining }
+    if n < room { n } else { room - 1 }
+}
+
+/// Keep one target decision per committed input row. A full match on
+/// the last available token has no room for the bonus. Leave that final
+/// proposal outside both histories, just like the last token in AR.
+fn muse_finish_votes(proposals: [u32], mut target: Vec<u32>, remaining: u64) -> u64 fails { metal.Error } {
+    if proposals.len() > remaining { fail metal.Error { message: "Muse proposals exceed the turn budget" } }
+    let accepted = muse_matches(proposals, target.view_of())?
+    target.truncate(if accepted < remaining { accepted + 1 } else { remaining })
+    accepted
+}
+
+fn MuseModel.cycle(mut m: MuseModel, anchor: u32, remaining: u64) -> Vec<u32>
+    needs { std.sys.Fs, std.os.Libc, metal.MetalSys } fails { metal.Error } {
+    let n = muse_proposal_count(m.active_width, remaining, m.limit - m.pos)
+    if n == 0 || !m.tensor { fail metal.Error { message: "Inactive Muse DFlash2 verifier" } }
+    m.reserve(m.pos + n + 1)?
+    let .Some(a) = m.assist else { fail metal.Error { message: "Muse assistant not loaded" } }
+    let proposals = a.draft.propose(mut m.bank, m.embed, anchor, m.pos, n)?
+    let ids = Vec.with_capacity<u32>(n+1)
+    ids.push(anchor)
+    for id in proposals { ids.push(id) }
+    muse_embeddings(mut m.bank, m.embed, ids.view_of())?
+    let target = muse_verify_rows(m, a, ids.view_of())?
+    let accepted = muse_finish_votes(proposals.view_of(), mut target, remaining)?
+    let retained = target.len()
+    let cb = m.bank.queue.new_command_buffer()?
+    defer cb.close()
+    let e = cb.compute_encoder()?
+    defer e.close()
+    a.draft.append(e, a.taps, m.pos, retained)?
+    e.end()?
+    cb.commit()?
+    cb.wait()?
+    // No target-side copies or prefix rollback. The in-flight sliding ring
+    // has at least 64 spare slots and only [0, pos) can be read next time.
+    for i in 0u64..retained { m.history.push(ids[i]) }
+    m.pos += retained
+    m.blocks += 1
+    m.proposed += n
+    m.accepted += accepted
+    target
+}
+
+fn NbModel.muse_cycle(mut model: NbModel, anchor: u32, remaining: u64) -> Vec<u32>
+    needs { std.sys.Fs, std.os.Libc, metal.MetalSys } fails { metal.Error } {
+    match move model {
+        .Muse(m) => {
+            let m = move m
+            let tokens = try { m.cycle(anchor, remaining)? } catch {
+                metal.Error { message } => {
+                    // A partial submit can leave either ring advanced.
+                    m.prepare_owner("")
+                    model = .Muse(m)
+                    fail metal.Error { message }
+                }
+            }
+            model = .Muse(m)
+            tokens
+        }
+        other => { model = other; fail metal.Error { message: "Expected Muse for DFlash2 verification" } }
+    }
+}

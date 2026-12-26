@@ -1,0 +1,1474 @@
+/// Single-row Mistral 5 Nano SC text decoder. The indexer only sparsifies
+/// attention above 2048 tokens; keep the exact dense prefix within that limit.
+namespace lfm3
+
+priv const NANO_PATTERN: str = "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-"
+priv const NANO_ROOT: str = "model.language_model"
+
+struct NanoModel {
+    bank: MoeBank,
+    ops: NanoOps,
+    mixer: NanoMixer,
+    embed: NanoEmbed,
+    grouped: Grouped,
+    cache: ExpertPool,
+    capacity: u64,
+    pos: u64,
+    ev: metal.SharedEvent,
+    ev_seq: u64,
+    pf: NanoBatch,
+    dsa: Option<NanoDsa>,
+    long_cache_state: Option<metal.Buffer>,
+    long_cache_ids: Vec<u32>,
+    cache_owner: str,
+    reused_tokens: u64,
+    long_cache_pos: u64,
+    long_dsa_state: Option<metal.Buffer>,
+    anchor_state: Option<metal.Buffer>,
+    anchor_ids: Vec<u32>,
+    anchor_pos: u64,
+    anchor_dsa_state: Option<metal.Buffer>,
+    argmax: GpuArgmax,
+    mt_norm: Option<metal.Pipeline> = .None,
+    mt_pool: Option<ExpertPool> = .None,
+    mt_depth: u64 = 0u64,
+    mt_prime: bool = false,
+    mt_blocks: u64 = 0u64,
+    mt_proposed: u64 = 0u64,
+    mt_accepted: u64 = 0u64,
+}
+
+priv fn nano_connection(mut b: MoeBank, p: str) needs { std.sys.Fs, metal.MetalSys } fails { metal.Error } {
+    b.tensor("${p}_connection.reader.read_logit", "BF16", [3])?
+    b.tensor("${p}_connection.writer.retention_logit", "BF16", [3])?
+    b.tensor("${p}_connection.writer.write_logit", "BF16", [3])?
+    b.tensor("${p}_norm.weight", "BF16", [3072])?
+}
+
+priv fn nano_layer(mut b: MoeBank, p: str, gdp: bool, ff: u8, capacity: u64) needs { std.sys.Fs, metal.MetalSys } fails { metal.Error } {
+    nano_connection(mut b, "$p.attention")?
+    let a = "$p.mixer"
+    if gdp {
+        b.linear("$a.q_proj", 3072, 3072, 12)?
+        b.linear("$a.k_proj", 3072, 9216, 12)?
+        b.linear("$a.v_proj", 3072, 4608, 12)?
+        b.linear("$a.o_gate_proj", 3072, 1536, 12)?
+        b.linear("$a.o_proj", 1536, 3072, 12)?
+        b.tensor("$a.beta_proj.weight", "F16", [72, 3072])?
+        b.tensor("$a.decay_proj.weight", "F16", [24, 3072])?
+        b.tensor("$a.conv1d.weight", "BF16", [16896, 1, 4])?
+        b.tensor("$a.A_log", "BF16", [24])?
+        b.tensor("$a.dt_bias", "BF16", [24])?
+        b.tensor("$a.o_norm.weight", "BF16", [1536])?
+        b.alloc("$a.history", 16896 * 3 * 4)?
+        b.alloc("$a.state", 24 * 128 * 64 * 4)?
+    } else {
+        b.linear("$a.q_proj", 3072, 4096, 12)?
+        b.linear("$a.k_proj", 3072, 256, 12)?
+        b.linear("$a.v_proj", 3072, 256, 12)?
+        b.linear("$a.o_proj", 4096, 3072, 12)?
+        let kv_rows = nano_long_kv_rows(capacity)
+        b.alloc("$a.keys", kv_rows * 256 * 4)?
+        b.alloc("$a.values", kv_rows * 256 * 4)?
+    }
+    let f = "$p.ffn"
+    if ff == '-' {
+        nano_connection(mut b, f)?
+        b.linear("$f.w1", 3072, 12288, 8)?
+        b.linear("$f.w2", 12288, 3072, 8)?
+    } else if ff == 'E' {
+        nano_connection(mut b, f)?
+        b.tensor("$f.shortcut_moe_reader.read_logit", "BF16", [3])?
+        b.tensor("$f.shortcut_moe_pre_norm.weight", "BF16", [3072])?
+        b.tensor("$f.router_biases", "F32", [512])?
+        b.tensor("$f.gate.weight", "F16", [512, 3072])?
+        b.tensor("$f.routed_expert_norm.weight", "BF16", [768])?
+        b.linear("$f.routed_expert_down_proj", 3072, 768, 12)?
+        b.linear("$f.routed_expert_up_proj", 768, 3072, 12)?
+        b.linear("$f.shared_w1", 3072, 4096, 8)?
+        b.linear("$f.shared_w2", 4096, 3072, 8)?
+    }
+}
+
+priv fn nano_shape_is(got: [u64], want: [u64]) -> bool {
+    if got.len() != want.len() { return false }
+    for i in 0..want.len() {
+        if got[i] != want[i] { return false }
+    }
+    true
+}
+
+/// Load one of the 7 indexer tensors for a DSA layer and promote it to FP32
+/// (the reference casts every checkpoint tensor to Float32 at load). Raw
+/// safetensors payload is released immediately after the GPU cast.
+priv fn nano_indexer_load(
+    mut b: MoeBank,
+    d: NanoDsa,
+    dev: metal.Device,
+    name: str,
+    want: [u64],
+    elems: u64,
+) needs { std.sys.Fs, metal.MetalSys } fails { metal.Error } {
+    let shape = b.shards.shape(name)?
+    if !nano_shape_is(shape.view_of(), want) {
+        fail metal.Error { message: "invalid Nano indexer tensor shape: $name" }
+    }
+    let dt = b.shards.dtype_name(name)?
+    let code: u32 = if dt == "F32" { 0u32 } else if dt == "BF16" { 1u32 } else if dt == "F16" { 2u32 } else {
+        fail metal.Error { message: "unsupported Nano indexer dtype $dt: $name" }
+    }
+    let raw = b.shards.upload(dev, name)?
+    let dst = dev.new_buffer(elems * 4u64)?
+    let cast_error: Option<str> = try {
+        d.cast_raw(b.queue, raw, dst, elems, code)?
+        Option<str>.None
+    } catch {
+        metal.Error { message } => Option<str>.Some(message),
+    }
+    raw.close()
+    match cast_error {
+        .Some(message) => {
+            dst.close()
+            fail metal.Error { message: message }
+        }
+        .None => {}
+    }
+    b.store(name, move dst)?
+}
+
+/// Long-mode (capacity > 2048) asset setup: compile DSA pipelines, allocate
+/// the 8 FP8 paged caches and load the 7 indexer tensors per DSA layer.
+priv fn nano_load_long(mut b: MoeBank, dev: metal.Device, capacity: u64) -> NanoDsa needs { std.sys.Fs, metal.MetalSys } fails { metal.Error } {
+    let d = NanoDsa.new(dev, capacity)?
+    errdefer d.close()
+    let rows = nano_dsa_live_rows(capacity)
+    let layer = 0u64
+    for i in 0..NANO_PATTERN.len() {
+        let c = NANO_PATTERN.byte(i)
+        if c != 'M' && c != '*' { continue }
+        if c == '*' {
+            let mroot = "$NANO_ROOT.layers.$layer.mixer"
+            b.alloc("$mroot.dsa.kv", rows * NANO_DSA_KV_ROW_BYTES)?
+            b.alloc("$mroot.dsa.keys", rows * NANO_DSA_KEYS_ROW_BYTES)?
+            b.alloc("$mroot.dsa.scales", rows * NANO_DSA_SCALES_ROW_BYTES)?
+            let idx = "$mroot.indexer_"
+            nano_indexer_load(mut b, d, dev, "${idx}q_input_norm.weight", [3072u64], NANO_DSA_INDEX_NORM)?
+            nano_indexer_load(mut b, d, dev, "${idx}q_input_norm.bias", [3072u64], NANO_DSA_INDEX_NORM)?
+            nano_indexer_load(mut b, d, dev, "${idx}wq_b.weight", [512u64, 3072u64], NANO_DSA_INDEX_QUERY * NANO_DSA_INDEX_NORM)?
+            nano_indexer_load(mut b, d, dev, "${idx}wk.weight", [128u64, 3072u64], NANO_DSA_INDEX_KEY * NANO_DSA_INDEX_NORM)?
+            nano_indexer_load(mut b, d, dev, "${idx}weights_proj.weight", [4u64, 3072u64], NANO_DSA_INDEX_WEIGHTS * NANO_DSA_INDEX_NORM)?
+            nano_indexer_load(mut b, d, dev, "${idx}k_norm.weight", [128u64], NANO_DSA_INDEX_KEY)?
+            nano_indexer_load(mut b, d, dev, "${idx}k_norm.bias", [128u64], NANO_DSA_INDEX_KEY)?
+        }
+        layer += 1u64
+    }
+    if layer != 40u64 {
+        fail metal.Error { message: "lfm3: Nano pattern does not cover 40 mixer layers" }
+    }
+    d
+}
+
+priv fn nano_option_buf_close(move b: Option<metal.Buffer>) needs { metal.MetalSys } {
+    match move b {
+        .Some(buf) => buf.close(),
+        .None => {}
+    }
+}
+
+priv fn nano_option_dsa_close(move d: Option<NanoDsa>) needs { metal.MetalSys } {
+    match move d {
+        .Some(x) => x.close(),
+        .None => {}
+    }
+}
+
+fn NanoModel.load(dev: metal.Device, dir: str, capacity: u64) -> NanoModel needs { std.sys.Fs, metal.MetalSys } fails { metal.Error } {
+    if !nano_long_capacity_valid(capacity) {
+        fail metal.Error { message: "Nano context must be in 1..327680" }
+    }
+    let ops = NanoOps.new(dev)?
+    errdefer ops.close()
+    let mixer = NanoMixer.new(dev)?
+    errdefer mixer.close()
+    let embed = NanoEmbed.new(dev)?
+    errdefer embed.close()
+    let grouped = Grouped.new(dev)?
+    errdefer grouped.close()
+    let ev = dev.new_shared_event()?
+    errdefer ev.close()
+    let cache = ExpertPool.new(224)
+    let b = MoeBank.open(dev, dir)?
+    errdefer b.close()
+    b.tensor("$NANO_ROOT.embed_tokens.trellis", "I16", [262144, 1164])?
+    b.tensor("$NANO_ROOT.embed_tokens.signs", "F16", [12, 256])?
+    b.tensor("$NANO_ROOT.wide_residual_readout.read_logit", "BF16", [3])?
+    b.tensor("$NANO_ROOT.norm.weight", "BF16", [3072])?
+    b.linear("lm_head", 3072, 262144, 6)?
+    let layer = 0u64
+    for i in 0..NANO_PATTERN.len() {
+        let c = NANO_PATTERN.byte(i)
+        if c != 'M' && c != '*' { continue }
+        if NANO_PATTERN.byte(i + 1) == 'E' { pool_layer(mut b, layer, cache.capacity, true)? }
+        nano_layer(mut b, "$NANO_ROOT.layers.$layer", c == 'M', NANO_PATTERN.byte(i + 1), capacity)?
+        layer += 1
+    }
+    b.alloc("pool.ids", 40)?
+    b.alloc("streams", 3 * 3072 * 4)?
+    b.alloc("x", 3072 * 4)?
+    b.alloc("y", 3072 * 4)?
+    b.alloc("q", 4096 * 4)?
+    b.alloc("k", 9216 * 4)?
+    b.alloc("v", 4608 * 4)?
+    b.alloc("gate", 1536 * 4)?
+    b.alloc("beta", 72 * 4)?
+    b.alloc("decay", 24 * 4)?
+    b.alloc("mixed", 4096 * 4)?
+    b.alloc("ff", 40960 * 4)?
+    b.alloc("scores", 512 * 4)?
+    b.alloc("ids", 10 * 4)?
+    b.alloc("weights", 10 * 4)?
+    b.alloc("latent", 768 * 4)?
+    b.alloc("single", 768 * 4)?
+    b.alloc("experts", 10 * 768 * 4)?
+    b.alloc("routed", 3072 * 4)?
+    b.alloc("logits", 262144 * 4)?
+    let pf = NanoBatch.new(dev)?
+    errdefer pf.close()
+    // Long mode only (capacity > 2048): DSA pipelines, 8 FP8 paged caches,
+    // 7 indexer tensors per DSA layer and the snapshot/anchor buffers. The
+    // dense <= 2048 path never reaches any of these allocations.
+    let dsa: Option<NanoDsa> = if nano_long_active(capacity) {
+        .Some(nano_load_long(mut b, dev, capacity)?)
+    } else {
+        .None
+    }
+    let long_active = nano_long_active(capacity)
+    let long_cache_state: Option<metal.Buffer> = if long_active {
+        .Some(dev.new_buffer(NANO_LONG_STATE_CACHE_BYTES)?)
+    } else {
+        .None
+    }
+    let long_dsa_state: Option<metal.Buffer> = if long_active {
+        .Some(dev.new_buffer(nano_dsa_snapshot_bytes(capacity))?)
+    } else {
+        .None
+    }
+    let anchor_state: Option<metal.Buffer> = if long_active {
+        .Some(dev.new_buffer(NANO_LONG_STATE_CACHE_BYTES)?)
+    } else {
+        .None
+    }
+    let anchor_dsa_state: Option<metal.Buffer> = if long_active {
+        .Some(dev.new_buffer(NANO_DSA_ANCHOR_BYTES)?)
+    } else {
+        .None
+    }
+    let argmax = GpuArgmax.new(dev)?
+    NanoModel {
+        bank: b, ops, mixer, embed, grouped, cache, capacity, pos: 0, ev, ev_seq: 0, pf,
+        dsa,
+        cache_owner: "", reused_tokens: 0u64,
+        long_cache_state, long_cache_ids: Vec.new<u32>(), long_cache_pos: 0u64,
+        long_dsa_state,
+        anchor_state, anchor_ids: Vec.new<u32>(), anchor_pos: 0u64,
+        anchor_dsa_state,
+        argmax,
+    }
+}
+
+fn NanoModel.close(move m: NanoModel) needs { std.sys.Fs, metal.MetalSys } {
+    nano_option_buf_close(move m.anchor_dsa_state)
+    nano_option_buf_close(move m.anchor_state)
+    nano_option_buf_close(move m.long_dsa_state)
+    nano_option_buf_close(move m.long_cache_state)
+    nano_option_dsa_close(move m.dsa)
+    match move m.mt_norm { .Some(pipe) => pipe.close(), .None => {} }
+    m.argmax.close()
+    m.pf.close()
+    m.ev.close()
+    m.grouped.close()
+    m.embed.close()
+    m.mixer.close()
+    m.ops.close()
+    m.bank.close()
+}
+
+fn NanoModel.reset(mut m: NanoModel, owner: str) needs { metal.MetalSys } fails { metal.Error } {
+    // MQA overwrites each current position before the cache can be read.
+    let layer = 0u64
+    for i in 0..NANO_PATTERN.len() {
+        let c = NANO_PATTERN.byte(i)
+        if c == 'M' {
+            m.bank.zero("$NANO_ROOT.layers.$layer.mixer.history")?
+            m.bank.zero("$NANO_ROOT.layers.$layer.mixer.state")?
+        }
+        if c == 'M' || c == '*' { layer += 1 }
+    }
+    // Live state is always reset. Retain the immutable prefix only on
+    // explicit opt-in for the same conversation; ids are checked at restore.
+    if owner.is_empty() || owner != m.cache_owner {
+        m.long_cache_ids = Vec.new<u32>()
+        m.long_cache_pos = 0u64
+        m.anchor_ids = Vec.new<u32>()
+        m.anchor_pos = 0u64
+    }
+    m.cache_owner = owner.clone()
+    m.mt_prime = false
+    m.mt_blocks = 0u64
+    m.mt_proposed = 0u64
+    m.mt_accepted = 0u64
+    m.reused_tokens = 0u64
+    m.pos = 0
+}
+
+priv fn nano_read(o: NanoOps, b: MoeBank, enc: metal.Encoder, p: str) needs { metal.MetalSys } fails { metal.Error } {
+    o.read(enc, b.get("streams")?, b.get("${p}_connection.reader.read_logit")?, b.get("${p}_norm.weight")?, b.get("x")?)?
+}
+
+priv fn nano_write(o: NanoOps, b: MoeBank, enc: metal.Encoder, p: str) needs { metal.MetalSys } fails { metal.Error } {
+    o.write(enc, b.get("streams")?, b.get("${p}_connection.writer.retention_logit")?, b.get("${p}_connection.writer.write_logit")?, b.get("y")?)?
+}
+
+/// Batched K=6 GDP attention projections: q/k/v/o_gate in one prologue, one
+/// paired-QMV and one narrow epilogue dispatch (all rows = 3072).
+priv fn nano_attn_gdp(b: MoeBank, enc: metal.Encoder, p: str, x: metal.Buffer, q: metal.Buffer, k: metal.Buffer, v: metal.Buffer, gate: metal.Buffer) needs { metal.MetalSys } fails { metal.Error } {
+    let a = "$p.mixer"
+    let cols: [u64; 4] = [3072u64, 9216u64, 4608u64, 1536u64]
+    let ys: [metal.Buffer; 4] = [q.clone(), k.clone(), v.clone(), gate.clone()]
+    b.project_batch_k6(enc, 4u64, 3072u64, cols, "$a.q_proj", "$a.k_proj", "$a.v_proj", "$a.o_gate_proj", x, ys)?
+}
+
+/// Batched K=6 MQA projections: q/k/v (rows = 3072); k/v keep their 256-wide
+/// outputs in the paired kernel selected by the batch path (cols[3] = 0 and
+/// the duplicate q slot is bound but never scheduled).
+priv fn nano_attn_mqa(b: MoeBank, enc: metal.Encoder, p: str, x: metal.Buffer, q: metal.Buffer, k: metal.Buffer, v: metal.Buffer) needs { metal.MetalSys } fails { metal.Error } {
+    let a = "$p.mixer"
+    let cols: [u64; 4] = [4096u64, 256u64, 256u64, 0u64]
+    let ys: [metal.Buffer; 4] = [q.clone(), k.clone(), v.clone(), q.clone()]
+    b.project_batch_k6(enc, 3u64, 3072u64, cols, "$a.q_proj", "$a.k_proj", "$a.v_proj", "$a.q_proj", x, ys)?
+}
+
+fn NanoModel.block(m: NanoModel, enc: metal.Encoder, layer: u64, gdp: bool, ff: u8, last: bool) needs { metal.MetalSys } fails { metal.Error } {
+    nano_block(m.bank, m.ops, m.mixer, m.dsa, enc, "$NANO_ROOT.layers.$layer", layer, gdp, ff, m.pos, last)?
+}
+
+/// Dense MQA for positions <= 2047; in long mode every MQA layer first
+/// appends its (K, V, index-key) row to the FP8 DSA cache, then position 2048
+/// and above switch to the indexer + top-2048 sparse attention.
+priv fn nano_mqa_step(
+    b: MoeBank,
+    mixer: NanoMixer,
+    dsa: Option<NanoDsa>,
+    enc: metal.Encoder,
+    p: str,
+    layer: u64,
+    q: metal.Buffer,
+    k: metal.Buffer,
+    v: metal.Buffer,
+    x: metal.Buffer,
+    mixed: metal.Buffer,
+    pos: u64,
+) needs { metal.MetalSys } fails { metal.Error } {
+    let a = "$p.mixer"
+    match dsa {
+        .Some(d) => {
+            d.append_layer(b, enc, layer, x, k, v, pos, 1u64)?
+            if pos >= NANO_DENSE_CONTEXT {
+                d.sparse_block(b, enc, layer, q, mixed, x, 0u64, 0u64, 0u64, pos, 1u64)?
+            } else {
+                mixer.mqa(enc, q, k, v, b.get("$a.keys")?, b.get("$a.values")?, mixed, pos)?
+            }
+        }
+        .None => {
+            mixer.mqa(enc, q, k, v, b.get("$a.keys")?, b.get("$a.values")?, mixed, pos)?
+        }
+    }
+}
+
+priv fn nano_block(b: MoeBank, o: NanoOps, mixer: NanoMixer, dsa: Option<NanoDsa>, enc: metal.Encoder, p: str, layer: u64, gdp: bool, ff: u8, pos: u64, last: bool) needs { metal.MetalSys } fails { metal.Error } {
+    let a = "$p.mixer"
+    let f = "$p.ffn"
+    let x = b.get("x")?
+    let y = b.get("y")?
+    let q = b.get("q")?
+    let k = b.get("k")?
+    let v = b.get("v")?
+    let mixed = b.get("mixed")?
+    if ff == 'E' {
+        // Both readers see the layer input, before the attention write.
+        o.read(enc, b.get("streams")?, b.get("$f.shortcut_moe_reader.read_logit")?, b.get("$f.shortcut_moe_pre_norm.weight")?, x)?
+        o.dense(enc, x, b.get("$f.gate.weight")?, b.get("scores")?, 512)?
+        o.route(enc, b.get("scores")?, b.get("$f.router_biases")?, b.get("ids")?, b.get("weights")?)?
+        b.project(enc, "$f.routed_expert_down_proj", x, b.get("latent")?)?
+    }
+    nano_read(o, b, enc, "$p.attention")?
+    if gdp {
+        nano_attn_gdp(b, enc, p, x, q, k, v, b.get("gate")?)?
+        o.dense2(enc, x, b.get("$a.beta_proj.weight")?, b.get("beta")?, 72u64,
+            b.get("$a.decay_proj.weight")?, b.get("decay")?, 24u64)?
+        mixer.gdp(enc, q, k, v, b.get("gate")?, b.get("beta")?, b.get("decay")?,
+            b.get("$a.conv1d.weight")?, b.get("$a.A_log")?, b.get("$a.dt_bias")?,
+            b.get("$a.o_norm.weight")?, b.get("$a.history")?, b.get("$a.state")?, mixed)?
+    } else {
+        nano_attn_mqa(b, enc, p, x, q, k, v)?
+        nano_mqa_step(b, mixer, dsa, enc, p, layer, q, k, v, x, mixed, pos)?
+    }
+    b.project(enc, "$a.o_proj", mixed, y)?
+    nano_write(o, b, enc, "$p.attention")?
+    if ff == '-' || ff == 'E' {
+        nano_read(o, b, enc, f)?
+        let w = if ff == '-' { "$f.w" } else { "$f.shared_w" }
+        b.project(enc, "${w}1", x, b.get("ff")?)?
+        // Shared/dense clamped-squared ReLU fused into the W2 prologue.
+        b.project_relu2(o, enc, "${w}2", b.get("ff")?, y)?
+        if ff == '-' { nano_write(o, b, enc, f)? }
+    }
+    if last {
+        o.read(enc, b.get("streams")?, b.get("$NANO_ROOT.wide_residual_readout.read_logit")?, b.get("$NANO_ROOT.norm.weight")?, x)?
+        b.project(enc, "lm_head", x, b.get("logits")?)?
+    }
+}
+
+priv fn nano_routed(b: MoeBank, o: NanoOps, g: Grouped, enc: metal.Encoder, layer: u64, f: str) needs { metal.MetalSys, std.sys.Fs } fails { metal.Error } {
+    // One fused routed FFN: W1 prologue/QMV -> W1 epilogue + relu2_routed +
+    // W2 prologue -> W2 QMV/epilogue. hidden (ff) is not written or read.
+    g.project_nano_ffn(enc, 10u64,
+        b.get("pool.$layer.w1.trellis")?, b.get("pool.$layer.w1.suh")?, b.get("pool.$layer.w1.svh")?,
+        b.get("pool.$layer.w2.trellis")?, b.get("pool.$layer.w2.suh")?, b.get("pool.$layer.w2.svh")?,
+        b.get("pool.ids")?, b.get("latent")?, b.get("experts")?)?
+    // Combine + RMSNorm writes the up_proj prologue FP16 vector into b.tmp_in
+    // (no global FP32 tmp); up_proj QMV + fused epilogue adds y and writes
+    // the three FFN streams in place (no routed buffer round-trip).
+    o.combine_prologue(enc, b.get("experts")?, b.get("weights")?, b.get("$f.routed_expert_norm.weight")?, b.get("$f.routed_expert_up_proj.suh")?, b.tmp_in)?
+    b.project_up_add_write(enc, "$f.routed_expert_up_proj", b.get("streams")?, b.get("${f}_connection.writer.retention_logit")?, b.get("${f}_connection.writer.write_logit")?, b.get("y")?)?
+}
+
+/// Routed-layer prefix: shortcut read, dense router gate and top-10 route.
+/// Ends at the route outputs (ids/weights) so the wait/select can start as
+/// early as possible; down_proj moved to the tail (cb1) where it overlaps the
+/// CPU ids read and expert select, before attention read overwrites x.
+priv fn nano_e_prefix(b: MoeBank, o: NanoOps, enc: metal.Encoder, p: str) needs { metal.MetalSys } fails { metal.Error } {
+    let f = "$p.ffn"
+    let x = b.get("x")?
+    o.read(enc, b.get("streams")?, b.get("$f.shortcut_moe_reader.read_logit")?, b.get("$f.shortcut_moe_pre_norm.weight")?, x)?
+    o.dense(enc, x, b.get("$f.gate.weight")?, b.get("scores")?, 512)?
+    o.route(enc, b.get("scores")?, b.get("$f.router_biases")?, b.get("ids")?, b.get("weights")?)?
+}
+
+/// Routed-layer tail: routed down_proj (reads x before attention overwrites
+/// it), attention mixer + hyper-connection write + shared expert into y.
+/// The routed experts of this layer are added later by the next submission
+/// (nano_routed), exactly as in the baseline ordering; down_proj's latent is
+/// only read there, so it can run while the CPU selects the experts.
+priv fn nano_e_tail(b: MoeBank, o: NanoOps, mixer: NanoMixer, dsa: Option<NanoDsa>, enc: metal.Encoder, p: str, layer: u64, gdp: bool, pos: u64) needs { metal.MetalSys } fails { metal.Error } {
+    let a = "$p.mixer"
+    let f = "$p.ffn"
+    let x = b.get("x")?
+    let y = b.get("y")?
+    let q = b.get("q")?
+    let k = b.get("k")?
+    let v = b.get("v")?
+    let mixed = b.get("mixed")?
+    // Routed latent projection reads the layer input still in x (written by
+    // e_prefix shortcut read); it runs first in cb1, overlapping the CPU
+    // select, and before attention read overwrites x. latent is only read by
+    // nano_routed in the next command buffer.
+    b.project(enc, "$f.routed_expert_down_proj", x, b.get("latent")?)?
+    nano_read(o, b, enc, "$p.attention")?
+    if gdp {
+        nano_attn_gdp(b, enc, p, x, q, k, v, b.get("gate")?)?
+        o.dense2(enc, x, b.get("$a.beta_proj.weight")?, b.get("beta")?, 72u64,
+            b.get("$a.decay_proj.weight")?, b.get("decay")?, 24u64)?
+        mixer.gdp(enc, q, k, v, b.get("gate")?, b.get("beta")?, b.get("decay")?, b.get("$a.conv1d.weight")?, b.get("$a.A_log")?, b.get("$a.dt_bias")?, b.get("$a.o_norm.weight")?, b.get("$a.history")?, b.get("$a.state")?, mixed)?
+    } else {
+        nano_attn_mqa(b, enc, p, x, q, k, v)?
+        nano_mqa_step(b, mixer, dsa, enc, p, layer, q, k, v, x, mixed, pos)?
+    }
+    b.project(enc, "$a.o_proj", mixed, y)?
+    nano_write(o, b, enc, "$p.attention")?
+    // Shared expert of the routed FFN; its routed experts are pending.
+    nano_read(o, b, enc, f)?
+    b.project(enc, "$f.shared_w1", x, b.get("ff")?)?
+    b.project_relu2(o, enc, "$f.shared_w2", b.get("ff")?, y)?
+}
+
+const NANO_LOGIT_COUNT: u64 = 262144u64
+
+/// Greedy argmax over a non-empty, NaN-free slice (finite or +/-inf): vector
+/// max over the vocabulary, then equality scan to the first matching index.
+/// Exactly matches the scalar strict-`>` loop, including lowest-index ties
+/// and -0.0/+0.0 equality. No allocation.
+fn nano_argmax_finite(logits: [f32]) -> u32 {
+    let n = logits.len()
+    if n == 0u64 { return 0u32 }
+    let blocks = n / 8u64
+    let tail = blocks * 8u64
+    if blocks == 0u64 {
+        let best: u64 = 0
+        let best_value = logits[0]
+        for i in 1..n {
+            if logits[i] > best_value {
+                best_value = logits[i]
+                best = i
+            }
+        }
+        return best.to_u32()
+    }
+    let vmax = std.simd.f32x8.splat(std.f32.NEG_INFINITY)
+    let bi = 0u64
+    while bi < blocks {
+        let v = std.simd.f32x8.load_slice(logits, bi * 8u64)
+        vmax = std.simd.f32x8.max(vmax, v)
+        bi += 1u64
+    }
+    let m = std.simd.f32x8.reduce_max(vmax)
+    for i in tail..n {
+        if logits[i] > m { m = logits[i] }
+    }
+    let maxv = std.simd.f32x8.splat(m)
+    let bj = 0u64
+    while bj < blocks {
+        let v = std.simd.f32x8.load_slice(logits, bj * 8u64)
+        let mask = std.simd.boolx8.bitmask(v == maxv)
+        if mask != 0u32 {
+            return ((bj * 8u64) + std.u32.trailing_zeros(mask).to_u64()).to_u32()
+        }
+        bj += 1u64
+    }
+    for i in tail..n {
+        if logits[i] == m { return i.to_u32() }
+    }
+    0u32
+}
+
+/// Single-pass finiteness check + greedy argmax for Nano logits. Rejects the
+/// first non-finite value with the original metal.Error message/index, and
+/// returns the argmax (strict `>`, lowest index wins ties) of the verified
+/// values. The vector pipe validates 8 lanes at a time; only the failing
+/// block falls back to a lane scan to report the exact first bad index.
+fn nano_checked_argmax(logits: [f32]) -> u32 fails { metal.Error } {
+    let n = logits.len()
+    if n == 0u64 { return 0u32 }
+    let blocks = n / 8u64
+    let tail = blocks * 8u64
+    let infv = std.simd.f32x8.splat(std.f32.INFINITY)
+    let vmax = std.simd.f32x8.splat(std.f32.NEG_INFINITY)
+    let bi = 0u64
+    while bi < blocks {
+        let base = bi * 8u64
+        let v = std.simd.f32x8.load_slice(logits, base)
+        if !std.simd.boolx8.all(std.simd.f32x8.abs(v) < infv) {
+            for lane in 0..8u64 {
+                let idx = base + lane
+                if !logits[idx].is_finite() { fail metal.Error { message: "non-finite Nano logit at $idx" } }
+            }
+        }
+        vmax = std.simd.f32x8.max(vmax, v)
+        bi += 1u64
+    }
+    let m = std.simd.f32x8.reduce_max(vmax)
+    for i in tail..n {
+        let value = logits[i]
+        if !value.is_finite() { fail metal.Error { message: "non-finite Nano logit at $i" } }
+        if value > m { m = value }
+    }
+    let maxv = std.simd.f32x8.splat(m)
+    let bj = 0u64
+    while bj < blocks {
+        let v = std.simd.f32x8.load_slice(logits, bj * 8u64)
+        let mask = std.simd.boolx8.bitmask(v == maxv)
+        if mask != 0u32 {
+            return ((bj * 8u64) + std.u32.trailing_zeros(mask).to_u64()).to_u32()
+        }
+        bj += 1u64
+    }
+    for i in tail..n {
+        if logits[i] == m { return i.to_u32() }
+    }
+    0u32
+}
+
+/// Split-CB trueoverlap step (57 command buffers / 29 waits): consecutive
+/// non-routed layers are committed without waits in cb0 up to the next
+/// e_prefix, which now ends after route; e_tail (routed down_proj + attention
+/// + shared expert) is committed as cb1 before cb0.wait(), so after cb0
+/// completes the CPU reads route ids and runs cache.select/refill while the
+/// GPU executes cb1. The next cb0 starts with
+/// nano_routed of the previous E layer and is queued behind cb1. The final
+/// non-routed layers + lm_head wait on their command buffer before logits.
+/// All slot/ids writes happen after cb0.wait proves the route has completed,
+/// and per-layer slot storage is disjoint. The optional CB29 variant lives in
+/// variants/nano_model_cb29.blood.optional (same op order, SharedEvent split).
+/// Encoder/command-buffer lifecycle is guarded by try/catch with explicit
+/// end/close (no deferred close).
+///
+/// When `want_logits` is true, `logits` is the caller-owned 262144-element
+/// logits buffer (reused across tokens, never zero-filled here); every value
+/// is copied once into it and verified finite in one SIMD pass that also
+/// returns the greedy argmax. Callers must treat the returned logits as
+/// already validated (no second finiteness scan). When `want_logits` is false
+/// the buffer is ignored and 0 is returned.
+pub fn NanoModel.step_into(mut m: NanoModel, token: u32, want_logits: bool, mut logits: Vec<f32>) -> u32 needs { std.sys.Fs, std.os.Libc, metal.MetalSys } fails { metal.Error } {
+    let pending = false
+    if m.pos >= m.capacity || token >= 262144 { fail metal.Error { message: "invalid Nano token or context exhausted" } }
+    if want_logits && logits.len() != NANO_LOGIT_COUNT {
+        fail metal.Error { message: "Nano logits buffer must hold 262144 values" }
+    }
+    let layer = 0u64
+    let i = 0u64
+    while layer < 40u64 {
+        let cb0 = m.bank.queue.new_command_buffer()?
+        let enc0 = cb0.compute_encoder()?
+        let e_layer = 40u64
+        let e_gdp = false
+        // Always end the encoder before closing it: an error raised between
+        // compute_encoder() and end() must propagate as metal.Error instead of
+        // aborting in -[_MTLCommandEncoder dealloc].
+        let encode_error: Option<str> = try {
+            if layer == 0u64 {
+                m.embed.encode(enc0, m.bank.get("$NANO_ROOT.embed_tokens.trellis")?, m.bank.get("$NANO_ROOT.embed_tokens.signs")?, m.bank.get("streams")?, token.to_u64())?
+            }
+            if pending {
+                let prev = layer - 1u64
+                nano_routed(m.bank, m.ops, m.grouped, enc0, prev, "$NANO_ROOT.layers.$prev.ffn")?
+            }
+            while i < NANO_PATTERN.len() {
+                let c = NANO_PATTERN.byte(i)
+                i += 1u64
+                if c != 'M' && c != '*' { continue }
+                let ff = NANO_PATTERN.byte(i)
+                let gdp = c == 'M'
+                if ff == 'E' {
+                    e_layer = layer
+                    e_gdp = gdp
+                    nano_e_prefix(m.bank, m.ops, enc0, "$NANO_ROOT.layers.$layer")?
+                    break
+                }
+                m.block(enc0, layer, gdp, ff, layer == 39u64 && want_logits)?
+                layer += 1u64
+                if layer == 40u64 { break }
+            }
+            Option<str>.None
+        } catch {
+            metal.Error { message } => Option<str>.Some(message),
+        }
+        enc0.end()?
+        enc0.close()
+        match encode_error {
+            .Some(message) => {
+                cb0.close()
+                fail metal.Error { message: message }
+            }
+            .None => {}
+        }
+        cb0.commit()?
+        if e_layer == 40u64 {
+            cb0.wait()?
+            cb0.close()
+            pending = false
+            break
+        }
+        // Tail (attention + shared expert) does not read the current layer's
+        // routed slots or pool.ids. Submit it before waiting for the prefix so
+        // it runs on the GPU concurrently with the CPU ids read and select.
+        let cb1 = m.bank.queue.new_command_buffer()?
+        let enc1 = cb1.compute_encoder()?
+        let tail_error: Option<str> = try {
+            nano_e_tail(m.bank, m.ops, m.mixer, m.dsa, enc1, "$NANO_ROOT.layers.$e_layer", e_layer, e_gdp, m.pos)?
+            Option<str>.None
+        } catch {
+            metal.Error { message } => Option<str>.Some(message),
+        }
+        enc1.end()?
+        enc1.close()
+        match tail_error {
+            .Some(message) => {
+                // cb0 is already committed; drain it before surfacing the
+                // error so the queue is idle, then drop both idle buffers.
+                let _drained = try { cb0.wait()?; true } catch { metal.Error { .. } => false }
+                cb0.close()
+                cb1.close()
+                fail metal.Error { message: message }
+            }
+            .None => {}
+        }
+        cb1.commit()?
+        cb0.wait()?
+        cb0.close()
+        let raw: [u8; 40] = [0; 40]
+        m.bank.get("ids")?.read(0, mut raw)?
+        m.cache.select(mut m.bank, e_layer, "$NANO_ROOT.layers.$e_layer.ffn.experts", raw, true)?
+        cb1.close()
+        pending = true
+        layer = e_layer + 1u64
+    }
+    m.pos += 1
+    if !want_logits { return 0u32 }
+    {
+        let dst: [f32] = logits.slice_mut(0, NANO_LOGIT_COUNT)
+        m.bank.get("logits")?.read_f32(0, mut dst)?
+    }
+    nano_checked_argmax(logits.view_of())?
+}
+
+/// Fast greedy decode step: computes checked argmax on GPU and reads back 8 bytes.
+pub fn NanoModel.step_argmax(mut m: NanoModel, token: u32) -> u32 needs { std.sys.Fs, std.os.Libc, metal.MetalSys } fails { metal.Error } {
+    let pending = false
+    if m.pos >= m.capacity || token >= 262144 { fail metal.Error { message: "invalid Nano token or context exhausted" } }
+    let layer = 0u64
+    let i = 0u64
+    while layer < 40u64 {
+        let cb0 = m.bank.queue.new_command_buffer()?
+        let enc0 = cb0.compute_encoder()?
+        let e_layer = 40u64
+        let e_gdp = false
+        let encode_error: Option<str> = try {
+            if layer == 0u64 {
+                m.embed.encode(enc0, m.bank.get("$NANO_ROOT.embed_tokens.trellis")?, m.bank.get("$NANO_ROOT.embed_tokens.signs")?, m.bank.get("streams")?, token.to_u64())?
+            }
+            if pending {
+                let prev = layer - 1u64
+                nano_routed(m.bank, m.ops, m.grouped, enc0, prev, "$NANO_ROOT.layers.$prev.ffn")?
+            }
+            while i < NANO_PATTERN.len() {
+                let c = NANO_PATTERN.byte(i)
+                i += 1u64
+                if c != 'M' && c != '*' { continue }
+                let ff = NANO_PATTERN.byte(i)
+                let gdp = c == 'M'
+                if ff == 'E' {
+                    e_layer = layer
+                    e_gdp = gdp
+                    nano_e_prefix(m.bank, m.ops, enc0, "$NANO_ROOT.layers.$layer")?
+                    break
+                }
+                m.block(enc0, layer, gdp, ff, layer == 39u64)?
+                layer += 1u64
+                if layer == 40u64 {
+                    enc0.memory_barrier(.Buffers)?
+                    m.argmax.encode(enc0, m.bank.get("logits")?, NANO_LOGIT_COUNT)?
+                    break
+                }
+            }
+            Option<str>.None
+        } catch {
+            metal.Error { message } => Option<str>.Some(message),
+        }
+        enc0.end()?
+        enc0.close()
+        match encode_error {
+            .Some(message) => {
+                cb0.close()
+                fail metal.Error { message: message }
+            }
+            .None => {}
+        }
+        cb0.commit()?
+        if e_layer == 40u64 {
+            cb0.wait()?
+            cb0.close()
+            pending = false
+            break
+        }
+        let cb1 = m.bank.queue.new_command_buffer()?
+        let enc1 = cb1.compute_encoder()?
+        let tail_error: Option<str> = try {
+            nano_e_tail(m.bank, m.ops, m.mixer, m.dsa, enc1, "$NANO_ROOT.layers.$e_layer", e_layer, e_gdp, m.pos)?
+            Option<str>.None
+        } catch {
+            metal.Error { message } => Option<str>.Some(message),
+        }
+        enc1.end()?
+        enc1.close()
+        match tail_error {
+            .Some(message) => {
+                let _drained = try { cb0.wait()?; true } catch { metal.Error { .. } => false }
+                cb0.close()
+                cb1.close()
+                fail metal.Error { message: message }
+            }
+            .None => {}
+        }
+        cb1.commit()?
+        cb0.wait()?
+        cb0.close()
+        let raw: [u8; 40] = [0; 40]
+        m.bank.get("ids")?.read(0, mut raw)?
+        m.cache.select(mut m.bank, e_layer, "$NANO_ROOT.layers.$e_layer.ffn.experts", raw, true)?
+        cb1.close()
+        pending = true
+        layer = e_layer + 1u64
+    }
+    m.pos += 1
+    m.argmax.read(NANO_LOGIT_COUNT)?
+}
+
+/// Vector-returning wrapper kept for CLI/tests: same GPU path and validation
+/// as `step_into`, with a fresh zero-filled Vec only on `want_logits`.
+pub fn NanoModel.step(mut m: NanoModel, token: u32, want_logits: bool) -> Vec<f32> needs { std.sys.Fs, std.os.Libc, metal.MetalSys } fails { metal.Error } {
+    if !want_logits {
+        let empty: Vec<f32> = []
+        let _ = m.step_into(token, false, mut empty)?
+        return []
+    }
+    let out = std.Vec.filled<f32>(NANO_LOGIT_COUNT, 0.0f32)
+    let _ = m.step_into(token, true, mut out)?
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Batched chunk prefill (T = 1..32, routed experts in waves of <= 16 tokens).
+//
+// The chunk is processed layer by layer for all T tokens at once. A routed
+// layer splits the command stream once: the first command buffer contains
+// shortcut read, router gate, route, latent projection, attention branch and
+// shared expert branch for all T rows; after it completes the CPU reads the
+// [T, 10] routes, selects pool slots for the next wave (<= 160 pairs < 224
+// slots), and the next command buffer starts with the pair-batched routed
+// projections + combine for that wave before continuing with the following
+// layers. Chunks of 17..32 tokens run two routed waves with one extra wait
+// between them so the second select_wave never evicts experts still in use.
+// ---------------------------------------------------------------------------
+
+priv fn nano_pf_kind(layer: u64) -> (bool, u8) {
+    let count = 0u64
+    let i = 0u64
+    while i < NANO_PATTERN.len() {
+        let c = NANO_PATTERN.byte(i)
+        if c != 'M' && c != '*' {
+            i += 1u64
+            continue
+        }
+        if count == layer {
+            return (c == 'M', NANO_PATTERN.byte(i + 1u64))
+        }
+        count += 1u64
+        i += 1u64
+    }
+    (false, 0u8)
+}
+
+priv fn nano_pf_project(
+    b: MoeBank,
+    pf: NanoBatch,
+    enc: metal.Encoder,
+    key: str,
+    x: metal.Buffer,
+    y: metal.Buffer,
+    batch: u64,
+) needs { metal.MetalSys } fails { metal.Error } {
+    let m = b.weights.matrix(key)?
+    // The readout shape (12288x3072 K=4) needs the wide FP32 fallback
+    // epilogue, which the TensorOps Mul1Mpp kernel does not implement; keep
+    // the bit-exact SIMT batched projection for it (and for the routed W1
+    // shape, should it ever be routed here).
+    let special = (m.rows == 12288u64 && m.cols == 3072u64 && m.rate2 == 8u64)
+        || (m.rows == 768u64 && m.cols == 4096u64 && m.rate2 == 4u64)
+    if !special {
+        match pf.mul1_mpp {
+            .Some(accelerator) => {
+                accelerator.project_batch(
+                    enc, m, b.get("$key.trellis")?, b.get("$key.suh")?, b.get("$key.svh")?,
+                    x, y, pf.tmp_in, pf.tmp_out, batch)?
+                enc.memory_barrier(.Buffers)?
+                return
+            }
+            .None => {}
+        }
+    }
+    pf.proj.project_batch(
+        enc, m, b.get("$key.trellis")?, b.get("$key.suh")?, b.get("$key.svh")?,
+        x, y, pf.tmp_in, pf.tmp_out, batch)?
+}
+
+priv fn nano_pf_attention(
+    b: MoeBank,
+    pf: NanoBatch,
+    enc: metal.Encoder,
+    p: str,
+    layer: u64,
+    dsa: Option<NanoDsa>,
+    gdp: bool,
+    x: metal.Buffer,
+    y: metal.Buffer,
+    base_pos: u64,
+    t: u64,
+) needs { metal.MetalSys } fails { metal.Error } {
+    let a = "$p.mixer"
+    if gdp {
+        nano_pf_project(b, pf, enc, "$a.q_proj", x, pf.q, t)?
+        nano_pf_project(b, pf, enc, "$a.k_proj", x, pf.k, t)?
+        nano_pf_project(b, pf, enc, "$a.v_proj", x, pf.v, t)?
+        nano_pf_project(b, pf, enc, "$a.o_gate_proj", x, pf.gate, t)?
+        pf.dense_batch(enc, x, b.get("$a.beta_proj.weight")?, pf.beta, 72u64, t)?
+        pf.dense_batch(enc, x, b.get("$a.decay_proj.weight")?, pf.decay, 24u64, t)?
+        pf.gdp_batch(enc, pf.q, pf.k, pf.v, pf.gate, pf.beta, pf.decay,
+            b.get("$a.conv1d.weight")?, b.get("$a.A_log")?, b.get("$a.dt_bias")?,
+            b.get("$a.o_norm.weight")?, b.get("$a.history")?, b.get("$a.state")?,
+            pf.mixed, t)?
+    } else {
+        nano_pf_project(b, pf, enc, "$a.q_proj", x, pf.q, t)?
+        nano_pf_project(b, pf, enc, "$a.k_proj", x, pf.k, t)?
+        nano_pf_project(b, pf, enc, "$a.v_proj", x, pf.v, t)?
+        match dsa {
+            .Some(d) => {
+                // Append all T rows to the FP8 DSA cache in chronological order.
+                d.append_layer(b, enc, layer, x, pf.k, pf.v, base_pos, t)?
+                let dense_n: u64 = if base_pos < NANO_DENSE_CONTEXT {
+                    let rem = NANO_DENSE_CONTEXT - base_pos
+                    if t < rem { t } else { rem }
+                } else {
+                    0u64
+                }
+                if dense_n > 0u64 {
+                    pf.mqa_batch(enc, pf.q, pf.k, pf.v, b.get("$a.keys")?, b.get("$a.values")?,
+                        pf.mixed, base_pos, dense_n)?
+                }
+                let sparse_n = t - dense_n
+                if sparse_n > 0u64 {
+                    let row0 = dense_n
+                    d.sparse_block(b, enc, layer, pf.q, pf.mixed, pf.x,
+                        row0 * 4096u64, row0 * 4096u64, row0 * NANO_DSA_INDEX_NORM,
+                        base_pos + row0, sparse_n)?
+                }
+            }
+            .None => {
+                pf.mqa_batch(enc, pf.q, pf.k, pf.v, b.get("$a.keys")?, b.get("$a.values")?,
+                    pf.mixed, base_pos, t)?
+            }
+        }
+    }
+    nano_pf_project(b, pf, enc, "$a.o_proj", pf.mixed, y, t)?
+}
+
+priv fn nano_pf_layer(
+    b: MoeBank,
+    o: NanoOps,
+    pf: NanoBatch,
+    enc: metal.Encoder,
+    p: str,
+    layer: u64,
+    dsa: Option<NanoDsa>,
+    gdp: bool,
+    ff: u8,
+    base_pos: u64,
+    t: u64,
+) needs { metal.MetalSys } fails { metal.Error } {
+    let f = "$p.ffn"
+    pf.read_batch(enc, pf.streams, b.get("$p.attention_connection.reader.read_logit")?,
+        b.get("$p.attention_norm.weight")?, pf.x, t)?
+    nano_pf_attention(b, pf, enc, p, layer, dsa, gdp, pf.x, pf.y, base_pos, t)?
+    pf.write_batch(enc, pf.streams, b.get("$p.attention_connection.writer.retention_logit")?,
+        b.get("$p.attention_connection.writer.write_logit")?, pf.y, t)?
+    if ff == '-' {
+        // ffn_connection.* and ffn_norm.weight live directly under the layer
+        // prefix ($p), not under $f = "$p.ffn" (unlike w1/w2 which are under
+        // $p.ffn); nano_connection(b, "$p.ffn") registers them at "$p.ffn_*".
+        pf.read_batch(enc, pf.streams, b.get("$p.ffn_connection.reader.read_logit")?,
+            b.get("$p.ffn_norm.weight")?, pf.x, t)?
+        nano_pf_project(b, pf, enc, "$f.w1", pf.x, pf.ff, t)?
+        o.relu2(enc, pf.ff, t * 12288u64, false)?
+        nano_pf_project(b, pf, enc, "$f.w2", pf.ff, pf.y, t)?
+        pf.write_batch(enc, pf.streams, b.get("$p.ffn_connection.writer.retention_logit")?,
+            b.get("$p.ffn_connection.writer.write_logit")?, pf.y, t)?
+    }
+}
+
+priv fn nano_pf_routed_open(
+    b: MoeBank,
+    o: NanoOps,
+    pf: NanoBatch,
+    enc: metal.Encoder,
+    p: str,
+    layer: u64,
+    dsa: Option<NanoDsa>,
+    gdp: bool,
+    x: metal.Buffer,
+    y: metal.Buffer,
+    base_pos: u64,
+    t: u64,
+) needs { metal.MetalSys } fails { metal.Error } {
+    let f = "$p.ffn"
+    pf.read_batch(enc, pf.streams, b.get("$f.shortcut_moe_reader.read_logit")?,
+        b.get("$f.shortcut_moe_pre_norm.weight")?, pf.xh, t)?
+    pf.dense_batch(enc, pf.xh, b.get("$f.gate.weight")?, pf.scores, 512u64, t)?
+    pf.route_batch(enc, pf.scores, b.get("$f.router_biases")?, pf.ids, pf.weights, t)?
+    nano_pf_project(b, pf, enc, "$f.routed_expert_down_proj", pf.xh, pf.latent, t)?
+    pf.read_batch(enc, pf.streams, b.get("$p.attention_connection.reader.read_logit")?,
+        b.get("$p.attention_norm.weight")?, pf.x, t)?
+    nano_pf_attention(b, pf, enc, p, layer, dsa, gdp, pf.x, y, base_pos, t)?
+    pf.write_batch(enc, pf.streams, b.get("$p.attention_connection.writer.retention_logit")?,
+        b.get("$p.attention_connection.writer.write_logit")?, y, t)?
+    pf.read_batch(enc, pf.streams, b.get("$p.ffn_connection.reader.read_logit")?,
+        b.get("$p.ffn_norm.weight")?, pf.x, t)?
+    nano_pf_project(b, pf, enc, "$f.shared_w1", pf.x, pf.ff, t)?
+    o.relu2(enc, pf.ff, t * 4096u64, false)?
+    nano_pf_project(b, pf, enc, "$f.shared_w2", pf.ff, y, t)?
+}
+
+priv fn nano_pf_routed_wave(
+    b: MoeBank,
+    o: NanoOps,
+    g: Grouped,
+    pf: NanoBatch,
+    capacity: u64,
+    enc: metal.Encoder,
+    layer: u64,
+    wave: u64,
+    t: u64,
+) needs { metal.MetalSys } fails { metal.Error } {
+    let f = "$NANO_ROOT.layers.$layer.ffn"
+    let key = "pool.$layer"
+    let w0 = nano_pf_wave_start(wave)
+    let n = nano_pf_wave_tokens(t, wave)
+    let pairs = n * 10u64
+    g.prepare_pool_lists(enc, pairs, pf.slots)?
+    g.project_pool_batch_prepared(enc, 768u64, 4096u64, capacity, pairs,
+        b.get("$key.w1.trellis")?, b.get("$key.w1.suh")?, b.get("$key.w1.svh")?, pf.slots,
+        pf.latent, w0 * 768u64 * 4u64, pf.e_hidden, pf.pool_tmp_in, pf.pool_tmp_out, 10u64)?
+    o.relu2(enc, pf.e_hidden, pairs * 4096u64, true)?
+    g.project_pool_batch_prepared(enc, 4096u64, 768u64, capacity, pairs,
+        b.get("$key.w2.trellis")?, b.get("$key.w2.suh")?, b.get("$key.w2.svh")?, pf.slots,
+        pf.e_hidden, 0u64, pf.e_down, pf.pool_tmp_in, pf.pool_tmp_out, 1u64)?
+    pf.combine_batch(enc, pf.e_down, pf.weights, b.get("$f.routed_expert_norm.weight")?,
+        pf.combined, w0, n)?
+}
+
+/// Copy the long-context mixer snapshot (32 GDP histories/states + 8 ring
+/// KV pairs) between the live bank buffers and one contiguous GPU buffer.
+/// The offset order is fixed by NANO_PATTERN and checked against the exact
+/// 65,208,320-byte total. Exact blit copy: no arithmetic is changed.
+priv fn nano_long_cache_copy(b: MoeBank, cache: metal.Buffer, restore: bool) needs { metal.MetalSys } fails { metal.Error } {
+    let cb = b.queue.new_command_buffer()?
+    let blit = try {
+        cb.blit_encoder()?
+    } catch {
+        metal.Error { message } => {
+            cb.close()
+            fail metal.Error { message: message }
+        }
+    }
+    let copy_error: Option<str> = try {
+        let off = 0u64
+        for layer in 0..40u64 {
+            let (gdp, _) = nano_pf_kind(layer)
+            let a = "$NANO_ROOT.layers.$layer.mixer"
+            if gdp {
+                let h = b.get("$a.history")?
+                if restore {
+                    blit.copy_buffer(cache, off, h, 0u64, NANO_LONG_GDP_HISTORY_BYTES)?
+                } else {
+                    blit.copy_buffer(h, 0u64, cache, off, NANO_LONG_GDP_HISTORY_BYTES)?
+                }
+                off += NANO_LONG_GDP_HISTORY_BYTES
+                let s = b.get("$a.state")?
+                if restore {
+                    blit.copy_buffer(cache, off, s, 0u64, NANO_LONG_GDP_STATE_BYTES)?
+                } else {
+                    blit.copy_buffer(s, 0u64, cache, off, NANO_LONG_GDP_STATE_BYTES)?
+                }
+                off += NANO_LONG_GDP_STATE_BYTES
+            } else {
+                let kbuf = b.get("$a.keys")?
+                if restore {
+                    blit.copy_buffer(cache, off, kbuf, 0u64, NANO_LONG_MQA_CACHE_BYTES)?
+                } else {
+                    blit.copy_buffer(kbuf, 0u64, cache, off, NANO_LONG_MQA_CACHE_BYTES)?
+                }
+                off += NANO_LONG_MQA_CACHE_BYTES
+                let vbuf = b.get("$a.values")?
+                if restore {
+                    blit.copy_buffer(cache, off, vbuf, 0u64, NANO_LONG_MQA_CACHE_BYTES)?
+                } else {
+                    blit.copy_buffer(vbuf, 0u64, cache, off, NANO_LONG_MQA_CACHE_BYTES)?
+                }
+                off += NANO_LONG_MQA_CACHE_BYTES
+            }
+        }
+        if off != NANO_LONG_STATE_CACHE_BYTES {
+            fail metal.Error { message: "lfm3: Nano long cache layout mismatch" }
+        }
+        Option<str>.None
+    } catch {
+        metal.Error { message } => Option<str>.Some(message),
+    }
+    let end_error: Option<str> = try {
+        blit.end()?
+        Option<str>.None
+    } catch {
+        metal.Error { message } => Option<str>.Some(message),
+    }
+    blit.close()
+    match end_error {
+        .Some(message) => {
+            cb.close()
+            fail metal.Error { message: message }
+        }
+        .None => {}
+    }
+    match copy_error {
+        .Some(message) => {
+            cb.close()
+            fail metal.Error { message: message }
+        }
+        .None => {}
+    }
+    cb.commit()?
+    cb.wait()?
+    cb.close()
+}
+
+/// Buffered prefill: prompt ids (1.. remaining capacity) in chunks of up to
+/// 32 tokens, updating mixer histories/states, MQA KV caches, expert pool
+/// contents and position identically to per-token step calls. When
+/// want_logits is true the last token's logits are copied once into the
+/// caller-owned reusable 262144-float logits Vec and validated in one SIMD
+/// pass that returns the greedy argmax; otherwise 0 is returned.
+/// In long mode (capacity > 2048) the final complete 128-token block before the tail refreshes a
+/// GPU snapshot; a later call with a matching token prefix restores it before
+/// continuing. Capacity <= 2048 never allocates or touches this cache.
+pub fn NanoModel.prefill_into(mut m: NanoModel, ids: [u32], want_logits: bool, mut logits: Vec<f32>) -> u32
+    needs { std.sys.Fs, std.os.Libc, metal.MetalSys } fails { metal.Error } {
+    let empty_f: Vec<f32> = []
+    let empty_u: Vec<u64> = []
+    let (_, argmax) = m.prefill_part_inner(ids, want_logits, mut logits, 0u64, false, false, empty_f.view_of(), empty_u.view_of(), .None)?
+    argmax
+}
+
+/// Prefill a prompt containing expanded `[IMG]` tokens, injecting pre-encoded
+/// vision rows into all 3 FP32 streams after `embed_batch`. Bypasses long-prefix
+/// cache reuse/snapshots so image states never collide with text-only prefixes.
+pub fn NanoModel.prefill_vision(
+    mut m: NanoModel,
+    ids: [u32],
+    vis_rows: [f32],
+    vis_pos: [u64],
+    inject_pipe: metal.Pipeline,
+    want_logits: bool,
+    mut logits: Vec<f32>,
+) -> u32 needs { std.sys.Fs, std.os.Libc, metal.MetalSys } fails { metal.Error } {
+    let (_, argmax) = m.prefill_part_inner(ids, want_logits, mut logits, 0u64, false, true, vis_rows, vis_pos, .Some(inject_pipe.clone()))?
+    argmax
+}
+
+/// Resume a bridge prefill only between retired GPU chunks. The cursor is
+/// relative to the original, unsliced prompt. Keep m.pos at its original
+/// value until the last block so cache/anchor decisions still use the full
+/// prompt. Cancellation discards the cursor; the next request resets live
+/// state and can only restore a complete, matching conversation snapshot.
+fn NanoModel.prefill_part(mut m: NanoModel, ids: [u32], want_logits: bool, mut logits: Vec<f32>,
+    cursor: u64, one_chunk: bool) -> (u64, u32)
+    needs { std.sys.Fs, std.os.Libc, metal.MetalSys } fails { metal.Error } {
+    let empty_f: Vec<f32> = []
+    let empty_u: Vec<u64> = []
+    m.prefill_part_inner(ids, want_logits, mut logits, cursor, one_chunk, false, empty_f.view_of(), empty_u.view_of(), .None)?
+}
+
+fn NanoModel.prefill_part_inner(mut m: NanoModel, ids: [u32], want_logits: bool, mut logits: Vec<f32>,
+    cursor: u64, one_chunk: bool, has_vis: bool, vis_rows: [f32], vis_pos: [u64], inject_opt: Option<metal.Pipeline>) -> (u64, u32)
+    needs { std.sys.Fs, std.os.Libc, metal.MetalSys } fails { metal.Error } {
+    let total = ids.len()
+    if total == 0u64 {
+        fail metal.Error { message: "lfm3: Nano prefill needs at least one token" }
+    }
+    if total > m.capacity || m.pos > m.capacity - total {
+        let cap = m.capacity
+        fail metal.Error { message: "lfm3: Nano prefill exceeds context capacity $cap" }
+    }
+    if cursor == 0u64 {
+        for i in 0..total {
+            if ids[i] >= 262144u32 {
+                fail metal.Error { message: "lfm3: Nano token outside vocabulary" }
+            }
+        }
+    }
+    if want_logits && logits.len() != NANO_LOGIT_COUNT {
+        fail metal.Error { message: "Nano logits buffer must hold 262144 values" }
+    }
+    let vis_buf_opt: Option<metal.Buffer> = if has_vis && vis_rows.len() > 0u64 {
+        let vb = m.bank.dev.new_buffer(vis_rows.len() * 4u64)?
+        vb.write_f32(0u64, vis_rows)?
+        .Some(vb)
+    } else {
+        .None
+    }
+    defer {
+        match move vis_buf_opt {
+            .Some(vb) => vb.close(),
+            .None => {},
+        }
+    }
+    let start_pos = m.pos
+    // Long-mode prefix reuse: restore the 128-token boundary snapshot only
+    // when every cached token id matches. Always leave >= 1 token to run.
+    let first = if cursor == 0u64 { 0u64 } else { m.reused_tokens }
+    if !has_vis && cursor == 0u64 && nano_long_reuse_allowed(m.capacity, start_pos, m.long_cache_pos, total)
+        && m.long_cache_ids.len() == m.long_cache_pos
+        && nano_long_prefix_ids_match(m.long_cache_ids.view_of(), ids, m.long_cache_pos) {
+        match m.long_cache_state {
+            .Some(cache) => {
+                nano_long_cache_copy(m.bank, cache, true)?
+                match m.long_dsa_state {
+                    .Some(ds) => nano_dsa_snapshot_copy(m.bank, ds, m.long_cache_pos, m.capacity, true)?,
+                    .None => {}
+                }
+                first = m.long_cache_pos
+            }
+            .None => {}
+        }
+    }
+    // Fallback to the 2048-token anchor when the latest 128-block diverged
+    // but the first 2048 ids still match (reference NanoSnapshots::resume).
+    if !has_vis && cursor == 0u64 && first == 0u64
+        && nano_dsa_anchor_reuse_allowed(m.capacity, start_pos, m.anchor_pos, total)
+        && m.anchor_ids.len() == m.anchor_pos
+        && nano_long_prefix_ids_match(m.anchor_ids.view_of(), ids, m.anchor_pos) {
+        match m.anchor_state {
+            .Some(cache) => {
+                nano_long_cache_copy(m.bank, cache, true)?
+                match m.anchor_dsa_state {
+                    .Some(ds) => nano_dsa_snapshot_copy(m.bank, ds, NANO_DENSE_CONTEXT, NANO_DENSE_CONTEXT, true)?,
+                    .None => {}
+                }
+                first = m.anchor_pos
+            }
+            .None => {}
+        }
+    }
+    m.reused_tokens = first
+    let remaining = total - first
+    let chunk_total = nano_pf_chunk_count(remaining)
+    let chunk_i = nano_resume_chunk(cursor, first, total)?
+    while chunk_i < chunk_total {
+        let done = chunk_i * NANO_PF_MAX_T
+        let t = nano_pf_chunk_tokens(remaining, chunk_i)
+        let last_chunk = chunk_i + 1u64 == chunk_total
+        let local_start = first + done
+        let base_pos = start_pos + local_start
+        let tok_bytes = std.bytes.Bytes.with_capacity(t * 4u64)
+        for i in 0..t {
+            tok_bytes.push_u32_le(ids[local_start + i])
+        }
+        m.pf.tokens.write(0u64, tok_bytes.view_of())?
+
+        let layer = 0u64
+        let started = false
+        let pending = false
+        let pending_layer = 0u64
+        let pending_wave = 0u64
+        let pending_waves = nano_pf_wave_count(t)
+        let raw_ids: [u8; 1280] = [0; 1280]
+        let finished = false
+        while !finished {
+            let cb = m.bank.queue.new_command_buffer()?
+            let enc = cb.compute_encoder()?
+            let phase = 0u64
+            let route_now = 0u64
+            let inj_tmp: Option<(metal.Buffer, metal.Buffer)> = .None
+            // Encode everything fallible under try/catch, then ALWAYS end the
+            // encoder before releasing it. A deferred close without a matching
+            // end releases an open MTLComputeCommandEncoder as soon as any
+            // lookup or validation fails, which aborts in
+            // -[_MTLCommandEncoder dealloc] ("Command encoder released without
+            // endEncoding") and masks the real metal.Error. On failure the
+            // encoder is ended and closed and the uncommitted command buffer is
+            // dropped without commit.
+            let encode_error: Option<str> = try {
+                if !started {
+                    m.pf.embed_batch(enc,
+                        m.bank.get("$NANO_ROOT.embed_tokens.trellis")?,
+                        m.bank.get("$NANO_ROOT.embed_tokens.signs")?,
+                        m.pf.tokens, m.pf.streams, t)?
+                    if has_vis {
+                        match vis_buf_opt {
+                            .Some(vb) => {
+                                match inject_opt {
+                                    .Some(ip) => {
+                                        inj_tmp = nv_inject_chunk(m.bank.dev, enc, ip.clone(), vb.clone(), m.pf.streams, vis_pos, local_start, t)?
+                                    }
+                                    .None => {}
+                                }
+                            }
+                            .None => {}
+                        }
+                    }
+                    started = true
+                }
+                if pending {
+                    nano_pf_routed_wave(m.bank, m.ops, m.grouped, m.pf, m.cache.capacity,
+                        enc, pending_layer, pending_wave, t)?
+                    if pending_wave + 1u64 < pending_waves {
+                        phase = 2u64
+                    } else {
+                        let fp = "$NANO_ROOT.layers.$pending_layer"
+                        nano_pf_project(m.bank, m.pf, enc, "$fp.ffn.routed_expert_up_proj",
+                            m.pf.combined, m.pf.routed, t)?
+                        m.pf.add_rows(enc, m.pf.y, m.pf.routed, t * 3072u64)?
+                        m.pf.write_batch(enc, m.pf.streams,
+                            m.bank.get("$fp.ffn_connection.writer.retention_logit")?,
+                            m.bank.get("$fp.ffn_connection.writer.write_logit")?, m.pf.y, t)?
+                        pending = false
+                    }
+                }
+                if phase == 0u64 {
+                    while layer < 40u64 {
+                        let (gdp, ff) = nano_pf_kind(layer)
+                        let p = "$NANO_ROOT.layers.$layer"
+                        if ff == 'E' {
+                            nano_pf_routed_open(m.bank, m.ops, m.pf, enc, p, layer, m.dsa, gdp,
+                                m.pf.x, m.pf.y, base_pos, t)?
+                            route_now = layer
+                            layer += 1u64
+                            phase = 1u64
+                            break
+                        }
+                        nano_pf_layer(m.bank, m.ops, m.pf, enc, p, layer, m.dsa, gdp, ff, base_pos, t)?
+                        layer += 1u64
+                    }
+                    if phase == 0u64 && layer >= 40u64 && !pending {
+                        if want_logits && last_chunk {
+                            m.pf.read_last(enc, m.pf.streams,
+                                m.bank.get("$NANO_ROOT.wide_residual_readout.read_logit")?,
+                                m.bank.get("$NANO_ROOT.norm.weight")?, m.pf.last, t)?
+                            m.bank.project(enc, "lm_head", m.pf.last, m.bank.get("logits")?)?
+                        }
+                        phase = 3u64
+                    }
+                }
+                Option<str>.None
+            } catch {
+                metal.Error { message } => Option<str>.Some(message),
+            }
+            enc.end()?
+            enc.close()
+            match encode_error {
+                .Some(message) => {
+                    match move inj_tmp {
+                        .Some((a, b)) => { a.close(); b.close() },
+                        .None => {},
+                    }
+                    cb.close()
+                    fail metal.Error { message: message }
+                }
+                .None => {}
+            }
+            cb.commit()?
+            cb.wait()?
+            cb.close()
+            match move inj_tmp {
+                .Some((a, b)) => { a.close(); b.close() },
+                .None => {},
+            }
+            if phase == 1u64 || phase == 2u64 {
+                if phase == 1u64 {
+                    m.pf.ids.read(0u64, mut raw_ids)?
+                }
+                let sel_layer = if phase == 1u64 { route_now } else { pending_layer }
+                let sel_wave = if phase == 1u64 { 0u64 } else { pending_wave + 1u64 }
+                let w0 = nano_pf_wave_start(sel_wave)
+                let nw = nano_pf_wave_tokens(t, sel_wave)
+                let raw_off = w0 * 10u64 * 4u64
+                let raw_len = nw * 10u64 * 4u64
+                let prefix = "$NANO_ROOT.layers.$sel_layer.ffn.experts"
+                let slots = m.cache.select_wave(mut m.bank, sel_layer, prefix,
+                    raw_ids[raw_off..raw_off + raw_len], nw)?
+                let slot_bytes = std.bytes.Bytes.with_capacity(slots.len() * 4u64)
+                for i in 0..slots.len() {
+                    slot_bytes.push_u32_le(slots[i])
+                }
+                m.pf.slots.write(0u64, slot_bytes.view_of())?
+                if phase == 1u64 {
+                    pending = true
+                    pending_layer = sel_layer
+                    pending_wave = 0u64
+                } else {
+                    pending_wave = sel_wave
+                }
+            } else if phase == 3u64 {
+                finished = true
+            }
+        }
+        // Capture just the last reusable block; the anchor is separate. The
+        // copy runs after the chunk's logits read and before the next chunk.
+        // DSA planes are copied too (8 layers * checkpoint rows * 660 B).
+        if m.mt_prime { nmt_prime(m, ids[local_start..local_start + t], base_pos)? }
+        let checkpoint = base_pos + t
+        if !has_vis && !m.cache_owner.is_empty() && nano_long_snapshot_due(m.capacity, start_pos, checkpoint, total) {
+            match m.long_cache_state {
+                .Some(cache) => {
+                    let new_ids = Vec.with_capacity<u32>(checkpoint)
+                    for j in 0..checkpoint {
+                        new_ids.push(ids[j])
+                    }
+                    // A partial blit must never leave the old prefix valid.
+                    m.long_cache_pos = 0u64
+                    nano_long_cache_copy(m.bank, cache, false)?
+                    match m.long_dsa_state {
+                        .Some(ds) => nano_dsa_snapshot_copy(m.bank, ds, checkpoint, m.capacity, false)?,
+                        .None => {}
+                    }
+                    m.long_cache_ids = new_ids
+                    m.long_cache_pos = checkpoint
+                }
+                .None => {}
+            }
+        }
+        // Reference anchor: after the first 2048 tokens, when the blocked
+        // prefix boundary lies beyond row 2048, keep GDP/ring KV + DSA state.
+        if !has_vis && !m.cache_owner.is_empty() && start_pos == 0u64 && nano_dsa_anchor_capture(m.capacity, first, total, checkpoint) {
+            match m.anchor_state {
+                .Some(cache) => {
+                    let anchor_ids_new = Vec.with_capacity<u32>(NANO_DENSE_CONTEXT)
+                    for j in 0..NANO_DENSE_CONTEXT {
+                        anchor_ids_new.push(ids[j])
+                    }
+                    // A partial blit must never leave the old prefix valid.
+                    m.anchor_pos = 0u64
+                    nano_long_cache_copy(m.bank, cache, false)?
+                    match m.anchor_dsa_state {
+                        .Some(ds) => nano_dsa_snapshot_copy(m.bank, ds, NANO_DENSE_CONTEXT, NANO_DENSE_CONTEXT, false)?,
+                        .None => {}
+                    }
+                    m.anchor_ids = anchor_ids_new
+                    m.anchor_pos = NANO_DENSE_CONTEXT
+                }
+                .None => {}
+            }
+        }
+        chunk_i += 1u64
+        if one_chunk && !last_chunk { return (local_start + t, 0u32) }
+    }
+    m.pos = start_pos + total
+    if !want_logits {
+        return (total, 0u32)
+    }
+    {
+        let dst: [f32] = logits.slice_mut(0, NANO_LOGIT_COUNT)
+        m.bank.get("logits")?.read_f32(0, mut dst)?
+    }
+    (total, nano_checked_argmax(logits.view_of())?)
+}
+
+fn nano_resume_chunk(cursor: u64, first: u64, total: u64) -> u64 fails { metal.Error } {
+    if first >= total { fail metal.Error { message: "lfm3: invalid Nano prefix" } }
+    if cursor == 0u64 { return 0u64 }
+    if cursor <= first || cursor >= total || (cursor - first) % NANO_PF_MAX_T != 0u64 {
+        fail metal.Error { message: "lfm3: invalid Nano prefill cursor" }
+    }
+    (cursor - first) / NANO_PF_MAX_T
+}
+
+/// Vector-returning wrapper kept for CLI/tests: same batched GPU prefill
+/// path and error contract as `prefill_into`, with a fresh zero-filled Vec
+/// only when `want_logits` is true.
+fn NanoModel.prefill(mut m: NanoModel, ids: [u32], want_logits: bool) -> Vec<f32>
+    needs { std.sys.Fs, std.os.Libc, metal.MetalSys } fails { metal.Error } {
+    if !want_logits {
+        let empty: Vec<f32> = []
+        let _ = m.prefill_into(ids, false, mut empty)?
+        return []
+    }
+    let out = std.Vec.filled<f32>(NANO_LOGIT_COUNT, 0.0f32)
+    let _ = m.prefill_into(ids, true, mut out)?
+    out
+}

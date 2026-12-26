@@ -1,0 +1,471 @@
+/// Isolated Metal prototype for one SAM ViT block (windowed or global relative-position
+/// attention, LayerNorm and exact-GELU MLP). The caller supplies grid state and owns
+/// the device/checkpoint. Weights are streamed per projection; every pass commits and
+/// waits before reusing its buffers.
+namespace lfm3
+
+const SVG_MSL_SAM_GPU: str = """
+#include <metal_stdlib>
+using namespace metal;
+
+static inline float svg_sam_erf(float x) {
+    float ax = fabs(x);
+    float t = 1.0f / (1.0f + 0.3275911f * ax);
+    float poly = (((((1.061405429f * t - 1.453152027f) * t) + 1.421413741f) * t - 0.284496736f) * t + 0.254829592f) * t;
+    float e = 1.0f - poly * exp(-ax * ax);
+    return x < 0.0f ? -e : e;
+}
+
+// 16x16 output tile; W is [out,in]. Mode 1 adds residual y, mode 2 applies exact GELU.
+kernel void svg_sam_dense(device const float *x [[buffer(0)]],
+                          device const float *w [[buffer(1)]],
+                          device const float *b [[buffer(2)]],
+                          device float *y [[buffer(3)]],
+                          constant uint4 &cfg [[buffer(4)]],
+                          uint2 t [[thread_position_in_threadgroup]],
+                          uint2 g [[threadgroup_position_in_grid]]) {
+    threadgroup float a[16][16];
+    threadgroup float wt[16][17];
+    uint r = g.y*16+t.y, c = g.x*16+t.x;
+    float sum = 0.0f;
+    for (uint k=0;k<cfg.y;k+=16) {
+        a[t.y][t.x] = r < cfg.x ? x[r*cfg.y+k+t.x] : 0.0f;
+        wt[t.y][t.x] = w[(g.x*16+t.y)*cfg.y+k+t.x];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint i=0;i<16;++i) sum = fma(a[t.y][i],wt[t.x][i],sum);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (r >= cfg.x) return;
+    uint at = r*cfg.z+c;
+    sum += b[c];
+    if (cfg.w == 1u) sum += y[at];
+    else if (cfg.w == 2u) sum = 0.5f * sum * (1.0f + svg_sam_erf(sum * 0.7071067811865475f));
+    y[at] = sum;
+}
+
+// Token-major packed [Q K V] -> q,k,v [batch, heads, tokens, dim].
+kernel void svg_sam_pack_qkv(device const float *qkv [[buffer(0)]],
+                             device float *q [[buffer(1)]],
+                             device float *k [[buffer(2)]],
+                             device float *v [[buffer(3)]],
+                             constant uint &heads [[buffer(4)]],
+                             constant uint &tokens [[buffer(5)]],
+                             constant uint &dim [[buffer(6)]],
+                             constant uint &channels [[buffer(7)]],
+                             constant uint &batch [[buffer(8)]],
+                             uint gid [[thread_position_in_grid]]) {
+    uint total = batch * heads * tokens * dim;
+    if (gid >= total) return;
+    uint d = gid % dim;
+    uint r = gid / dim;
+    uint t = r % tokens;
+    r /= tokens;
+    uint h = r % heads;
+    uint b = r / heads;
+    uint src = ((b * tokens + t) * 3u * channels) + h * dim + d;
+    q[gid] = qkv[src];
+    k[gid] = qkv[src + channels];
+    v[gid] = qkv[src + 2u * channels];
+}
+
+// [batch, heads, tokens, dim] -> token-major [batch, tokens, channels].
+kernel void svg_sam_merge_heads(device const float *att [[buffer(0)]],
+                                device float *out [[buffer(1)]],
+                                constant uint &heads [[buffer(2)]],
+                                constant uint &tokens [[buffer(3)]],
+                                constant uint &dim [[buffer(4)]],
+                                constant uint &channels [[buffer(5)]],
+                                constant uint &batch [[buffer(6)]],
+                                uint gid [[thread_position_in_grid]]) {
+    uint total = batch * tokens * channels;
+    if (gid >= total) return;
+    uint col = gid % channels;
+    uint r = gid / channels;
+    uint t = r % tokens;
+    uint b = r / tokens;
+    uint h = col / dim;
+    uint d = col % dim;
+    uint src = ((b * heads + h) * tokens + t) * dim + d;
+    out[gid] = att[src];
+}
+
+// Pad bottom/right with zeros and arrange [count*count, window*window, channels].
+kernel void svg_sam_window_partition(device const float *x [[buffer(0)]],
+                                     device float *out [[buffer(1)]],
+                                     constant uint &side [[buffer(2)]],
+                                     constant uint &count [[buffer(3)]],
+                                     constant uint &window [[buffer(4)]],
+                                     constant uint &channels [[buffer(5)]],
+                                     constant uint &total [[buffer(6)]],
+                                     uint gid [[thread_position_in_grid]]) {
+    if (gid >= total) return;
+    uint ch = gid % channels;
+    uint r = gid / channels;
+    uint pos = r % (window * window);
+    uint blk = r / (window * window);
+    uint wy = blk / count;
+    uint wx = blk % count;
+    uint y = pos / window;
+    uint xx = pos % window;
+    uint py = wy * window + y;
+    uint px = wx * window + xx;
+    out[gid] = (py < side && px < side) ? x[(py * side + px) * channels + ch] : 0.0f;
+}
+
+// out[side*side, channels] = residual + unpartition(projected windows).
+kernel void svg_sam_window_unpartition_add(device const float *proj [[buffer(0)]],
+                                           device const float *resid [[buffer(1)]],
+                                           device float *out [[buffer(2)]],
+                                           constant uint &side [[buffer(3)]],
+                                           constant uint &count [[buffer(4)]],
+                                           constant uint &window [[buffer(5)]],
+                                           constant uint &channels [[buffer(6)]],
+                                           constant uint &total [[buffer(7)]],
+                                           uint gid [[thread_position_in_grid]]) {
+    if (gid >= total) return;
+    uint ch = gid % channels;
+    uint r = gid / channels;
+    uint x = r % side;
+    uint y = r / side;
+    uint blk = (y / window) * count + (x / window);
+    uint yi = y % window;
+    uint xi = x % window;
+    uint src = (((blk * window + yi) * window + xi) * channels) + ch;
+    out[gid] = resid[gid] + proj[src];
+}
+"""
+
+struct SvgSamGpu {
+    queue: metal.Queue,
+    dense: metal.Pipeline,
+    norm: metal.Pipeline,
+    rel: metal.Pipeline,
+    pack: metal.Pipeline,
+    merge: metal.Pipeline,
+    part: metal.Pipeline,
+    unpart: metal.Pipeline,
+    state: metal.Buffer,
+    normed: metal.Buffer,
+    work: metal.Buffer,
+    qkv: metal.Buffer,
+    q: metal.Buffer,
+    k: metal.Buffer,
+    v: metal.Buffer,
+    att: metal.Buffer,
+    proj: metal.Buffer,
+    proj_window: metal.Buffer,
+    wide: metal.Buffer,
+    weight: metal.Buffer,
+    bias: metal.Buffer,
+    rh: metal.Buffer,
+    rw: metal.Buffer,
+    side: u64,
+    channels: u64,
+    heads: u64,
+    dim: u64,
+    window: u64,
+    count: u64,
+    batch: u64,
+    tile: u64,
+    grid_tokens: u64,
+    work_tokens: u64,
+}
+
+fn SvgSamGpu.new(d: metal.Device, side: u64, window: u64, channels: u64, heads: u64)
+    -> SvgSamGpu needs { metal.MetalSys } fails { metal.Error } {
+    if side < 2 || side > 128 || channels == 0 || channels % 16 != 0 || heads == 0 || channels % heads != 0 {
+        fail metal.Error { message: "Invalid SAM geometry" }
+    }
+    let dim = channels / heads
+    if dim > 128 { fail metal.Error { message: "Invalid SAM head dimension" } }
+    let count = if window == 0 { 0u64 } else { (side + window - 1) / window }
+    let tile = if window == 0 { side } else { window }
+    let batch = if window == 0 { 1u64 } else { count * count }
+    let grid_tokens = side * side
+    let work_tokens = if window == 0 { grid_tokens } else { batch * tile * tile }
+    let table_side = if window == 0 { side } else { window }
+    let opts = metal.CompileOptions.new()
+    defer opts.close()
+    opts.set_fast_math(false)
+    let lib = d.new_library_with_options(SVG_MSL_SAM_GPU, opts)?
+    defer lib.close()
+    let lnav = d.new_library_with_options(SVG_MSL_NORM, opts)?
+    defer lnav.close()
+    let lrel = d.new_library_with_options(SVG_MSL_SAM_REL_ATTN, opts)?
+    defer lrel.close()
+    let queue = d.new_queue()?
+    errdefer queue.close()
+    let dense = q4_ops_pipeline(d, lib, "svg_sam_dense", 256)?
+    errdefer dense.close()
+    let norm = q4_ops_pipeline(d, lnav, "svg_layernorm_f32", 32)?
+    errdefer norm.close()
+    let rel = q4_ops_pipeline(d, lrel, "svg_sam_rel_attn_f32", 32)?
+    errdefer rel.close()
+    let pack = q4_ops_pipeline(d, lib, "svg_sam_pack_qkv", 256)?
+    errdefer pack.close()
+    let merge = q4_ops_pipeline(d, lib, "svg_sam_merge_heads", 256)?
+    errdefer merge.close()
+    let part = q4_ops_pipeline(d, lib, "svg_sam_window_partition", 256)?
+    errdefer part.close()
+    let unpart = q4_ops_pipeline(d, lib, "svg_sam_window_unpartition_add", 256)?
+    errdefer unpart.close()
+    let state = d.new_buffer(grid_tokens * channels * 4)?
+    errdefer state.close()
+    let normed = d.new_buffer(grid_tokens * channels * 4)?
+    errdefer normed.close()
+    let work = d.new_buffer(work_tokens * channels * 4)?
+    errdefer work.close()
+    let qkv = d.new_buffer(work_tokens * 3 * channels * 4)?
+    errdefer qkv.close()
+    let q = d.new_buffer(work_tokens * channels * 4)?
+    errdefer q.close()
+    let k = d.new_buffer(work_tokens * channels * 4)?
+    errdefer k.close()
+    let v = d.new_buffer(work_tokens * channels * 4)?
+    errdefer v.close()
+    let att = d.new_buffer(work_tokens * channels * 4)?
+    errdefer att.close()
+    let proj = d.new_buffer(work_tokens * channels * 4)?
+    errdefer proj.close()
+    let proj_window = d.new_buffer(work_tokens * channels * 4)?
+    errdefer proj_window.close()
+    let wide = d.new_buffer(grid_tokens * 4 * channels * 4)?
+    errdefer wide.close()
+    let weight = d.new_buffer(4 * channels * channels * 4)?
+    errdefer weight.close()
+    let bias = d.new_buffer(4 * channels * 4)?
+    errdefer bias.close()
+    let rh = d.new_buffer(table_side * dim * table_side * 4)?
+    errdefer rh.close()
+    let rw = d.new_buffer(table_side * dim * table_side * 4)?
+    errdefer rw.close()
+    SvgSamGpu { queue, dense, norm, rel, pack, merge, part, unpart,
+        state, normed, work, qkv, q, k, v, att, proj, proj_window, wide,
+        weight, bias, rh, rw, side, channels, heads, dim, window, count, batch,
+        tile, grid_tokens, work_tokens }
+}
+
+fn SvgSamGpu.close(move g: SvgSamGpu) needs { metal.MetalSys } {
+    g.rw.close()
+    g.rh.close()
+    g.bias.close()
+    g.weight.close()
+    g.wide.close()
+    g.proj_window.close()
+    g.proj.close()
+    g.att.close()
+    g.v.close()
+    g.k.close()
+    g.q.close()
+    g.qkv.close()
+    g.work.close()
+    g.normed.close()
+    g.state.close()
+    g.unpart.close()
+    g.part.close()
+    g.merge.close()
+    g.pack.close()
+    g.rel.close()
+    g.norm.close()
+    g.dense.close()
+    g.queue.close()
+}
+
+priv fn svg_sam_commit(e: metal.Encoder, cb: metal.CommandBuffer)
+    needs { metal.MetalSys } fails { metal.Error } {
+    e.end()?
+    cb.commit()?
+    cb.wait()?
+}
+
+priv fn SvgSamGpu.normalize(mut g: SvgSamGpu, w: [f32], b: [f32]) needs { metal.MetalSys } fails { metal.Error } {
+    if w.len() != g.channels || b.len() != g.channels { fail metal.Error { message: "Invalid SAM norm weights" } }
+    g.weight.write_f32(0, w)?
+    g.bias.write_f32(0, b)?
+    let cb = g.queue.new_command_buffer()?
+    defer cb.close()
+    let e = cb.compute_encoder()?
+    defer e.close()
+    e.set_pipeline(g.norm)?
+    e.set_buffer(0, g.state, 0)?
+    e.set_buffer(1, g.weight, 0)?
+    e.set_buffer(2, g.bias, 0)?
+    e.set_buffer(3, g.normed, 0)?
+    e.set_u32s(4, [g.grid_tokens.to_u32()])?
+    e.set_u32s(5, [g.channels.to_u32()])?
+    e.set_u32s(6, [SVG_SAM_EPS.to_bits()])?
+    e.dispatch((g.grid_tokens+31)/32,1,1,32,1,1)?
+    svg_sam_commit(e,cb)?
+}
+
+priv fn SvgSamGpu.linear(mut g: SvgSamGpu, x: metal.Buffer, y: metal.Buffer, w: [f32], b: [f32],
+                         n: u64, input: u64, output: u64, mode: u32) needs { metal.MetalSys } fails { metal.Error } {
+    if n == 0 || n > g.work_tokens || input % 16 != 0 || output % 16 != 0 ||
+        w.len() != input * output || b.len() != output ||
+        x.length() < n * input * 4 || y.length() < n * output * 4 {
+        fail metal.Error { message: "Invalid SAM linear projection" }
+    }
+    g.weight.write_f32(0, w)?
+    g.bias.write_f32(0, b)?
+    let cb = g.queue.new_command_buffer()?
+    defer cb.close()
+    let e = cb.compute_encoder()?
+    defer e.close()
+    e.set_pipeline(g.dense)?
+    e.set_buffer(0, x, 0)?
+    e.set_buffer(1, g.weight, 0)?
+    e.set_buffer(2, g.bias, 0)?
+    e.set_buffer(3, y, 0)?
+    e.set_u32s(4, [n.to_u32(),input.to_u32(),output.to_u32(),mode])?
+    e.dispatch(output/16,(n+15)/16,1,16,16,1)?
+    svg_sam_commit(e,cb)?
+}
+
+priv fn SvgSamGpu.pack_qkv(g: SvgSamGpu) needs { metal.MetalSys } fails { metal.Error } {
+    let total = g.work_tokens * g.channels
+    let cb = g.queue.new_command_buffer()?
+    defer cb.close()
+    let e = cb.compute_encoder()?
+    defer e.close()
+    e.set_pipeline(g.pack)?
+    e.set_buffer(0, g.qkv, 0)?
+    e.set_buffer(1, g.q, 0)?
+    e.set_buffer(2, g.k, 0)?
+    e.set_buffer(3, g.v, 0)?
+    e.set_u32s(4, [g.heads.to_u32()])?
+    e.set_u32s(5, [(g.tile * g.tile).to_u32()])?
+    e.set_u32s(6, [g.dim.to_u32()])?
+    e.set_u32s(7, [g.channels.to_u32()])?
+    e.set_u32s(8, [g.batch.to_u32()])?
+    e.dispatch((total+255)/256,1,1,256,1,1)?
+    svg_sam_commit(e,cb)?
+}
+
+priv fn SvgSamGpu.attend(g: SvgSamGpu) needs { metal.MetalSys } fails { metal.Error } {
+    let tokens = g.tile * g.tile
+    let total = g.batch * g.heads * tokens
+    let scale = std.f32.pow(g.dim.to_f32(), -0.5f32)
+    let cb = g.queue.new_command_buffer()?
+    defer cb.close()
+    let e = cb.compute_encoder()?
+    defer e.close()
+    e.set_pipeline(g.rel)?
+    e.set_buffer(0, g.q, 0)?
+    e.set_buffer(1, g.k, 0)?
+    e.set_buffer(2, g.v, 0)?
+    e.set_buffer(3, g.rh, 0)?
+    e.set_buffer(4, g.rw, 0)?
+    e.set_buffer(5, g.att, 0)?
+    e.set_u32s(6, [g.batch.to_u32()])?
+    e.set_u32s(7, [g.heads.to_u32()])?
+    e.set_u32s(8, [g.tile.to_u32()])?
+    e.set_u32s(9, [g.tile.to_u32()])?
+    e.set_u32s(10, [g.dim.to_u32()])?
+    e.set_u32s(11, [scale.to_bits()])?
+    e.dispatch((total+31)/32,1,1,32,1,1)?
+    svg_sam_commit(e,cb)?
+}
+
+priv fn SvgSamGpu.merge_heads(g: SvgSamGpu) needs { metal.MetalSys } fails { metal.Error } {
+    let total = g.work_tokens * g.channels
+    let cb = g.queue.new_command_buffer()?
+    defer cb.close()
+    let e = cb.compute_encoder()?
+    defer e.close()
+    e.set_pipeline(g.merge)?
+    e.set_buffer(0, g.att, 0)?
+    e.set_buffer(1, g.proj, 0)?
+    e.set_u32s(2, [g.heads.to_u32()])?
+    e.set_u32s(3, [(g.tile * g.tile).to_u32()])?
+    e.set_u32s(4, [g.dim.to_u32()])?
+    e.set_u32s(5, [g.channels.to_u32()])?
+    e.set_u32s(6, [g.batch.to_u32()])?
+    e.dispatch((total+255)/256,1,1,256,1,1)?
+    svg_sam_commit(e,cb)?
+}
+
+priv fn SvgSamGpu.partition_windows(g: SvgSamGpu) needs { metal.MetalSys } fails { metal.Error } {
+    let total = g.work_tokens * g.channels
+    let cb = g.queue.new_command_buffer()?
+    defer cb.close()
+    let e = cb.compute_encoder()?
+    defer e.close()
+    e.set_pipeline(g.part)?
+    e.set_buffer(0, g.normed, 0)?
+    e.set_buffer(1, g.work, 0)?
+    e.set_u32s(2, [g.side.to_u32()])?
+    e.set_u32s(3, [g.count.to_u32()])?
+    e.set_u32s(4, [g.window.to_u32()])?
+    e.set_u32s(5, [g.channels.to_u32()])?
+    e.set_u32s(6, [total.to_u32()])?
+    e.dispatch((total+255)/256,1,1,256,1,1)?
+    svg_sam_commit(e,cb)?
+}
+
+priv fn SvgSamGpu.unpartition_add(g: SvgSamGpu) needs { metal.MetalSys } fails { metal.Error } {
+    let total = g.grid_tokens * g.channels
+    let cb = g.queue.new_command_buffer()?
+    defer cb.close()
+    let e = cb.compute_encoder()?
+    defer e.close()
+    e.set_pipeline(g.unpart)?
+    e.set_buffer(0, g.proj_window, 0)?
+    e.set_buffer(1, g.state, 0)?
+    e.set_buffer(2, g.state, 0)?
+    e.set_u32s(3, [g.side.to_u32()])?
+    e.set_u32s(4, [g.count.to_u32()])?
+    e.set_u32s(5, [g.window.to_u32()])?
+    e.set_u32s(6, [g.channels.to_u32()])?
+    e.set_u32s(7, [total.to_u32()])?
+    e.dispatch((total+255)/256,1,1,256,1,1)?
+    svg_sam_commit(e,cb)?
+}
+
+fn SvgSamGpu.write_state(g: SvgSamGpu, x: [f32]) needs { metal.MetalSys } fails { metal.Error } {
+    if x.len() != g.grid_tokens * g.channels { fail metal.Error { message: "Invalid SAM state length" } }
+    g.state.write_f32(0, x)?
+}
+
+fn SvgSamGpu.read_state(g: SvgSamGpu) -> Vec<f32> needs { metal.MetalSys } fails { metal.Error } {
+    let out = Vec.filled<f32>(g.grid_tokens * g.channels, 0.0f32)
+    let dst = out.slice_mut(0, out.len())
+    g.state.read_f32(0, mut dst)?
+    out
+}
+
+fn SvgSamGpu.block(mut g: SvgSamGpu, l: SvgRefSamBlock) needs { metal.MetalSys } fails { metal.Error } {
+    let c = g.channels
+    if l.channels != c || l.heads != g.heads || l.window != g.window {
+        fail metal.Error { message: "SAM block geometry does not match device buffers" }
+    }
+    if l.norm1_w.len() != c || l.norm1_b.len() != c || l.norm2_w.len() != c || l.norm2_b.len() != c ||
+        l.qkv_w.len() != 3 * c * c || l.qkv_b.len() != 3 * c || l.proj_w.len() != c * c || l.proj_b.len() != c ||
+        l.lin1_w.len() != 4 * c * c || l.lin1_b.len() != 4 * c || l.lin2_w.len() != 4 * c * c || l.lin2_b.len() != c {
+        fail metal.Error { message: "Invalid SAM block weight lengths" }
+    }
+    let table_side = g.tile
+    if l.rh_t.len() != table_side * g.dim * table_side || l.rw_t.len() != table_side * g.dim * table_side {
+        fail metal.Error { message: "Invalid SAM relative-position tables" }
+    }
+    g.normalize(l.norm1_w.view_of(), l.norm1_b.view_of())?
+    if g.window == 0 {
+        g.linear(g.normed, g.qkv, l.qkv_w.view_of(), l.qkv_b.view_of(), g.work_tokens, c, 3 * c, 0)?
+    } else {
+        g.partition_windows()?
+        g.linear(g.work, g.qkv, l.qkv_w.view_of(), l.qkv_b.view_of(), g.work_tokens, c, 3 * c, 0)?
+    }
+    g.pack_qkv()?
+    g.rh.write_f32(0, l.rh_t.view_of())?
+    g.rw.write_f32(0, l.rw_t.view_of())?
+    g.attend()?
+    g.merge_heads()?
+    if g.window == 0 {
+        g.linear(g.proj, g.state, l.proj_w.view_of(), l.proj_b.view_of(), g.grid_tokens, c, c, 1)?
+    } else {
+        g.linear(g.proj, g.proj_window, l.proj_w.view_of(), l.proj_b.view_of(), g.work_tokens, c, c, 0)?
+        g.unpartition_add()?
+    }
+    g.normalize(l.norm2_w.view_of(), l.norm2_b.view_of())?
+    g.linear(g.normed, g.wide, l.lin1_w.view_of(), l.lin1_b.view_of(), g.grid_tokens, c, 4 * c, 2)?
+    g.linear(g.wide, g.state, l.lin2_w.view_of(), l.lin2_b.view_of(), g.grid_tokens, 4 * c, c, 1)?
+}

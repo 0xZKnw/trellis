@@ -1,6 +1,6 @@
 # Trellis documentation
 
-[Switch to Trellis 3 on macOS](desktop/trellis-v3.md) · [Desktop release history](releases/desktop/README.md)
+[Build Trellis](BUILD_AND_LICENSES.md) · [Move to Blood](MIGRATION.md) · [Desktop release history](releases/desktop/README.md)
 
 An entry point for navigating the repository and its archives. Reports are
 organized by subject; their date, revision, and status matter more than their location.
@@ -15,7 +15,19 @@ organized by subject; their date, revision, and status matter more than their lo
 4. Check each experiment's conditions, failures, limitations, and actual status:
    a prototype or historical result does not necessarily describe the product.
 
-## Directory layout
+## Current implementation
+
+- [Desktop and Workbench](../desktop/README.md)
+- [Engine and conversion](../engine/README.md)
+- [Server](../server/README.md) and [integrations](../integrations/README.md)
+- [Mac validation](PARITY_STATUS.md) and [measurements](research/2026-12-26/nightshift/)
+
+## Project archives and research
+
+The reports below include older implementations. Their model lists, update
+channels and build commands apply to the revisions they document. See the
+[archived sources and evidence](MIGRATION.md#research-and-source-archives)
+for historical paths that no longer exist in the active source tree.
 
 - [Use Trellis with other tools](integrations.md): Continue, Zed, OpenCode and
   the OpenAI SDKs against the local server, with what works today

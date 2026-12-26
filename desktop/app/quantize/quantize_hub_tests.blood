@@ -1,0 +1,188 @@
+namespace trellis
+
+priv const QH_TEST_SHA: str = "0123456789abcdef0123456789abcdef01234567"
+priv const QH_METADATA: str = r#"{"id":"fixture/model","sha":"0123456789abcdef0123456789abcdef01234567","config":{"model_type":"lfm3"},"safetensors":{"parameters":{"BF16":1728801536},"total":1728801536},"siblings":[{"rfilename":"config.json"},{"rfilename":"tokenizer.json"},{"rfilename":"model.safetensors"},{"rfilename":"untrusted.py"}]}"#
+
+test "Quantize Hub checks model family, BF16 count, single shard and repo arguments" {
+    let source = qh_probe(qh_json(QH_METADATA)?, QHWeights { size: 3457635448u64 })?
+    assert wire_text(source, "source") == "fixture/model"
+    assert wire_text(source, "fingerprint") == QH_TEST_SHA
+    assert wire_u64_opt(source, "source_bytes") == .Some(3457635448u64)
+    assert source.get_view("header_checked") is .Some(header) && header.as_bool() == .Some(false)
+    assert !wire_text(source, "reason").is_empty()
+    assert source.get_view("inference_supported") is .Some(engine) && engine.as_bool() == .Some(true)
+    assert source.get_view("conversion_supported") is .Some(ok) && ok.as_bool() == .Some(true)
+    for invalid in [QH_METADATA.replace("lfm3", "lfm2"), QH_METADATA.replace("BF16", "F16"),
+        QH_METADATA.replace("untrusted.py", "model.safetensors.index.json"), QH_METADATA.replace("tokenizer.json", "other"),
+        QH_METADATA.replace("1728801536", "18446744073709551615")] {
+        let v = qh_probe(qh_json(invalid)?, QHWeights {})?
+        assert v.get_view("conversion_supported") is .Some(ok) && ok.as_bool() == .Some(false)
+    }
+    for family in ["qwen4_moe", "muse_glimmer", "nemochonk", "unknown"] {
+        let v = qh_probe(qh_json(QH_METADATA.replace("lfm3", family))?, QHWeights {})?
+        assert v.get_view("inference_supported") is .Some(engine) && engine.as_bool() == .Some(family != "unknown")
+        assert v.get_view("conversion_supported") is .Some(ok) && ok.as_bool() == .Some(false)
+        assert !wire_text(v, "reason").is_empty()
+    }
+    for repo in ["--token/out", "../out", "a/.git", "a/model.git", "a/..", "a/b/c", "a/a\u{0}b", "a/evil;arg", "a/evil name"] {
+        assert !qh_repo(repo)
+    }
+    assert qh_repo("LiquidAI/LFM3-1.7B")
+}
+
+/// Executable doubles run through the production process and transport code.
+/// They deliberately have neither Hub access nor a usable model.
+priv const QH_FAKE_HF: str = r#"#!/bin/sh
+set -eu
+cd "$(dirname "$0")"
+[ "$HF_TOKEN" = "offline-placeholder" ] || exit 21
+case "$*" in *offline-placeholder*) exit 22 ;; esac
+printf '%s\n' "$*" >> calls
+case "$1" in
+    models)
+        if [ "$2" = list ]; then
+            [ "$5" = 0123456789abcdef0123456789abcdef01234567 ] || exit 33
+            printf '%s' '[{"path":"model.safetensors","size":4,"lfs":{"size":4,"sha256":"f9ce02cb1c065f28b520d048bde82025b1162204b023e077cea3434f81c35a96"}}]'
+            exit 0
+        fi
+        [ "$2" = info ] && [ "$3" = fixture/model ] || exit 23
+        case "$5" in
+            private,siblings) cat destination.json ;;
+            *) cat metadata.json ;;
+        esac ;;
+    download)
+        [ "$2" = fixture/model ] && [ "$3" = --revision ] && [ "$4" = 0123456789abcdef0123456789abcdef01234567 ] || exit 24
+        [ "$5" = --cache-dir ] || exit 25
+        case "$*" in *untrusted.py*) exit 26 ;; esac
+        d="$6/models--fixture--model"
+        s="$d/snapshots/$4"
+        mkdir -p "$s" "$d/blobs"
+        if [ -f corrupt ]; then printf xxxx > "$d/blobs/data"; else printf bf16 > "$d/blobs/data"; fi
+        ln -sf ../../blobs/data "$s/model.safetensors"
+        printf '{}' > "$s/config.json"
+        printf '{}' > "$s/tokenizer.json"
+        ;;
+    repos)
+        [ "$2" = create ] && [ "$3" = fixture/model ] && [ "$4" = --private ] || exit 27 ;;
+    upload)
+        [ "$2" = fixture/model ] && [ "$4" = . ] && [ "$5" = --private ] || exit 28
+        [ -f "$3/model-00001-of-00001.safetensors" ] && [ -f "$3/README.md" ] || exit 29
+        [ ! -e "$3/token" ] && [ ! -e "$3/job.json" ] || exit 30
+        if grep -q SECRET "$3/mlxl3_convert_report.json"; then exit 31; fi
+        printf '%s' "$3" > uploaded ;;
+    *) exit 32 ;;
+esac
+"#
+
+priv const QH_FAKE_ENGINE: str = r#"#!/bin/sh
+set -eu
+cd "$(dirname "$0")"
+[ "$1" = quantize ] && ! env | grep -q "^HF_TOKEN=" || exit 41
+cat > request
+case "$(cat request)" in
+    *'"operation":"probe"'*)
+        path=$(/usr/bin/plutil -extract source raw request)
+        [ -f "$path/model.safetensors" ] && [ ! -L "$path/model.safetensors" ] || exit 42
+        printf '{"type":"result","result":{"source":"%s","revision":"local","fingerprint":"safe-local","conversion_supported":true,"header_checked":true}}\n' "$path"
+        ;;
+    *'"operation":"convert"'*)
+        grep -q safe-local request
+        grep -q '"revision":"local"' request
+        grep -q '"bits":5' request
+        touch converted ;;
+    *) exit 43 ;;
+esac
+"#
+
+test "Quantize Hub downloads only at the pinned revision and relays the locally verified source" {
+    provide { MacSys, std.sys.Host, std.os.Libc, std.sys.ProcSys } {
+        let td = std.r#test.TempDir.with_prefix("trellis-quant-hub")?
+        defer td.close_quiet()
+        let (root, hf) = amt_setup(td.path(), QH_FAKE_HF)?
+        let (worker, engine) = amt_setup(root, QH_FAKE_ENGINE)?
+        let hub = QHub { hf, engine, token: "offline-placeholder", cache: "$root/cache" }
+        std.sys.write_text("$root/metadata.json", QH_METADATA)?
+        let meta = qh_info(hub, "fixture/model", QH_FIELDS, "")?
+        assert !registry_exists("$root/cache")
+        let source = std.json.encode<std.json.Value>(qh_probe(meta, qh_weights(hub, meta)?)?)
+        let req = "{\"operation\":\"convert\",\"jobs\":\"$root/jobs\",\"output\":\"$root/out\",\"settings\":{\"bits\":5},\"source\":$source}"
+        let stale = try { let _ = qh_convert(hub, qh_json(req.replace(QH_TEST_SHA, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"))?)?; false }
+            catch { QHubError { .. } => true, _ => ? }
+        assert stale && !registry_exists("$root/cache")
+        std.sys.write_text("$root/corrupt", "yes")?
+        let corrupt = try { let _ = qh_convert(hub, qh_json(req)?)?; false }
+            catch { QHubError { text } => text.contains("SHA-256"), _ => ? }
+        assert corrupt && !registry_exists("$worker/request")
+        std.sys.Fs.remove("$root/corrupt")?
+        assert qh_convert(hub, qh_json(req)?)? == 0u8
+        assert registry_exists("$worker/converted")
+        assert std.sys.Fs.list("$root/jobs")?.is_empty()
+        let calls = mac_read_bounded_str("$root/calls", 4096u64) ?? ""
+        assert calls.contains("download fixture/model --revision $QH_TEST_SHA")
+        assert !calls.contains("offline-placeholder") && !calls.contains("untrusted.py")
+    }
+}
+
+test "Quantize Hub only publishes confirmed completed outputs to empty repositories with matching visibility" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys } {
+        let td = std.r#test.TempDir.with_prefix("trellis-quant-publish")?
+        defer td.close_quiet()
+        let (root, hf) = amt_setup(td.path(), QH_FAKE_HF)?
+        let hub = QHub { hf, engine: "", token: "offline-placeholder", cache: "$root/cache" }
+        let out = "$root/model"
+        std.sys.Fs.create_dir(out)?
+        for file in ["config.json", "model-00001-of-00001.safetensors", "model.safetensors.index.json", "tokenizer.json", "README.md", "token", "job.json"] {
+            std.sys.write_text("$out/$file", "{}")?
+        }
+        std.sys.write_text("$out/quantization_config.json", r#"{"quant_method":"exl3"}"#)?
+        std.sys.write_text("$out/mlxl3_convert_report.json", r#"{"family":"lfm3","status":"complete","codebook":1,"bits":5,"shards":["model-00001-of-00001.safetensors"],"calibration":"SECRET"}"#)?
+        let job = "{\"status\":\"complete\",\"output\":\"$out\"}"
+        let request = "{\"operation\":\"publish\",\"job\":\"$root/job.json\",\"repo\":\"fixture/model\",\"output\":\"$out\",\"private\":true,\"confirm\":true}"
+        for invalid in [job.replace("complete", "running"), job.replace(out, "/another")] {
+            std.sys.write_text("$root/job.json", invalid)?
+            let reject = try { let _ = qh_publish(hub, qh_json(request)?)?; false } catch { QHubError { .. } => true, _ => ? }
+            assert reject && !registry_exists("$root/calls")
+        }
+        std.sys.write_text("$root/job.json", job)?
+        for invalid in [request.replace("true", "false"), request.replace("fixture/model", "--repo/name"), request.replace("private", "other")] {
+            let reject = try { let _ = qh_publish(hub, qh_json(invalid)?)?; false } catch { QHubError { .. } => true, _ => ? }
+            assert reject && !registry_exists("$root/calls")
+        }
+        let dest = r#"{"id":"fixture/model","private":true,"siblings":[{"rfilename":".gitattributes"}]}"#
+        for invalid in [dest.replace("true", "false"), dest.replace(".gitattributes", "README.md")] {
+            std.sys.write_text("$root/destination.json", invalid)?
+            let reject = try { let _ = qh_publish(hub, qh_json(request)?)?; false } catch { QHubError { .. } => true, _ => ? }
+            assert reject && !registry_exists("$root/uploaded")
+        }
+        std.sys.write_text("$root/destination.json", dest)?
+        assert qh_publish(hub, qh_json(request)?)? == 0u8
+        let sent = mac_read_bounded_str("$root/uploaded", 4096u64) ?? ""
+        assert !sent.is_empty() && !registry_exists(sent)
+    }
+}
+
+priv layer QHTestEnv: std.sys.Env {
+    fn var(name: str) -> Option<str> {
+        match name {
+            "HF_HOME" => .Some("/Volumes/Model Data/Hugging Face"),
+            "HF_HUB_CACHE" => .Some("/Volumes/Model Data/Hub"),
+            "HF_TOKEN" => .Some("offline-placeholder"),
+            _ => .None,
+        }
+    }
+    fn var_bytes(_name: str) -> Option<std.bytes.Bytes> { .None }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { Vec.new() }
+    fn arg(_i: u64) -> Option<str> { .None }
+    fn arg_bytes(_i: u64) -> Option<std.bytes.Bytes> { .None }
+    fn hostname() -> str fails { std.sys.IoError } { "offline" }
+}
+
+test "Quantize Hub forwards custom cache paths separately from credentials" {
+    provide { QHTestEnv } {
+        let env: Vec<str> = []
+        qh_environment(mut env)
+        assert env.len() == 2u64
+        assert env[0] == "HF_HOME=/Volumes/Model Data/Hugging Face"
+        assert env[1] == "HF_HUB_CACHE=/Volumes/Model Data/Hub"
+    }
+}

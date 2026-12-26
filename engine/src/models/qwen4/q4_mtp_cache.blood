@@ -1,0 +1,268 @@
+/// Rust-compatible, draft-only Qwen4 projection cache. The normal head is
+/// always available when preparation fails or another writer owns the cache.
+namespace lfm3
+
+const Q4MTP_PROJECTION_ROWS: u64 = 79_616
+const Q4MTP_IO: u64 = 64 * 1024
+
+// Match Rust binary_setting. Inspect bytes so a malformed UTF-8 value cannot
+// silently select the default. The native override takes precedence when set.
+priv fn q4mtp_compact_enabled() -> bool needs { std.sys.Env } fails { metal.Error } {
+    for name in ["TB_QWEN4_MTP_COMPACT", "MLXL3_QWEN4_MTP_COMPACT"] {
+        if std.sys.Env.var_bytes(name) is .Some(value) {
+            if value.view_of() == std.bytes.of_str("0").view_of() { return false }
+            if value.view_of() == std.bytes.of_str("1").view_of() { return true }
+            fail metal.Error { message: "$name must be 0 or 1" }
+        }
+    }
+    true
+}
+
+priv fn q4mtp_projection_root(home: str, models: str) -> Option<str> {
+    let source = if models.is_empty() { "~/Library/Application Support/io.mlxl3.desktop/Models" } else { models.clone() }
+    if source.starts_with("~/") || source == "~" {
+        if home.is_empty() { return .None }
+        source = "${home}${source[1..source.len()]}"
+    }
+    // Rust Path::parent ignores separators and interior dots. Preserve "..":
+    // its meaning can depend on a symlink in the managed model path.
+    let path = if source.starts_with("/") { "/" } else { "" }
+    for part in source.split("/") {
+        if part.is_empty() || (part == "." && !path.is_empty()) { continue }
+        if !path.is_empty() && path != "/" { path.push("/") }
+        path.push(part)
+    }
+    let parent = std.path.parent(path) ?? return .None
+    .Some(std.path.join(parent, "Drafts/qwen4-mtp-q4-v1"))
+}
+
+// Rust hashes the unpadded LF-delimited text but quantizes the padded IDs.
+// Insert the first 25 missing tokens in increasing order for 64-row alignment.
+priv fn q4mtp_vocabulary() -> (Vec<u32>, str) {
+    let encoded = Q4MTP_VOCAB_BITS.replace("\n", "")
+    let bits = std.enc.base64_decode_vec(std.bytes.of_str(encoded), .Standard) ?? return ([], "")
+    if bits.len() * 8 != Q4MD_VOCAB { return ([], "") }
+    let ids = Vec.with_capacity<u32>(Q4MTP_PROJECTION_ROWS)
+    let raw = ""
+    let extra = Q4MTP_PROJECTION_ROWS - 79_591
+    for i in 0..Q4MD_VOCAB {
+        if (bits[i / 8].to_u64() & (1u64 << (i % 8))) != 0 {
+            raw.push_u64(i)
+            raw.push("\n")
+        } else if extra > 0 {
+            extra -= 1
+        } else { continue }
+        ids.push(i.to_u32())
+    }
+    (ids, raw)
+}
+
+fn q4mtp_projection_ids() -> Vec<u32> {
+    let (ids, _) = q4mtp_vocabulary()
+    ids
+}
+
+priv fn q4mtp_projection_metadata(ids: [u32]) -> str {
+    let rows = ids.len()
+    let metadata = "{\"bits\":4,\"group_size\":64,\"input\":2048,\"mode\":\"affine\",\"output\":$rows,\"token_ids\":["
+    for i in 0..rows {
+        if i > 0 { metadata.push(",") }
+        metadata.push_u64(ids[i].to_u64())
+    }
+    metadata.push("]}")
+    metadata
+}
+
+priv fn q4mtp_check_cancel(cancelled: () -> bool) fails { metal.Error } {
+    if cancelled() { fail metal.Error { message: "projection cancelled" } }
+}
+
+// TensorInfo serializes only dtype, shape and shard-relative offsets, in
+// declaration order. The surrounding Rust BTreeMap sorts names lexically.
+priv fn q4mtp_source_key(shards: NanoShards, weights: Weights, raw: str, cancelled: () -> bool)
+    -> str needs { std.sys.Fs, metal.MetalSys } fails { metal.Error } {
+    let hash = std.crypto.Sha256.new()
+    hash.update(std.bytes.of_str("mlxl3-qwen4-mtp-q4-f16-v1").view_of())
+    hash.update(std.bytes.of_str(raw).view_of())
+    let names: Vec<str> = []
+    for name in shards.name_index.keys_view() {
+        if name.starts_with("lm_head.") { names.push(name.clone()) }
+    }
+    names.sort()
+    let buf = std.bytes.Bytes.zeroed(Q4MTP_IO)
+    for name in names {
+        q4mtp_check_cancel(cancelled)?
+        let (fd, start, size) = shards.payload_info(name)?
+        let prefix = ns_read_raw(fd, 0, 8)?
+        let header = safetensors.read_u64_le(prefix.view_of(), 0)
+        if header > safetensors.MAX_HEADER_BYTES || start < 8 + header { fail metal.Error { message: "invalid projection source header" } }
+        let lo = start - 8 - header
+        let hi = lo + size
+        let shape = shards.shape(name)?
+        let dims = describe_shape(shape.view_of()).replace(", ", ",")
+        let dtype = shards.dtype_name(name)?
+        let info = "{\"dtype\":\"$dtype\",\"shape\":$dims,\"data_offsets\":[$lo,$hi]}"
+        hash.update(std.bytes.of_str(name).view_of())
+        hash.update(std.bytes.of_str(info).view_of())
+        let resident = weights.name_index.lookup_str(name)
+        let at = 0u64
+        while at < size {
+            q4mtp_check_cancel(cancelled)?
+            let n = std.num.min<u64>(Q4MTP_IO, size - at)
+            if resident is .Some(index) {
+                let dst = buf.slice_mut(0, n)
+                weights.buffers[index].read(at, mut dst)?
+                hash.update(dst)
+            } else {
+                // Marker and any additional source tensors are not resident.
+                let chunk = ns_read_raw(fd, start + at, n)?
+                hash.update(chunk.view_of())
+            }
+            at += n
+        }
+    }
+    std.enc.hex_32(hash.finish())
+}
+
+priv fn q4mtp_projection_digest(path: str, rows: u64, cancelled: () -> bool)
+    -> str needs { std.sys.Fs } fails { std.sys.IoError, metal.Error } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd)?
+    if !(st.kind is .File) { fail metal.Error { message: "expected a regular projection" } }
+    let reader = q4mtp_open_compact(path, rows)?
+    defer safetensors.Reader.close(move reader)
+    if reader.file_size() != st.len { fail metal.Error { message: "projection changed" } }
+    let hash = std.crypto.Sha256.new()
+    let chunk = std.bytes.Bytes.with_capacity(Q4MTP_IO)
+    let at = 0u64
+    while at < st.len {
+        q4mtp_check_cancel(cancelled)?
+        chunk.clear()
+        let n = std.sys.Fs.read_at(fd, at, std.num.min<u64>(Q4MTP_IO, st.len - at), mut chunk)?
+        if n == 0 { fail metal.Error { message: "truncated projection" } }
+        hash.update(chunk.view_of())
+        at += n
+    }
+    std.enc.hex_32(hash.finish())
+}
+
+priv fn q4mtp_cache_matches(dir: str, rows: u64, expected: str, cancelled: () -> bool)
+    -> bool needs { std.sys.Fs } fails { std.sys.IoError, metal.Error } {
+    if !(std.sys.Fs.lstat(dir)?.kind is .Dir) { return false }
+    let meta = std.sys.Fs.read_regular_bounded_nofollow("$dir/draft_head_q4.json", expected.len())?
+    if meta.view_of() != std.bytes.of_str(expected).view_of() { return false }
+    let digest = std.sys.Fs.read_regular_bounded_nofollow("$dir/projection.sha256", 64)?
+    if digest.len() != 64 { return false }
+    let got = q4mtp_projection_digest("$dir/draft_head_q4.safetensors", rows, cancelled)?
+    digest.view_of() == std.bytes.of_str(got).view_of()
+}
+
+priv fn q4mtp_lock(fd: std.os.Fd, wait_ns: u64, cancelled: () -> bool)
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, metal.Error } {
+    let start = std.perf.now_ns()
+    loop {
+        q4mtp_check_cancel(cancelled)?
+        let held = try { std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?; true } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => false,
+            other => fail other,
+        }
+        if held { return }
+        if std.perf.now_ns() - start >= wait_ns { fail metal.Error { message: "projection cache busy" } }
+        std.time.sleep(std.time.nanos(20_000_000))
+    }
+}
+
+// A prior cache may be missing one of its three artifacts. Never displace
+// a directory of unknown origin, a link, or a cache containing unrelated data.
+priv fn q4mtp_managed_projection(dir: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !(std.sys.Fs.lstat(dir)?.kind is .Dir) { return false }
+    let listing = std.sys.Fs.list_lossless(dir)?
+    if !listing.invalid.is_empty() || listing.entries.len() < 2 { return false }
+    for entry in listing.entries {
+        if !(entry.kind is .File) || (entry.name != "draft_head_q4.safetensors"
+            && entry.name != "draft_head_q4.json" && entry.name != "projection.sha256") { return false }
+    }
+    true
+}
+
+priv fn q4mtp_clean_projection(dir: str) needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(dir) ?? return
+    if !(st.kind is .Dir) { return }
+    for name in ["draft_head_q4.safetensors", "draft_head_q4.json", "projection.sha256"] {
+        std.sys.Fs.remove("$dir/$name") ?? ()
+    }
+    std.sys.Fs.remove(dir) ?? () // Only an empty directory, never recursive.
+}
+
+// A rename can replace a staged file while its old descriptor is still read.
+priv fn q4mtp_staged_files(dir: str) -> [std.sys.Stat; 3] needs { std.sys.Fs } fails { std.sys.IoError } {
+    [std.sys.Fs.lstat("$dir/draft_head_q4.safetensors")?,
+     std.sys.Fs.lstat("$dir/draft_head_q4.json")?,
+     std.sys.Fs.lstat("$dir/projection.sha256")?]
+}
+
+priv fn q4mtp_cached_projection(root: str, key: str, ids: [u32], wait_ns: u64, cancelled: () -> bool,
+    build: (str, () -> bool) -> () fails E)
+    -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, metal.Error, E } {
+    if key.len() != 64 || !std.enc.is_lower_hex(key) || ids.is_empty() || ids.len() >= Q4MD_VOCAB {
+        fail metal.Error { message: "invalid projection key or row count" }
+    }
+    q4mtp_check_cancel(cancelled)?
+    std.sys.Fs.make_dir_all(root)?
+    let dest = "$root/$key"
+    let lock = std.sys.Fs.open("$dest.lock", .ReadWriteCreateNoFollow)?
+    defer std.sys.Fs.close_quiet(move lock)
+    if !(std.sys.Fs.stat_fd(lock)?.kind is .File) { fail metal.Error { message: "invalid projection lock" } }
+    q4mtp_lock(lock, wait_ns, cancelled)?
+    let meta = q4mtp_projection_metadata(ids)
+    if q4mtp_cache_matches(dest, ids.len(), meta, cancelled) ?? false { return dest }
+    q4mtp_check_cancel(cancelled)?
+    let replacing = std.sys.Fs.exists(dest)?
+    if replacing && !q4mtp_managed_projection(dest)? { fail metal.Error { message: "unmanaged projection directory" } }
+    let (pid, nonce) = std.sys.Fs.temp_seed(key)
+    let stage = "$root/.projection-$pid-$nonce"
+    std.sys.Fs.create_dir_mode(stage, 0o700u32)?
+    let staged = true
+    defer { if staged { q4mtp_clean_projection(stage) } }
+    let file = "$stage/draft_head_q4.safetensors"
+    build(file, cancelled)?
+    q4mtp_check_cancel(cancelled)?
+    let digest = q4mtp_projection_digest(file, ids.len(), cancelled)?
+    std.sys.write_text("$stage/projection.sha256", digest)?
+    std.sys.write_text("$stage/draft_head_q4.json", meta)?
+    // Match Rust valid_cache(stage) before the final cancellation point.
+    let files = q4mtp_staged_files(stage)?
+    let valid = q4mtp_cache_matches(stage, ids.len(), meta, cancelled)?
+    q4mtp_check_cancel(cancelled)?
+    if !valid || q4mtp_staged_files(stage)? != files {
+        fail metal.Error { message: "invalid staged projection" }
+    }
+    // Keep an invalid old entry until the complete replacement is ready.
+    // Atomic exchange moves that old entry into the disposable staging slot.
+    if replacing {
+        if !q4mtp_managed_projection(dest)? { fail metal.Error { message: "projection directory changed" } }
+        std.sys.Fs.exchange(stage, dest)?
+    } else {
+        if std.sys.Fs.exists(dest)? { fail metal.Error { message: "projection directory appeared" } }
+        std.sys.Fs.rename(stage, dest)?
+        staged = false
+    }
+    dest
+}
+
+priv fn q4mtp_prepare_compact(dev: metal.Device, queue: metal.Queue, bank: MoeBank, wait_ns: u64, cancelled: () -> bool)
+    -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc, metal.MetalSys } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let models = std.sys.Env.var("MLXL3_MODELS_DIR") ?? ""
+    let root = q4mtp_projection_root(home, models) ?? return .None
+    if cancelled() || bank.shards.name_index.contains_str("lm_head.bias") { return .None }
+    if bank.shards.name_index.contains_str("lm_head.mul1") == bank.shards.name_index.contains_str("lm_head.mcg") { return .None }
+    let (ids, raw) = q4mtp_vocabulary()
+    if ids.len() != Q4MTP_PROJECTION_ROWS { return .None }
+    let key = q4mtp_source_key(bank.shards, bank.weights, raw, cancelled) ?? return .None
+    let dest = q4mtp_cached_projection(root, key, ids.view_of(), wait_ns, cancelled) { path, check =>
+        q4mtp_write_projection(dev, queue, bank, ids.view_of(), path, check)?
+    } ?? return .None
+    .Some(dest)
+}

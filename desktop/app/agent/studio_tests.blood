@@ -1,0 +1,146 @@
+namespace trellis
+
+test "Review guards stale changes, makes private revisions and applies only after confirmation" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("trellis-studio")?
+        defer td.close_quiet()
+        let root = "${td.path()}/root"
+        std.sys.Fs.make_dir_all("$root/sub")?
+        let file = "$root/sub/test.md"
+        std.sys.write_text(file, "first\n")?
+        let s = App { store_path: "${td.path()}/workspace.json", active: 0, project: root.clone() }
+        s.projects.push(root.clone())
+        s.tasks = [Task { id: "original", project: root.clone(), allowed_tools: ["bash"], turns: [Turn { role: "user", content: "Hi" }] }]
+        studio_action(mut s, "studio_open", "")
+        assert s.studio.path == "sub/test.md" && s.studio.id == "v1"
+        std.sys.write_text(file, "second\n")?
+        s.tasks[0].turns.push(Turn { role: "assistant", content: "Answer" })
+        studio_action(mut s, "studio_save", "")
+        assert s.studio.diff.contains("-first") && s.studio.diff.contains("+second")
+        studio_action(mut s, "studio_id", "v1")
+        studio_action(mut s, "studio_restore", "")
+        assert std.sys.Fs.read_text(file)? == "second\n"
+        std.sys.write_text(file, "external\n")?
+        studio_action(mut s, "studio_confirm", "")
+        assert std.sys.Fs.read_text(file)? == "external\n" && !s.studio.notice.is_empty()
+        studio_action(mut s, "studio_id", "v1")
+        studio_action(mut s, "studio_fork", "")
+        assert s.project != root && s.tasks.len() == 2 && s.tasks[1].turns.len() == 1
+        assert s.allowed_tools.is_empty() && s.tasks[1].allowed_tools.is_empty()
+        assert std.sys.Fs.read_text("${s.project}/sub/test.md")? == "first\n"
+        studio_action(mut s, "studio_open", "")
+        assert s.studio.source == root
+        s.studio.replacement = .Some(std.bytes.of_str("edited\n"))
+        s.studio.pending = "edit"
+        studio_action(mut s, "studio_confirm", "")
+        assert std.sys.Fs.read_text("${s.project}/sub/test.md")? == "edited\n"
+        studio_action(mut s, "studio_apply", "")
+        assert std.sys.Fs.read_text(file)? == "external\n"
+        studio_action(mut s, "studio_confirm", "")
+        assert std.sys.Fs.read_text(file)? == "edited\n"
+        assert agent_checkpoint_read_text(agent_store_base_for(s), "original", "v3", "sub/test.md") == .Some("external\n")
+        assert studio_live_hash(root, "../escape").is_empty()
+    }
+}
+
+test "Studio ZIP exports only verified revision files and discards a corrupt export" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("trellis-studio-zip")?
+        defer td.close_quiet()
+        let root = "${td.path()}/project"
+        let output = "${td.path()}/export folder"
+        std.sys.Fs.make_dir_all("$root/sub")?
+        std.sys.Fs.make_dir_all(output)?
+        std.sys.write_text("$root/sub/test.md", "saved text\n")?
+        std.sys.write_text("$root/note.txt", "deleted later\n")?
+        std.sys.write_text("$root/.env", "private\n")?
+        let s = App { store_path: "${td.path()}/workspace.json", active: 0, project: root.clone() }
+        s.projects.push(root.clone())
+        s.tasks = [Task { id: "original", project: root.clone() }]
+        studio_action(mut s, "studio_open", "")
+        assert s.studio.id == "v1"
+        std.sys.Fs.remove("$root/note.txt")?
+        std.sys.write_text("$root/sub/test.md", "changed on disk\n")?
+        std.sys.write_text("$root/private.txt", "created later\n")?
+        studio_action(mut s, "studio_save", "")
+        assert s.studio.id == "v2"
+        studio_action(mut s, "studio_id", "v1")
+        let saved = agent_store_files_dir(agent_store_base_for(s), s.history_task, "v1")
+        std.sys.write_text("$saved/untracked.txt", "outside manifest\n")?
+        let .Some(zip) = studio_export_into(s, output) else { assert false; return }
+        assert zip.starts_with("$output/Trellis-v1-") && zip.ends_with(".zip")
+        let list = std.sys.command("/usr/bin/unzip")
+        list.args = ["-Z1", zip.clone()]
+        list.stdout = .Capture
+        let names = std.sys.Process.run(list)?.stdout.trim().split("\n")
+        assert names.len() == 3u64 && names.contains("sub/") && names.contains("sub/test.md") && names.contains("note.txt")
+        for file in ["note.txt", "sub/test.md"] {
+            let read = std.sys.command("/usr/bin/unzip")
+            read.args = ["-p", zip.clone(), file.clone()]
+            read.stdout = .Capture
+            let expected = if file == "note.txt" { "deleted later\n" } else { "saved text\n" }
+            assert std.sys.Process.run(read)?.stdout == expected
+        }
+        assert std.sys.Fs.read_text("$root/sub/test.md")? == "changed on disk\n"
+        std.sys.write_text("$saved/sub/test.md", "bad bytes!\n")?
+        assert studio_export_into(s, output).is_none()
+        assert std.sys.Fs.list(output)?.len() == 1u64 && std.sys.Fs.exists(zip)?
+    }
+}
+
+test "Plan handoff never sends, overwrites another draft or imports tools" {
+    for flags in 0..32u64 {
+        let busy = flags & 1u64 != 0
+        let blocked = flags & 2u64 != 0
+        let existing = flags & 4u64 != 0
+        let home = flags & 8u64 != 0
+        let interrupted = flags & 16u64 != 0
+        let s = App { active: 0, busy, readonly: blocked, tasks: [Task { id: "t" }], allowed_tools: ["bash"] }
+        if existing { s.draft = "keep" }
+        if home { s.home_draft = "original" }
+        handoff_prepare(mut s)
+        if busy || blocked || existing {
+            assert !s.plan_draft && s.active == 0
+            if existing { assert s.draft == "keep" }
+            continue
+        }
+        assert s.plan_draft && !s.draft.is_empty()
+        s.tasks[0].turns = [Turn { role: "user", plan: true, content: s.draft.clone() }, Turn { role: "assistant", content: "summary", interrupted }]
+        s.draft = ""
+        handoff_prepare(mut s)
+        if home || interrupted { assert s.active == 0 && s.draft != "summary" }
+        else { assert s.active == -1 && s.draft == "summary" && s.plan_draft && s.allowed_tools.is_empty() }
+        if home { assert s.home_draft == "original" }
+        assert s.tasks.len() == 1 && !s.busy
+    }
+}
+
+test "File drops use the original destination and respect busy and read-only state" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("trellis-drop")?
+        defer td.close_quiet()
+        let path = td.join("sample.txt")?
+        std.sys.write_text(path, "dropped text")?
+        for mask in 0..16u64 {
+            let s = App { page: "agent", busy: mask & 1u64 != 0, readonly: mask & 2u64 != 0 }
+            if mask & 4u64 != 0 { s.overlay = "studio" }
+            if mask & 8u64 != 0 { s.page = "images"; s.image.tab = "svg" }
+            drop_accept(mut s, 1u32, path)
+            assert s.draft.contains("dropped text") == (mask == 0u64)
+            if mask == 0u64 { assert s.home_draft == s.draft && !s.busy && !has_task(s) }
+        }
+    }
+}
+
+test "Handoff preserves home Plan and guards oversized answers" {
+    let s = App { active: 0, home_plan: true, tasks: [Task { id: "handoff", turns: [
+        Turn { role: "user", plan: true, content: HANDOFF_EN },
+        Turn { role: "assistant", content: "ready" },
+    ] }] }
+    handoff_prepare(mut s)
+    assert s.active == 0 && s.home_plan && s.draft.is_empty()
+    s.home_plan = false
+    for _ in 0..8192u64 { s.tasks[0].turns[1].content.push("12345678") }
+    handoff_prepare(mut s)
+    assert s.active == 0 && s.draft.is_empty() && !s.error.is_empty()
+}

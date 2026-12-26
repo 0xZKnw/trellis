@@ -1,0 +1,873 @@
+/// Isolated CPU-only tests for `Transport` (pipes and a fake child only).
+/// Requires `ffi: Ffi { symbols: [] }` in the package manifest; each test wires
+/// `provide { std.sys.Host, std.sys.ProcSys, std.os.Libc }`.
+namespace trellis
+
+/// CPU-only fake bridge used to exercise the process transport without any model,
+/// Metal device, GPU, window or inference. The behavior is selected by the script's
+/// own filename (`fake <mode>.py`); model/draft/context arguments are only observed.
+priv const FAKE_BRIDGE: str = r#"#!/usr/bin/env python3
+import json, os, signal, subprocess, sys, time
+
+def emit(text):
+    sys.stdout.write(text + "\n")
+    sys.stdout.flush()
+
+def main():
+    mode = os.path.basename(sys.argv[0])
+    if mode.startswith("fake ") and mode.endswith(".py"):
+        mode = mode[5:-3]
+    args = sys.argv[1:]
+    context = ""
+    draft = ""
+    i = 2
+    while i < len(args):
+        if args[i] == "--context-length" and i + 1 < len(args):
+            context = args[i + 1]
+            i += 2
+        elif args[i] == "--dflash2" and i + 1 < len(args):
+            draft = args[i + 1]
+            i += 2
+        else:
+            i += 1
+    if draft == "":
+        draft = os.environ.get("TRELLIS_BLOOD_DFLASH2", "")
+    if mode == "args":
+        sys.stdout.write("ARGS|" + "|".join(args) + "|CTX|" + context + "|DRAFT|" + draft + "\n")
+        sys.stdout.flush()
+    elif mode == "env":
+        emit("ENV|" + os.environ.get("TRELLIS_BLOOD_DFLASH2", "__unset__") + "|" + os.environ.get("TRELLIS_BLOOD_SERVER_TOKEN", "__unset__"))
+    elif mode == "cacheenv":
+        names = ("MLXL3_MODELS_DIR", "MLXL3_QWEN4_MTP_COMPACT", "TB_QWEN4_MTP_COMPACT")
+        secret = ("HF_TOKEN", "TRELLIS_TEST_FLAG", "TB_QWEN4_MTP_COMPACT_TEST", "MLXL3_MODELS_DIR_TOKEN")
+        token = os.environ.get("TRELLIS_BLOOD_SERVER_TOKEN")
+        origin = "server" if token == "explicit" else ("none" if token is None else "leak")
+        home = "profile" if os.environ.get("HOME") == os.path.dirname(sys.argv[0]) else "other"
+        emit("leak" if any(k in os.environ for k in secret) else
+             "|".join([home, origin] + [os.environ.get(k, "-") for k in names]))
+    elif mode == "die":
+        sys.exit(7)
+    elif mode == "partial":
+        sys.stdout.write("PARTIAL-NO-NEWLINE")
+        sys.stdout.flush()
+        sys.exit(0)
+    elif mode == "stubborn":
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        with open(draft + ".tmp", "w") as handle:
+            handle.write(str(os.getpid()))
+        os.replace(draft + ".tmp", draft)
+        while True:
+            time.sleep(0.05)
+    elif mode == "cancel":
+        state = {"cancelled": False}
+        def on_usr1(signum, frame):
+            state["cancelled"] = True
+        signal.signal(signal.SIGUSR1, on_usr1)
+        emit('{"type":"ready"}')
+        for raw in sys.stdin:
+            line = raw.strip()
+            if line == "generate":
+                state["cancelled"] = False
+                # One write puts a second delta ahead of the stop acknowledgement.
+                emit("STARTED\nDELTA|0\nDELTA|1")
+                n = 2
+                while not state["cancelled"]:
+                    emit("DELTA|%d" % n)
+                    n += 1
+                    time.sleep(0.004)
+                emit("CANCELLED|%d" % n)
+            elif line == "ping":
+                emit("PONG")
+    elif mode == "slowready":
+        state = {"early": False, "after": False, "ready": False}
+        def on_usr1_slow(signum, frame):
+            if state["ready"]:
+                state["after"] = True
+            else:
+                state["early"] = True
+        signal.signal(signal.SIGUSR1, on_usr1_slow)
+        time.sleep(0.15)
+        state["ready"] = True
+        emit('{"type":"ready"}')
+        for raw in sys.stdin:
+            if raw.strip() == "check":
+                if state["early"]:
+                    emit("EARLY")
+                elif state["after"]:
+                    emit("AFTER")
+                else:
+                    emit("CLEAN")
+    elif mode == "graceful":
+        def on_term_graceful(signum, frame):
+            try:
+                with open(draft, "w") as handle:
+                    handle.write("term")
+            except Exception:
+                pass
+            os._exit(143)
+        signal.signal(signal.SIGTERM, on_term_graceful)
+        emit("READY")
+    elif mode == "fatalgrace":
+        with open(draft + ".pid.tmp", "w") as handle:
+            handle.write(str(os.getpid()))
+        os.replace(draft + ".pid.tmp", draft + ".pid")
+        emit("READY")
+    elif mode == "serverterm":
+        state = {"count": 0}
+        child_code = (
+            "import signal, sys, time\n"
+            "def hit(signum, frame):\n"
+            "    open(sys.argv[1], 'w').write('grandchild-term')\n"
+            "    sys.exit(0)\n"
+            "signal.signal(signal.SIGTERM, hit)\n"
+            "time.sleep(30)\n"
+        )
+        child = subprocess.Popen([sys.executable, "-c", child_code, draft + ".grandchild-term"])
+        def on_term_server(signum, frame):
+            state["count"] += 1
+            if state["count"] == 1:
+                time.sleep(0.05)
+                try:
+                    os.kill(child.pid, signal.SIGKILL)
+                    child.wait()
+                except Exception:
+                    pass
+                with open(draft, "w") as handle:
+                    handle.write("server-clean")
+                os._exit(0)
+        signal.signal(signal.SIGTERM, on_term_server)
+        with open(draft + ".pids", "w") as handle:
+            handle.write(str(os.getpid()) + " " + str(child.pid))
+        with open(draft + ".ready", "w") as handle:
+            handle.write("ready")
+        while True:
+            time.sleep(0.05)
+    elif mode == "serverstub":
+        state = {"count": 0}
+        def on_term_stub(signum, frame):
+            state["count"] += 1
+            if state["count"] >= 2:
+                with open(draft, "w") as handle:
+                    handle.write("group-term")
+                os._exit(0)
+        signal.signal(signal.SIGTERM, on_term_stub)
+        with open(draft + ".ready", "w") as handle:
+            handle.write("ready")
+        while True:
+            time.sleep(0.05)
+    elif mode == "gate":
+        emit("READY")
+    if mode in ("die", "partial", "stubborn", "cancel", "slowready", "serverterm", "serverstub"):
+        return
+    for raw in sys.stdin:
+        line = raw.rstrip("\n")
+        if mode == "echo":
+            emit("ECHO|" + line)
+        elif mode == "multi":
+            if line == "go":
+                sys.stdout.write("a\nb\n\nc\r\n")
+                sys.stdout.flush()
+        elif mode == "chunked":
+            sys.stdout.write("PART|hé")
+            sys.stdout.flush()
+            time.sleep(0.03)
+            sys.stdout.write("llo ✓\n")
+            sys.stdout.flush()
+        elif mode == "gate":
+            while not os.path.exists(draft):
+                time.sleep(0.003)
+            emit("ECHO|" + line)
+        elif mode == "bigline":
+            if line == "go":
+                emit("LONG|" + ("z" * 300000))
+        elif mode == "flood":
+            if line == "go":
+                sys.stdout.write("".join("N|%d\n" % k for k in range(2000)))
+                sys.stdout.flush()
+        elif mode == "big":
+            sys.stdout.write(("x" * 8000001) + "\n")
+            sys.stdout.flush()
+        elif mode == "utf8":
+            sys.stdout.buffer.write(b"\xff\xfe\n")
+            sys.stdout.buffer.flush()
+        elif mode == "crlf":
+            if line == "go":
+                sys.stdout.write("one\r\ntwo\n")
+                sys.stdout.flush()
+        elif mode == "exit-on":
+            if line == "boom":
+                sys.exit(3)
+            emit("ECHO|" + line)
+        elif mode == "fatalgrace":
+            sys.stdout.buffer.write(b"\xff\xfe\n")
+            sys.stdout.buffer.flush()
+    if mode == "graceful":
+        chunk = "BYE|" + ("y" * 100) + "\n"
+        for _ in range(20000):
+            sys.stdout.write(chunk)
+        sys.stdout.flush()
+        with open(draft, "w") as handle:
+            handle.write("finished")
+    elif mode == "fatalgrace":
+        time.sleep(0.05)
+        with open(draft + ".done", "w") as handle:
+            handle.write("finished")
+
+try:
+    main()
+except (BrokenPipeError, KeyboardInterrupt):
+    try:
+        os._exit(0)
+    except Exception:
+        pass
+except Exception as exc:
+    sys.stderr.write("fake-bridge-error: %r\n" % (exc,))
+    try:
+        os._exit(1)
+    except Exception:
+        pass
+"#
+
+priv fn make_fake(dir: str, mode: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(dir, "fake ${mode}.py")
+    std.sys.write_text(path, FAKE_BRIDGE)?
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, 0o755u32)?
+    path
+}
+
+priv fn nap(ns: i64) needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.Duration { ns: ns })
+}
+
+priv fn wait_line(mut t: Transport, attempts: u64) -> Option<str> needs { std.sys.Clock, std.os.Libc, std.sys.ProcSys } {
+    let i: u64 = 0u64
+    while i < attempts {
+        if transport_poll(mut t) is .Some(line) {
+            return .Some(line)
+        }
+        nap(2_000_000i64)
+        i += 1u64
+    }
+    .None
+}
+
+/// Polls until the transport stops running; used for exit and abort tests.
+priv fn wait_stopped(mut t: Transport, attempts: u64) -> bool needs { std.sys.Clock, std.os.Libc, std.sys.ProcSys } {
+    let i: u64 = 0u64
+    while i < attempts {
+        let _ = transport_poll(mut t)
+        if !t.running {
+            return true
+        }
+        nap(2_000_000i64)
+        i += 1u64
+    }
+    false
+}
+
+priv fn wait_file(path: str, attempts: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let i: u64 = 0u64
+    while i < attempts {
+        if std.sys.Fs.exists(path) ?? false {
+            return true
+        }
+        nap(2_000_000i64)
+        i += 1u64
+    }
+    false
+}
+
+test "default transport is closed and close is idempotent" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        let t = Transport {}
+        assert !t.running
+        assert t.error.len() == 0u64
+        transport_close(mut t)
+        transport_close(mut t)
+        assert !t.running
+        assert t.error.len() == 0u64
+        assert transport_poll(mut t) is .None
+    }
+}
+
+test "open rejects empty arguments and missing engine without running" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        let t = Transport {}
+        defer transport_close(mut t)
+        assert !transport_open(mut t, "", "/model", "", 2048u64)
+        assert !t.running && t.error.len() > 0u64
+        assert !transport_open(mut t, "/engine", "", "", 2048u64)
+        assert !t.running && t.error.len() > 0u64
+        assert !transport_open(mut t, "/nonexistent/lfm3_blood", "/model", "", 2048u64)
+        assert !t.running && t.error.contains("cannot start engine")
+        assert !transport_send(mut t, "{}")
+        assert !t.running
+        assert transport_poll(mut t) is .None
+    }
+}
+
+test "argv is forwarded without a shell and draft/context follow the bridge CLI" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("trellis_transport_args")?
+        let root = td.path()
+        defer td.close_quiet()
+        let engine = make_fake(root, "args")?
+        let t = Transport {}
+        defer transport_close(mut t)
+        let injected = std.path.join(root, "injected")
+        let model = "$$(touch $injected) ; echo pwned ' \" & |"
+        let draft = std.path.join(root, "draft model dir")
+        assert transport_open(mut t, engine, model, draft, 4096u64)
+        let line = wait_line(mut t, 1000) ?? ""
+        let expected = "ARGS|bridge|${model}|--context-length|4096|--dflash2|${draft}|CTX|4096|DRAFT|${draft}"
+        assert line == expected
+        assert !(std.sys.Fs.exists(injected) ?? false)
+        assert t.running
+        transport_close(mut t)
+        assert transport_open(mut t, engine, "model-without-draft", "", 2048u64)
+        let line2 = wait_line(mut t, 1000) ?? ""
+        assert line2 == "ARGS|bridge|model-without-draft|--context-length|2048|CTX|2048|DRAFT|"
+        assert t.running
+    }
+}
+
+test "echo preserves UTF-8, spaces and quotes; replaying open is rejected while live" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("trellis_transport_echo")?
+        let root = td.path()
+        defer td.close_quiet()
+        let engine = make_fake(root, "echo")?
+        let t = Transport {}
+        defer transport_close(mut t)
+        assert transport_open(mut t, engine, "m", "", 2048u64)
+        let first = r#"{"type":"generate","text":"bonjour éàü ✓ \"quoted\" \\ slash"}"#
+        let second = "  two leading spaces  "
+        assert transport_send(mut t, first)
+        assert transport_send(mut t, second)
+        let a = wait_line(mut t, 1000) ?? ""
+        let b = wait_line(mut t, 1000) ?? ""
+        assert a == "ECHO|${first}"
+        assert b == "ECHO|${second}"
+        assert transport_poll(mut t) is .None
+        assert !transport_open(mut t, engine, "other", "", 1u64)
+        assert t.running
+        assert t.error.contains("already running")
+        assert transport_send(mut t, "still-alive")
+        let c = wait_line(mut t, 1000) ?? ""
+        assert c == "ECHO|still-alive"
+    }
+}
+
+test "pipelined lines, empty lines, CRLF and chunked writes" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("trellis_transport_frame")?
+        let root = td.path()
+        defer td.close_quiet()
+        let t = Transport {}
+        defer transport_close(mut t)
+        let multi = make_fake(root, "multi")?
+        assert transport_open(mut t, multi, "m", "", 2048u64)
+        assert transport_send(mut t, "go")
+        assert (wait_line(mut t, 1000) ?? "") == "a"
+        assert (wait_line(mut t, 1000) ?? "") == "b"
+        assert (wait_line(mut t, 1000) ?? "") == ""
+        assert (wait_line(mut t, 1000) ?? "") == "c"
+        assert transport_poll(mut t) is .None
+        assert t.running
+        transport_close(mut t)
+        let chunked = make_fake(root, "chunked")?
+        assert transport_open(mut t, chunked, "m", "", 2048u64)
+        assert transport_send(mut t, "start")
+        assert (wait_line(mut t, 1000) ?? "") == "PART|héllo ✓"
+        transport_close(mut t)
+        let crlf = make_fake(root, "crlf")?
+        assert transport_open(mut t, crlf, "m", "", 2048u64)
+        assert transport_send(mut t, "go")
+        assert (wait_line(mut t, 1000) ?? "") == "one"
+        assert (wait_line(mut t, 1000) ?? "") == "two"
+        assert t.running
+    }
+}
+
+test "long response line is assembled across non-blocking polls" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("trellis_transport_long")?
+        let root = td.path()
+        defer td.close_quiet()
+        let t = Transport {}
+        defer transport_close(mut t)
+        assert transport_open(mut t, make_fake(root, "bigline")?, "m", "", 2048u64)
+        assert transport_send(mut t, "go")
+        let line = wait_line(mut t, 4000) ?? ""
+        assert line.len() == 300005u64
+        assert line.starts_with("LONG|")
+        assert line.ends_with("zzzz")
+        assert t.running
+    }
+}
+
+test "flood of lines is delivered without loss and in order" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("trellis_transport_flood")?
+        let root = td.path()
+        defer td.close_quiet()
+        let t = Transport {}
+        defer transport_close(mut t)
+        assert transport_open(mut t, make_fake(root, "flood")?, "m", "", 2048u64)
+        assert transport_send(mut t, "go")
+        for i in 0..2000u64 {
+            let got = wait_line(mut t, 1000) ?? "missing"
+            assert got == "N|${i}"
+        }
+        assert transport_poll(mut t) is .None
+        assert t.running
+    }
+}
+
+test "backpressure bounds the outbound queue, drops nothing and clears when drained" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("trellis_transport_bp")?
+        let root = td.path()
+        defer td.close_quiet()
+        let gate = std.path.join(root, "gate-open")
+        let t = Transport {}
+        defer transport_close(mut t)
+        assert transport_open(mut t, make_fake(root, "gate")?, "m", gate, 2048u64)
+        assert (wait_line(mut t, 1000) ?? "") == "READY"
+        let filler = ""
+        for _ in 0..32000u64 {
+            filler.push("x")
+        }
+        let n: u64 = 0u64
+        while n < 2000u64 {
+            let line = "B|${n}|${filler}"
+            if !transport_send(mut t, line) {
+                break
+            }
+            n += 1u64
+        }
+        assert n > 0u64
+        assert n < 2000u64
+        assert t.running
+        assert t.error.contains("backpressured")
+        let rejected = "B|${n}|${filler}"
+        assert !transport_send(mut t, rejected)
+        assert t.running
+        std.sys.write_text(gate, "open")?
+        for i in 0..n {
+            let got = wait_line(mut t, 4000) ?? "missing"
+            assert got == "ECHO|B|${i}|${filler}"
+        }
+        assert transport_poll(mut t) is .None
+        assert t.error.len() == 0u64
+        assert t.running
+        assert transport_send(mut t, rejected)
+        assert (wait_line(mut t, 2000) ?? "") == "ECHO|B|${n}|${filler}"
+    }
+}
+
+test "send rejects embedded LF and NUL" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("trellis_transport_send")?
+        let root = td.path()
+        defer td.close_quiet()
+        let t = Transport {}
+        defer transport_close(mut t)
+        assert transport_open(mut t, make_fake(root, "echo")?, "m", "", 2048u64)
+        assert !transport_send(mut t, "two\nlines")
+        assert t.error.len() > 0u64
+        assert !transport_send(mut t, "nul\0inside")
+        assert t.running
+        assert transport_poll(mut t) is .None
+        assert transport_send(mut t, "clean")
+        assert (wait_line(mut t, 1000) ?? "") == "ECHO|clean"
+        assert t.error.len() == 0u64
+    }
+}
+
+test "SIGUSR1 cancels the current generation and the engine remains usable" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("trellis_transport_cancel")?
+        let root = td.path()
+        defer td.close_quiet()
+        let t = Transport {}
+        defer transport_close(mut t)
+        assert transport_open(mut t, make_fake(root, "cancel")?, "m", "", 2048u64)
+        assert (wait_line(mut t, 1000) ?? "") == "{\"type\":\"ready\"}"
+        assert transport_send(mut t, "generate")
+        assert (wait_line(mut t, 1000) ?? "") == "STARTED"
+        assert (wait_line(mut t, 1000) ?? "") == "DELTA|0"
+        transport_cancel(mut t)
+        // SIGUSR1 cannot retract output already queued in the pipe. Drain only
+        // consecutive deltas and require the matching final count within one
+        // polling budget, even if the child never stops emitting.
+        let count = 1u64
+        let cancelled = false
+        for _ in 0..1000u64 {
+            if transport_poll(mut t) is .Some(line) {
+                if line == "CANCELLED|$count" { cancelled = true; break }
+                assert line == "DELTA|$count"
+                count += 1u64
+            } else { nap(2_000_000i64) }
+        }
+        assert cancelled && count >= 2u64
+        assert t.running
+        assert t.error.len() == 0u64
+        assert transport_send(mut t, "ping")
+        assert (wait_line(mut t, 1000) ?? "") == "PONG"
+        transport_cancel(mut t)
+        assert t.running
+        assert transport_send(mut t, "ping")
+        assert (wait_line(mut t, 1000) ?? "") == "PONG"
+    }
+}
+
+test "unexpected engine exit is reported and reaped" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("trellis_transport_exit")?
+        let root = td.path()
+        defer td.close_quiet()
+        let t = Transport {}
+        defer transport_close(mut t)
+        assert transport_open(mut t, make_fake(root, "die")?, "m", "", 2048u64)
+        assert wait_stopped(mut t, 1000)
+        assert !t.running
+        assert t.error.contains("status 7")
+        assert transport_poll(mut t) is .None
+        assert !transport_send(mut t, "{}")
+        transport_close(mut t)
+        assert transport_open(mut t, make_fake(root, "exit-on")?, "m", "", 2048u64)
+        assert transport_send(mut t, "ok")
+        assert (wait_line(mut t, 1000) ?? "") == "ECHO|ok"
+        assert transport_send(mut t, "boom")
+        assert wait_stopped(mut t, 1000)
+        assert !t.running
+        assert t.error.contains("status 3")
+    }
+}
+
+test "partial trailing line at EOF is an error" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("trellis_transport_partial")?
+        let root = td.path()
+        defer td.close_quiet()
+        let t = Transport {}
+        defer transport_close(mut t)
+        assert transport_open(mut t, make_fake(root, "partial")?, "m", "", 2048u64)
+        assert wait_stopped(mut t, 1000)
+        assert !t.running
+        assert t.error.contains("mid-line")
+        assert transport_poll(mut t) is .None
+    }
+}
+
+test "invalid UTF-8 output aborts the engine with a readable error" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("trellis_transport_utf8")?
+        let root = td.path()
+        defer td.close_quiet()
+        let t = Transport {}
+        defer transport_close(mut t)
+        assert transport_open(mut t, make_fake(root, "utf8")?, "m", "", 2048u64)
+        assert transport_send(mut t, "go")
+        assert wait_stopped(mut t, 1000)
+        assert !t.running
+        assert t.error.contains("UTF-8")
+    }
+}
+
+test "oversized output line aborts the engine and caps memory" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("trellis_transport_big")?
+        let root = td.path()
+        defer td.close_quiet()
+        let t = Transport {}
+        defer transport_close(mut t)
+        assert transport_open(mut t, make_fake(root, "big")?, "m", "", 2048u64)
+        assert transport_send(mut t, "go")
+        assert wait_stopped(mut t, 4000)
+        assert !t.running
+        assert t.error.contains("exceeds")
+        assert transport_poll(mut t) is .None
+    }
+}
+
+test "desktop children inherit only system paths, user and locale" {
+    assert transport_system_entry("HOME=/Users/with spaces")
+    assert transport_system_entry("LC_ALL=fr_FR.UTF-8")
+    assert !transport_system_entry("HOME_KEY=secret")
+    assert !transport_system_entry("TRELLIS_BLOOD_MODEL=/other")
+    assert !transport_system_entry("TRELLIS_BLOOD_SERVER_TOKEN=private")
+    assert !transport_system_entry("TRELLIS_BLOOD_DFLASH2=/other")
+}
+
+test "Qwen4 cache settings reach only the engine and its server in a disposable profile" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("trellis_transport_cache")?
+        defer td.close_quiet()
+        let root = std.path.resolve(td.path())?
+        let exe = make_fake(root, "cacheenv")?
+        let patch = std.sys.EnvPatch.new().set("HOME", root)?.set("MLXL3_MODELS_DIR", "$root/My Models")?
+            .set("MLXL3_QWEN4_MTP_COMPACT", "1")?.set("TB_QWEN4_MTP_COMPACT", "0")?
+            .set("TRELLIS_BLOOD_SERVER_TOKEN", "ambient")?.set("HF_TOKEN", "private")?
+            .set("TRELLIS_TEST_FLAG", "test")?.set("TB_QWEN4_MTP_COMPACT_TEST", "private")?
+            .set("MLXL3_MODELS_DIR_TOKEN", "private")?
+        provide { std.sys.Env.Overlay(move patch) } {
+            let t = Transport {}
+            defer transport_close(mut t)
+            assert transport_open(mut t, exe, "model", "", 2048u64)
+            assert (wait_line(mut t, 1000) ?? "") == "profile|none|$root/My Models|1|0"
+            transport_close(mut t)
+            assert transport_server_open(mut t, exe, "/engine", "model", "", 2048u64, 9187u64, "explicit")
+            assert (wait_line(mut t, 1000) ?? "") == "profile|server|$root/My Models|1|0"
+            transport_close(mut t)
+            assert transport_svg_open(mut t, exe, [exe.clone(), "svg"])
+            assert (wait_line(mut t, 1000) ?? "").ends_with("|none|-|-|-")
+        }
+    }
+}
+
+test "ambient TRELLIS_BLOOD_DFLASH2 is removed from the child environment" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("trellis_transport_env")?
+        let root = td.path()
+        defer td.close_quiet()
+        let t = Transport {}
+        defer transport_close(mut t)
+        assert transport_open(mut t, make_fake(root, "env")?, "m", "explicit-draft", 2048u64)
+        assert (wait_line(mut t, 1000) ?? "") == "ENV|__unset__|__unset__"
+        assert t.running
+    }
+}
+
+test "cancel sends SIGUSR1 only after the engine reported ready" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("trellis_transport_ready")?
+        let root = td.path()
+        defer td.close_quiet()
+        let t = Transport {}
+        defer transport_close(mut t)
+        assert transport_open(mut t, make_fake(root, "slowready")?, "m", "", 2048u64)
+        transport_cancel(mut t)
+        assert (wait_line(mut t, 2000) ?? "") == "{\"type\":\"ready\"}"
+        assert transport_send(mut t, "check")
+        assert (wait_line(mut t, 1000) ?? "") == "CLEAN"
+        transport_cancel(mut t)
+        nap(20_000_000i64)
+        assert transport_send(mut t, "check")
+        assert (wait_line(mut t, 1000) ?? "") == "AFTER"
+        assert t.running
+    }
+}
+
+test "close requests EOF, drains pending output and lets a busy child finish" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("trellis_transport_grace")?
+        let root = td.path()
+        defer td.close_quiet()
+        let marker = std.path.join(root, "graceful.marker")
+        let t = Transport {}
+        defer transport_close(mut t)
+        assert transport_open(mut t, make_fake(root, "graceful")?, "m", marker, 2048u64)
+        assert (wait_line(mut t, 1000) ?? "") == "READY"
+        transport_close(mut t)
+        assert !t.running
+        assert (std.sys.Fs.read_text(marker) ?? "") == "finished"
+        transport_close(mut t)
+        assert !t.running
+    }
+}
+
+test "fatal protocol error requests EOF without killing a working child" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("trellis_transport_fatal")?
+        let root = td.path()
+        defer td.close_quiet()
+        let marker = std.path.join(root, "fatal.marker")
+        let t = Transport {}
+        defer transport_close(mut t)
+        assert transport_open(mut t, make_fake(root, "fatalgrace")?, "m", marker, 2048u64)
+        assert (wait_line(mut t, 1000) ?? "") == "READY"
+        assert transport_send(mut t, "go")
+        assert wait_stopped(mut t, 1000)
+        assert !t.running
+        assert t.error.contains("UTF-8")
+        let pidfile = "${marker}.pid"
+        assert wait_file(pidfile, 1000)
+        let pid = std.num.parse_u64((std.sys.Fs.read_text(pidfile) ?? "").trim()) ?? 0u64
+        assert pid > 0u64
+        let alive_before: bool = try {
+            std.sys.Process.kill(pid, 0i32)?
+            true
+        } catch {
+            std.os.Errno { .. } => false,
+        }
+        assert alive_before
+        transport_close(mut t)
+        assert (std.sys.Fs.read_text("${marker}.done") ?? "") == "finished"
+        let alive_after: Option<i32> = try {
+            std.sys.Process.kill(pid, 0i32)?
+            Option<i32>.None
+        } catch {
+            std.os.Errno { code } => .Some(code),
+        }
+        match alive_after {
+            .Some(code) => assert code == std.os.ESRCH,
+            .None => assert false,
+        }
+    }
+}
+
+test "server_open forwards exact argv and never exposes the token in argv or errors" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("trellis_transport_server_args")?
+        let root = td.path()
+        defer td.close_quiet()
+        let t = Transport {}
+        defer transport_close(mut t)
+        let token = "secret-token-argv-123"
+        assert transport_server_open(mut t, make_fake(root, "args")?, "/engine path/lfm3", "/model path/m", "", 4096u64, 9187u64, token)
+        let line = wait_line(mut t, 1000) ?? ""
+        let expected = "ARGS|--engine|/engine path/lfm3|--model|/model path/m|--context-length|4096|--port|9187|CTX|4096|DRAFT|"
+        assert line == expected
+        assert !line.contains(token)
+        assert t.running && t.error.len() == 0u64
+        assert !transport_server_open(mut t, make_fake(root, "args")?, "/e", "/m", "", 1u64, 2u64, token)
+        assert t.error.contains("already running") && !t.error.contains(token)
+        transport_close(mut t)
+        assert !transport_server_open(mut t, "/nonexistent/trellis_server", "/engine", "/model", "", 2048u64, 9187u64, token)
+        assert !t.running
+        assert t.error.contains("cannot start engine") && !t.error.contains(token)
+    }
+}
+
+test "server_open sets token and draft only in the filtered child environment" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("trellis_transport_server_env")?
+        let root = td.path()
+        defer td.close_quiet()
+        let t = Transport {}
+        defer transport_close(mut t)
+        let token = "tok-env-456"
+        let draft = "/draft/model dir"
+        assert transport_server_open(mut t, make_fake(root, "env")?, "/engine", "/model", draft, 2048u64, 7000u64, token)
+        assert (wait_line(mut t, 1000) ?? "") == "ENV|${draft}|${token}"
+        transport_close(mut t)
+        assert transport_server_open(mut t, make_fake(root, "env")?, "/engine", "/model", "", 2048u64, 7000u64, "tok-empty-789")
+        assert (wait_line(mut t, 1000) ?? "") == "ENV|__unset__|tok-empty-789"
+        transport_close(mut t)
+        assert transport_open(mut t, make_fake(root, "env")?, "/model", draft, 2048u64)
+        assert (wait_line(mut t, 1000) ?? "") == "ENV|__unset__|__unset__"
+    }
+}
+
+test "server close sends SIGTERM to the server alone first so it shuts down its child" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("trellis_transport_server_term")?
+        let root = td.path()
+        defer td.close_quiet()
+        let marker = std.path.join(root, "serverterm.marker")
+        let t = Transport {}
+        defer transport_close(mut t)
+        assert transport_server_open(mut t, make_fake(root, "serverterm")?, "/engine", "/model", marker, 2048u64, 8080u64, "tok-term")
+        assert wait_file("${marker}.ready", 1000)
+        transport_close(mut t)
+        assert !t.running
+        assert (std.sys.Fs.read_text(marker) ?? "") == "server-clean"
+        assert !(std.sys.Fs.exists("${marker}.grandchild-term") ?? false)
+        let pids = (std.sys.Fs.read_text("${marker}.pids") ?? "").split(" ")
+        assert pids.len() == 2u64
+        for i in 0..2u64 {
+            let pid = std.num.parse_u64(pids[i].trim()) ?? 0u64
+            assert pid > 0u64
+            let alive: Option<i32> = try {
+                std.sys.Process.kill(pid, 0i32)?
+                Option<i32>.None
+            } catch {
+                std.os.Errno { code } => .Some(code),
+            }
+            match alive {
+                .Some(code) => assert code == std.os.ESRCH,
+                .None => assert false,
+            }
+        }
+    }
+}
+
+test "server close escalates from server-only SIGTERM to the process group" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("trellis_transport_server_group")?
+        let root = td.path()
+        defer td.close_quiet()
+        let marker = std.path.join(root, "serverstub.marker")
+        let t = Transport {}
+        defer transport_close(mut t)
+        assert transport_server_open(mut t, make_fake(root, "serverstub")?, "/engine", "/model", marker, 2048u64, 8081u64, "tok-group")
+        assert wait_file("${marker}.ready", 1000)
+        transport_close(mut t)
+        assert !t.running
+        assert (std.sys.Fs.read_text(marker) ?? "") == "group-term"
+    }
+}
+
+test "close kills a SIGTERM-ignoring child, reaps it and allows reopen" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("trellis_transport_close")?
+        let root = td.path()
+        defer td.close_quiet()
+        let pidfile = std.path.join(root, "stubborn.pid")
+        let t = Transport {}
+        defer transport_close(mut t)
+        assert transport_open(mut t, make_fake(root, "stubborn")?, "m", pidfile, 2048u64)
+        assert wait_file(pidfile, 1000)
+        let text = std.sys.Fs.read_text(pidfile) ?? ""
+        let pid = (std.num.parse_u64(text.trim()) ?? 0u64)
+        assert pid > 0u64
+        transport_close(mut t)
+        assert !t.running
+        let alive: Option<i32> = try {
+            std.sys.Process.kill(pid, 0i32)?
+            Option<i32>.None
+        } catch {
+            std.os.Errno { code } => .Some(code),
+        }
+        match alive {
+            .Some(code) => assert code == std.os.ESRCH,
+            .None => assert false,
+        }
+        transport_close(mut t)
+        assert t.error.len() == 0u64
+        assert transport_open(mut t, make_fake(root, "echo")?, "m", "", 2048u64)
+        assert transport_send(mut t, "reopened")
+        assert (wait_line(mut t, 1000) ?? "") == "ECHO|reopened"
+    }
+}
+
+test "Server passes only the selected LAN host and compatible speculative decoder to its process" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("trellis_transport_server_network")?
+        defer td.close_quiet()
+        let t = Transport {}
+        defer transport_close(mut t)
+        let token = "secret-server-token"
+        let s = App {
+            prefs: Prefs { model: "/m", draft_model: "/my draft", dflash_width: 15u64 }
+            server_network: true, model_family: MODEL_FAMILY_LFM3
+        }
+        let child = make_fake(td.path(), "args")?
+        assert transport_server_open_options(mut t, child, "/e", "/m", "", 0u64, 9000u64, token, server_options(s))
+        let args = wait_line(mut t, 1000) ?? ""
+        assert args == "ARGS|--engine|/e|--model|/m|--context-length|0|--port|9000|--host|0.0.0.0|--dflash-draft|/my draft|--draft-width|15|CTX|0|DRAFT|"
+        assert !args.contains(token)
+        transport_close(mut t)
+        s.server_network = false
+        s.model_family = MODEL_FAMILY_QWEN4
+        s.mtp_wanted = true
+        s.mtp_depth = 2u64
+        assert transport_server_open_options(mut t, child, "/e", "/m", "", 4096u64, 9090u64, token, server_options(s))
+        let qargs = wait_line(mut t, 1000) ?? ""
+        assert qargs == "ARGS|--engine|/e|--model|/m|--context-length|4096|--port|9090|--mtp|--mtp-depth|2|CTX|4096|DRAFT|"
+    }
+}

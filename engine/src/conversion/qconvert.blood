@@ -1,0 +1,234 @@
+/// One request per worker. No source code or model code from a checkpoint is run.
+namespace lfm3
+
+extern service QcInstall {
+    fn install(from: std.ffi.CStr, to: std.ffi.CStr, flags: u32) -> i32 = "renamex_np";
+}
+
+const QC_ASSETS: [str; 7] = ["config.json", "tokenizer.json", "tokenizer_config.json", "generation_config.json", "special_tokens_map.json", "chat_template.jinja", "LICENSE"]
+
+struct QcSettings {
+    bits: f64,
+    rows: u64,
+    sequence: u64,
+    calibration: str,
+    validation: str,
+    exclude: Vec<str>,
+}
+
+fn qc_prefix(prefix: str) -> bool {
+    if prefix.is_empty() || prefix.contains("..") { return false }
+    for i in 0..prefix.len() {
+        let c = prefix.byte(i)
+        if !(c >= 'a' && c <= 'z') && !(c >= 'A' && c <= 'Z') && !(c >= '0' && c <= '9')
+            && c != '_' && c != '.' { return false }
+    }
+    true
+}
+
+fn qc_settings(obj: std.json.Value) -> QcSettings fails { metal.Error } {
+    if !obj.is_object() { fail metal.Error { message: "expected a settings object" } }
+    let bits = if obj.get_view("bits").is_none() { 4.0 } else { registry_f64_field(obj, "bits") ?? 0.0 }
+    let rows = if obj.get_view("rows").is_none() { 1024u64 } else { registry_u64_field(obj, "rows") }
+    let sequence = if obj.get_view("sequence").is_none() { 1024u64 } else { registry_u64_field(obj, "sequence") }
+    if obj.get_view("head_bits").is_some() {
+        let head = registry_u64_field(obj, "head_bits")
+        if head < 2 || head > 8 { fail metal.Error { message: "invalid head bits" } }
+    }
+    if obj.get_view("keep_head") is .Some(v) && v.as_bool().is_none() {
+        fail metal.Error { message: "invalid head setting" }
+    }
+    for field in ["calibration", "validation"] {
+        if obj.get_view(field) is .Some(v) && (v.as_str().is_none() || registry_str_field(obj, field).contains("\0")) {
+            fail metal.Error { message: "invalid $field file" }
+        }
+    }
+    let calibration = registry_str_field(obj, "calibration")
+    let validation = registry_str_field(obj, "validation")
+    if !bits.is_finite() || bits < 2.0 || bits > 8.0 || rows < 32 || rows > QC_MAX_ROWS || sequence < 32 || sequence > 4096 {
+        fail metal.Error { message: "expected 2–8 bits, 32–8192 rows and 32–4096 tokens per sequence" }
+    }
+    if !validation.is_empty() && validation == calibration { fail metal.Error { message: "validation must be separate from calibration" } }
+    let exclude: Vec<str> = []
+    if obj.get_view("excluded") is .Some(items) {
+        if !items.is_array() || items.len() > 128 { fail metal.Error { message: "invalid excluded prefixes" } }
+        for i in 0..items.len() {
+            if items.at_view(i) is .Some(v) && v.as_str() is .Some(s) && qc_prefix(s) {
+                exclude.push(s.clone())
+            } else { fail metal.Error { message: "invalid exclusion" } }
+        }
+    }
+    // This architecture does not store a separate lm_head. It is the same
+    // unquantized tensor as the input embedding, even if a legacy client
+    // supplied a head_bits preference for a model with a separate head.
+    QcSettings { bits, rows, sequence, calibration, validation, exclude }
+}
+
+fn qc_matches(key: str, prefix: str) -> bool {
+    key == prefix || (key.len() > prefix.len() && key.starts_with(prefix) && key.byte(prefix.len()) == '.')
+}
+
+fn qc_excluded(key: str, prefixes: [str]) -> bool {
+    for p in prefixes {
+        if qc_matches(key, p) { return true }
+    }
+    false
+}
+
+fn qc_probe(dir: str) -> std.json.Value needs { std.sys.Fs } fails { metal.Error, std.sys.IoError } {
+    if dir.starts_with("/") && !dir.contains("\0") && dir.ends_with("/model.safetensors")
+        && std.sys.Fs.lstat(dir)?.kind is .File {
+        return qc_probe_checked(storage_parent(dir), .None, [])?
+    }
+    qc_probe_checked(dir, .None, [])?
+}
+
+// Match the Studio's configuration flags. Optional empty metadata and
+// zero expert counts are legitimate on dense checkpoints.
+priv fn qc_marked(cfg: std.json.Value, field: str) -> bool {
+    let .Some(v) = cfg.get_view(field) else { return false }
+    if v.is_null() { return false }
+    if v.as_bool() is .Some(b) { return b }
+    if v.as_f64() is .Some(n) { return n != 0.0 }
+    if v.as_str() is .Some(s) { return !s.is_empty() }
+    v.len() != 0
+}
+
+priv fn qc_routed(cfg: std.json.Value) -> bool {
+    qc_marked(cfg, "num_experts") || qc_marked(cfg, "moe_intermediate_size")
+}
+
+priv fn qc_probe_checked(dir: str, expected: Option<str>, excluded: [str]) -> std.json.Value
+    needs { std.sys.Fs } fails { metal.Error, std.sys.IoError } {
+    if !dir.starts_with("/") || dir.contains("\0") { fail metal.Error { message: "expected an absolute source folder" } }
+    let cfg = read_checkpoint_config(dir)?
+    if qc_marked(cfg, "quantization") || cfg.get_view("quantization_config").is_some() || registry_exists("$dir/quantization_config.json") {
+        fail metal.Error { message: "already quantized, expected LFM3-1.7B BF16" }
+    }
+    let routed = if cfg.get_view("text_config") is .Some(inner) && inner.is_object() { qc_routed(inner) } else { qc_routed(cfg) }
+    if routed {
+        fail metal.Error { message: "expected a dense LFM3 checkpoint without routed experts" }
+    }
+    validate_config(cfg, 1)?
+    wt_check_tied(cfg)?
+    for entry in std.sys.Fs.list(dir)? {
+        if entry.name == "model.safetensors.index.json" ||
+            (entry.name.ends_with(".safetensors") && entry.name != "model.safetensors") {
+            fail metal.Error { message: "expected one unindexed BF16 model.safetensors" }
+        }
+    }
+    let file = "$dir/model.safetensors"
+    let reader = try { safetensors.Reader.open(file, QC_SOURCE_MAX)? } catch {
+        safetensors.Error { message } => fail metal.Error { message: "$file: $message" }
+    }
+    defer reader.close()
+    let (matrices, index) = validate_layout(mut reader, file, false, true)?
+    let fingerprint = std.crypto.Sha256.new()
+    for idx in 0..QC_ASSETS.len() + 1 {
+        let asset = if idx == 0 { "model.safetensors" } else { QC_ASSETS[idx - 1].clone() }
+        let path = "$dir/$asset"
+        if asset != "model.safetensors" && asset != "config.json" && asset != "tokenizer.json" && !registry_exists(path) { continue }
+        let st = std.sys.Fs.lstat(path)?
+        if !(st.kind is .File) || st.len == 0 || (asset != "model.safetensors" && st.len > 67108864) {
+            fail metal.Error { message: "expected a regular, nonempty checkpoint file: $path" }
+        }
+        let identity = "$asset:${st.dev}:${st.inode}:${st.len}:${st.modified.ns}:${st.changed.ns}\n"
+        fingerprint.update(std.bytes.of_str(identity).view_of())
+        if asset != "model.safetensors" {
+            let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 67108864)?
+            fingerprint.update(bytes.view_of())
+        }
+    }
+    let digest = std.enc.hex_32(fingerprint.finish())
+    if expected is .Some(previous) && previous != digest {
+        fail metal.Error { message: "source changed since inspection, inspect it again" }
+    }
+    let probe = std.json.object()
+    probe.push("model_type", bridge_json_str("lfm3"))
+    probe.push("source", bridge_json_str(dir))
+    probe.push("revision", bridge_json_str("local"))
+    probe.push("fingerprint", bridge_json_str(digest))
+    probe.push("inference_supported", bridge_json_bool(true))
+    probe.push("conversion_supported", bridge_json_bool(true))
+    probe.push("reason", bridge_json_str("Native EXL3 converter available"))
+    probe.push("tied_head", bridge_json_bool(true))
+    probe.push("header_checked", bridge_json_bool(true))
+    probe.push("source_bytes", std.json.Value.from_u64(reader.file_size()))
+    probe.push("matrix_count", std.json.Value.from_u64(matrices.len()))
+    probe.push("parameters", std.json.Value.from_u64(1728801536))
+    // Studio checks exclusions against every 2-D source weight, including
+    // embeddings and small gate projections that always remain plain.
+    let modules = std.buf.new<std.json.Value>()
+    let matched = std.Vec.filled<bool>(excluded.len(), false)
+    let remaining = matrices.len()
+    for name in reader.names() {
+        if get_shape(reader, name)?.len() != 2 { continue }
+        let key = name[0..name.len() - 7].clone()
+        modules.push(bridge_json_str(key))
+        let skip = false
+        for i in 0..excluded.len() {
+            if qc_matches(key, excluded[i]) { matched[i] = true; skip = true }
+        }
+        if skip && index.contains_str(key) { remaining -= 1 }
+    }
+    for i in 0..excluded.len() {
+        if !matched[i] { fail metal.Error { message: "Exclusion matches no source module: ${excluded[i]}" } }
+    }
+    if remaining == 0 { fail metal.Error { message: "every projection is excluded" } }
+    probe.push("modules", .List { items: modules })
+    probe.finish()
+}
+
+fn qc_progress(phase: str, completed: u64, total: u64, message: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let obj = std.json.object()
+    obj.push("type", bridge_json_str("progress"))
+    obj.push("phase", bridge_json_str(phase))
+    obj.push("completed", std.json.Value.from_u64(completed))
+    obj.push("total", std.json.Value.from_u64(total))
+    obj.push("text", bridge_json_str(message))
+    bridge_send(obj.finish())?
+}
+
+fn qc_dispatch() needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, metal.MetalSys, QcInstall, QcAccel, std.mem.Arena }
+    fails { metal.Error, std.sys.IoError, std.Malformed, tokenizers.Error } {
+    let input = std.io.StdinLineReader.new(std.io.Options { max_line_bytes: 131072, buffer_bytes: 8192 })
+    let line = try { input.next_line()? } catch {
+        std.io.TooLong { .. } => fail metal.Error { message: "request exceeds 128 KiB" }
+        _ => ?
+    }
+    let req = try { std.json.Value.parse(line ?? "")? } catch {
+        std.json.Bad { .. } => fail metal.Error { message: "invalid conversion request" }
+    }
+    let op = registry_str_field(req, "operation")
+    let result = if op == "probe" {
+        qc_probe(registry_str_field(req, "source"))?
+    } else if op == "convert" {
+        let .Some(source) = req.get_view("source") else { fail metal.Error { message: "missing probe" } }
+        let .Some(settings) = req.get_view("settings") else { fail metal.Error { message: "missing settings" } }
+        let q = qc_settings(settings)?
+        let dir = registry_str_field(source, "source")
+        if registry_str_field(source, "revision") != "local" {
+            fail metal.Error { message: "source changed since inspection, inspect it again" }
+        }
+        let current = qc_probe_checked(dir, .Some(registry_str_field(source, "fingerprint")), q.exclude.view_of())?
+        qc_convert(dir, registry_str_field(req, "output"), registry_str_field(req, "jobs"), q, current)?
+    } else { fail metal.Error { message: "expected probe or convert" } }
+    let ev = std.json.object()
+    ev.push("type", bridge_json_str("result"))
+    ev.push("result", result)
+    bridge_send(ev.finish())?
+}
+
+fn qc_worker() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, metal.MetalSys, QcInstall, QcAccel, std.mem.Arena } fails { std.sys.IoError } {
+    let error = try { qc_dispatch()?; return 0u8 } catch {
+        metal.Error { message } => message,
+        std.sys.IoError { path, .. } => "I/O failed: $path",
+        std.Malformed { .. } => "invalid UTF-8 input",
+        tokenizers.Error { message } => "tokenizer: $message",
+    }
+    let ev = std.json.object()
+    ev.push("type", bridge_json_str("error"))
+    ev.push("text", bridge_json_str(error))
+    bridge_send(ev.finish())?
+    1u8
+}

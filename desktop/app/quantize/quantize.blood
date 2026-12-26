@@ -1,0 +1,292 @@
+/// One JSONL worker per operation. Local conversion and validation run in
+/// the bundled Blood engine. Only Hub transfers need the Hugging Face CLI.
+namespace trellis
+
+struct QuantStudio {
+    worker: str = ""
+    source: str = ""
+    output: str = ""
+    probe: str = ""
+    bits: str = "4"
+    rows: str = "1024"
+    sequence: str = "1024"
+    calibration: str = ""
+    validation: str = ""
+    excluded: str = ""
+    repo: str = ""
+    private_repo: bool = true
+    confirm: bool = false
+    active: str = ""
+    status: str = ""
+    job: str = ""
+    ready: bool = false
+    quality: str = ""
+}
+
+fn quant_setup(mut s: App) needs { std.sys.Fs } {
+    let path = "${storage_parent(s.server_path)}/lfm3_blood"
+    if path.starts_with("/") && registry_exists(path) { s.quant.worker = path }
+}
+
+fn quant_on_hub(q: QuantStudio, op: str) -> bool {
+    op == "publish" || mac_hf_repo_valid(q.source)
+}
+
+fn quant_probe_ready(q: QuantStudio) -> bool {
+    let v = try { std.json.Value.parse(q.probe)? } catch { std.json.Bad { .. } => return false }
+    if !(v.get_view("conversion_supported") is .Some(ok) && ok.as_bool() == .Some(true)) { return false }
+    let rev = wire_text(v, "revision")
+    let fingerprint = wire_text(v, "fingerprint")
+    if fingerprint.is_empty() || wire_text(v, "source") != q.source { return false }
+    if q.source.starts_with("/") { return rev == "local" }
+    mac_hf_repo_valid(q.source) && img_is_lower_hex(rev, 40u64) && rev == fingerprint
+}
+
+fn quant_request(q: QuantStudio, op: str, jobs: str) -> Option<str> {
+    let obj = std.json.object()
+    obj.push("operation", wire_str(op))
+    if op == "probe" {
+        if q.source.contains("\0") || (!q.source.starts_with("/") && !mac_hf_repo_valid(q.source)) { return .None }
+        obj.push("source", wire_str(q.source))
+    } else if op == "convert" {
+        if !quant_probe_ready(q) || !q.output.starts_with("/") || q.output == q.source || q.output.starts_with("${q.source}/") || jobs.is_empty() { return .None }
+        let .Some(bits) = stg_parse_f64(q.bits, false) else { return .None }
+        let .Some(rows) = stg_parse_u64(q.rows) else { return .None }
+        let .Some(seq) = stg_parse_u64(q.sequence) else { return .None }
+        if bits < 2.0 || bits > 8.0 || rows < 32 || rows > 8192 || seq < 32 || seq > 4096 { return .None }
+        if !q.validation.is_empty() && q.validation == q.calibration { return .None }
+        let excluded: Vec<std.json.Value> = []
+        let text = q.excluded.clone()
+        for separator in ["\n", "\r", "\u{0B}", "\u{0C}", "\u{85}", "\u{2028}", "\u{2029}"] {
+            text = text.replace(separator, ",")
+        }
+        for name in text.split(",") {
+            if !name.trim().is_empty() { excluded.push(wire_str(name.trim().clone())) }
+        }
+        let settings = std.json.object()
+        settings.push("bits", std.json.Value.from_f64(bits))
+        settings.push("rows", std.json.Value.from_u64(rows))
+        settings.push("sequence", std.json.Value.from_u64(seq))
+        settings.push("keep_head", .Bool { value: true })
+        settings.push("calibration", wire_str(q.calibration))
+        settings.push("validation", wire_str(q.validation))
+        settings.push("excluded", list_value(excluded))
+        let source = try { std.json.Value.parse(q.probe)? } catch { std.json.Bad { .. } => return .None }
+        let .Some(pairs) = object_of(source) else { return .None }
+        obj.push("source", object_value(set_pair(pairs, "modules", list_value([]))))
+        obj.push("settings", settings.finish())
+        obj.push("output", wire_str(q.output))
+        obj.push("jobs", wire_str(jobs))
+    } else if op == "publish" {
+        if !q.ready || !q.confirm || !mac_hf_repo_valid(q.repo) || q.job.is_empty() { return .None }
+        obj.push("output", wire_str(q.output))
+        obj.push("job", wire_str("${q.job}/job.json"))
+        obj.push("repo", wire_str(q.repo))
+        obj.push("confirm", .Bool { value: q.confirm })
+        obj.push("private", .Bool { value: q.private_repo })
+    } else { return .None }
+    .Some(std.json.encode<std.json.Value>(obj.finish()))
+}
+
+fn quant_start(mut s: App, mut t: Transport, op: str) -> bool needs { std.sys.Host, std.os.Libc, std.sys.ProcSys } {
+    if s.busy || s.serving || s.readonly || s.preloading || !s.quant.active.is_empty() || s.quant.worker.is_empty() || s.store_path.is_empty() { return false }
+    if op == "probe" {
+        s.quant.probe = ""
+        s.quant.ready = false
+        let src = s.quant.source.trim().clone()
+        if !mac_hf_repo_valid(src) {
+            src = try { std.sys.Fs.resolve(src)? } catch {
+                std.sys.IoError { .. } => {
+                    s.quant.status = tr(s, "Dossier source introuvable.", "Source folder not found.")
+                    return false
+                }
+            }
+            if src.ends_with(".safetensors") { src = storage_parent(src) }
+            if !src.starts_with("/") || !registry_exists("$src/config.json") {
+                s.quant.status = tr(s, "Choisissez un dossier contenant config.json ou un dépôt Hugging Face.", "Select a folder containing config.json or a Hugging Face repository.")
+                return false
+            }
+        }
+        s.quant.source = src
+    }
+    let jobs = "${storage_parent(s.store_path)}/quantization"
+    let request = quant_request(s.quant, op, jobs)
+    s.quant.confirm = false
+    let .Some(line) = request else {
+        s.quant.status = tr(s, "Vérifiez les chemins, les paramètres et le dépôt.", "Check paths, conversion settings and repository.")
+        return false
+    }
+    if op == "convert" {
+        if registry_exists(s.quant.output) || !registry_exists(storage_parent(s.quant.output)) {
+            s.quant.status = tr(s, "Indiquez un nouveau dossier dans un répertoire existant.", "Choose a new folder in an existing directory.")
+            return false
+        }
+        s.quant.ready = false
+        s.quant.job = ""
+        s.quant.quality = ""
+    }
+    let env = transport_environment("", "", false)
+    env.push("HF_HUB_DISABLE_TELEMETRY=1")
+    let hub = quant_on_hub(s.quant, op)
+    if hub {
+        qh_environment(mut env)
+        let token = hub_token(s)
+        if op == "publish" && token.is_empty() { s.quant.status = tr(s, "Connectez Hugging Face avant de publier.", "Sign in to Hugging Face before publishing."); return false }
+        if !token.is_empty() { env.push("HF_TOKEN=$token") }
+    }
+    unload(mut s, mut t)
+    transport_prepare_open(mut t)
+    let worker = if hub { std.sys.Process.self_path() ?? "" } else { s.quant.worker.clone() }
+    let action = if hub { "quantize-hub" } else { "quantize" }
+    if !transport_begin(mut t, worker, [worker.clone(), action], env, false) || !transport_send(mut t, line) {
+        s.quant.status = t.error.clone()
+        transport_close(mut t)
+        return false
+    }
+    t.ready = true
+    s.quant.active = op.clone()
+    s.quant.status = tr(s, "Démarrage…", "Starting…")
+    true
+}
+
+fn quant_event(mut s: App, line: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let ev = try { std.json.Value.parse(line)? } catch { std.json.Bad { .. } => return false }
+    let kind = wire_text(ev, "type")
+    if kind == "job" && s.quant.active == "convert" { s.quant.job = wire_text(ev, "path") }
+    if kind == "progress" {
+        let phase = wire_text(ev, "phase")
+        let text = wire_text(ev, "text")
+        let done = wire_u64_opt(ev, "completed") ?? 0
+        let total = wire_u64_opt(ev, "total") ?? 0
+        s.quant.status = if total > 0 { "$phase · $done / $total · $text" } else { "$phase · $text" }
+    }
+    if kind == "error" { s.quant.status = wire_text(ev, "text"); return true }
+    if kind != "result" { return false }
+    s.quant.status = tr(s, "Résultat non vérifié.", "Could not verify the result.")
+    let .Some(result) = ev.get_view("result") else { return true }
+    if s.quant.active == "probe" {
+        s.quant.probe = std.json.encode<std.json.Value>(result.clone())
+        let family = wire_text(result, "model_type")
+        let size = mac_format_bytes(wire_u64_opt(result, "source_bytes") ?? 0)
+        let reason = wire_text(result, "reason")
+        s.quant.status = if quant_probe_ready(s.quant) { "$family · $size" } else { "$family · $reason" }
+        if quant_probe_ready(s.quant) && mac_hf_repo_valid(s.quant.source) {
+            let rev = wire_text(result, "revision")
+            s.quant.status.push(tr(s, " · Téléchargement à la conversion · $rev", " · Download on conversion · $rev"))
+        }
+    } else if s.quant.active == "convert" && wire_text(result, "status") == "complete" && wire_text(result, "output") == s.quant.output {
+        let .Ok(info) = registry_inspect_folder(s.quant.output) else { return true }
+        if info.format != "EXL3" || !catalog_target_dir_ok(s.quant.output) {
+            s.quant.status = tr(s, "Conversion terminée. Ce format ne peut pas être chargé par Blood.", "Conversion complete. Blood cannot load this format.")
+            return true
+        }
+        if result.get_view("quality") is .Some(q) { s.quant.quality = quant_quality(s, q) }
+        s.quant.ready = true
+        let (home, custom) = registry_home_values()
+        let added = registry_import_folder(registry_path(home, custom), s.quant.output, false, home)
+        match added {
+            .Err(e) => s.quant.status = tr(s, "Conversion terminée. Ajout impossible. $e", "Converted. Could not register. $e"),
+            .Ok(entry) => {
+                s.quant.status = tr(s, "EXL3 ajouté · ${entry.name}", "Added EXL3 · ${entry.name}")
+                registry_refresh_app(mut s)
+                discover(mut s, home)
+            }
+        }
+    } else if s.quant.active == "publish" && wire_text(result, "status") == "published" {
+        let url = wire_text(result, "url")
+        if url.starts_with("https://huggingface.co/") { s.quant.status = url }
+    }
+    true
+}
+
+// Only mark the worker's own running job, after transport_close has reaped
+// the worker. A successful export may have won the race with Stop.
+priv fn quant_mark_interrupted(s: App) needs { std.sys.Fs } {
+    let jobs = "${storage_parent(s.store_path)}/quantization"
+    let prefix = "$jobs/conversion-"
+    let dir = s.quant.job
+    if !dir.starts_with(prefix) || !s.quant.output.starts_with("/") { return }
+    let id = std.num.parse_u64(dir[prefix.len()..]) ?? return
+    if dir != "$prefix$id" { return }
+    for folder in [jobs, dir.clone()] {
+        let st = std.sys.Fs.lstat(folder) ?? return
+        if !(st.kind is .Dir) { return }
+    }
+    let path = "$dir/job.json"
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(path, 4_194_304) ?? return
+    let record = std.json.decode_value_bytes(raw.view_of(), 32) ?? return
+    if wire_text(record, "status") != "running" || wire_text(record, "output") != s.quant.output { return }
+    let pairs = object_of(record) ?? return
+    let updated = object_value(set_pair(pairs, "status", wire_str("interrupted")))
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(updated.encode()).view_of()) ?? ()
+}
+
+priv fn quant_finish(mut s: App, mut t: Transport) needs { std.sys.Host, std.os.Libc, std.sys.ProcSys } {
+    transport_close(mut t)
+    if s.quant.active == "convert" && !s.quant.ready { quant_mark_interrupted(s) }
+    s.quant.active = ""
+}
+
+fn quant_cancel(mut s: App, mut t: Transport) needs { std.sys.Host, std.os.Libc, std.sys.ProcSys } {
+    transport_signal_group(t.pid, std.os.SIGTERM)
+    // A worker may have announced its job between UI ticks. Only consume
+    // that notice on Stop, never register a queued result or send more input.
+    if s.quant.active == "convert" && s.quant.job.is_empty() && t.out_pos == t.outbox.len() {
+        for _ in 0..128 {
+            let .Some(line) = transport_poll(mut t) else { break }
+            let ev = try { std.json.Value.parse(line)? } catch { std.json.Bad { .. } => continue }
+            if wire_text(ev, "type") == "job" { s.quant.job = wire_text(ev, "path"); break }
+        }
+    }
+    quant_finish(mut s, mut t)
+    s.quant.status = tr(s, "Arrêt demandé. Les fichiers partiels restent hors du registre.", "Stop requested. Partial files remain unregistered.")
+}
+
+fn quant_pump(mut s: App, mut t: Transport) needs { std.sys.Host, std.os.Libc, std.sys.ProcSys } {
+    if t.in_fd >= 0 && t.out_pos == t.outbox.len() {
+        transport_close_fd(t.in_fd)
+        t.in_fd = -1
+    }
+    for _ in 0..128 {
+        let .Some(line) = transport_poll(mut t) else { break }
+        if quant_event(mut s, line) {
+            quant_finish(mut s, mut t)
+            return
+        }
+    }
+    if !t.running {
+        quant_finish(mut s, mut t)
+        s.quant.status = tr(s, "Le convertisseur s’est arrêté avant le résultat.", "The converter exited before returning a result.")
+    }
+}
+
+fn quant_change(mut s: App, key: str, value: str) {
+    if !s.quant.active.is_empty() || value.len() > 4096 { return }
+    s.quant.confirm = false
+    if key == "quant_source" {
+        s.quant.source = value.clone()
+        s.quant.probe = ""
+        s.quant.ready = false
+        s.quant.status = ""
+    } else if key == "quant_output" { s.quant.output = value.clone(); s.quant.ready = false }
+    else if key == "quant_bits" { s.quant.bits = value.clone() }
+    else if key == "quant_rows" { s.quant.rows = value.clone() }
+    else if key == "quant_sequence" { s.quant.sequence = value.clone() }
+    else if key == "quant_excluded" { s.quant.excluded = value.clone() }
+    else if key == "quant_calibration" { s.quant.calibration = value.clone() }
+    else if key == "quant_validation" { s.quant.validation = value.clone() }
+    else if key == "quant_repo" { s.quant.repo = value.clone() }
+    else if key == "quant_private" { s.quant.private_repo = !s.quant.private_repo }
+    else if key == "quant_confirm" { s.quant.confirm = s.quant.ready && mac_hf_repo_valid(s.quant.repo) }
+}
+
+fn quant_quality(s: App, result: std.json.Value) -> str {
+    let n = registry_u64_field(result, "tokens")
+    let .Some(a) = registry_f64_field(result, "teacher_ppl") else { return "" }
+    let .Some(b) = registry_f64_field(result, "ppl") else { return "" }
+    let .Some(d) = registry_f64_field(result, "kl") else { return "" }
+    if n == 0 || !a.is_finite() || !b.is_finite() || !d.is_finite() { return "" }
+    let fr = s.prefs.french
+    let label = tr(s, "jetons", "tokens")
+    "$n $label · PPL BF16 ${ws_fmt_fixed(a, 2, fr)} → EXL3 ${ws_fmt_fixed(b, 2, fr)} · KL ${ws_fmt_fixed(d, 3, fr)}"
+}

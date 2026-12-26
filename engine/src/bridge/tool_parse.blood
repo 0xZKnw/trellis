@@ -1,0 +1,640 @@
+/// Strict native tool-call parsers for Qwen4/LFM3 XML, NemoChonk `[TOOL_CALLS]`
+/// and Muse `<atem:function_calls>`. Never parses inside fenced markdown blocks.
+namespace lfm3
+
+// The 96-level bridge request adds six containers around arguments when
+// the client replays a call in messages[].tool_calls[].function.arguments.
+priv const TP_ARGUMENT_DEPTH: u64 = 90
+
+pub struct ParsedToolCall {
+    pub id: str,
+    pub name: str,
+    pub arguments_json: str,
+}
+
+priv fn tp_find(s: str, pat: str, start: u64) -> Option<u64> {
+    if start >= s.len() || pat.len() == 0u64 { return .None }
+    let sub = s[start..]
+    let off = try { sub.find(pat)? } catch { std.NotFound { .. } => return .None }
+    .Some(start + off)
+}
+
+priv fn tp_in_fence(text: str, pos: u64) -> bool {
+    let fences = 0u64
+    let at = 0u64
+    loop {
+        let .Some(found) = tp_find(text, "```", at) else { break }
+        if found >= pos { break }
+        fences += 1u64
+        at = found + 3u64
+    }
+    (fences & 1u64) == 1u64
+}
+
+priv fn tp_encode_arg_value(raw: str) -> std.json.Value {
+    let t = raw.trim()
+    if t.len() > 0u64 {
+        let first = t.byte(0u64)
+        if first == '{' || first == '[' || first == '"' || t == "true" || t == "false" || t == "null"
+            || (first >= '0' && first <= '9') || first == '-' {
+            let parsed: Option<std.json.Value> = try {
+                .Some(std.json.decode_value_bytes(std.bytes.of_str(t), TP_ARGUMENT_DEPTH)?)
+            } catch {
+                std.json.Bad { .. } => .None,
+            }
+            if parsed is .Some(v) { return v }
+        }
+    }
+    std.json.Value.Str { value: t.clone() }
+}
+
+/// Extract balanced JSON object starting at `start` (which must point to '{').
+priv fn tp_json_object_end(s: str, start: u64) -> Option<u64> {
+    if start >= s.len() || s.byte(start) != '{' { return .None }
+    let depth = 0u64
+    let in_str = false
+    let esc = false
+    let i = start
+    while i < s.len() {
+        let b = s.byte(i)
+        if in_str {
+            if esc { esc = false }
+            else if b == '\\' { esc = true }
+            else if b == '"' { in_str = false }
+        } else {
+            if b == '"' { in_str = true }
+            else if b == '{' { depth += 1u64 }
+            else if b == '}' {
+                depth -= 1u64
+                if depth == 0u64 { return .Some(i + 1u64) }
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn tp_parse_xml_call(body: str, idx: u64) -> Option<ParsedToolCall> {
+    let t = body.trim()
+    if t.len() == 0u64 { return .None }
+    // Form A: <function=NAME>\n<parameter=KEY>VAL</parameter>...</function>
+    if tp_find(t, "<function=", 0u64) is .Some(fs) {
+        let name_start = fs + 10u64
+        let .Some(name_end) = tp_find(t, ">", name_start) else { return .None }
+        let name = t[name_start..name_end].trim().clone()
+        if name.len() == 0u64 { return .None }
+        let fn_end = tp_find(t, "</function>", name_end + 1u64) ?? t.len()
+        let inner = t[name_end + 1u64..fn_end]
+        let args = std.json.object()
+        let cur = 0u64
+        loop {
+            let .Some(ps) = tp_find(inner, "<parameter=", cur) else { break }
+            let k_start = ps + 11u64
+            let .Some(k_end) = tp_find(inner, ">", k_start) else { break }
+            let key = inner[k_start..k_end].trim().clone()
+            let .Some(p_end) = tp_find(inner, "</parameter>", k_end + 1u64) else { break }
+            let val_raw = inner[k_end + 1u64..p_end]
+            if key.len() > 0u64 {
+                args.push(key, tp_encode_arg_value(val_raw))
+            }
+            cur = p_end + 12u64
+        }
+        let args_json = std.json.encode<std.json.Value>(args.finish())
+        return .Some(ParsedToolCall { id: "call_$idx", name, arguments_json: args_json })
+    }
+    // Form B: {"name": "...", "arguments": {...}}
+    if t.byte(0u64) == '{' {
+        let val: std.json.Value = try {
+            std.json.decode_value_bytes(std.bytes.of_str(t), TP_ARGUMENT_DEPTH + 1u64)?
+        } catch {
+            std.json.Bad { .. } => return .None,
+        }
+        let name = bridge_field_str(val, "name") ?? return .None
+        if name.trim().len() == 0u64 { return .None }
+        let args_json = match val.get_view("arguments") {
+            .Some(a) if a.is_str() => a.as_str() ?? "{}",
+            .Some(a) => std.json.encode<std.json.Value>(a.to_owned()),
+            .None => "{}".clone(),
+        }
+        return .Some(ParsedToolCall { id: "call_$idx", name: name.trim().clone(), arguments_json: args_json })
+    }
+    .None
+}
+
+/// Parse `<tool_call>...</tool_call>` blocks (Qwen4 / LFM3).
+pub fn parse_xml_tool_calls(text: str) -> (Vec<ParsedToolCall>, str) {
+    let calls = Vec.new<ParsedToolCall>()
+    let kept = ""
+    let cur = 0u64
+    loop {
+        let .Some(s) = tp_find(text, "<tool_call>", cur) else { break }
+        if tp_in_fence(text, s) {
+            kept.push(text[cur..s + 11u64])
+            cur = s + 11u64
+            continue
+        }
+        let .Some(e) = tp_find(text, "</tool_call>", s + 11u64) else { break }
+        let body = text[s + 11u64..e]
+        if tp_parse_xml_call(body, calls.len()) is .Some(call) {
+            kept.push(text[cur..s])
+            calls.push(call)
+            cur = e + 12u64
+        } else {
+            kept.push(text[cur..e + 12u64])
+            cur = e + 12u64
+        }
+    }
+    kept.push(text[cur..])
+    (calls, kept.trim().clone())
+}
+
+/// Parse `[TOOL_CALLS]NAME[ARGS]{...}` blocks (NemoChonk).
+pub fn parse_nano_tool_calls(text: str) -> (Vec<ParsedToolCall>, str) {
+    let calls = Vec.new<ParsedToolCall>()
+    let kept = ""
+    let cur = 0u64
+    loop {
+        let .Some(s) = tp_find(text, "[TOOL_CALLS]", cur) else { break }
+        if tp_in_fence(text, s) {
+            kept.push(text[cur..s + 12u64])
+            cur = s + 12u64
+            continue
+        }
+        let name_start = s + 12u64
+        let .Some(a_pos) = tp_find(text, "[ARGS]", name_start) else { break }
+        let name = text[name_start..a_pos].trim().clone()
+        let json_start = a_pos + 6u64
+        while json_start < text.len() && (text.byte(json_start) == ' ' || text.byte(json_start) == '\n' || text.byte(json_start) == '\r' || text.byte(json_start) == '\t') {
+            json_start += 1u64
+        }
+        let .Some(json_end) = tp_json_object_end(text, json_start) else {
+            kept.push(text[cur..a_pos + 6u64])
+            cur = a_pos + 6u64
+            continue
+        }
+        let args_raw = text[json_start..json_end].clone()
+        let valid = try {
+            let v = std.json.decode_value_bytes(std.bytes.of_str(args_raw), TP_ARGUMENT_DEPTH)?
+            v.is_object()
+        } catch {
+            std.json.Bad { .. } => false,
+        }
+        if name.len() > 0u64 && valid {
+            kept.push(text[cur..s])
+            let idx = calls.len()
+            calls.push(ParsedToolCall { id: "call_$idx", name, arguments_json: args_raw })
+            cur = json_end
+        } else {
+            kept.push(text[cur..json_end])
+            cur = json_end
+        }
+    }
+    kept.push(text[cur..])
+    (calls, kept.trim().clone())
+}
+
+/// Parse `<atem:function_calls>...</atem:function_calls>` blocks (Muse-Glimmer).
+pub fn parse_muse_tool_calls(text: str) -> (Vec<ParsedToolCall>, str) {
+    let calls = Vec.new<ParsedToolCall>()
+    let kept = ""
+    let cur = 0u64
+    loop {
+        let .Some(s) = tp_find(text, "<atem:function_calls>", cur) else { break }
+        if tp_in_fence(text, s) {
+            kept.push(text[cur..s + 21u64])
+            cur = s + 21u64
+            continue
+        }
+        let .Some(e) = tp_find(text, "</atem:function_calls>", s + 21u64) else { break }
+        let block = text[s + 21u64..e]
+        let inv_cur = 0u64
+        let block_calls = 0u64
+        loop {
+            let .Some(is) = tp_find(block, "<atem:invoke name=\"", inv_cur) else { break }
+            let n_start = is + 19u64
+            let .Some(n_end) = tp_find(block, "\"", n_start) else { break }
+            let .Some(gt) = tp_find(block, ">", n_end + 1u64) else { break }
+            let .Some(ie) = tp_find(block, "</atem:invoke>", gt + 1u64) else { break }
+            let name = block[n_start..n_end].trim().clone()
+            let inner = block[gt + 1u64..ie]
+            let args = std.json.object()
+            let pc = 0u64
+            loop {
+                let .Some(ps) = tp_find(inner, "<atem:parameter name=\"", pc) else { break }
+                let k_start = ps + 22u64
+                let .Some(k_end) = tp_find(inner, "\"", k_start) else { break }
+                let .Some(pgt) = tp_find(inner, ">", k_end + 1u64) else { break }
+                let .Some(pe) = tp_find(inner, "</atem:parameter>", pgt + 1u64) else { break }
+                let key = inner[k_start..k_end].trim().clone()
+                if key.len() > 0u64 {
+                    args.push(key, tp_encode_arg_value(inner[pgt + 1u64..pe]))
+                }
+                pc = pe + 17u64
+            }
+            if name.len() > 0u64 {
+                let idx = calls.len()
+                calls.push(ParsedToolCall { id: "call_$idx", name, arguments_json: std.json.encode<std.json.Value>(args.finish()) })
+                block_calls += 1u64
+            }
+            inv_cur = ie + 14u64
+        }
+        if block_calls > 0u64 {
+            kept.push(text[cur..s])
+            cur = e + 22u64
+        } else {
+            kept.push(text[cur..e + 22u64])
+            cur = e + 22u64
+        }
+    }
+    kept.push(text[cur..])
+    (calls, kept.trim().clone())
+}
+
+/// Dispatch tool-call parsing for the active model architecture.
+pub fn parse_tool_calls_for_arch(arch: str, text: str) -> (Vec<ParsedToolCall>, str) {
+    if arch == "nemochonk" {
+        parse_nano_tool_calls(text)
+    } else if arch == "muse_glimmer" {
+        parse_muse_tool_calls(text)
+    } else {
+        parse_xml_tool_calls(text)
+    }
+}
+
+/// Encode parsed tool calls into OpenAI `tool_calls` JSON array.
+pub fn tool_calls_to_json(calls: [ParsedToolCall]) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    for call in calls {
+        let fn_obj = std.json.object()
+        fn_obj.push("name", bridge_json_str(call.name))
+        fn_obj.push("arguments", bridge_json_str(call.arguments_json))
+        let o = std.json.object()
+        o.push("id", bridge_json_str(call.id))
+        o.push("type", bridge_json_str("function"))
+        o.push("function", fn_obj.finish())
+        items.push(o.finish())
+    }
+    std.json.Value.List { items }
+}
+
+/// Validated external tool-calling policy derived from `tools`, `tool_choice`,
+/// `parallel_tool_calls`, and `response_format`.
+pub struct ToolPolicy {
+    pub active: bool,
+    pub required: bool,
+    pub parallel: bool,
+    pub allowed_names: Vec<str>,
+}
+
+priv fn tp_has_name(list: [str], name: str) -> bool {
+    for item in list {
+        if item == name { return true }
+    }
+    false
+}
+
+priv fn tp_valid_tool_name(name: str) -> bool {
+    if name.len() == 0u64 || name.len() > 128u64 { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9') || b == '_' || b == '-' || b == '.' || b == ':'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn tp_response_format_is_json(request: std.json.Value) -> bool {
+    if request.get_view("response_format") is .Some(rf) && !rf.is_null() {
+        if rf.is_object() {
+            let rtype = bridge_field_str(rf, "type") ?? "text"
+            return rtype == "json_object" || rtype == "json_schema"
+        }
+    }
+    false
+}
+
+/// Strictly validate `tools`, `tool_choice`, `parallel_tool_calls`, and the
+/// interaction with structured JSON `response_format`.
+pub fn validate_tool_policy(request: std.json.Value, arch_supports_tools: bool) -> ToolPolicy fails { CliError } {
+    let allowed: Vec<str> = []
+    if request.get_view("tools") is .Some(tools) && !tools.is_null() {
+        if !tools.is_array() {
+            fail CliError { message: "tools must be an array" }
+        }
+        for i in 0..tools.len() {
+            let .Some(item) = tools.at_view(i) else { fail CliError { message: "invalid tool definition" } }
+            if !item.is_object() {
+                fail CliError { message: "each tool definition must be an object" }
+            }
+            let fn_obj: std.json.Value = if item.get_view("type") is .Some(tv) {
+                let kind = tv.as_str() ?? ""
+                if kind != "function" {
+                    fail CliError { message: "only function tools are supported" }
+                }
+                let .Some(fv) = item.get_view("function") else {
+                    fail CliError { message: "tool definition is missing function object" }
+                }
+                if !fv.is_object() {
+                    fail CliError { message: "tool function must be an object" }
+                }
+                fv.to_owned()
+            } else if item.get_view("function") is .Some(fv) && fv.is_object() {
+                fv.to_owned()
+            } else {
+                item.to_owned()
+            }
+            let name = bridge_field_str(fn_obj, "name") ?? ""
+            if !tp_valid_tool_name(name) {
+                fail CliError { message: "tool function name must be 1..128 ASCII identifier chars" }
+            }
+            if tp_has_name(allowed.view_of(), name) {
+                fail CliError { message: "duplicate tool name: $name" }
+            }
+            allowed.push(name)
+        }
+    }
+    let parallel = true
+    if request.get_view("parallel_tool_calls") is .Some(pv) && !pv.is_null() {
+        let .Some(pb) = pv.as_bool() else {
+            fail CliError { message: "parallel_tool_calls must be a boolean" }
+        }
+        parallel = pb
+    }
+    let choice_none = false
+    let choice_required = false
+    if request.get_view("tool_choice") is .Some(cv) && !cv.is_null() {
+        if cv.as_str() is .Some(cs) {
+            if cs == "auto" {
+                // default
+            } else if cs == "none" {
+                choice_none = true
+            } else if cs == "required" {
+                if allowed.is_empty() {
+                    fail CliError { message: "tool_choice 'required' requires at least one tool" }
+                }
+                choice_required = true
+            } else {
+                fail CliError { message: "unsupported tool_choice: $cs" }
+            }
+        } else if cv.is_object() {
+            let ctype = bridge_field_str(cv, "type") ?? ""
+            if ctype != "function" {
+                fail CliError { message: "unsupported tool_choice object type" }
+            }
+            let fname = match cv.get_view("function") {
+                .Some(fv) if fv.is_object() => bridge_field_str(fv.to_owned(), "name") ?? "",
+                _ => "",
+            }
+            if !tp_valid_tool_name(fname) {
+                fail CliError { message: "tool_choice.function.name must be a valid tool name" }
+            }
+            if !tp_has_name(allowed.view_of(), fname) {
+                fail CliError { message: "tool_choice references unknown tool: $fname" }
+            }
+            fail CliError { message: "forced function tool_choice is not supported by this engine" }
+        } else {
+            fail CliError { message: "tool_choice must be a string or function object" }
+        }
+    }
+    let active = !allowed.is_empty() && !choice_none
+    if active && !arch_supports_tools {
+        fail CliError { message: "tool calling is unavailable on this model architecture" }
+    }
+    if active && tp_response_format_is_json(request) {
+        fail CliError { message: "tools cannot be combined with JSON response_format" }
+    }
+    ToolPolicy { active, required: choice_required, parallel, allowed_names: allowed }
+}
+
+/// Filter parsed calls against declared tools, assign unique IDs, and enforce
+/// `parallel_tool_calls: false` and `tool_choice: "required"`.
+pub fn apply_tool_policy(calls: Vec<ParsedToolCall>, policy: ToolPolicy, id_prefix: str) -> Vec<ParsedToolCall> fails { CliError } {
+    if !policy.active {
+        return Vec.new<ParsedToolCall>()
+    }
+    let out: Vec<ParsedToolCall> = []
+    for i in 0..calls.len() {
+        let c = calls[i].clone()
+        if !tp_has_name(policy.allowed_names.view_of(), c.name) {
+            continue
+        }
+        let valid_json = try {
+            let v = std.json.decode_value_bytes(std.bytes.of_str(c.arguments_json), TP_ARGUMENT_DEPTH)?
+            v.is_object()
+        } catch {
+            std.json.Bad { .. } => false,
+        }
+        if !valid_json {
+            continue
+        }
+        let idx = out.len()
+        out.push(ParsedToolCall {
+            id: "${id_prefix}_${idx}",
+            name: c.name,
+            arguments_json: c.arguments_json,
+        })
+        if !policy.parallel {
+            break
+        }
+    }
+    if policy.required && out.is_empty() {
+        fail CliError { message: "tool_choice 'required' did not produce a valid tool call" }
+    }
+    out
+}
+
+/// Clone `request` stripping `tools` (used when `tool_choice` is `"none"`)
+/// or appending a system hint when `tool_choice` is `"required"`.
+pub fn tp_prepare_prompt_request(request: std.json.Value, policy: ToolPolicy) -> std.json.Value {
+    let has_tools_field = request.get_view("tools") is .Some(tv) && tv.is_array() && tv.len() > 0u64
+    if !has_tools_field && !policy.required {
+        return request.clone()
+    }
+    if policy.active && !policy.required {
+        return request.clone()
+    }
+    let o = std.json.object()
+    match request {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let k = keys[i].clone()
+                if !policy.active && (k == "tools" || k == "tool_choice") { continue }
+                if policy.required && k == "messages" { continue }
+                o.push(k, values[i].clone())
+            }
+        }
+        _ => return request.clone(),
+    }
+    if policy.required {
+        let hint = "You must call one of the provided tools in your next response."
+        if request.get_view("messages") is .Some(mv) && mv.is_array() {
+            let items = std.buf.new<std.json.Value>()
+            let added = false
+            for i in 0..mv.len() {
+                if mv.at_view(i) is .Some(m) {
+                    if i == 0u64 && (bridge_field_str(m, "role") ?? "") == "system" {
+                        let sm = std.json.object()
+                        let sc = bridge_field_str(m, "content") ?? ""
+                        let merged = if sc.is_empty() { hint.clone() } else { "$sc\n\n$hint" }
+                        match m.to_owned() {
+                            .Object { keys: mk, values: mvals } => {
+                                for j in 0..mk.len() {
+                                    if mk[j] == "content" { continue }
+                                    sm.push(mk[j].clone(), mvals[j].clone())
+                                }
+                            }
+                            _ => {}
+                        }
+                        sm.push("content", bridge_json_str(merged))
+                        items.push(sm.finish())
+                        added = true
+                    } else {
+                        if !added {
+                            let sm = std.json.object()
+                            sm.push("role", bridge_json_str("system"))
+                            sm.push("content", bridge_json_str(hint))
+                            items.push(sm.finish())
+                            added = true
+                        }
+                        items.push(m.to_owned())
+                    }
+                }
+            }
+            o.push("messages", std.json.Value.List { items })
+        }
+    }
+    o.finish()
+}
+
+/// Streaming filter that suppresses native tool-call blocks (outside markdown
+/// triple-backtick fences) so raw XML/`[TOOL_CALLS]` tags never leak in deltas.
+pub struct ToolStreamFilter {
+    pub active: bool,
+    pub arch: str,
+    pub pending: str,
+    pub suppressing: bool,
+    pub in_fence: bool,
+    pub tick_run: u64,
+}
+
+pub fn ToolStreamFilter.new(active: bool, arch: str) -> ToolStreamFilter {
+    ToolStreamFilter { active, arch: arch.clone(), pending: "", suppressing: false, in_fence: false, tick_run: 0u64 }
+}
+
+priv fn tsf_open_tag(arch: str) -> str {
+    if arch == "nemochonk" { "[TOOL_CALLS]" }
+    else if arch == "muse_glimmer" { "<atem:function_calls>" }
+    else { "<tool_call>" }
+}
+
+priv fn tsf_close_tag(arch: str) -> str {
+    if arch == "muse_glimmer" { "</atem:function_calls>" }
+    else { "</tool_call>" }
+}
+
+priv fn tsf_update_fence(mut f: ToolStreamFilter, text: str) {
+    for i in 0..text.len() {
+        if text.byte(i) == '`' {
+            f.tick_run += 1u64
+            if f.tick_run == 3u64 {
+                f.in_fence = !f.in_fence
+                f.tick_run = 0u64
+            }
+        } else {
+            f.tick_run = 0u64
+        }
+    }
+}
+
+priv fn tsf_partial_prefix_len(s: str, pat: str) -> u64 {
+    let max_k = if s.len() < pat.len() - 1u64 { s.len() } else { pat.len() - 1u64 }
+    let k = max_k
+    while k > 0u64 {
+        let base = s.len() - k
+        let ok = true
+        for j in 0..k {
+            if s.byte(base + j) != pat.byte(j) { ok = false; break }
+        }
+        if ok { return k }
+        k -= 1u64
+    }
+    0u64
+}
+
+pub fn ToolStreamFilter.feed(mut f: ToolStreamFilter, chunk: str) -> str {
+    if !f.active { return chunk.clone() }
+    f.pending.push(chunk)
+    let open = tsf_open_tag(f.arch)
+    let close = tsf_close_tag(f.arch)
+    let out = ""
+    loop {
+        if f.suppressing {
+            if f.arch == "nemochonk" {
+                let .Some(ap) = tp_find(f.pending, "[ARGS]", 0u64) else { return out }
+                let js = ap + 6u64
+                while js < f.pending.len() && (f.pending.byte(js) == ' ' || f.pending.byte(js) == '\n' || f.pending.byte(js) == '\r' || f.pending.byte(js) == '\t') {
+                    js += 1u64
+                }
+                let .Some(je) = tp_json_object_end(f.pending, js) else { return out }
+                let full_blk = open.clone()
+                full_blk.push(f.pending[0..je])
+                if parse_tool_calls_for_arch(f.arch, full_blk).0.is_empty() {
+                    out.push(full_blk)
+                }
+                f.pending = f.pending[je..].clone()
+                f.suppressing = false
+            } else {
+                let .Some(ce) = tp_find(f.pending, close, 0u64) else { return out }
+                let full_blk = open.clone()
+                full_blk.push(f.pending[0..ce + close.len()])
+                if parse_tool_calls_for_arch(f.arch, full_blk).0.is_empty() {
+                    out.push(full_blk)
+                }
+                f.pending = f.pending[ce + close.len()..].clone()
+                f.suppressing = false
+            }
+        } else {
+            let .Some(op) = tp_find(f.pending, open, 0u64) else {
+                let hold = tsf_partial_prefix_len(f.pending, open)
+                if f.pending.len() > hold {
+                    let cut = f.pending.len() - hold
+                    // Keep UTF-8 boundary safe
+                    cut = f.pending.floor_char_boundary(cut)
+                    let emit = f.pending[0..cut].clone()
+                    tsf_update_fence(mut f, emit)
+                    out.push(emit)
+                    f.pending = f.pending[cut..].clone()
+                }
+                return out
+            }
+            let before = f.pending[0..op].clone()
+            tsf_update_fence(mut f, before)
+            if f.in_fence {
+                let passed = f.pending[0..op + open.len()].clone()
+                tsf_update_fence(mut f, open)
+                out.push(passed)
+                f.pending = f.pending[op + open.len()..].clone()
+            } else {
+                out.push(before)
+                f.pending = f.pending[op + open.len()..].clone()
+                f.suppressing = true
+            }
+        }
+    }
+}
+
+pub fn ToolStreamFilter.finish(mut f: ToolStreamFilter) -> str {
+    if !f.active { return "" }
+    if f.suppressing {
+        let open = tsf_open_tag(f.arch)
+        let rem = open.clone()
+        rem.push(f.pending)
+        f.pending = ""
+        f.suppressing = false
+        return rem
+    }
+    let rem = f.pending.clone()
+    f.pending = ""
+    rem
+}

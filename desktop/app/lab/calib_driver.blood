@@ -1,0 +1,267 @@
+/// Reuse the resident bridge for automatic or user-requested calibration.
+/// Each mode gets two identical prompts, a fresh cache and greedy decoding.
+namespace trellis
+
+const CALIB_PROBE_PROMPT_0: str = "Write a short 3-sentence summary of why Apple Silicon unified memory speeds up local LLM inference."
+const CALIB_PROBE_PROMPT_1: str = "Write a concise Python function named fib(n) that returns the nth Fibonacci number iteratively with input validation."
+const CALIB_PROMPTS_PER_DEPTH: u64 = 2u64
+
+pub fn calib_set_mtp_req(depth: u64, rid: str) -> str {
+    let o = std.json.object()
+    o.push("type", wire_str("set_mtp"))
+    o.push("request_id", wire_str(rid))
+    o.push("enabled", std.json.Value.Bool { value: depth > 0u64 })
+    if depth > 0u64 { o.push("depth", std.json.Value.from_u64(depth)) }
+    std.json.encode<std.json.Value>(o.finish())
+}
+
+pub fn calib_probe_req_idx(rid: str, prompt_idx: u64) -> str {
+    let prompt = if prompt_idx == 0u64 { CALIB_PROBE_PROMPT_0 } else { CALIB_PROBE_PROMPT_1 }
+    let items = std.buf.new<std.json.Value>()
+    items.push(wire_message("user", prompt))
+    let o = std.json.object()
+    o.push("type", wire_str("generate"))
+    o.push("request_id", wire_str(rid))
+    o.push("messages", std.json.Value.List { items })
+    o.push("temperature", std.json.Value.from_f64(0.0))
+    o.push("top_p", std.json.Value.from_f64(1.0))
+    o.push("top_k", std.json.Value.from_u64(0u64))
+    o.push("repetition_penalty", std.json.Value.from_f64(1.0))
+    o.push("presence_penalty", std.json.Value.from_f64(0.0))
+    o.push("max_tokens", std.json.Value.from_u64(24u64))
+    o.push("prefill_progress", std.json.Value.Bool { value: false })
+    o.push("reuse_prompt_cache", std.json.Value.Bool { value: false })
+    std.json.encode<std.json.Value>(o.finish())
+}
+
+pub fn calib_probe_req(rid: str) -> str {
+    calib_probe_req_idx(rid, 0u64)
+}
+
+priv fn calib_restore_prev(mut s: App) {
+    if s.calib_dflash {
+        s.prefs.dflash = s.calib_prev_wanted
+        s.prefs.dflash_width = s.calib_prev_depth
+    } else {
+        s.mtp_wanted = s.calib_prev_wanted
+        s.mtp_depth = s.calib_prev_depth
+    }
+    s.calib_probe_idx = 0u64
+    s.calib_probe_tps = 0.0
+}
+
+fn calib_fail(mut s: App, message: str) -> str {
+    s.calib_running = false
+    calib_restore_prev(mut s)
+    s.calib_error = message.clone()
+    "error"
+}
+
+/// Process one bridge JSONL line for the current calibration step.
+/// Returns `"continue"`, `"send_probe"`, `"send_next_set"`, `"done"`, or `"error"`.
+pub fn calib_driver_event(mut s: App, line: str, now_ns: u64) -> str {
+    if !s.calib_running { return "done" }
+    let v = try { std.json.decode_value_bytes(line, 32)? } catch { std.json.Bad { .. } => return "continue" }
+    let kind = wire_text(v, "type")
+    let rid = wire_text(v, "request_id")
+    if rid != s.calib_rid { return "continue" }
+    if kind == "error" {
+        let msg = wire_text(v, "message")
+        return calib_fail(mut s, if msg.is_empty() { tr(s, "Échec de la calibration.", "Calibration failed.") } else { msg })
+    }
+    if s.calib_waiting_set {
+        let expected = if s.calib_dflash { "dflash_status" } else { "mtp_status" }
+        if kind != expected { return "continue" }
+        let field = if s.calib_dflash { "dflash_active" } else { "mtp_active" }
+        let value = if s.calib_dflash { "lfm3_fixed_width" } else { "mtp_depth" }
+        let active = v.get_view(field) is .Some(flag) && flag.as_bool() == .Some(s.calib_step > 0u64)
+        if !active || (s.calib_step > 0u64 && wire_u64_opt(v, value) != .Some(s.calib_step)) {
+            return calib_fail(mut s, tr(s, "Le moteur n’a pas confirmé le réglage.", "Engine did not confirm the requested mode."))
+        }
+        s.calib_waiting_set = false
+        s.calib_probe_idx = 0u64
+        s.calib_probe_tps = 0.0
+        s.calib_started_ns = now_ns
+        s.calib_rid = "calib-run-${s.calib_step}-0"
+        return "send_probe"
+    }
+    if kind != "complete" { return "continue" }
+    let tps = -1.0
+    if v.get_view("stats") is .Some(stats) { tps = ws_json_f64(stats, "decode_tps") ?? -1.0 }
+    if !tps.is_finite() || tps <= 0.0 {
+        return calib_fail(mut s, tr(s, "Mesure du débit de décodage manquante.", "Missing decode throughput measurement."))
+    }
+    s.calib_probe_tps += tps
+    s.calib_probe_idx += 1u64
+    if s.calib_probe_idx < CALIB_PROMPTS_PER_DEPTH {
+        s.calib_started_ns = now_ns
+        s.calib_rid = "calib-run-${s.calib_step}-${s.calib_probe_idx}"
+        return "send_probe"
+    }
+    let avg_tps = s.calib_probe_tps / CALIB_PROMPTS_PER_DEPTH.to_f64()
+    s.calib_probe_idx = 0u64
+    s.calib_probe_tps = 0.0
+    let _ = act_calibration_record(mut s, s.calib_step.to_i64(), avg_tps)
+    s.calib_step += 1u64
+    if s.calib_step >= calibration_count(s) {
+        let best = act_calibration_finish(mut s)
+        if best < 0i64 { calib_restore_prev(mut s); return "error" }
+        apply_calibration(mut s, best.to_u64())
+        return "done"
+    }
+    s.calib_waiting_set = true
+    s.calib_rid = "calib-set-${s.calib_step}"
+    "send_next_set"
+}
+
+priv fn calib_profiles_path() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.is_empty() { return "" }
+    "$home/Library/Application Support/io.trellis.blood/calib-profiles.json"
+}
+
+fn calib_save_profile(key: str, best_depth: u64) needs { std.sys.Fs, std.sys.Env } {
+    if key.is_empty() { return }
+    let path = calib_profiles_path()
+    if path.is_empty() { return }
+    let parent = mac_parent_dir(path.clone())
+    if !parent.is_empty() {
+        let _ = try { std.sys.Fs.make_dir_all(parent)?; true } catch { std.sys.IoError { .. } => false }
+    }
+    let out = std.json.object()
+    let prev = mac_read_bounded_str(path.clone(), 262_144u64) ?? "{}"
+    let parsed_opt: Option<std.json.Value> = try {
+        .Some(std.json.decode_value_bytes(prev, 8)?)
+    } catch { std.json.Bad { .. } => .None }
+    if parsed_opt is .Some(doc) {
+        match doc {
+            .Object { keys, values } => {
+                for i in 0..keys.len() {
+                    if keys[i] != key { out.push(keys[i].clone(), values[i].clone()) }
+                }
+            }
+            _ => {}
+        }
+    }
+    out.push(key, std.json.Value.from_u64(best_depth))
+    let body = std.json.encode<std.json.Value>(out.finish())
+    let _ = try { std.sys.Fs.write_atomic(path, std.bytes.of_str(body).view_of())?; true } catch { std.sys.IoError { .. } => false }
+}
+
+fn calib_load_profile(key: str) -> Option<u64> needs { std.sys.Fs, std.sys.Env } {
+    if key.is_empty() { return .None }
+    let path = calib_profiles_path()
+    if path.is_empty() { return .None }
+    let .Some(text) = mac_read_bounded_str(path, 262_144u64) else { return .None }
+    let doc = try { std.json.decode_value_bytes(text, 8)? } catch { std.json.Bad { .. } => return .None }
+    match doc.get_view(key) {
+        .Some(v) => v.as_u64(),
+        .None => .None,
+    }
+}
+
+fn calib_driver_begin(mut s: App, mut t: Transport) -> bool needs { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+    if !calibration_available(s) || !t.running { return false }
+    s.calib_auto = false
+    s.calib_dflash = s.model_family == MODEL_FAMILY_LFM3
+    s.calib_prev_wanted = if s.calib_dflash { s.prefs.dflash } else { s.mtp_wanted }
+    s.calib_prev_depth = if s.calib_dflash { s.prefs.dflash_width } else { s.mtp_depth }
+    if !act_calibration_begin(mut s) { return false }
+    s.calib_step = 0u64
+    s.calib_probe_idx = 0u64
+    s.calib_probe_tps = 0.0
+    s.calib_waiting_set = true
+    s.calib_rid = "calib-set-0"
+    s.calib_started_ns = std.perf.now_ns()
+    s.calib_idle_done_key = calibration_key(s)
+    let req = acceleration_req(s.calib_dflash, 0u64, s.calib_rid)
+    if !transport_send(mut t, req) {
+        let _ = calib_fail(mut s, tr(s, "Impossible d’envoyer la calibration au moteur.", "Could not send calibration to engine."))
+        return false
+    }
+    true
+}
+
+fn calib_restore_engine(mut s: App, mut t: Transport) needs { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+    calib_restore_prev(mut s)
+    s.calib_waiting_set = false
+    s.calib_rid = ""
+    let previous = if s.calib_prev_wanted { s.calib_prev_depth } else { 0u64 }
+    if !t.running || !transport_send(mut t, acceleration_req(s.calib_dflash, previous, "calib-restore")) {
+        unload(mut s, mut t)
+    }
+}
+
+fn calib_driver_abort(mut s: App, mut t: Transport) needs { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+    if !s.calib_running { return }
+    s.pressure_next_ns = 0u64
+    act_calibration_cancel(mut s)
+    transport_cancel(mut t)
+    calib_restore_engine(mut s, mut t)
+}
+
+fn calib_driver_pump(mut s: App, mut t: Transport) needs { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+    if !s.calib_running { return }
+    let now = std.perf.now_ns()
+    if now >= s.pressure_next_ns {
+        s.memory_pressure = act_read_pressure()
+        s.pressure_next_ns = now + 10_000_000_000u64
+    }
+    if s.memory_pressure || !t.running || now > s.calib_started_ns + 120_000_000_000u64 {
+        calib_driver_abort(mut s, mut t)
+        if s.memory_pressure {
+            if s.calib_auto { s.calib_idle_done_key = "" }
+            s.calib_error = tr(s, "Calibration interrompue sous pression mémoire.", "Calibration stopped due to memory pressure.")
+        } else {
+            s.calib_error = tr(s, "Le moteur ne répond pas.", "Engine did not respond.")
+        }
+        s.pressure_next_ns = 0u64
+        return
+    }
+    for _ in 0..64 {
+        let .Some(line) = transport_poll(mut t) else { break }
+        let action = calib_driver_event(mut s, line, now)
+        if action == "continue" { continue }
+        if action == "error" {
+            calib_restore_engine(mut s, mut t)
+            s.pressure_next_ns = 0u64
+            return
+        }
+        let done = action == "done"
+        let req = if action == "send_probe" { calib_probe_req_idx(s.calib_rid, s.calib_probe_idx) }
+            else if done { acceleration_req(s.calib_dflash, s.calib_best.to_u64(), "calib-apply") }
+            else { acceleration_req(s.calib_dflash, s.calib_step, s.calib_rid) }
+        s.calib_started_ns = now
+        if !transport_send(mut t, req) {
+            let _ = calib_fail(mut s, tr(s, "Le moteur a refusé la calibration.", "Engine refused the calibration."))
+            calib_restore_engine(mut s, mut t)
+            remember_model_tuning(mut s)
+            s.calib_best = -1i64
+            s.pressure_next_ns = 0u64
+            return
+        }
+        if done {
+            s.pressure_next_ns = 0u64
+            calib_save_profile(calibration_key(s), s.calib_best.to_u64())
+            return
+        }
+    }
+}
+
+fn calib_maybe_idle_start(mut s: App, mut t: Transport, now_ns: u64) -> bool needs { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+    if !s.prefs.auto_calib || !calibration_available(s) || !t.running || s.prefs.memory_saver { return false }
+    if s.idle_since == 0u64 || now_ns < s.idle_since + 30_000_000_000u64 { return false }
+    let key = calibration_key(s)
+    if key.is_empty() || key == s.calib_idle_done_key { return false }
+    s.calib_dflash = s.model_family == MODEL_FAMILY_LFM3
+    if calib_load_profile(key) is .Some(best) && best < calibration_count(s) {
+        if transport_send(mut t, acceleration_req(s.calib_dflash, best, "calib-cached")) {
+            apply_calibration(mut s, best)
+            s.calib_best = best.to_i64()
+        }
+        return false
+    }
+    let started = calib_driver_begin(mut s, mut t)
+    s.calib_auto = started
+    started
+}

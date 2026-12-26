@@ -1,0 +1,222 @@
+/// Authenticated HTTP server process. No listener is opened and no engine is
+/// spawned in tests; only main wires the real child and HTTP listener.
+namespace trellis_server
+
+// The engine validates the tensors, negotiates context and decides whether a
+// request can speculate. Read only the target type for family-specific defaults.
+priv fn server_muse(model: str) -> bool needs { std.sys.Fs } {
+    let data = std.sys.Fs.read_regular_bounded(std.path.join(model, "config.json"), 1_048_576u64) ?? return false
+    let doc = std.json.decode_value_bytes(data, 32) ?? return false
+    doc.get_view("model_type") is .Some(kind) && kind.as_str() == .Some("muse_glimmer")
+}
+
+fn parse_server_cli(args: [str]) -> Cli needs { std.sys.Fs } fails { CliError } {
+    let cli = parse_cli(args)?
+    let default_width = !cli.draft.is_empty() && cli.draft_width == 0
+    if default_width || cli.context_length > 327_680 {
+        let muse = server_muse(cli.model)
+        if !muse && cli.context_length > 327_680 {
+            fail CliError { message: "--context-length must be in 0..=327680" }
+        }
+        if default_width { cli.draft_width = if muse { 15u64 } else { 1u64 } }
+    }
+    cli
+}
+
+priv fn print_stdout(text: str) needs { std.sys.Stdio } {
+    let out = std.bytes.of_str(text)
+    out.push_byte(10u8)
+    let _ = try { std.sys.Stdio.write_out(out.view_of())?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn read_stdin_key() -> Option<str> needs { std.sys.Stdio } {
+    let raw = try {
+        std.sys.Stdio.read_all_bytes(514u64)?
+    } catch {
+        std.sys.IoError { .. } => return Option.None,
+    }
+    let text = try {
+        std.bytes.Bytes.to_str(raw)?
+    } catch {
+        std.Malformed { .. } => return Option.None,
+    }
+    parse_server_key(text)
+}
+
+/// Serve the API until SIGINT/SIGTERM. The reactor polls the bridge pipe with
+/// short bounded waits while a turn is active so SSE deltas reach the client.
+/// After each dispatch/pump it services cancellation (SIGUSR1).
+priv fn serve(mut api: Api<ChildEngine>, port: u16, cfg: Config, cli: Cli, watcher: std.sys.SignalWatcher) -> () needs { std.sys.Host, std.sys.ProcSys } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.from_ip(cli.host, port), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let raw: i32 = listener.borrow().raw_fd()
+    let sockets = http.SocketTransport { listener: raw }
+    let net_cfg = http.Config { max_body: cfg.max_body_bytes }
+    let reactor = http.Reactor.open(net_cfg, raw, 64u64)?
+    defer reactor.close_sockets(sockets)
+    // Readiness is announced only after the listener, reactor and signal watcher exist.
+    print_stdout(READY_LINE)
+    let dates = http.DateCache.new()
+    let finishing: Vec<http.ConnId> = []
+    let running = true
+    let restart_attempts: u64 = 0u64
+    let next_restart_ms: u64 = 0u64
+    let healthy_since_ms: u64 = dates.now().ms
+    while running {
+        let now = dates.now()
+        if api.is_failed() && !Api.active(api) && restart_attempts < 5u64 && now.ms >= next_restart_ms {
+            let restarted: Option<ChildEngine> = try {
+                Option.Some(start_child(cli, watcher)?)
+            } catch {
+                BridgeStartError { message, interrupted } => {
+                    if interrupted { return }
+                    std.sys.Stdio.eprintln("trellis-server: engine restart failed: $message")
+                    Option.None
+                },
+            }
+            match move restarted {
+                .Some(fresh) => {
+                    let (next_api, old) = Api.replace_engine(move api, move fresh)
+                    api = move next_api
+                    old.shutdown()
+                    restart_attempts += 1u64
+                    let shift: u64 = if restart_attempts > 5u64 { 5u64 } else { restart_attempts }
+                    let delay: u64 = 1000u64 << shift
+                    next_restart_ms = now.ms + (if delay > 30_000u64 { 30_000u64 } else { delay })
+                    healthy_since_ms = now.ms
+                    std.sys.Stdio.eprintln("trellis-server: engine restarted (attempt $restart_attempts/5)")
+                },
+                .None => {
+                    restart_attempts += 1u64
+                    let shift: u64 = if restart_attempts > 5u64 { 5u64 } else { restart_attempts }
+                    let delay: u64 = 1000u64 << shift
+                    next_restart_ms = now.ms + (if delay > 30_000u64 { 30_000u64 } else { delay })
+                },
+            }
+        } else if !api.is_failed() && restart_attempts > 0u64 && now.ms >= healthy_since_ms + 60_000u64 {
+            restart_attempts = 0u64
+        }
+        reactor.dispatch_stream_sockets(sockets, mut api, now)?
+        api.pump()
+        if api.take_cancel() {
+            api.engine.cancel()
+        }
+        // Closing a Blood raw stream discards queued bytes. Keep
+        // final frames alive until the socket drains or the reactor expires it.
+        let i = finishing.len()
+        while i > 0u64 {
+            i -= 1u64
+            let id = finishing[i]
+            if (reactor.stream_queued(id) ?? 0u64) == 0u64 {
+                let _ = reactor.close_stream_sockets(sockets, id)
+                let _ = try { finishing.remove(i)? } catch { std.NotFound { .. } => id }
+            }
+        }
+        let active = Api.active(api) || !finishing.is_empty()
+        let frames: Vec<StreamFrame> = api.take_frames()
+        for frame in move frames {
+            let StreamFrame { conn_id, bytes, close_after } = move frame
+            let wire = std.bytes.of_str(bytes)
+            let pushed = reactor.push_sse_raw_sockets(sockets, conn_id, wire.view_of(), now.ms)
+            match pushed {
+                .Sent => if close_after { let _ = reactor.close_stream_sockets(sockets, conn_id) },
+                .Queued => if close_after { finishing.push(conn_id) },
+                .Overflow | .Stale | .Closed => api.stream_broken(conn_id),
+            }
+        }
+        match std.sys.Signals.try_recv(watcher)? {
+            .Some(_signal) => running = false,
+            .None => {}
+        }
+        if running {
+            let pause: u64 = if active { 5u64 } else { 100u64 }
+            reactor.wait_capped(now.ms, pause)?
+        }
+    }
+}
+
+/// Entry point: validate environment/arguments, spawn the resident bridge, then
+/// serve HTTP. Errors are printed without exposing the bearer token.
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let args = std.os.args()
+        if args.is_empty() {
+            std.sys.Stdio.eprintln(usage_text())
+            return 2u8
+        }
+        if args[0] == "--help" || args[0] == "-h" {
+            print_stdout(usage_text())
+            return 0u8
+        }
+        let cli = try {
+            parse_server_cli(args.view_of())?
+        } catch {
+            CliError { message } => {
+                std.sys.Stdio.eprintln("trellis-server: $message")
+                std.sys.Stdio.eprintln(usage_text())
+                return 2u8
+            },
+        }
+        let token = ""
+        if cli.api_key_stdin {
+            match read_stdin_key() {
+                .Some(key) => token = key,
+                .None => {
+                    std.sys.Stdio.eprintln("trellis-server: invalid private server key on standard input")
+                    return 2u8
+                },
+            }
+        } else if cli.api_key is .Some(key) {
+            token = key.clone()
+        } else {
+            token = match std.sys.Env.var(ENV_TOKEN) {
+                .Some(value) => value,
+                .None => "",
+            }
+        }
+        if !server_key_ok(cli, token) {
+            if cli.api_key_stdin {
+                std.sys.Stdio.eprintln("trellis-server: invalid private server key on standard input")
+            } else {
+                std.sys.Stdio.eprintln("trellis-server: $ENV_TOKEN must be set to 1..512 visible ASCII bytes")
+            }
+            return 2u8
+        }
+        let model_id = model_id_from_path(cli.model)
+        if model_id.len() == 0u64 || model_id.len() > 256u64 {
+            std.sys.Stdio.eprintln("trellis-server: --model must name a directory with a usable basename")
+            return 2u8
+        }
+        // Observe SIGINT/SIGTERM before spawning, including during long model loads.
+        let watch: Vec<std.sys.Signal> = [.Int, .Term]
+        let watcher = try { std.sys.Signals.open(watch)? } catch {
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("trellis-server: cannot watch shutdown signals"); return 1u8 }
+        }
+        defer std.sys.Signals.close(move watcher) ?? ()
+        let engine = try {
+            start_child(cli, watcher)?
+        } catch {
+            BridgeStartError { message, interrupted } => {
+                if interrupted { return 0u8 }
+                std.sys.Stdio.eprintln("trellis-server: $message")
+                return 1u8
+            },
+        }
+        let created_ns: i64 = std.time.wall_ns()
+        let created: u64 = (created_ns / 1_000_000_000i64).to_u64()
+        let cfg = Config {}
+        let api = Api.new(move engine, token, model_id, created, cfg)
+        let ready = try {
+            serve(mut api, cli.port, cfg, cli, watcher)?
+            true
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("trellis-server: socket or reactor failure")
+                false
+            },
+        }
+        api.shutdown()
+        if ready { 0u8 } else { 1u8 }
+    }
+}

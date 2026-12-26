@@ -1,0 +1,1013 @@
+/// Native Metal Pixtral / Mistral3 vision encoder for NemoChonk-Nano
+/// (`model.vision_tower.*` + `model.multi_modal_projector.*`).
+///
+/// Checkpoint layout (verified from local turboderp + WynnD QAD exports):
+///   - `patch_conv.weight`: F16 [2048, 3, 14, 14] (no bias)
+///   - `ln_pre.weight`: BF16 [2048] (RMSNorm eps=1e-5)
+///   - 30 EXL3 Mul1 layers (rate2=12, K=6, trellis last dim 96), no biases:
+///       attention_norm/ffn_norm BF16 [2048], q/k/v/o [2048,2048], w1/w3 [2048,6144], w2 [6144,2048]
+///       2D axial RoPE (head_dim=128, theta=10000), SwiGLU MLP
+///   - `pre_mm_projector_norm.weight`: BF16 [2048] (RMSNorm eps=1e-5)
+///   - channel-major 2x2 patch unfold (matching `Mistral3PatchMerger` `F.unfold`)
+///   - `patch_merger.weight`: F16 [2048, 8192] (no bias)
+///   - `w_in`: EXL3 Mul1 rate2=12 [2048, 3072] -> gelu_pytorch_tanh -> `w_out`: [3072, 3072]
+///
+/// Layers stream one at a time through a reusable ~41 MB GPU slot so peak extra
+/// VRAM stays small beside the NemoChonk language model on 24 GiB Macs.
+namespace lfm3
+
+pub const NV_PATCH: u64 = 14u64
+pub const NV_MERGE: u64 = 2u64
+pub const NV_PATCH_GROUP: u64 = 28u64 // NV_PATCH * NV_MERGE
+pub const NV_PATCH_DIM: u64 = 588u64  // 3 * 14 * 14
+pub const NV_HIDDEN: u64 = 2048u64
+pub const NV_INTERMEDIATE: u64 = 6144u64
+pub const NV_HEADS: u64 = 16u64
+pub const NV_HEAD_DIM: u64 = 128u64
+pub const NV_MERGED_DIM: u64 = 8192u64 // 2048 * 4
+pub const NV_OUT_DIM: u64 = 3072u64
+pub const NV_DEPTH: u64 = 30u64
+pub const NV_RATE2: u64 = 12u64
+pub const NV_IMAGE_TOKEN_ID: u32 = 10u32
+pub const NV_IMAGE_BREAK_ID: u32 = 12u32
+pub const NV_IMAGE_END_ID: u32 = 13u32
+pub const NV_LONGEST_EDGE: u64 = 896u64
+
+const NV_MEAN_R: f32 = 0.48145466f32
+const NV_MEAN_G: f32 = 0.4578275f32
+const NV_MEAN_B: f32 = 0.40821073f32
+const NV_STD_R: f32 = 0.26862954f32
+const NV_STD_G: f32 = 0.26130258f32
+const NV_STD_B: f32 = 0.27577711f32
+
+const NV_MSL: str = """
+#include <metal_stdlib>
+#include <metal_simdgroup_matrix>
+using namespace metal;
+
+static inline float nv_bf16(ushort bits) {
+    return as_type<float>(uint(bits) << 16u);
+}
+
+static inline float nv_gelu_tanh(float x) {
+    const float kRoot = 0.7978845608028654f;
+    float inner = kRoot * (x + 0.044715f * x * x * x);
+    return 0.5f * x * (1.0f + precise::tanh(inner));
+}
+
+// Bounds-checked 32x32 tiled GEMM: Y[M, N] = X[M, K] * W[N, K]^T (no bias).
+// W is FP16, accumulation is FP32. cfg = [M, K, N, 0].
+kernel void nv_gemm_f16(
+    device const float* x [[buffer(0)]],
+    device const half* w [[buffer(1)]],
+    device float* y [[buffer(2)]],
+    constant uint4& cfg [[buffer(3)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint2 g [[threadgroup_position_in_grid]]) {
+    uint M = cfg.x, K = cfg.y, N = cfg.z;
+    uint m0 = g.y * 32u, n0 = g.x * 32u;
+    uint sgm = (sg >> 1u) * 16u;
+    uint sgn = (sg & 1u) * 16u;
+
+    threadgroup float As[32][16];
+    threadgroup float Bs[32][16];
+    threadgroup float Cs[32][32];
+
+    simdgroup_float8x8 acc00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    for (uint k0 = 0u; k0 < K; k0 += 16u) {
+        for (uint idx = tid; idx < 512u; idx += 128u) {
+            uint r = idx >> 4u;
+            uint c = idx & 15u;
+            uint gk = k0 + c;
+            uint gr = m0 + r;
+            uint gn = n0 + r;
+            As[r][c] = (gr < M && gk < K) ? x[ulong(gr) * K + gk] : 0.0f;
+            Bs[r][c] = (gn < N && gk < K) ? float(w[ulong(gn) * K + gk]) : 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        simdgroup_float8x8 a0, a1, b0, b1;
+        simdgroup_load(a0, &As[sgm][0], 16);
+        simdgroup_load(a1, &As[sgm + 8u][0], 16);
+        simdgroup_load(b0, &Bs[sgn][0], 16, ulong2(0, 0), true);
+        simdgroup_load(b1, &Bs[sgn + 8u][0], 16, ulong2(0, 0), true);
+        simdgroup_multiply_accumulate(acc00, a0, b0, acc00);
+        simdgroup_multiply_accumulate(acc01, a0, b1, acc01);
+        simdgroup_multiply_accumulate(acc10, a1, b0, acc10);
+        simdgroup_multiply_accumulate(acc11, a1, b1, acc11);
+
+        simdgroup_load(a0, &As[sgm][8], 16);
+        simdgroup_load(a1, &As[sgm + 8u][8], 16);
+        simdgroup_load(b0, &Bs[sgn][8], 16, ulong2(0, 0), true);
+        simdgroup_load(b1, &Bs[sgn + 8u][8], 16, ulong2(0, 0), true);
+        simdgroup_multiply_accumulate(acc00, a0, b0, acc00);
+        simdgroup_multiply_accumulate(acc01, a0, b1, acc01);
+        simdgroup_multiply_accumulate(acc10, a1, b0, acc10);
+        simdgroup_multiply_accumulate(acc11, a1, b1, acc11);
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    simdgroup_store(acc00, &Cs[sgm][sgn], 32);
+    simdgroup_store(acc01, &Cs[sgm][sgn + 8u], 32);
+    simdgroup_store(acc10, &Cs[sgm + 8u][sgn], 32);
+    simdgroup_store(acc11, &Cs[sgm + 8u][sgn + 8u], 32);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint idx = tid; idx < 1024u; idx += 128u) {
+        uint r = idx >> 5u;
+        uint c = idx & 31u;
+        uint gr = m0 + r;
+        uint gc = n0 + c;
+        if (gr >= M || gc >= N) continue;
+        y[ulong(gr) * N + gc] = Cs[r][c];
+    }
+}
+
+// RMSNorm (eps = 1e-5) with BF16 weight. Grid: (rows) of 256 threads.
+kernel void nv_rmsnorm_bf16(
+    device const float* x [[buffer(0)]],
+    device const ushort* w [[buffer(1)]],
+    device float* y [[buffer(2)]],
+    constant uint& dim [[buffer(3)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float scratch[8];
+    device const float* xr = x + ulong(row) * dim;
+    device float* yr = y + ulong(row) * dim;
+    float sum = 0.0f;
+    for (uint i = tid; i < dim; i += 256u) {
+        float v = xr[i];
+        sum += v * v;
+    }
+    sum = simd_sum(sum);
+    if (lane == 0u) scratch[sg] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float tot = 0.0f;
+        for (uint s = 0u; s < 8u; ++s) tot += scratch[s];
+        scratch[0] = precise::rsqrt(tot / float(dim) + 1.0e-5f);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv = scratch[0];
+    for (uint i = tid; i < dim; i += 256u) {
+        yr[i] = xr[i] * inv * nv_bf16(w[i]);
+    }
+}
+
+// Pixtral 2D axial RoPE on q and k [n, heads, head_dim] in place.
+// mode 0: HF rotate_half (d, d + half_d). mode 1: complex pairs (2*d, 2*d + 1).
+// Grid: (n, heads) of 64 threads (head_dim / 2).
+kernel void nv_rope_2d(
+    device float* q [[buffer(0)]],
+    device float* k [[buffer(1)]],
+    device const float* angles [[buffer(2)]],
+    constant uint4& cfg [[buffer(3)]], // [n, heads, head_dim, mode]
+    uint2 gid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    uint n = cfg.x, heads = cfg.y, hd = cfg.z, mode = cfg.w;
+    uint half_d = hd >> 1u;
+    uint row = gid.x, h = gid.y;
+    if (row >= n || h >= heads || tid >= half_d) return;
+    float ang = angles[ulong(row) * half_d + tid];
+    float cs = precise::cos(ang);
+    float sn = precise::sin(ang);
+    ulong base = (ulong(row) * heads + h) * hd;
+    uint i0 = (mode == 1u) ? (tid * 2u) : tid;
+    uint i1 = (mode == 1u) ? (tid * 2u + 1u) : (tid + half_d);
+
+    float qa = q[base + i0];
+    float qb = q[base + i1];
+    q[base + i0] = qa * cs - qb * sn;
+    q[base + i1] = qb * cs + qa * sn;
+
+    float ka = k[base + i0];
+    float kb = k[base + i1];
+    k[base + i0] = ka * cs - kb * sn;
+    k[base + i1] = kb * cs + ka * sn;
+}
+
+// Full bidirectional multi-head attention with FP32 online softmax (head_dim = 128).
+// q, k, v, out: [n, heads, 128]. Grid: (n, heads) of 32 threads (4 floats/lane).
+kernel void nv_attn(
+    device const float* q [[buffer(0)]],
+    device const float* k [[buffer(1)]],
+    device const float* v [[buffer(2)]],
+    device float* out [[buffer(3)]],
+    constant uint2& cfg [[buffer(4)]], // [n, heads]
+    uint2 gid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    uint n = cfg.x, heads = cfg.y;
+    uint qi = gid.x, h = gid.y;
+    if (qi >= n || h >= heads) return;
+    const uint hd = 128u;
+    const float scale = precise::rsqrt(128.0f);
+    ulong qoff = (ulong(qi) * heads + h) * hd;
+    float q0 = q[qoff + lane];
+    float q1 = q[qoff + lane + 32u];
+    float q2 = q[qoff + lane + 64u];
+    float q3 = q[qoff + lane + 96u];
+
+    float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+    float m = -INFINITY;
+    float l = 0.0f;
+    ulong stride = ulong(heads) * hd;
+    device const float* kp = k + ulong(h) * hd;
+    device const float* vp = v + ulong(h) * hd;
+
+    for (uint ki = 0u; ki < n; ++ki) {
+        ulong off = ulong(ki) * stride;
+        float dot = q0 * kp[off + lane]
+                  + q1 * kp[off + lane + 32u]
+                  + q2 * kp[off + lane + 64u]
+                  + q3 * kp[off + lane + 96u];
+        float score = simd_sum(dot) * scale;
+        float new_m = max(m, score);
+        float alpha = (m == -INFINITY) ? 0.0f : exp(m - new_m);
+        float p = exp(score - new_m);
+        m = new_m;
+        l = l * alpha + p;
+        o0 = o0 * alpha + p * vp[off + lane];
+        o1 = o1 * alpha + p * vp[off + lane + 32u];
+        o2 = o2 * alpha + p * vp[off + lane + 64u];
+        o3 = o3 * alpha + p * vp[off + lane + 96u];
+    }
+    float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+    ulong d_off = (ulong(qi) * heads + h) * hd;
+    out[d_off + lane] = o0 * inv_l;
+    out[d_off + lane + 32u] = o1 * inv_l;
+    out[d_off + lane + 64u] = o2 * inv_l;
+    out[d_off + lane + 96u] = o3 * inv_l;
+}
+
+kernel void nv_swiglu(
+    device const float* gate [[buffer(0)]],
+    device const float* up [[buffer(1)]],
+    device float* out [[buffer(2)]],
+    constant uint& count [[buffer(3)]],
+    uint i [[thread_position_in_grid]]) {
+    if (i >= count) return;
+    float g = gate[i];
+    float s = g / (1.0f + precise::exp(-g));
+    out[i] = s * up[i];
+}
+
+kernel void nv_add_inplace(
+    device float* x [[buffer(0)]],
+    device const float* r [[buffer(1)]],
+    constant uint& count [[buffer(2)]],
+    uint i [[thread_position_in_grid]]) {
+    if (i >= count) return;
+    x[i] += r[i];
+}
+
+kernel void nv_gelu_tanh_inplace(
+    device float* x [[buffer(0)]],
+    constant uint& count [[buffer(1)]],
+    uint i [[thread_position_in_grid]]) {
+    if (i >= count) return;
+    x[i] = nv_gelu_tanh(x[i]);
+}
+
+// Channel-major 2x2 unfold matching Mistral3PatchMerger (F.unfold(kernel=2, stride=2)).
+// in: [ph * pw, dim], out: [(ph/2)*(pw/2), dim * 4] with inner layout [c][dy][dx].
+kernel void nv_merge_2x2(
+    device const float* in_x [[buffer(0)]],
+    device float* out_x [[buffer(1)]],
+    constant uint4& cfg [[buffer(2)]], // [ph, pw, dim, 0]
+    uint2 gid [[thread_position_in_grid]]) {
+    uint ph = cfg.x, pw = cfg.y, dim = cfg.z;
+    uint wm = pw >> 1u;
+    uint n_out = (ph >> 1u) * wm;
+    uint c = gid.x;
+    uint mi = gid.y;
+    if (mi >= n_out || c >= dim) return;
+    uint mr = mi / wm;
+    uint mc = mi - mr * wm;
+    uint r0 = mr * 2u;
+    uint c0 = mc * 2u;
+    ulong dst = ulong(mi) * (dim * 4u) + ulong(c) * 4u;
+    out_x[dst + 0u] = in_x[(ulong(r0) * pw + c0) * dim + c];
+    out_x[dst + 1u] = in_x[(ulong(r0) * pw + (c0 + 1u)) * dim + c];
+    out_x[dst + 2u] = in_x[(ulong(r0 + 1u) * pw + c0) * dim + c];
+    out_x[dst + 3u] = in_x[(ulong(r0 + 1u) * pw + (c0 + 1u)) * dim + c];
+}
+
+// Power-of-2 per-row downscale before FP16-internal EXL3 FWHT so BF16 outlier
+// activations (e.g. layer 29 ~4e4) never overflow half() inside moe_project_*.
+// Each row r gets scale[r] = 2^ceil(log2(max(1.0, max_abs(row) / 64.0))).
+kernel void nv_row_scale_in(
+    device const float* x [[buffer(0)]],
+    device float* x_scaled [[buffer(1)]],
+    device float* scales [[buffer(2)]],
+    constant uint& dim [[buffer(3)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float scratch[8];
+    device const float* xr = x + ulong(row) * dim;
+    device float* yr = x_scaled + ulong(row) * dim;
+    float mx = 0.0f;
+    for (uint i = tid; i < dim; i += 256u) {
+        mx = max(mx, fabs(xr[i]));
+    }
+    mx = simd_max(mx);
+    if (lane == 0u) scratch[sg] = mx;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float tot = 0.0f;
+        for (uint s = 0u; s < 8u; ++s) tot = max(tot, scratch[s]);
+        float ratio = tot * (1.0f / 64.0f);
+        float sc = 1.0f;
+        if (ratio > 1.0f) {
+            float e = ceil(log2(ratio));
+            sc = exp2(e);
+        }
+        scales[row] = sc;
+        scratch[0] = 1.0f / sc;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv = scratch[0];
+    for (uint i = tid; i < dim; i += 256u) {
+        yr[i] = xr[i] * inv;
+    }
+}
+
+kernel void nv_row_scale_out(
+    device float* y [[buffer(0)]],
+    device const float* scales [[buffer(1)]],
+    constant uint2& cfg [[buffer(2)]], // [rows, dim]
+    uint2 gid [[thread_position_in_grid]]) {
+    uint row = gid.y;
+    uint col = gid.x;
+    if (row >= cfg.x || col >= cfg.y) return;
+    y[ulong(row) * cfg.y + col] *= scales[row];
+}
+
+// Inject encoded vision rows [total_rows, 3072] into all 3 FP32 streams of NanoModel.pf.streams.
+// dst_pos[k] is the chunk-local token slot (0..t); src_idx[k] indexes img_rows.
+kernel void nv_inject_streams(
+    device const float* img_rows [[buffer(0)]],
+    device float* streams [[buffer(1)]],
+    device const uint* dst_pos [[buffer(2)]],
+    device const uint* src_idx [[buffer(3)]],
+    constant uint2& cfg [[buffer(4)]], // [count, hidden=3072]
+    uint2 gid [[thread_position_in_grid]]) {
+    uint k = gid.y;
+    uint c = gid.x;
+    uint count = cfg.x, hidden = cfg.y;
+    if (k >= count || c >= hidden) return;
+    float val = img_rows[ulong(src_idx[k]) * hidden + c];
+    ulong row_base = ulong(dst_pos[k]) * (hidden * 3u);
+    streams[row_base + c] = val;
+    streams[row_base + hidden + c] = val;
+    streams[row_base + 2u * hidden + c] = val;
+}
+"""
+
+pub struct NanoPreparedImage {
+    pub height: u64, // patches (multiple of 2)
+    pub width: u64,  // patches (multiple of 2)
+    pub patches: Vec<f32>, // [height * width * 588]
+}
+
+pub fn NanoPreparedImage.merged_h(img: NanoPreparedImage) -> u64 { img.height / NV_MERGE }
+pub fn NanoPreparedImage.merged_w(img: NanoPreparedImage) -> u64 { img.width / NV_MERGE }
+pub fn NanoPreparedImage.token_count(img: NanoPreparedImage) -> u64 {
+    (img.height / NV_MERGE) * (img.width / NV_MERGE)
+}
+
+/// True when the checkpoint carries NemoChonk's Pixtral vision tower + projector.
+pub fn nano_vision_present(dir: str) -> bool needs { std.sys.Fs } {
+    let idx_path = std.path.join(dir, "model.safetensors.index.json")
+    let text = try { std.sys.Fs.read_text(idx_path)? } catch {
+        std.sys.IoError { .. } => return false,
+        std.Malformed { .. } => return false,
+    }
+    std.text.contains(text.clone(), "model.vision_tower.patch_conv.weight")
+        && std.text.contains(text, "model.multi_modal_projector.w_out.trellis")
+}
+
+/// Compute target image size rounded to multiples of 28 (14 * 2), preserving aspect ratio.
+pub fn nv_resized_shape(height: u64, width: u64) -> (u64, u64) fails { metal.Error } {
+    if height == 0u64 || width == 0u64 {
+        fail metal.Error { message: "lfm3: image has zero dimension" }
+    }
+    let mx = if height > width { height } else { width }
+    let mn = if height < width { height } else { width }
+    if mx.to_f64() / mn.to_f64() > 200.0f64 {
+        fail metal.Error { message: "lfm3: image aspect ratio exceeds 200:1" }
+    }
+    let h = height.to_f64()
+    let w = width.to_f64()
+    if mx > NV_LONGEST_EDGE {
+        let scale = NV_LONGEST_EDGE.to_f64() / mx.to_f64()
+        h *= scale
+        w *= scale
+    }
+    let g = NV_PATCH_GROUP.to_f64()
+    let hh = (h / g).round() * g
+    let ww = (w / g).round() * g
+    if hh < g { hh = g }
+    if ww < g { ww = g }
+    (hh.to_u64(), ww.to_u64())
+}
+
+priv fn nv_clamp_u8(x: f64) -> u8 {
+    if x <= 0.0f64 { 0u8 } else if x >= 255.0f64 { 255u8 } else { x.round().to_u8() }
+}
+
+priv fn nv_resize_rgb(sw: u64, sh: u64, src: [u8], dw: u64, dh: u64) -> Vec<u8> {
+    if sw == dw && sh == dh {
+        let copy = Vec.with_capacity<u8>(src.len())
+        for i in 0..src.len() { copy.push(src[i]) }
+        return copy
+    }
+    let x_rows = svg_aa_cubic_coefficients(sw, dw)
+    let y_rows = svg_aa_cubic_coefficients(sh, dh)
+    let mid = svg_zeros_f64(sh * dw * 3u64)
+    for y in 0..sh {
+        let srow = y * sw * 3u64
+        let mrow = y * dw * 3u64
+        for x in 0..dw {
+            let xr = x_rows[x]
+            let r = 0.0f64; let g = 0.0f64; let b = 0.0f64
+            for k in 0..xr.weights.len() {
+                let off = srow + (xr.first + k) * 3u64
+                let w = xr.weights[k]
+                r += src[off].to_f64() * w
+                g += src[off + 1u64].to_f64() * w
+                b += src[off + 2u64].to_f64() * w
+            }
+            let dst = mrow + x * 3u64
+            mid[dst] = r; mid[dst + 1u64] = g; mid[dst + 2u64] = b
+        }
+    }
+    let out = Vec.with_capacity<u8>(dh * dw * 3u64)
+    for y in 0..dh {
+        let yr = y_rows[y]
+        for x in 0..dw {
+            let r = 0.0f64; let g = 0.0f64; let b = 0.0f64
+            for k in 0..yr.weights.len() {
+                let off = ((yr.first + k) * dw + x) * 3u64
+                let w = yr.weights[k]
+                r += mid[off] * w
+                g += mid[off + 1u64] * w
+                b += mid[off + 2u64] * w
+            }
+            out.push(nv_clamp_u8(r))
+            out.push(nv_clamp_u8(g))
+            out.push(nv_clamp_u8(b))
+        }
+    }
+    out
+}
+
+/// Convert upright RGB8 into row-major Pixtral patches `[ph * pw, 3 * 14 * 14]`,
+/// normalized with Pixtral CLIP mean/std.
+pub fn nv_preprocess_rgb(sw: u64, sh: u64, rgb: [u8]) -> NanoPreparedImage fails { metal.Error } {
+    let (dh, dw) = nv_resized_shape(sh, sw)?
+    let resized = nv_resize_rgb(sw, sh, rgb, dw, dh)
+    let ph = dh / NV_PATCH
+    let pw = dw / NV_PATCH
+    let patches = Vec.with_capacity<f32>(ph * pw * NV_PATCH_DIM)
+    let inv255 = 1.0f32 / 255.0f32
+    for pr in 0..ph {
+        for pc in 0..pw {
+            let y0 = pr * NV_PATCH
+            let x0 = pc * NV_PATCH
+            for ch in 0..3u64 {
+                let mean = if ch == 0u64 { NV_MEAN_R } else if ch == 1u64 { NV_MEAN_G } else { NV_MEAN_B }
+                let inv_std = 1.0f32 / (if ch == 0u64 { NV_STD_R } else if ch == 1u64 { NV_STD_G } else { NV_STD_B })
+                for py in 0..NV_PATCH {
+                    let row_off = (y0 + py) * dw * 3u64 + ch
+                    for px in 0..NV_PATCH {
+                        let v = (resized[row_off + (x0 + px) * 3u64].to_f32() * inv255 - mean) * inv_std
+                        patches.push(v)
+                    }
+                }
+            }
+        }
+    }
+    NanoPreparedImage { height: ph, width: pw, patches }
+}
+
+pub fn nv_preprocess_file(path: str) -> NanoPreparedImage needs { metal.MetalSys } fails { metal.Error } {
+    let (w, h, rgb) = metal.decode_image_rgb(path)?
+    nv_preprocess_rgb(w, h, rgb.view_of())?
+}
+
+pub fn nv_preprocess_data_url(url: str) -> NanoPreparedImage needs { std.sys.Fs, metal.MetalSys } fails { metal.Error } {
+    if !url.starts_with("data:image/") {
+        fail metal.Error { message: "lfm3: image must be a base64 data:image/ URL" }
+    }
+    let marker = ";base64,"
+    let off = try { url.find(marker)? } catch {
+        std.NotFound { .. } => fail metal.Error { message: "lfm3: image data URL missing ;base64," },
+    }
+    let raw = q4v_base64_decode(url[off + marker.len()..])?
+    let tmp = "/tmp/trellis-nv-${std.perf.now_ns()}.img"
+    let ok = try {
+        std.sys.Fs.write(tmp.clone(), raw)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !ok { fail metal.Error { message: "lfm3: failed writing temporary image file" } }
+    defer { let _ = try { std.sys.Fs.remove(tmp.clone())? } catch { std.sys.IoError { .. } => () } }
+    nv_preprocess_file(tmp)?
+}
+
+/// Pixtral 2D axial RoPE angles [ph * pw, 64]:
+///   inv_freq = 1 / 10000^(2i / 128) (i = 0..64)
+///   angles[r, c] = cat([r * inv_freq[0::2], c * inv_freq[1::2]])
+pub fn nv_vision_angles(ph: u64, pw: u64) -> Vec<f32> {
+    let inv_h = Vec.with_capacity<f64>(32u64)
+    let inv_w = Vec.with_capacity<f64>(32u64)
+    for k in 0..32u64 {
+        let eh = (4u64 * k).to_f64() / 128.0f64
+        let ew = (4u64 * k + 2u64).to_f64() / 128.0f64
+        inv_h.push(1.0f64 / 10_000.0f64.pow(eh))
+        inv_w.push(1.0f64 / 10_000.0f64.pow(ew))
+    }
+    let angles = Vec.with_capacity<f32>(ph * pw * 64u64)
+    for r in 0..ph {
+        let rf = r.to_f64()
+        for c in 0..pw {
+            let cf = c.to_f64()
+            for k in 0..32u64 { angles.push((rf * inv_h[k]).to_f32()) }
+            for k in 0..32u64 { angles.push((cf * inv_w[k]).to_f32()) }
+        }
+    }
+    angles
+}
+
+/// Expand each `[IMG]` (token 10) into:
+///   ([IMG] * W_m + [IMG_BREAK]) * (H_m - 1) + ([IMG] * W_m + [IMG_END])
+/// Returns `(expanded_ids, vis_positions)` where `vis_positions` lists the exact
+/// indices of `[IMG]` tokens receiving projected vision rows.
+pub fn nv_expand_tokens(ids: [u32], images: [NanoPreparedImage]) -> (Vec<u32>, Vec<u64>) fails { metal.Error } {
+    if images.is_empty() {
+        fail metal.Error { message: "lfm3: nv_expand_tokens called with no images" }
+    }
+    let out_ids = Vec.with_capacity<u32>(ids.len() + 256u64)
+    let vis_pos = Vec.with_capacity<u64>(256u64)
+    let img_idx = 0u64
+    let i = 0u64
+    while i < ids.len() {
+        if ids[i] == NV_IMAGE_TOKEN_ID {
+            if img_idx >= images.len() {
+                fail metal.Error { message: "lfm3: more [IMG] placeholders than images" }
+            }
+            let im = images[img_idx]
+            let hm = im.merged_h()
+            let wm = im.merged_w()
+            for r in 0..hm {
+                for _ in 0..wm {
+                    vis_pos.push(out_ids.len())
+                    out_ids.push(NV_IMAGE_TOKEN_ID)
+                }
+                if r + 1u64 < hm {
+                    out_ids.push(NV_IMAGE_BREAK_ID)
+                } else {
+                    out_ids.push(NV_IMAGE_END_ID)
+                }
+            }
+            img_idx += 1u64
+        } else {
+            out_ids.push(ids[i])
+        }
+        i += 1u64
+    }
+    if img_idx != images.len() {
+        fail metal.Error { message: "lfm3: prompt has $img_idx [IMG] placeholders for ${images.len()} images" }
+    }
+    (out_ids, vis_pos)
+}
+
+priv struct NvExl3Mat {
+    mat: exl3.Matrix,
+    trellis: metal.Buffer,
+    suh: metal.Buffer,
+    svh: metal.Buffer,
+}
+
+priv fn nv_alloc_mat(dev: metal.Device, rows: u64, cols: u64) -> NvExl3Mat needs { metal.MetalSys } fails { metal.Error } {
+    let mat = exl3.Matrix.new(rows, cols, NV_RATE2, .Mul1)?
+    let trellis = dev.new_buffer(mat.packed_bytes())?; errdefer trellis.close()
+    let suh = dev.new_buffer(rows * 2u64)?; errdefer suh.close()
+    let svh = dev.new_buffer(cols * 2u64)?; errdefer svh.close()
+    NvExl3Mat { mat, trellis, suh, svh }
+}
+
+priv fn nv_close_mat(move m: NvExl3Mat) needs { metal.MetalSys } {
+    m.trellis.close()
+    m.suh.close()
+    m.svh.close()
+}
+
+priv fn nv_fetch_mat(mut shards: NanoShards, marker: metal.Buffer, dst: NvExl3Mat, name: str) needs { std.sys.Fs, metal.MetalSys } fails { metal.Error } {
+    let m = dst.mat
+    shards.require("$name.mul1", "I32", [])?
+    shards.require("$name.suh", "F16", [m.rows])?
+    shards.require("$name.svh", "F16", [m.cols])?
+    shards.require("$name.trellis", "I16", [m.rows / 16u64, m.cols / 16u64, m.rate2 * 8u64])?
+    shards.copy_into("$name.mul1", marker)?
+    let raw: [u8; 4] = [0; 4]
+    marker.read(0u64, mut raw)?
+    if read_u32_le(raw) != 0x83dcd12du32 {
+        fail metal.Error { message: "invalid EXL3 Mul1 marker: $name" }
+    }
+    shards.copy_into("$name.suh", dst.suh)?
+    shards.copy_into("$name.svh", dst.svh)?
+    shards.copy_into("$name.trellis", dst.trellis)?
+}
+
+priv fn nv_upload_tensor(mut shards: NanoShards, dev: metal.Device, name: str, dtype: str, shape: [u64]) -> metal.Buffer needs { std.sys.Fs, metal.MetalSys } fails { metal.Error } {
+    shards.require(name, dtype, shape)?
+    shards.upload(dev, name)?
+}
+
+priv fn nv_pipe(dev: metal.Device, lib: metal.Library, name: str) -> metal.Pipeline needs { metal.MetalSys } fails { metal.Error } {
+    let f = lib.new_function(name)?
+    defer f.close()
+    dev.new_pipeline(f)?
+}
+
+pub struct NanoVision {
+    dev: metal.Device,
+    queue: metal.Queue,
+    shards: NanoShards,
+    proj: MoeProjectionBatch,
+    gemm_f16_pipe: metal.Pipeline,
+    rms_pipe: metal.Pipeline,
+    rope_pipe: metal.Pipeline,
+    attn_pipe: metal.Pipeline,
+    swiglu_pipe: metal.Pipeline,
+    add_pipe: metal.Pipeline,
+    gelu_pipe: metal.Pipeline,
+    merge_pipe: metal.Pipeline,
+    scale_in_pipe: metal.Pipeline,
+    scale_out_pipe: metal.Pipeline,
+    inject_pipe: metal.Pipeline,
+    marker: metal.Buffer,
+    patch_conv_w: metal.Buffer,
+    ln_pre_w: metal.Buffer,
+    pre_proj_norm_w: metal.Buffer,
+    patch_merger_w: metal.Buffer,
+    w_in: NvExl3Mat,
+    w_out: NvExl3Mat,
+    // Reusable single-layer streaming slot (~41 MB).
+    slot_anorm: metal.Buffer,
+    slot_fnorm: metal.Buffer,
+    slot_q: NvExl3Mat,
+    slot_k: NvExl3Mat,
+    slot_v: NvExl3Mat,
+    slot_o: NvExl3Mat,
+    slot_w1: NvExl3Mat,
+    slot_w2: NvExl3Mat,
+    slot_w3: NvExl3Mat,
+    rope_mode: u32, // 1 = interleaved complex pairs (modeling_nemochonk.py), 0 = split-half
+}
+
+pub fn NanoVision.load(dev: metal.Device, dir: str) -> NanoVision needs { std.sys.Fs, std.sys.Env, metal.MetalSys } fails { metal.Error } {
+    let opts = metal.CompileOptions.new()
+    defer opts.close()
+    opts.set_fast_math(false)
+    let lib = dev.new_library_with_options(NV_MSL, opts)?
+    defer lib.close()
+    let gemm_f16_pipe = nv_pipe(dev, lib, "nv_gemm_f16")?; errdefer gemm_f16_pipe.close()
+    let rms_pipe = nv_pipe(dev, lib, "nv_rmsnorm_bf16")?; errdefer rms_pipe.close()
+    let rope_pipe = nv_pipe(dev, lib, "nv_rope_2d")?; errdefer rope_pipe.close()
+    let attn_pipe = nv_pipe(dev, lib, "nv_attn")?; errdefer attn_pipe.close()
+    let swiglu_pipe = nv_pipe(dev, lib, "nv_swiglu")?; errdefer swiglu_pipe.close()
+    let add_pipe = nv_pipe(dev, lib, "nv_add_inplace")?; errdefer add_pipe.close()
+    let gelu_pipe = nv_pipe(dev, lib, "nv_gelu_tanh_inplace")?; errdefer gelu_pipe.close()
+    let merge_pipe = nv_pipe(dev, lib, "nv_merge_2x2")?; errdefer merge_pipe.close()
+    let scale_in_pipe = nv_pipe(dev, lib, "nv_row_scale_in")?; errdefer scale_in_pipe.close()
+    let scale_out_pipe = nv_pipe(dev, lib, "nv_row_scale_out")?; errdefer scale_out_pipe.close()
+    let inject_pipe = nv_pipe(dev, lib, "nv_inject_streams")?; errdefer inject_pipe.close()
+    let queue = dev.new_queue()?; errdefer queue.close()
+    let proj = MoeProjectionBatch.new(dev)?; errdefer proj.close()
+    let shards = NanoShards.open(dir)?; errdefer shards.close()
+    let marker = dev.new_buffer(4u64)?; errdefer marker.close()
+
+    let vt = "model.vision_tower"
+    let mm = "model.multi_modal_projector"
+    let patch_conv_w = nv_upload_tensor(mut shards, dev, "$vt.patch_conv.weight", "F16", [NV_HIDDEN, 3u64, NV_PATCH, NV_PATCH])?; errdefer patch_conv_w.close()
+    let ln_pre_w = nv_upload_tensor(mut shards, dev, "$vt.ln_pre.weight", "BF16", [NV_HIDDEN])?; errdefer ln_pre_w.close()
+    let pre_proj_norm_w = nv_upload_tensor(mut shards, dev, "$mm.pre_mm_projector_norm.weight", "BF16", [NV_HIDDEN])?; errdefer pre_proj_norm_w.close()
+    let patch_merger_w = nv_upload_tensor(mut shards, dev, "$mm.patch_merger.weight", "F16", [NV_HIDDEN, NV_MERGED_DIM])?; errdefer patch_merger_w.close()
+
+    let w_in = nv_alloc_mat(dev, NV_HIDDEN, NV_OUT_DIM)?; errdefer nv_close_mat(move w_in)
+    let w_out = nv_alloc_mat(dev, NV_OUT_DIM, NV_OUT_DIM)?; errdefer nv_close_mat(move w_out)
+    nv_fetch_mat(mut shards, marker, w_in, "$mm.w_in")?
+    nv_fetch_mat(mut shards, marker, w_out, "$mm.w_out")?
+
+    let slot_anorm = dev.new_buffer(NV_HIDDEN * 2u64)?; errdefer slot_anorm.close()
+    let slot_fnorm = dev.new_buffer(NV_HIDDEN * 2u64)?; errdefer slot_fnorm.close()
+    let slot_q = nv_alloc_mat(dev, NV_HIDDEN, NV_HIDDEN)?; errdefer nv_close_mat(move slot_q)
+    let slot_k = nv_alloc_mat(dev, NV_HIDDEN, NV_HIDDEN)?; errdefer nv_close_mat(move slot_k)
+    let slot_v = nv_alloc_mat(dev, NV_HIDDEN, NV_HIDDEN)?; errdefer nv_close_mat(move slot_v)
+    let slot_o = nv_alloc_mat(dev, NV_HIDDEN, NV_HIDDEN)?; errdefer nv_close_mat(move slot_o)
+    let slot_w1 = nv_alloc_mat(dev, NV_HIDDEN, NV_INTERMEDIATE)?; errdefer nv_close_mat(move slot_w1)
+    let slot_w2 = nv_alloc_mat(dev, NV_INTERMEDIATE, NV_HIDDEN)?; errdefer nv_close_mat(move slot_w2)
+    let slot_w3 = nv_alloc_mat(dev, NV_HIDDEN, NV_INTERMEDIATE)?; errdefer nv_close_mat(move slot_w3)
+
+    // Probe layer 0 once at load time to catch bad exports early.
+    shards.require("$vt.layers.0.attention_norm.weight", "BF16", [NV_HIDDEN])?
+    shards.require("$vt.layers.0.ffn_norm.weight", "BF16", [NV_HIDDEN])?
+    nv_fetch_mat(mut shards, marker, slot_q, "$vt.layers.0.attention.q_proj")?
+
+    let rope_mode = match std.sys.Env.var("TB_NEMO_VISION_ROPE_MODE") {
+        .Some(v) => if v == "split" || v == "0" { 0u32 } else { 1u32 },
+        .None => 1u32,
+    }
+    NanoVision {
+        dev: dev.clone(), queue, shards, proj,
+        gemm_f16_pipe, rms_pipe, rope_pipe, attn_pipe, swiglu_pipe, add_pipe, gelu_pipe, merge_pipe, scale_in_pipe, scale_out_pipe, inject_pipe,
+        marker, patch_conv_w, ln_pre_w, pre_proj_norm_w, patch_merger_w, w_in, w_out,
+        slot_anorm, slot_fnorm, slot_q, slot_k, slot_v, slot_o, slot_w1, slot_w2, slot_w3,
+        rope_mode,
+    }
+}
+
+pub fn NanoVision.close(move v: NanoVision) needs { std.sys.Fs, metal.MetalSys } {
+    v.gemm_f16_pipe.close(); v.rms_pipe.close(); v.rope_pipe.close(); v.attn_pipe.close()
+    v.swiglu_pipe.close(); v.add_pipe.close(); v.gelu_pipe.close(); v.merge_pipe.close()
+    v.scale_in_pipe.close(); v.scale_out_pipe.close(); v.inject_pipe.close()
+    v.marker.close()
+    v.patch_conv_w.close(); v.ln_pre_w.close(); v.pre_proj_norm_w.close(); v.patch_merger_w.close()
+    nv_close_mat(move v.w_in); nv_close_mat(move v.w_out)
+    v.slot_anorm.close(); v.slot_fnorm.close()
+    nv_close_mat(move v.slot_q); nv_close_mat(move v.slot_k); nv_close_mat(move v.slot_v); nv_close_mat(move v.slot_o)
+    nv_close_mat(move v.slot_w1); nv_close_mat(move v.slot_w2); nv_close_mat(move v.slot_w3)
+    v.proj.close()
+    v.shards.close()
+    v.queue.close()
+}
+
+priv fn nv_gemm_f16(
+    v: NanoVision, enc: metal.Encoder, x: metal.Buffer, w: metal.Buffer, y: metal.Buffer,
+    m: u64, k: u64, n: u64,
+) needs { metal.MetalSys } fails { metal.Error } {
+    let cfg: [u32; 4] = [m.to_u32(), k.to_u32(), n.to_u32(), 0u32]
+    enc.set_pipeline(v.gemm_f16_pipe)?
+    enc.set_buffer(0u64, x, 0u64)?
+    enc.set_buffer(1u64, w, 0u64)?
+    enc.set_buffer(2u64, y, 0u64)?
+    enc.set_u32s(3u64, cfg)?
+    enc.dispatch((n + 31u64) / 32u64, (m + 31u64) / 32u64, 1u64, 128u64, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+}
+
+priv fn nv_rmsnorm(
+    v: NanoVision, enc: metal.Encoder, x: metal.Buffer, w: metal.Buffer, y: metal.Buffer,
+    rows: u64, dim: u64,
+) needs { metal.MetalSys } fails { metal.Error } {
+    let d: [u32; 1] = [dim.to_u32()]
+    enc.set_pipeline(v.rms_pipe)?
+    enc.set_buffer(0u64, x, 0u64)?
+    enc.set_buffer(1u64, w, 0u64)?
+    enc.set_buffer(2u64, y, 0u64)?
+    enc.set_u32s(3u64, d)?
+    enc.dispatch(rows, 1u64, 1u64, 256u64, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+}
+
+priv fn nv_elem_bin(
+    pipe: metal.Pipeline, enc: metal.Encoder, a: metal.Buffer, b: metal.Buffer, out_buf: Option<metal.Buffer>, count: u64,
+) needs { metal.MetalSys } fails { metal.Error } {
+    let c: [u32; 1] = [count.to_u32()]
+    enc.set_pipeline(pipe)?
+    enc.set_buffer(0u64, a, 0u64)?
+    enc.set_buffer(1u64, b, 0u64)?
+    match out_buf {
+        .Some(o) => {
+            enc.set_buffer(2u64, o, 0u64)?
+            enc.set_u32s(3u64, c)?
+        }
+        .None => {
+            enc.set_u32s(2u64, c)?
+        }
+    }
+    enc.dispatch((count + 255u64) / 256u64, 1u64, 1u64, 256u64, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+}
+
+priv fn nv_proj_scaled(
+    v: NanoVision,
+    enc: metal.Encoder,
+    mat: NvExl3Mat,
+    x: metal.Buffer,
+    x_scaled: metal.Buffer,
+    scales: metal.Buffer,
+    y: metal.Buffer,
+    tmp_in: metal.Buffer,
+    tmp_out: metal.Buffer,
+    batch: u64,
+) needs { metal.MetalSys } fails { metal.Error } {
+    let rows = mat.mat.rows
+    let cols = mat.mat.cols
+    let dim_u: [u32; 1] = [rows.to_u32()]
+    enc.set_pipeline(v.scale_in_pipe)?
+    enc.set_buffer(0u64, x, 0u64)?
+    enc.set_buffer(1u64, x_scaled, 0u64)?
+    enc.set_buffer(2u64, scales, 0u64)?
+    enc.set_u32s(3u64, dim_u)?
+    enc.dispatch(batch, 1u64, 1u64, 256u64, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+
+    v.proj.project_batch(enc, mat.mat, mat.trellis, mat.suh, mat.svh, x_scaled, y, tmp_in, tmp_out, batch)?
+
+    let cfg: [u32; 2] = [batch.to_u32(), cols.to_u32()]
+    enc.set_pipeline(v.scale_out_pipe)?
+    enc.set_buffer(0u64, y, 0u64)?
+    enc.set_buffer(1u64, scales, 0u64)?
+    enc.set_u32s(2u64, cfg)?
+    enc.dispatch((cols + 255u64) / 256u64, batch, 1u64, 256u64, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+}
+
+priv fn nv_stream_layer(mut v: NanoVision, li: u64) needs { std.sys.Fs, metal.MetalSys } fails { metal.Error } {
+    let lp = "model.vision_tower.layers.$li"
+    v.shards.require("$lp.attention_norm.weight", "BF16", [NV_HIDDEN])?
+    v.shards.require("$lp.ffn_norm.weight", "BF16", [NV_HIDDEN])?
+    v.shards.copy_into("$lp.attention_norm.weight", v.slot_anorm)?
+    v.shards.copy_into("$lp.ffn_norm.weight", v.slot_fnorm)?
+    nv_fetch_mat(mut v.shards, v.marker, v.slot_q, "$lp.attention.q_proj")?
+    nv_fetch_mat(mut v.shards, v.marker, v.slot_k, "$lp.attention.k_proj")?
+    nv_fetch_mat(mut v.shards, v.marker, v.slot_v, "$lp.attention.v_proj")?
+    nv_fetch_mat(mut v.shards, v.marker, v.slot_o, "$lp.attention.o_proj")?
+    nv_fetch_mat(mut v.shards, v.marker, v.slot_w1, "$lp.feed_forward.w1")?
+    nv_fetch_mat(mut v.shards, v.marker, v.slot_w2, "$lp.feed_forward.w2")?
+    nv_fetch_mat(mut v.shards, v.marker, v.slot_w3, "$lp.feed_forward.w3")?
+}
+
+/// Encode one prepared image into `[h_m * w_m, 3072]` FP32 language-model rows.
+pub fn NanoVision.encode(mut v: NanoVision, img: NanoPreparedImage) -> Vec<f32> needs { std.sys.Fs, metal.MetalSys } fails { metal.Error } {
+    let n = img.height * img.width
+    let n_out = img.token_count()
+    let patch_buf = v.dev.new_buffer(n * NV_PATCH_DIM * 4u64)?; defer patch_buf.close()
+    patch_buf.write_f32(0u64, img.patches.view_of())?
+
+    let angles = nv_vision_angles(img.height, img.width)
+    let angles_buf = v.dev.new_buffer(angles.len() * 4u64)?; defer angles_buf.close()
+    angles_buf.write_f32(0u64, angles.view_of())?
+
+    let x_buf = v.dev.new_buffer(n * NV_HIDDEN * 4u64)?; defer x_buf.close()
+    let norm_buf = v.dev.new_buffer(n * NV_HIDDEN * 4u64)?; defer norm_buf.close()
+    let q_buf = v.dev.new_buffer(n * NV_HIDDEN * 4u64)?; defer q_buf.close()
+    let k_buf = v.dev.new_buffer(n * NV_HIDDEN * 4u64)?; defer k_buf.close()
+    let v_buf = v.dev.new_buffer(n * NV_HIDDEN * 4u64)?; defer v_buf.close()
+    let attn_buf = v.dev.new_buffer(n * NV_HIDDEN * 4u64)?; defer attn_buf.close()
+    let res_buf = v.dev.new_buffer(n * NV_HIDDEN * 4u64)?; defer res_buf.close()
+    let w1_buf = v.dev.new_buffer(n * NV_INTERMEDIATE * 4u64)?; defer w1_buf.close()
+    let w3_buf = v.dev.new_buffer(n * NV_INTERMEDIATE * 4u64)?; defer w3_buf.close()
+    let x_scaled = v.dev.new_buffer(n * NV_INTERMEDIATE * 4u64)?; defer x_scaled.close()
+    let scales_buf = v.dev.new_buffer(n * 4u64)?; defer scales_buf.close()
+    let tmp_in = v.dev.new_buffer(n * NV_INTERMEDIATE * 2u64)?; defer tmp_in.close()
+    let tmp_out = v.dev.new_buffer(n * NV_INTERMEDIATE * 4u64)?; defer tmp_out.close()
+
+    // Patch conv + ln_pre
+    {
+        let cb = v.queue.new_command_buffer()?; defer cb.close()
+        let enc = cb.compute_encoder()?; defer enc.close()
+        nv_gemm_f16(v, enc, patch_buf, v.patch_conv_w, res_buf, n, NV_PATCH_DIM, NV_HIDDEN)?
+        nv_rmsnorm(v, enc, res_buf, v.ln_pre_w, x_buf, n, NV_HIDDEN)?
+        enc.end()?
+        cb.commit()?
+        cb.wait()?
+    }
+
+    let rcfg: [u32; 4] = [n.to_u32(), NV_HEADS.to_u32(), NV_HEAD_DIM.to_u32(), v.rope_mode]
+    let acfg: [u32; 2] = [n.to_u32(), NV_HEADS.to_u32()]
+    let hidden_count = n * NV_HIDDEN
+    let mlp_count = n * NV_INTERMEDIATE
+
+    for li in 0..NV_DEPTH {
+        nv_stream_layer(mut v, li)?
+        let cb = v.queue.new_command_buffer()?; defer cb.close()
+        let enc = cb.compute_encoder()?; defer enc.close()
+        nv_rmsnorm(v, enc, x_buf, v.slot_anorm, norm_buf, n, NV_HIDDEN)?
+        nv_proj_scaled(v, enc, v.slot_q, norm_buf, x_scaled, scales_buf, q_buf, tmp_in, tmp_out, n)?
+        nv_proj_scaled(v, enc, v.slot_k, norm_buf, x_scaled, scales_buf, k_buf, tmp_in, tmp_out, n)?
+        nv_proj_scaled(v, enc, v.slot_v, norm_buf, x_scaled, scales_buf, v_buf, tmp_in, tmp_out, n)?
+
+        enc.set_pipeline(v.rope_pipe)?
+        enc.set_buffer(0u64, q_buf, 0u64)?
+        enc.set_buffer(1u64, k_buf, 0u64)?
+        enc.set_buffer(2u64, angles_buf, 0u64)?
+        enc.set_u32s(3u64, rcfg)?
+        enc.dispatch(n, NV_HEADS, 1u64, NV_HEAD_DIM / 2u64, 1u64, 1u64)?
+        enc.memory_barrier(.Buffers)?
+
+        enc.set_pipeline(v.attn_pipe)?
+        enc.set_buffer(0u64, q_buf, 0u64)?
+        enc.set_buffer(1u64, k_buf, 0u64)?
+        enc.set_buffer(2u64, v_buf, 0u64)?
+        enc.set_buffer(3u64, attn_buf, 0u64)?
+        enc.set_u32s(4u64, acfg)?
+        enc.dispatch(n, NV_HEADS, 1u64, 32u64, 1u64, 1u64)?
+        enc.memory_barrier(.Buffers)?
+
+        nv_proj_scaled(v, enc, v.slot_o, attn_buf, x_scaled, scales_buf, res_buf, tmp_in, tmp_out, n)?
+        nv_elem_bin(v.add_pipe, enc, x_buf, res_buf, .None, hidden_count)?
+
+        nv_rmsnorm(v, enc, x_buf, v.slot_fnorm, norm_buf, n, NV_HIDDEN)?
+        nv_proj_scaled(v, enc, v.slot_w1, norm_buf, x_scaled, scales_buf, w1_buf, tmp_in, tmp_out, n)?
+        nv_proj_scaled(v, enc, v.slot_w3, norm_buf, x_scaled, scales_buf, w3_buf, tmp_in, tmp_out, n)?
+        nv_elem_bin(v.swiglu_pipe, enc, w1_buf, w3_buf, .Some(w1_buf.clone()), mlp_count)?
+        nv_proj_scaled(v, enc, v.slot_w2, w1_buf, x_scaled, scales_buf, res_buf, tmp_in, tmp_out, n)?
+        nv_elem_bin(v.add_pipe, enc, x_buf, res_buf, .None, hidden_count)?
+        enc.end()?
+        cb.commit()?
+        cb.wait()?
+    }
+
+    // Projector: pre_mm_projector_norm -> 2x2 channel-major unfold -> patch_merger -> w_in -> gelu_tanh -> w_out.
+    let merged_buf = v.dev.new_buffer(n_out * NV_MERGED_DIM * 4u64)?; defer merged_buf.close()
+    let pm_buf = v.dev.new_buffer(n_out * NV_HIDDEN * 4u64)?; defer pm_buf.close()
+    let win_buf = v.dev.new_buffer(n_out * NV_OUT_DIM * 4u64)?; defer win_buf.close()
+    let out_buf = v.dev.new_buffer(n_out * NV_OUT_DIM * 4u64)?; defer out_buf.close()
+    {
+        let cb = v.queue.new_command_buffer()?; defer cb.close()
+        let enc = cb.compute_encoder()?; defer enc.close()
+        nv_rmsnorm(v, enc, x_buf, v.pre_proj_norm_w, norm_buf, n, NV_HIDDEN)?
+        let mcfg: [u32; 4] = [img.height.to_u32(), img.width.to_u32(), NV_HIDDEN.to_u32(), 0u32]
+        enc.set_pipeline(v.merge_pipe)?
+        enc.set_buffer(0u64, norm_buf, 0u64)?
+        enc.set_buffer(1u64, merged_buf, 0u64)?
+        enc.set_u32s(2u64, mcfg)?
+        enc.dispatch((NV_HIDDEN + 255u64) / 256u64, n_out, 1u64, 256u64, 1u64, 1u64)?
+        enc.memory_barrier(.Buffers)?
+
+        nv_gemm_f16(v, enc, merged_buf, v.patch_merger_w, pm_buf, n_out, NV_MERGED_DIM, NV_HIDDEN)?
+        nv_proj_scaled(v, enc, v.w_in, pm_buf, x_scaled, scales_buf, win_buf, tmp_in, tmp_out, n_out)?
+        let gelu_n: [u32; 1] = [(n_out * NV_OUT_DIM).to_u32()]
+        enc.set_pipeline(v.gelu_pipe)?
+        enc.set_buffer(0u64, win_buf, 0u64)?
+        enc.set_u32s(1u64, gelu_n)?
+        enc.dispatch((n_out * NV_OUT_DIM + 255u64) / 256u64, 1u64, 1u64, 256u64, 1u64, 1u64)?
+        enc.memory_barrier(.Buffers)?
+
+        nv_proj_scaled(v, enc, v.w_out, win_buf, x_scaled, scales_buf, out_buf, tmp_in, tmp_out, n_out)?
+        enc.end()?
+        cb.commit()?
+        cb.wait()?
+    }
+
+    let out = Vec.filled<f32>(n_out * NV_OUT_DIM, 0.0f32)
+    let dst = out.slice_mut(0u64, n_out * NV_OUT_DIM)
+    out_buf.read_f32(0u64, mut dst)?
+    out
+}
+
+/// Inject the subset of vision rows whose expanded prompt positions lie in
+/// `[local_start, local_start + t)` into all 3 FP32 streams of `NanoModel.pf.streams`.
+pub fn nv_inject_chunk(
+    dev: metal.Device,
+    enc: metal.Encoder,
+    pipe: metal.Pipeline,
+    img_rows: metal.Buffer,
+    streams: metal.Buffer,
+    vis_pos: [u64],
+    local_start: u64,
+    t: u64,
+) -> Option<(metal.Buffer, metal.Buffer)> needs { metal.MetalSys } fails { metal.Error } {
+    let chunk_end = local_start + t
+    let dst_bytes = std.bytes.Bytes.new()
+    let src_bytes = std.bytes.Bytes.new()
+    let count = 0u64
+    for k in 0..vis_pos.len() {
+        let p = vis_pos[k]
+        if p >= local_start && p < chunk_end {
+            dst_bytes.push_u32_le((p - local_start).to_u32())
+            src_bytes.push_u32_le(k.to_u32())
+            count += 1u64
+        }
+    }
+    if count == 0u64 { return .None }
+    let dst_buf = dev.new_buffer(count * 4u64)?
+    let src_buf = dev.new_buffer(count * 4u64)?
+    dst_buf.write(0u64, dst_bytes.view_of())?
+    src_buf.write(0u64, src_bytes.view_of())?
+    let cfg: [u32; 2] = [count.to_u32(), NV_OUT_DIM.to_u32()]
+    enc.set_pipeline(pipe)?
+    enc.set_buffer(0u64, img_rows, 0u64)?
+    enc.set_buffer(1u64, streams, 0u64)?
+    enc.set_buffer(2u64, dst_buf, 0u64)?
+    enc.set_buffer(3u64, src_buf, 0u64)?
+    enc.set_u32s(4u64, cfg)?
+    enc.dispatch((NV_OUT_DIM + 255u64) / 256u64, count, 1u64, 256u64, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+    .Some((dst_buf, src_buf))
+}

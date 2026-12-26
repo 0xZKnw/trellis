@@ -1,0 +1,118 @@
+namespace lfm3
+
+// Use the original uncoalesced projection as the oracle. The optimized
+// dispatch must preserve every FP16 result, including across batch tails.
+priv fn compare_mul1(dev: metal.Device, queue: metal.Queue, kernels: exl3.Kernels, rows: u64, cols: u64, rate: u64, batch: u64)
+    needs { metal.MetalSys } fails { metal.Error } {
+    let m = exl3.Matrix.new(rows, cols, rate, .Mul1)?
+    let len = batch * cols
+    let packed = dev.new_buffer(m.packed_bytes())?
+    defer packed.close()
+    let x = dev.new_buffer(batch * rows * 2u64)?
+    defer x.close()
+    let base = dev.new_buffer(len * 2u64)?
+    defer base.close()
+    let out = dev.new_buffer(len * 2u64)?
+    defer out.close()
+    let words = Vec.with_capacity<u16>(m.packed_bytes() / 2)
+    let seed = 937u32
+    for _ in 0u64..(m.packed_bytes() / 2) {
+        seed = seed.wrapping_mul(1664525u32).wrapping_add(1013904223u32)
+        words.push((seed >> 16).to_u16())
+    }
+    packed.write_u16(0, words.view_of())?
+    let input = Vec.with_capacity<u16>(batch * rows)
+    for _ in 0u64..(batch * rows) {
+        seed = seed.wrapping_mul(1664525u32).wrapping_add(1013904223u32)
+        input.push((seed.to_f32() / 4294967296.0f32 - 0.5f32).to_f16().to_bits())
+    }
+    x.write_u16(0, input.view_of())?
+    let actual = Vec.filled<u16>(len, 0x7e00u16)
+    out.write_u16(0, actual.view_of())?
+    let cb = queue.new_command_buffer()?
+    defer cb.close()
+    let e = cb.compute_encoder()?
+    defer e.close()
+    let p: [u32; 5] = [rows.to_u32(), cols.to_u32(), rate.to_u32(), 2u32, batch.to_u32()]
+    if batch == 1 { e.set_pipeline(kernels.qmv_pipe)? }
+    else if batch <= 4 { e.set_pipeline(kernels.qmm4_pipe)? }
+    else if batch <= 8 { e.set_pipeline(kernels.qmm8_pipe)? }
+    else { e.set_pipeline(kernels.qmm_pipe)? }
+    e.set_buffer(0, packed, 0)?
+    e.set_buffer(1, x, 0)?
+    e.set_buffer(2, base, 0)?
+    e.set_u32s(3, p)?
+    e.dispatch((cols / 8) * ((batch + 15) / 16), 1, 1, 128, 1, 1)?
+    if batch == 1 { kernels.qmv(e, m, packed, x, out)? }
+    else { kernels.qmm(e, m, packed, x, out, batch)? }
+    e.end()?
+    cb.commit()?
+    cb.wait()?
+    let expected = Vec.filled<u16>(len, 0u16)
+    let ref_dst = expected.slice_mut(0, len)
+    let got_dst = actual.slice_mut(0, len)
+    base.read_u16(0, mut ref_dst)?
+    out.read_u16(0, mut got_dst)?
+    for i in 0u64..len {
+        assert actual[i] != 0x7e00u16
+        assert actual[i] == expected[i]
+    }
+}
+
+test "Mul1 coalesced projections preserve the original FP16 outputs" {
+    provide { std.sys.Host, metal.MetalSys } {
+        if std.sys.Env.var("TB_MUL1_PARITY") != .Some("1") { return }
+        let dev = metal.Device.system_default()?
+        defer dev.close()
+        let q = dev.new_queue()?
+        defer q.close()
+        let kernels = exl3.Kernels.new(dev)?
+        defer kernels.close()
+        for rate in [5u64, 6u64, 7u64, 8u64] {
+            for rows in [16u64, 128u64, 384u64, 6656u64, 19968u64] {
+                compare_mul1(dev, q, kernels, rows, 128, rate, 1)?
+            }
+            if rate == 5 || rate == 7 {
+                compare_mul1(dev, q, kernels, 112, 16, rate, 13)?
+                compare_mul1(dev, q, kernels, 128, 16, rate, 1)?
+                for batch in [2u64, 3u64, 4u64, 5u64, 7u64, 8u64, 9u64, 15u64, 16u64, 17u64, 31u64, 64u64, 65u64] {
+                    compare_mul1(dev, q, kernels, 384, 256, rate, batch)?
+                }
+                compare_mul1(dev, q, kernels, 6656, 128, rate, 23)?
+                compare_mul1(dev, q, kernels, 19968, 128, rate, 64)?
+            }
+        }
+    }
+}
+
+test "Muse fixed rows dump active KV and full logits" {
+    provide { std.sys.Host, std.os.Libc, metal.MetalSys } {
+        let .Some(dir) = std.sys.Env.var("TB_MUSE_PROJECTION_CHECKPOINT") else { return }
+        let dev = metal.Device.system_default()?
+        defer dev.close()
+        let m = MuseModel.load(dev, dir, 256)?
+        defer m.close()
+        // 256 half-precision key values and 256 values per position.
+        let kv = Vec.filled<u8>(256 * 1024, 0)
+        for count in [1u64, 4u64, 7u64, 17u64, 64u64, 1u64, 1u64] {
+            let ids = Vec.with_capacity<u32>(count)
+            for i in 0u64..count { ids.push((((m.pos + i) * 317 + 123) % MUSE_VOCAB).to_u32()) }
+            let logits = m.prefill(ids.view_of(), true)?
+            assert logits.len() == MUSE_VOCAB
+            let bytes = std.bytes.Bytes.with_capacity(MUSE_VOCAB * 4)
+            for v in logits { bytes.push_u32_le(v.to_bits()) }
+            let row = std.crypto.Sha256.new()
+            row.update(bytes.view_of())
+            let cache = std.crypto.Sha256.new()
+            let len = m.pos * 1024
+            for i in 0u64..52 {
+                let dst = kv.slice_mut(0, len)
+                m.bank.get("$MUSE_ROOT.layers.$i.kv")?.read(0, mut dst)?
+                cache.update(kv.view_of()[0..len])
+            }
+            let a = std.enc.hex_32(row.finish())
+            let b = std.enc.hex_32(cache.finish())
+            std.sys.Stdio.eprintln("muse-v1 ${m.pos} $count $a $b")
+        }
+    }
+}

@@ -1,0 +1,245 @@
+/// CPU-only tests for the unified v11 overlay + mpp-m72 (no Metal/GPU):
+/// default 128 chunking + m72/m96/m128 routing for prompt 69, PLE 128-token
+/// host/GPU geometry and write parity, and static provenance checks that
+/// Nano final + batch128 + mpp-m128 + mpp-m72 additions coexist.
+namespace lfm3
+
+priv fn v11_source(path: str) -> str needs { std.sys.Fs } fails { metal.Error } {
+    let bytes = try {
+        std.sys.Fs.read_regular_bounded(path, 4u64 * 1024u64 * 1024u64)?
+    } catch {
+        std.sys.IoError { .. } => fail metal.Error { message: "v11 audit: cannot read $path" },
+    }
+    try {
+        std.text.from_utf8_slice(bytes.view_of())?
+    } catch {
+        std.Malformed { .. } => fail metal.Error { message: "v11 audit: $path is not UTF-8" },
+    }
+}
+
+priv fn v11_has(s: str, needle: str) -> bool {
+    try {
+        let _ = std.text.find(s, needle)?
+        true
+    } catch {
+        std.NotFound { .. } => false,
+    }
+}
+
+test "merge-v11+m72: default prefill limit 128 treats prompt 69 as one m72 chunk" {
+    // Default limit from Q4Model.load: TB_QWEN_PF_CHUNK_MAX unset -> 128.
+    let limit = q4_prefill_chunk_limit_parse(.None)
+    assert limit == 128u64
+    assert limit == Q4PF_MAX_T
+    assert Q4PF_MAX_T == 128u64
+    assert Q4PF_PAIRS == 1024u64
+
+    // Prompt 69: exactly one chunk of 69, no remainder, routed to MPP m72
+    // when the full mpp-m72 v11 set is loaded.
+    let t69 = q4_prefill_chunk_len_max(69u64, limit)
+    assert t69 == 69u64
+    assert 69u64 - t69 == 0u64
+    assert q4pf_mpp_bucket(t69, true, true, true) == 72u64
+    assert q4pf_mpp_instance_ok(true, true, true, t69)
+    assert q4pf_projection_route(t69, true, false) == Q4PF_ROUTE_MPP
+    // Same 69-token chunk maps to m96 without m72, m128 without m72/m96.
+    assert q4pf_mpp_bucket(t69, false, true, true) == 96u64
+    assert q4pf_mpp_bucket(t69, false, false, true) == 128u64
+
+    // Count chunks and selected buckets over representative prompt sizes.
+    let samples: [u64; 9] = [1u64, 5u64, 64u64, 65u64, 69u64, 72u64, 73u64, 96u64, 128u64]
+    for total in samples {
+        let done = 0u64
+        let chunks = 0u64
+        while done < total {
+            let t = q4_prefill_chunk_len_max(total - done, limit)
+            assert t >= 1u64 && t <= 128u64 && t <= total - done
+            let bucket = q4pf_mpp_bucket(t, true, true, true)
+            let expected = if t <= 16u64 { 16u64 } else if t <= 32u64 { 32u64 } else if t <= 64u64 { 64u64 } else if t <= 72u64 { 72u64 } else if t <= 96u64 { 96u64 } else { 128u64 }
+            assert bucket == expected
+            assert bucket == exl3.mul1_mpp_plan_pad_ext(t, true, true, true)
+            done += t
+            chunks += 1u64
+        }
+        assert done == total
+        assert chunks == 1u64
+        if total == 69u64 { assert chunks == 1u64 }
+    }
+    // 129 = 128 + 1 -> two chunks, buckets 128 then 16.
+    let t129a = q4_prefill_chunk_len_max(129u64, limit)
+    let t129b = q4_prefill_chunk_len_max(129u64 - t129a, limit)
+    assert t129a == 128u64 && t129b == 1u64
+    assert q4pf_mpp_bucket(t129a, true, true, true) == 128u64
+    assert q4pf_mpp_bucket(t129b, true, true, true) == 16u64
+
+    // Explicit TB_QWEN_PF_CHUNK_MAX=64 restores the legacy 64+5 split for 69,
+    // and elements keep their legacy m16/m32/m64 buckets.
+    let lim64 = q4_prefill_chunk_limit_parse(.Some("64"))
+    assert lim64 == 64u64
+    let a = q4_prefill_chunk_len_max(69u64, lim64)
+    let b = q4_prefill_chunk_len_max(69u64 - a, lim64)
+    assert a == 64u64 && b == 5u64
+    assert q4pf_mpp_bucket(a, true, true, true) == 64u64
+    assert q4pf_mpp_bucket(b, true, true, true) == 16u64
+
+    // 65..72 -> m72 or m96/m128 fallback; 73..96 -> m96 or m128; 97..128 m128.
+    for t in 65..73u64 {
+        assert q4pf_mpp_bucket(t, true, true, true) == 72u64
+        assert q4pf_mpp_bucket(t, false, true, true) == 96u64
+        assert q4pf_mpp_bucket(t, false, false, true) == 128u64
+    }
+    for t in 73..97u64 {
+        assert q4pf_mpp_bucket(t, true, true, true) == 96u64
+        assert q4pf_mpp_bucket(t, false, true, true) == 96u64
+        assert q4pf_mpp_bucket(t, true, false, true) == 128u64
+        assert q4pf_mpp_bucket(t, false, false, true) == 128u64
+    }
+    for t in 97..129u64 {
+        assert q4pf_mpp_bucket(t, true, true, true) == 128u64
+        assert q4pf_mpp_bucket(t, true, true, false) == 0u64
+        assert q4pf_mpp_bucket(t, false, false, true) == 128u64
+    }
+}
+
+test "merge-v11: PLE 128-token host/GPU geometry and staged write parity" {
+    assert Q4PLE_BATCH_MAX == 128u64
+    assert Q4PLE_BATCH_MAX == Q4PF_MAX_T
+    assert Q4PLE_IO_MAX_REQS == Q4PLE_BATCH_MAX * Q4PLE_HEADS
+    assert Q4PLE_IO_ROWS_BYTES == Q4PLE_IO_MAX_REQS * Q4PLE_ROW_BYTES
+    assert Q4PLE_IO_ROWS_BYTES == 135168u64
+    assert Q4PLE_IO_MAX_REQS == 2048u64
+    assert Q4PLE_BATCH_MAX * Q4PLE_EMB_BYTES == 524288u64
+    assert Q4PLE_BATCH_MAX * Q4PLE_KEY_OUT_BYTES == 2097152u64
+    assert Q4PLE_BATCH_MAX * Q4PLE_F32_WIDTH_BYTES == 4194304u64
+    assert Q4PLE_BATCH_MAX * Q4PLE_VALUE_OUT_BYTES == 524288u64
+    assert Q4PLE_BATCH_MAX * Q4PLE_STREAMS * 4u64 == 2048u64
+    assert Q4PLE_BATCH_MAX * Q4PLE_HIDDEN == 262144u64
+    // Host-staged count and GPU batch count must match exactly for 1..128.
+    for n in 1..129u64 {
+        assert q4_ple_batch_count_ok(n)
+        assert q4_ple_prepared_ok(n, n)
+        assert !q4_ple_prepared_ok(n - 1u64, n)
+        assert !q4_ple_prepared_ok(n + 1u64, n)
+    }
+    assert !q4_ple_batch_count_ok(0u64)
+    assert !q4_ple_batch_count_ok(129u64)
+    assert !q4_ple_prepared_ok(0u64, 0u64)
+    // History parity plan: even 128-token chunk keeps the buffer, odd 69 flips.
+    assert q4_ple_batch_history_plan(0u64, 128u64) == (0u64, 1u64, 0u64)
+    assert q4_ple_batch_history_plan(1u64, 128u64) == (1u64, 0u64, 1u64)
+    assert q4_ple_batch_history_plan(0u64, 69u64) == (1u64, 0u64, 1u64)
+    assert q4_ple_batch_history_plan(1u64, 69u64) == (0u64, 1u64, 0u64)
+    // Last request slot for 128 tokens fits the 2048-entry staging arrays and
+    // the 64 KiB window cap covers each row.
+    let last = (Q4PLE_BATCH_MAX - 1u64) * Q4PLE_HEADS + (Q4PLE_HEADS - 1u64)
+    assert last + 1u64 == Q4PLE_IO_MAX_REQS
+    assert Q4PLE_IO_MAX_REQS * 16u64 == 32768u64
+    assert Q4PLE_ROW_BYTES <= Q4PLE_IO_WINDOW_MAX_BYTES
+    for t in [1u64, 64u64, 65u64, 69u64, 96u64, 128u64] {
+        let reqs = t * Q4PLE_HEADS
+        assert reqs <= Q4PLE_IO_MAX_REQS
+        assert reqs * Q4PLE_ROW_BYTES <= Q4PLE_IO_ROWS_BYTES
+        assert reqs * Q4PLE_ROW_BYTES == Q4PLE_IO_MAX_REQS * Q4PLE_ROW_BYTES * t / 128u64
+        assert reqs * 16u64 <= 32768u64
+        assert t * Q4PLE_EMB_BYTES * 128u64 == 524288u64 * t
+        assert Q4PLE_HIDDEN == 2048u64
+    }
+}
+
+test "merge-v11: static audit keeps Nano final, batch128 and mpp-m128 together" {
+    provide { std.sys.Host } {
+        let qp = v11_source("lfm3/q4_prefill.blood")?
+        // Glue-opt: PLE prepare before command buffers, prepared forward
+        // between commit and wait, m.pos advanced only after wait per chunk.
+        assert v11_has(qp, "m.ple.prepare_batch(ids)?")
+        assert v11_has(qp, "m.ple.forward_batch_prepared(")
+        assert v11_has(qp, "m.pos = base_pos + t")
+        assert v11_has(qp, "q4_prefill_chunk_len_max(total - chunk_start, limit)")
+        // Load-opt selective constructors/helpers and misc-opt fusions.
+        assert v11_has(qp, "pub fn Q4Batch.new_qwen(")
+        assert v11_has(qp, "exl3.Mul1Mpp.new_qwen_v11(dev)")
+        assert v11_has(qp, "q4pf_mpp_full_coverage(")
+        assert v11_has(qp, "MoeProjectionBatch.new_qwen(dev)?")
+        assert v11_has(qp, "MoeProjectionBatch.empty()")
+        assert v11_has(qp, "pub fn Q4Batch.mpp_supports(")
+        assert v11_has(qp, "pub fn Q4Batch.needs_simt_grouped(")
+        assert v11_has(qp, "Q4Batch.set_chunk_max(")
+        assert v11_has(qp, "q4pf_warmup_level(")
+        assert v11_has(qp, "o.read_batch_write(")
+        assert v11_has(qp, "o.dense_router_batch(")
+        assert v11_has(qp, "o.route_batch(")
+        assert v11_has(qp, "q4pf_moe_accumulate_write")
+        // batch128 T<=128 + mpp-m128 hook and routing.
+        assert v11_has(qp, "pub const Q4PF_MAX_T: u64 = 128u64")
+        assert v11_has(qp, "pub fn q4pf_mpp_bucket(")
+        assert v11_has(qp, "pub fn q4pf_mpp_instance_ok(")
+        assert v11_has(qp, "q4pf_mpp_instance_ok_pref(")
+        assert v11_has(qp, "pub fn q4pf_mpp_bucket(batch: u64, has_m72: bool, has_m96: bool, has_m128: bool) -> u64")
+        // Q4Model.load wires TB_QWEN_PF_CHUNK_MAX into Q4Batch.new_qwen.
+        let qm = v11_source("lfm3/q4_model.blood")?
+        assert v11_has(qm, "let batch = Q4Batch.new_qwen(dev)?")
+        assert v11_has(qm, "batch.set_chunk_max(q4_prefill_chunk_limit_parse(std.sys.Env.var(\"TB_QWEN_PF_CHUNK_MAX\")))")
+        assert v11_has(qm, "Grouped.new_qwen(dev, batch.needs_simt_grouped())?")
+
+        // Grouped: Nano final methods + 1024-pair capacity stride.
+        let g = v11_source("lfm3/grouped.blood")?
+        assert v11_has(g, "const GROUPED_BATCH_PAIRS: u64 = 1024u64")
+        assert v11_has(g, "const GROUPED_BATCH_LIST_STRIDE: u64 = 1024u64")
+        assert v11_has(g, "pub fn grouped_batch_max_pairs() -> u64")
+        assert v11_has(g, "pub fn grouped_batch_list_stride_elems() -> u64")
+        assert v11_has(g, "lists[expert * 1024u + c] = p;")
+        assert v11_has(g, "uint list_base = expert * 1024u + base_idx;")
+        assert v11_has(g, "uint list_base = expert * 1024u;")
+        assert !v11_has(g, "expert * 512u")
+        assert v11_has(g, "pub fn Grouped.prepare_pool_lists(")
+        assert v11_has(g, "pub fn Grouped.project_pool_batch_prepared(")
+        assert v11_has(g, "pub fn Grouped.project_nano_ffn(")
+        assert v11_has(g, "pub struct GroupedMpp {")
+        assert v11_has(g, "const GROUPED_NANO_TMP2_OFF_BYTES: u64 = 16384u64")
+        assert v11_has(g, "uint idx = l_old ^ (4u * c);")
+        assert v11_has(g, "uint ridx = lane ^ ((s & 7u) * 4u);")
+        assert v11_has(g, "pub fn Grouped.new_qwen(dev: metal.Device, need_simt_batch: bool) -> Grouped")
+        assert v11_has(g, "let nano_w1_pipe = metal.Pipeline.empty()")
+
+        // mpp_mul1: all four Qwen constructors + guarded m96/m128 kernels.
+        let mm = v11_source("exl3/mpp_mul1.blood")?
+        assert v11_has(mm, "pub fn Mul1Mpp.new_qwen_v10(")
+        assert v11_has(mm, "pub fn Mul1Mpp.new_qwen_m72(")
+        assert v11_has(mm, "pub fn Mul1Mpp.new_qwen_v11(")
+        assert v11_has(mm, "pub fn Mul1Mpp.new_qwen_m96(")
+        assert v11_has(mm, "pub fn Mul1Mpp.new_qwen_m128(")
+        assert v11_has(mm, "pub fn Mul1Mpp.new_qwen(")
+        assert v11_has(mm, "EXL3_MUL1_MPP_EXT_M72")
+        assert v11_has(mm, "EXL3_MUL1_MPP_EXT_M96")
+        assert v11_has(mm, "EXL3_MUL1_MPP_EXT_M128")
+        assert v11_has(mm, "pub fn mul1_mpp_ext_bucket_pad(batch: u64, has_m72: bool, has_m96: bool, has_m128: bool) -> u64")
+        assert v11_has(mm, "pub fn mul1_mpp_plan_pad_ext(batch: u64, has_m72: bool, has_m96: bool, has_m128: bool) -> u64")
+        assert v11_has(mm, "pub fn Mul1Mpp.supports_m72(")
+        assert v11_has(mm, "QMUL1_MPP_EXT_KERNEL(qmul1_mpp_m72_k5, 5, 24, 3, 2, 2304)")
+
+        // PLE: glue prepare_batch + ple-io prefetch + ple-opt batch kernels.
+        let ple = v11_source("lfm3/q4_ple.blood")?
+        assert v11_has(ple, "pub fn Q4Ple.prepare_batch(")
+        assert v11_has(ple, "pub fn Q4Ple.forward_batch_prepared(")
+        assert v11_has(ple, "pub const Q4PLE_BATCH_MAX: u64 = 128u64")
+        assert v11_has(ple, "q4_ple_prefetch_batch_advised(")
+        assert v11_has(ple, "kernel void q4p_proj_batch(")
+        assert v11_has(ple, "o.staged_count = 0u64")
+
+        // Nano final files present (unified2 + nc2 + nhost + nkernel2).
+        let nm = v11_source("lfm3/nano_model.blood")?
+        assert v11_has(nm, "pub fn NanoModel.prefill_into(")
+        assert v11_has(nm, "pub fn NanoModel.step_into(")
+        let nb = v11_source("lfm3/nano_bridge.blood")?
+        assert v11_has(nb, "a.prefill_into(ids, want_logits, mut logits)?")
+        let np = v11_source("lfm3/nano_prefill.blood")?
+        assert v11_has(np, "pub struct NanoBatch")
+        let ep = v11_source("lfm3/expert_pool.blood")?
+        assert v11_has(ep, "POOL_NANO_PRELOAD_MAX_GROUPS: u64 = 64u64")
+        // Discarded overlays nano-prefill200 / mpp-m8 are absent from v11.
+        assert !v11_has(np, "NANO_PF_MAX_T: u64 = 64u64")
+        assert !v11_has(nm, "NANO_PF_MAX_T: u64 = 64u64")
+        let em = v11_source("exl3/mpp_mul1.blood")?
+        assert !v11_has(em, "EXL3_MUL1_MPP_EXT_M8")
+    }
+}

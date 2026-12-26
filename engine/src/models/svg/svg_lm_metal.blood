@@ -1,0 +1,1084 @@
+/// Unlimited-SVG language model on Metal (DeepSeek-V2 without MLA, EXL3 8bpw MCG):
+/// 12 layers, layer 0 dense SiLU MLP (logical 6848, EXL3 6912), layers 1..11 sparse
+/// MoE (64 routed experts, FP32 softmax, greedy top-6 without renorm + 2 shared experts),
+/// MHA 10 heads x 128 dim with NeoX RoPE, dynamic FP16 KV cache, BF16 embeddings and
+/// norms, FP16 lm_head. Matches release-309 native/src/unlimited_svg.rs.
+namespace lfm3
+
+const SVG_LM_PREFILL_CHUNK: u64 = 128u64
+const SVG_LM_MAX_EXPERTS: u64 = 1024u64
+const SVG_LM_MAX_TOPK: u64 = 16u64
+const SVG_LM_MCG_MAGIC: u32 = 0xcbac1fed
+
+const SVG_MSL_LM: str = """
+#include <metal_stdlib>
+using namespace metal;
+
+static inline float svg_bf16(ushort u) {
+    return as_type<float>(uint(u) << 16u);
+}
+
+// Gather BF16 embeddings into FP32 [count, hidden], replacing [first, first+image_rows)
+// with FP32 vision features when image_rows > 0.
+kernel void svg_lm_embed(device const ushort *embed [[buffer(0)]],
+                         device const uint *tokens [[buffer(1)]],
+                         device const float *features [[buffer(2)]],
+                         device float *out [[buffer(3)]],
+                         constant uint4 &cfg [[buffer(4)]],
+                         uint gid [[thread_position_in_grid]]) {
+    uint count = cfg.x, hidden = cfg.y, first = cfg.z, img_rows = cfg.w;
+    uint total = count * hidden;
+    if (gid >= total) return;
+    uint row = gid / hidden;
+    uint col = gid % hidden;
+    if (img_rows > 0u && row >= first && row < first + img_rows) {
+        out[gid] = features[(row - first) * hidden + col];
+    } else {
+        uint tok = tokens[row];
+        out[gid] = svg_bf16(embed[tok * hidden + col]);
+    }
+}
+
+// RMSNorm with optional in-place residual add: if add_res != 0, x[row] += res[row] first.
+// One threadgroup (128 threads = 4 SIMD groups) per row.
+kernel void svg_lm_rmsnorm(device float *x [[buffer(0)]],
+                           device const float *res [[buffer(1)]],
+                           device const ushort *w [[buffer(2)]],
+                           device float *out [[buffer(3)]],
+                           constant uint &hidden [[buffer(4)]],
+                           constant float &eps [[buffer(5)]],
+                           constant uint &add_res [[buffer(6)]],
+                           uint row [[threadgroup_position_in_grid]],
+                           uint tid [[thread_index_in_threadgroup]],
+                           uint lane [[thread_index_in_simdgroup]],
+                           uint sg [[simdgroup_index_in_threadgroup]]) {
+    device float *xr = x + row * hidden;
+    device const float *rr = res + row * hidden;
+    device float *yr = out + row * hidden;
+    threadgroup float part[4];
+    float ss = 0.0f;
+    for (uint i = tid; i < hidden; i += 128u) {
+        float v = xr[i];
+        if (add_res != 0u) {
+            v += rr[i];
+            xr[i] = v;
+        }
+        ss += v * v;
+    }
+    ss = simd_sum(ss);
+    if (lane == 0u) part[sg] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float total = simd_sum(lane < 4u ? part[lane] : 0.0f);
+    float inv = rsqrt(total / float(hidden) + eps);
+    for (uint i = tid; i < hidden; i += 128u) {
+        yr[i] = xr[i] * inv * svg_bf16(w[i]);
+    }
+}
+
+// In-place residual add x[i] += addend[i].
+kernel void svg_lm_add(device float *x [[buffer(0)]],
+                       device const float *addend [[buffer(1)]],
+                       constant uint &count [[buffer(2)]],
+                       uint gid [[thread_position_in_grid]]) {
+    if (gid >= count) return;
+    x[gid] += addend[gid];
+}
+
+// NeoX half-split RoPE on Q (in place, FP32) and K (written as FP16 to cache[offset+row]),
+// plus raw V copy (written as FP16 to cache[offset+row]). head_dim must be even.
+kernel void svg_lm_rope_kv(device float *q [[buffer(0)]],
+                           device const float *k [[buffer(1)]],
+                           device const float *v [[buffer(2)]],
+                           device half *k_cache [[buffer(3)]],
+                           device half *v_cache [[buffer(4)]],
+                           constant uint4 &cfg [[buffer(5)]],
+                           constant float &theta [[buffer(6)]],
+                           uint gid [[thread_position_in_grid]]) {
+    uint rows = cfg.x, heads = cfg.y, dim = cfg.z, offset = cfg.w;
+    uint half_d = dim / 2u;
+    uint total = rows * heads * half_d;
+    if (gid >= total) return;
+    uint i = gid % half_d;
+    uint th = gid / half_d;
+    uint h = th % heads;
+    uint r = th / heads;
+    uint width = heads * dim;
+    uint src = r * width + h * dim;
+    uint dst = (offset + r) * width + h * dim;
+
+    float freq = pow(theta, -2.0f * float(i) / float(dim));
+    float angle = float(offset + r) * freq;
+    float c = cos(angle);
+    float s = sin(angle);
+
+    float qa = q[src + i];
+    float qb = q[src + i + half_d];
+    q[src + i] = qa * c - qb * s;
+    q[src + i + half_d] = qb * c + qa * s;
+
+    float ka = k[src + i];
+    float kb = k[src + i + half_d];
+    k_cache[dst + i] = half(ka * c - kb * s);
+    k_cache[dst + i + half_d] = half(kb * c + ka * s);
+
+    v_cache[dst + i] = half(v[src + i]);
+    v_cache[dst + i + half_d] = half(v[src + i + half_d]);
+}
+
+// Causal MHA with online softmax for head_dim == 128 (float4 per SIMD lane).
+// 1 SIMD group per (row, head), 4 SIMD groups per threadgroup.
+kernel void svg_lm_attn_d128(device const float4 *q [[buffer(0)]],
+                             device const half4 *k_cache [[buffer(1)]],
+                             device const half4 *v_cache [[buffer(2)]],
+                             device float4 *out [[buffer(3)]],
+                             constant uint4 &cfg [[buffer(4)]],
+                             constant float &scale [[buffer(5)]],
+                             uint tg [[threadgroup_position_in_grid]],
+                             uint sg [[simdgroup_index_in_threadgroup]],
+                             uint lane [[thread_index_in_simdgroup]]) {
+    uint rows = cfg.x, heads = cfg.y, prefix = cfg.z;
+    uint gid = tg * 4u + sg;
+    if (gid >= rows * heads) return;
+    uint r = gid / heads;
+    uint h = gid % heads;
+    uint stride4 = heads * 32u;
+    uint qoff = r * stride4 + h * 32u + lane;
+    float4 qv = q[qoff];
+    uint seq = prefix + r + 1u;
+    float m = -INFINITY;
+    float l = 0.0f;
+    float4 acc = float4(0.0f);
+    for (uint t = 0u; t < seq; ++t) {
+        uint koff = t * stride4 + h * 32u + lane;
+        float4 kv = float4(k_cache[koff]);
+        float s = simd_sum(dot(qv, kv)) * scale;
+        float next = max(s, m);
+        float corr = (m == -INFINITY) ? 0.0f : exp(m - next);
+        float p = exp(s - next);
+        acc = acc * corr + p * float4(v_cache[koff]);
+        l = l * corr + p;
+        m = next;
+    }
+    out[qoff] = acc / l;
+}
+
+// SwiGLU over [rows, stored_width]: logical cols < logical_width get silu(g)*u,
+// padded cols >= logical_width get 0.0f so down_proj sees exact zero padding.
+kernel void svg_lm_swiglu(device const float *gate [[buffer(0)]],
+                          device const float *up [[buffer(1)]],
+                          device float *out [[buffer(2)]],
+                          constant uint3 &cfg [[buffer(3)]],
+                          uint gid [[thread_position_in_grid]]) {
+    uint rows = cfg.x, stored = cfg.y, logical = cfg.z;
+    uint total = rows * stored;
+    if (gid >= total) return;
+    uint col = gid % stored;
+    if (col >= logical) {
+        out[gid] = 0.0f;
+    } else {
+        float g = gate[gid];
+        out[gid] = (g / (1.0f + exp(-g))) * up[gid];
+    }
+}
+
+// MoEGate: FP32 x [rows, hidden] @ fp16 gate_weight^T [experts, hidden],
+// precise FP32 softmax, greedy top-k (no renormalization). 1 SIMD group per row.
+// Supports experts <= 1024, k <= 16.
+kernel void svg_lm_router(device const float *x [[buffer(0)]],
+                          device const half *gate_w [[buffer(1)]],
+                          device uint *indices [[buffer(2)]],
+                          device float *scores [[buffer(3)]],
+                          constant uint4 &cfg [[buffer(4)]],
+                          uint row [[threadgroup_position_in_grid]],
+                          uint lane [[thread_index_in_simdgroup]]) {
+    uint rows = cfg.x, hidden = cfg.y, experts = cfg.z, topk = cfg.w;
+    if (row >= rows || experts == 0u || experts > 1024u || topk == 0u || topk > 16u) return;
+    device const float *xr = x + row * hidden;
+    threadgroup float probs[1024];
+    float mx = -INFINITY;
+    for (uint e = 0u; e < experts; ++e) {
+        device const half *wr = gate_w + e * hidden;
+        float acc = 0.0f;
+        for (uint i = lane; i < hidden; i += 32u) {
+            acc += xr[i] * float(wr[i]);
+        }
+        float val = simd_sum(acc);
+        if (lane == 0u) {
+            probs[e] = val;
+            if (val > mx) mx = val;
+        }
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane == 0u) {
+        float sum = 0.0f;
+        for (uint e = 0u; e < experts; ++e) {
+            float ex = exp(probs[e] - mx);
+            probs[e] = ex;
+            sum += ex;
+        }
+        for (uint e = 0u; e < experts; ++e) probs[e] /= sum;
+        for (uint slot = 0u; slot < topk; ++slot) {
+            uint best = 0u;
+            float best_p = -INFINITY;
+            for (uint e = 0u; e < experts; ++e) {
+                float p = probs[e];
+                if (p > best_p) {
+                    best_p = p;
+                    best = e;
+                }
+            }
+            indices[row * topk + slot] = best;
+            scores[row * topk + slot] = best_p;
+            probs[best] = -INFINITY;
+        }
+    }
+}
+
+// Gather selected rows from src [*, width] into dst [count, width].
+kernel void svg_lm_gather(device const float *src [[buffer(0)]],
+                          device const uint *row_ids [[buffer(1)]],
+                          device float *dst [[buffer(2)]],
+                          constant uint &count [[buffer(3)]],
+                          constant uint &width [[buffer(4)]],
+                          uint gid [[thread_position_in_grid]]) {
+    uint total = count * width;
+    if (gid >= total) return;
+    uint r = gid / width;
+    uint c = gid % width;
+    dst[gid] = src[row_ids[r] * width + c];
+}
+
+// Scatter-add weighted expert outputs [count, width] into acc [*, width].
+kernel void svg_lm_scatter_add(device const float *src [[buffer(0)]],
+                               device const uint *row_ids [[buffer(1)]],
+                               device const float *weights [[buffer(2)]],
+                               device float *acc [[buffer(3)]],
+                               constant uint &count [[buffer(4)]],
+                               constant uint &width [[buffer(5)]],
+                               uint gid [[thread_position_in_grid]]) {
+    uint total = count * width;
+    if (gid >= total) return;
+    uint r = gid / width;
+    uint c = gid % width;
+    acc[row_ids[r] * width + c] += weights[r] * src[gid];
+}
+
+// Zero an FP32 buffer region.
+kernel void svg_lm_zero(device float *buf [[buffer(0)]],
+                        constant uint &count [[buffer(1)]],
+                        uint gid [[thread_position_in_grid]]) {
+    if (gid >= count) return;
+    buf[gid] = 0.0f;
+}
+
+// FP16 lm_head matvec: logits[v] = dot(x[hidden], lm_head[v, hidden]).
+// 4 SIMD groups (4 vocab rows) per threadgroup, float4 reads.
+kernel void svg_lm_head(device const float4 *x [[buffer(0)]],
+                        device const half4 *w [[buffer(1)]],
+                        device float *logits [[buffer(2)]],
+                        constant uint &vocab [[buffer(3)]],
+                        constant uint &hidden4 [[buffer(4)]],
+                        uint tg [[threadgroup_position_in_grid]],
+                        uint sg [[simdgroup_index_in_threadgroup]],
+                        uint lane [[thread_index_in_simdgroup]]) {
+    uint row = tg * 4u + sg;
+    if (row >= vocab) return;
+    device const half4 *wr = w + row * hidden4;
+    float acc = 0.0f;
+    for (uint i = lane; i < hidden4; i += 32u) {
+        acc += dot(x[i], float4(wr[i]));
+    }
+    float total = simd_sum(acc);
+    if (lane == 0u) logits[row] = total;
+}
+
+// Single-threadgroup greedy argmax (first index on ties) over [vocab] logits.
+kernel void svg_lm_argmax(device const float *logits [[buffer(0)]],
+                          device uint *out [[buffer(1)]],
+                          constant uint &vocab [[buffer(2)]],
+                          uint tid [[thread_index_in_threadgroup]],
+                          uint lane [[thread_index_in_simdgroup]],
+                          uint sg [[simdgroup_index_in_threadgroup]]) {
+    float best_v = -INFINITY;
+    uint best_i = 0u;
+    for (uint i = tid; i < vocab; i += 256u) {
+        float v = logits[i];
+        if (v > best_v || (v == best_v && i < best_i)) {
+            best_v = v;
+            best_i = i;
+        }
+    }
+    threadgroup float bv[8];
+    threadgroup uint bi[8];
+    for (uint off = 16u; off > 0u; off >>= 1u) {
+        float ov = simd_shuffle_down(best_v, off);
+        uint oi = simd_shuffle_down(best_i, off);
+        if (ov > best_v || (ov == best_v && oi < best_i)) {
+            best_v = ov;
+            best_i = oi;
+        }
+    }
+    if (lane == 0u) {
+        bv[sg] = best_v;
+        bi[sg] = best_i;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        float v = (lane < 8u) ? bv[lane] : -INFINITY;
+        uint idx = (lane < 8u) ? bi[lane] : 0xffffffffu;
+        for (uint off = 4u; off > 0u; off >>= 1u) {
+            float ov = simd_shuffle_down(v, off);
+            uint oi = simd_shuffle_down(idx, off);
+            if (ov > v || (ov == v && oi < idx)) {
+                v = ov;
+                idx = oi;
+            }
+        }
+        if (lane == 0u) out[0] = idx;
+    }
+}
+"""
+
+struct SvgExl3 {
+    matrix: exl3.Matrix,
+    trellis: metal.Buffer,
+    suh: metal.Buffer,
+    svh: metal.Buffer,
+}
+
+priv fn svg_lm_upload(mut s: NanoShards, d: metal.Device, name: str, dtype: str, shape: [u64])
+    -> metal.Buffer needs { std.sys.Fs, metal.MetalSys } fails { metal.Error } {
+    let _ = s.locate(name, dtype, shape)?
+    s.upload(d, name)?
+}
+
+priv fn SvgExl3.load(d: metal.Device, mut s: NanoShards, prefix: str, rows: u64, cols: u64)
+    -> SvgExl3 needs { std.sys.Fs, std.os.Libc, metal.MetalSys } fails { metal.Error } {
+    if rows % 128 != 0 || cols % 128 != 0 {
+        fail metal.Error { message: "$prefix: EXL3 shape [$rows, $cols] must be 128-aligned" }
+    }
+    let mcg_loc = s.locate("$prefix.mcg", "I32", [])?
+    let mb = std.bytes.Bytes.new()
+    let _ = s.read_span_into(mcg_loc.shard, mcg_loc.file_off, 4, mut mb)?
+    let reader = std.bytes.Reader.new(mb.view_of())
+    let marker = reader.u32_le() ?? 0u32
+    if marker != SVG_LM_MCG_MAGIC {
+        fail metal.Error { message: "$prefix.mcg: invalid EXL3 MCG marker" }
+    }
+    let tr_shape = s.shape("$prefix.trellis")?
+    if tr_shape.len() != 3 || tr_shape[0] != rows / 16 || tr_shape[1] != cols / 16 || tr_shape[2] % 8 != 0 {
+        fail metal.Error { message: "$prefix.trellis: unexpected shape" }
+    }
+    let rate2 = tr_shape[2] / 8
+    let matrix = exl3.Matrix.new(rows, cols, rate2, exl3.Codebook.Mcg)?
+    let trellis = svg_lm_upload(mut s, d, "$prefix.trellis", "I16", tr_shape.view_of())?
+    errdefer trellis.close()
+    let suh = svg_lm_upload(mut s, d, "$prefix.suh", "F16", [rows])?
+    errdefer suh.close()
+    let svh = svg_lm_upload(mut s, d, "$prefix.svh", "F16", [cols])?
+    SvgExl3 { matrix, trellis, suh, svh }
+}
+
+priv fn SvgExl3.close(move w: SvgExl3) needs { metal.MetalSys } {
+    w.svh.close()
+    w.suh.close()
+    w.trellis.close()
+}
+
+priv fn SvgExl3.project(w: SvgExl3, k: exl3.Kernels, enc: metal.Encoder,
+                        x: metal.Buffer, y: metal.Buffer,
+                        tmp_in: metal.Buffer, tmp_out: metal.Buffer, batch: u64)
+    needs { metal.MetalSys } fails { metal.Error } {
+    k.project_batch(enc, w.matrix, w.trellis, w.suh, w.svh, x, y, tmp_in, tmp_out, batch)?
+}
+
+struct SvgLmMlp {
+    gate: SvgExl3,
+    up: SvgExl3,
+    down: SvgExl3,
+    logical: u64,
+    stored: u64,
+}
+
+priv fn SvgLmMlp.load(d: metal.Device, mut s: NanoShards, prefix: str, hidden: u64, logical: u64)
+    -> SvgLmMlp needs { std.sys.Fs, std.os.Libc, metal.MetalSys } fails { metal.Error } {
+    let stored = svg_align128(logical)
+    let gate = SvgExl3.load(d, mut s, "$prefix.gate_proj", hidden, stored)?
+    errdefer gate.close()
+    let up = SvgExl3.load(d, mut s, "$prefix.up_proj", hidden, stored)?
+    errdefer up.close()
+    let down = SvgExl3.load(d, mut s, "$prefix.down_proj", stored, hidden)?
+    SvgLmMlp { gate, up, down, logical, stored }
+}
+
+priv fn SvgLmMlp.close(move m: SvgLmMlp) needs { metal.MetalSys } {
+    m.down.close()
+    m.up.close()
+    m.gate.close()
+}
+
+struct SvgLmLayer {
+    input_norm: metal.Buffer,
+    post_norm: metal.Buffer,
+    q_proj: SvgExl3,
+    k_proj: SvgExl3,
+    v_proj: SvgExl3,
+    o_proj: SvgExl3,
+    is_moe: bool,
+    dense: Option<SvgLmMlp>,
+    gate_w: Option<metal.Buffer>,
+    experts: Vec<SvgLmMlp>,
+    shared: Option<SvgLmMlp>,
+    k_cache: metal.Buffer,
+    v_cache: metal.Buffer,
+}
+
+priv fn SvgLmLayer.close(move l: SvgLmLayer) needs { metal.MetalSys } {
+    l.v_cache.close()
+    l.k_cache.close()
+    if l.shared is .Some(sh) { sh.close() }
+    for ex in move l.experts { ex.close() }
+    if l.gate_w is .Some(gw) { gw.close() }
+    if l.dense is .Some(dn) { dn.close() }
+    l.o_proj.close()
+    l.v_proj.close()
+    l.k_proj.close()
+    l.q_proj.close()
+    l.post_norm.close()
+    l.input_norm.close()
+}
+
+pub struct SvgLmGpu {
+    pub cfg: SvgLanguageConfig,
+    queue: metal.Queue,
+    exl3_k: exl3.Kernels,
+    // Pipelines
+    p_embed: metal.Pipeline,
+    p_rmsnorm: metal.Pipeline,
+    p_add: metal.Pipeline,
+    p_rope_kv: metal.Pipeline,
+    p_attn: metal.Pipeline,
+    p_swiglu: metal.Pipeline,
+    p_router: metal.Pipeline,
+    p_gather: metal.Pipeline,
+    p_scatter_add: metal.Pipeline,
+    p_zero: metal.Pipeline,
+    p_head: metal.Pipeline,
+    p_argmax: metal.Pipeline,
+    // Weights
+    embed: metal.Buffer,
+    final_norm: metal.Buffer,
+    lm_head: metal.Buffer,
+    layers: Vec<SvgLmLayer>,
+    // Scratch (sized for SVG_LM_PREFILL_CHUNK = 64)
+    hidden_buf: metal.Buffer,
+    norm_buf: metal.Buffer,
+    q_buf: metal.Buffer,
+    k_buf: metal.Buffer,
+    v_buf: metal.Buffer,
+    att_buf: metal.Buffer,
+    oproj_buf: metal.Buffer,
+    ffn_gate: metal.Buffer,
+    ffn_up: metal.Buffer,
+    ffn_act: metal.Buffer,
+    ffn_out: metal.Buffer,
+    moe_acc: metal.Buffer,
+    moe_in: metal.Buffer,
+    moe_out: metal.Buffer,
+    tmp_in: metal.Buffer,
+    tmp_out: metal.Buffer,
+    tokens_buf: metal.Buffer,
+    feat_buf: metal.Buffer,
+    idx_buf: metal.Buffer,
+    score_buf: metal.Buffer,
+    row_ids_buf: metal.Buffer,
+    row_wts_buf: metal.Buffer,
+    logits_buf: metal.Buffer,
+    argmax_buf: metal.Buffer,
+    // State
+    pub kv_capacity: u64,
+    pub offset: u64,
+}
+
+pub fn SvgLmGpu.load(d: metal.Device, model_dir: str, kv_capacity: u64)
+    -> SvgLmGpu needs { std.sys.Fs, std.os.Libc, metal.MetalSys } fails { metal.Error } {
+    let cfg_bytes = try {
+        std.sys.Fs.read_regular_bounded(std.path.join(model_dir, "config.json"), 1048576u64)?
+    } catch {
+        std.sys.IoError { .. } => fail metal.Error { message: "cannot read config.json" },
+    }
+    let cfg_text = try {
+        std.text.from_utf8_slice(cfg_bytes.view_of())?
+    } catch {
+        std.Malformed { .. } => fail metal.Error { message: "invalid UTF-8 in config.json" },
+    }
+    let cfg = try {
+        svg_language_config_from_text(cfg_text)?
+    } catch {
+        SvgError { message } => fail metal.Error { message },
+    }
+    let h = cfg.hidden_size
+    let head_dim = h / cfg.num_attention_heads
+    if head_dim != 128u64 {
+        fail metal.Error { message: "Unlimited-SVG Metal LM requires head_dim == 128, got $head_dim" }
+    }
+    let cap = if kv_capacity == 0u64 || kv_capacity > cfg.max_position_embeddings {
+        cfg.max_position_embeddings
+    } else {
+        kv_capacity
+    }
+    let aligned_cap = ((cap + SVG_KV_STEP - 1u64) / SVG_KV_STEP) * SVG_KV_STEP
+    if aligned_cap > cfg.max_position_embeddings { aligned_cap = cfg.max_position_embeddings }
+
+    let opts = metal.CompileOptions.new()
+    defer opts.close()
+    opts.set_fast_math(false)
+    let lib = d.new_library_with_options(SVG_MSL_LM, opts)?
+    defer lib.close()
+    let queue = d.new_queue()?
+    errdefer queue.close()
+    let exl3_k = exl3.Kernels.new(d)?
+    errdefer exl3_k.close()
+
+    let p_embed = q4_ops_pipeline(d, lib, "svg_lm_embed", 256)?
+    errdefer p_embed.close()
+    let p_rmsnorm = q4_ops_pipeline(d, lib, "svg_lm_rmsnorm", 128)?
+    errdefer p_rmsnorm.close()
+    let p_add = q4_ops_pipeline(d, lib, "svg_lm_add", 256)?
+    errdefer p_add.close()
+    let p_rope_kv = q4_ops_pipeline(d, lib, "svg_lm_rope_kv", 256)?
+    errdefer p_rope_kv.close()
+    let p_attn = q4_ops_pipeline(d, lib, "svg_lm_attn_d128", 128)?
+    errdefer p_attn.close()
+    let p_swiglu = q4_ops_pipeline(d, lib, "svg_lm_swiglu", 256)?
+    errdefer p_swiglu.close()
+    let p_router = q4_ops_pipeline(d, lib, "svg_lm_router", 32)?
+    errdefer p_router.close()
+    let p_gather = q4_ops_pipeline(d, lib, "svg_lm_gather", 256)?
+    errdefer p_gather.close()
+    let p_scatter_add = q4_ops_pipeline(d, lib, "svg_lm_scatter_add", 256)?
+    errdefer p_scatter_add.close()
+    let p_zero = q4_ops_pipeline(d, lib, "svg_lm_zero", 256)?
+    errdefer p_zero.close()
+    let p_head = q4_ops_pipeline(d, lib, "svg_lm_head", 128)?
+    errdefer p_head.close()
+    let p_argmax = q4_ops_pipeline(d, lib, "svg_lm_argmax", 256)?
+    errdefer p_argmax.close()
+
+    let shards = NanoShards.open(model_dir)?
+    defer shards.close()
+
+    let embed = svg_lm_upload(mut shards, d, "model.embed_tokens.weight", "BF16", [cfg.vocab_size, h])?
+    errdefer embed.close()
+    let final_norm = svg_lm_upload(mut shards, d, "model.norm.weight", "BF16", [h])?
+    errdefer final_norm.close()
+    let lm_head = svg_lm_upload(mut shards, d, "lm_head.weight", "F16", [cfg.vocab_size, h])?
+    errdefer lm_head.close()
+
+    let layers = Vec.with_capacity<SvgLmLayer>(cfg.num_hidden_layers)
+    let kv_bytes = aligned_cap * h * 2u64
+    for i in 0..cfg.num_hidden_layers {
+        let p = "model.layers.$i"
+        let in_n = svg_lm_upload(mut shards, d, "$p.input_layernorm.weight", "BF16", [h])?
+        errdefer in_n.close()
+        let post_n = svg_lm_upload(mut shards, d, "$p.post_attention_layernorm.weight", "BF16", [h])?
+        errdefer post_n.close()
+        let q_p = SvgExl3.load(d, mut shards, "$p.self_attn.q_proj", h, h)?
+        errdefer q_p.close()
+        let k_p = SvgExl3.load(d, mut shards, "$p.self_attn.k_proj", h, h)?
+        errdefer k_p.close()
+        let v_p = SvgExl3.load(d, mut shards, "$p.self_attn.v_proj", h, h)?
+        errdefer v_p.close()
+        let o_p = SvgExl3.load(d, mut shards, "$p.self_attn.o_proj", h, h)?
+        errdefer o_p.close()
+        let is_moe = i >= cfg.first_k_dense_replace
+        let dense: Option<SvgLmMlp> = .None
+        let gate_w: Option<metal.Buffer> = .None
+        let experts = Vec.new<SvgLmMlp>()
+        let shared: Option<SvgLmMlp> = .None
+        if !is_moe {
+            let mlp = SvgLmMlp.load(d, mut shards, "$p.mlp", h, cfg.intermediate_size)?
+            dense = .Some(mlp)
+        } else {
+            let gw = svg_lm_upload(mut shards, d, "$p.mlp.gate.weight", "F16", [cfg.n_routed_experts, h])?
+            gate_w = .Some(gw)
+            for e in 0..cfg.n_routed_experts {
+                let ex = SvgLmMlp.load(d, mut shards, "$p.mlp.experts.$e", h, cfg.moe_intermediate_size)?
+                experts.push(ex)
+            }
+            let sh = SvgLmMlp.load(d, mut shards, "$p.mlp.shared_experts", h, cfg.moe_intermediate_size * cfg.n_shared_experts)?
+            shared = .Some(sh)
+        }
+        let kc = d.new_buffer(kv_bytes)?
+        errdefer kc.close()
+        let vc = d.new_buffer(kv_bytes)?
+        layers.push(SvgLmLayer {
+            input_norm: in_n, post_norm: post_n,
+            q_proj: q_p, k_proj: k_p, v_proj: v_p, o_proj: o_p,
+            is_moe, dense, gate_w, experts, shared,
+            k_cache: kc, v_cache: vc,
+        })
+    }
+
+    let chunk = SVG_LM_PREFILL_CHUNK
+    let max_ff = svg_align128(cfg.intermediate_size)
+    let sh_ff = svg_align128(cfg.moe_intermediate_size * cfg.n_shared_experts)
+    if sh_ff > max_ff { max_ff = sh_ff }
+    let ex_ff = svg_align128(cfg.moe_intermediate_size)
+    if ex_ff > max_ff { max_ff = ex_ff }
+
+    let hidden_buf = d.new_buffer(chunk * h * 4u64)?
+    errdefer hidden_buf.close()
+    let norm_buf = d.new_buffer(chunk * h * 4u64)?
+    errdefer norm_buf.close()
+    let q_buf = d.new_buffer(chunk * h * 4u64)?
+    errdefer q_buf.close()
+    let k_buf = d.new_buffer(chunk * h * 4u64)?
+    errdefer k_buf.close()
+    let v_buf = d.new_buffer(chunk * h * 4u64)?
+    errdefer v_buf.close()
+    let att_buf = d.new_buffer(chunk * h * 4u64)?
+    errdefer att_buf.close()
+    let oproj_buf = d.new_buffer(chunk * h * 4u64)?
+    errdefer oproj_buf.close()
+    let ffn_gate = d.new_buffer(chunk * max_ff * 4u64)?
+    errdefer ffn_gate.close()
+    let ffn_up = d.new_buffer(chunk * max_ff * 4u64)?
+    errdefer ffn_up.close()
+    let ffn_act = d.new_buffer(chunk * max_ff * 4u64)?
+    errdefer ffn_act.close()
+    let ffn_out = d.new_buffer(chunk * h * 4u64)?
+    errdefer ffn_out.close()
+    let moe_acc = d.new_buffer(chunk * h * 4u64)?
+    errdefer moe_acc.close()
+    let moe_in = d.new_buffer(chunk * h * 4u64)?
+    errdefer moe_in.close()
+    let moe_out = d.new_buffer(chunk * h * 4u64)?
+    errdefer moe_out.close()
+    let tmp_in = d.new_buffer(chunk * max_ff * 2u64)?
+    errdefer tmp_in.close()
+    let tmp_out = d.new_buffer(chunk * max_ff * 2u64)?
+    errdefer tmp_out.close()
+    let tokens_buf = d.new_buffer(chunk * 4u64)?
+    errdefer tokens_buf.close()
+    let feat_buf = d.new_buffer(SVG_IMAGE_ROWS * h * 4u64)?
+    errdefer feat_buf.close()
+    let idx_buf = d.new_buffer(chunk * cfg.num_experts_per_tok * 4u64)?
+    errdefer idx_buf.close()
+    let score_buf = d.new_buffer(chunk * cfg.num_experts_per_tok * 4u64)?
+    errdefer score_buf.close()
+    let row_ids_buf = d.new_buffer(chunk * cfg.num_experts_per_tok * 4u64)?
+    errdefer row_ids_buf.close()
+    let row_wts_buf = d.new_buffer(chunk * cfg.num_experts_per_tok * 4u64)?
+    errdefer row_wts_buf.close()
+    let logits_buf = d.new_buffer(cfg.vocab_size * 4u64)?
+    errdefer logits_buf.close()
+    let argmax_buf = d.new_buffer(4u64)?
+
+    SvgLmGpu {
+        cfg, queue, exl3_k,
+        p_embed, p_rmsnorm, p_add, p_rope_kv, p_attn, p_swiglu,
+        p_router, p_gather, p_scatter_add, p_zero, p_head, p_argmax,
+        embed, final_norm, lm_head, layers,
+        hidden_buf, norm_buf, q_buf, k_buf, v_buf, att_buf, oproj_buf,
+        ffn_gate, ffn_up, ffn_act, ffn_out, moe_acc, moe_in, moe_out,
+        tmp_in, tmp_out, tokens_buf, feat_buf,
+        idx_buf, score_buf, row_ids_buf, row_wts_buf,
+        logits_buf, argmax_buf,
+        kv_capacity: aligned_cap, offset: 0u64,
+    }
+}
+
+pub fn SvgLmGpu.close(move m: SvgLmGpu) needs { metal.MetalSys } {
+    m.argmax_buf.close()
+    m.logits_buf.close()
+    m.row_wts_buf.close()
+    m.row_ids_buf.close()
+    m.score_buf.close()
+    m.idx_buf.close()
+    m.feat_buf.close()
+    m.tokens_buf.close()
+    m.tmp_out.close()
+    m.tmp_in.close()
+    m.moe_out.close()
+    m.moe_in.close()
+    m.moe_acc.close()
+    m.ffn_out.close()
+    m.ffn_act.close()
+    m.ffn_up.close()
+    m.ffn_gate.close()
+    m.oproj_buf.close()
+    m.att_buf.close()
+    m.v_buf.close()
+    m.k_buf.close()
+    m.q_buf.close()
+    m.norm_buf.close()
+    m.hidden_buf.close()
+    for l in move m.layers { l.close() }
+    m.lm_head.close()
+    m.final_norm.close()
+    m.embed.close()
+    m.p_argmax.close()
+    m.p_head.close()
+    m.p_zero.close()
+    m.p_scatter_add.close()
+    m.p_gather.close()
+    m.p_router.close()
+    m.p_swiglu.close()
+    m.p_attn.close()
+    m.p_rope_kv.close()
+    m.p_add.close()
+    m.p_rmsnorm.close()
+    m.p_embed.close()
+    m.exl3_k.close()
+    m.queue.close()
+}
+
+pub fn SvgLmGpu.reset(mut m: SvgLmGpu) {
+    m.offset = 0u64
+}
+
+priv fn svg_lm_commit(e: metal.Encoder, cb: metal.CommandBuffer) needs { metal.MetalSys } fails { metal.Error } {
+    e.end()?
+    cb.commit()?
+    cb.wait()?
+}
+
+priv fn SvgLmGpu.encode_mlp(m: SvgLmGpu, enc: metal.Encoder, mlp: SvgLmMlp,
+                            x: metal.Buffer, y: metal.Buffer, batch: u64)
+    needs { metal.MetalSys } fails { metal.Error } {
+    mlp.gate.project(m.exl3_k, enc, x, m.ffn_gate, m.tmp_in, m.tmp_out, batch)?
+    mlp.up.project(m.exl3_k, enc, x, m.ffn_up, m.tmp_in, m.tmp_out, batch)?
+    let total = batch * mlp.stored
+    enc.set_pipeline(m.p_swiglu)?
+    enc.set_buffer(0, m.ffn_gate, 0)?
+    enc.set_buffer(1, m.ffn_up, 0)?
+    enc.set_buffer(2, m.ffn_act, 0)?
+    enc.set_u32s(3, [batch.to_u32(), mlp.stored.to_u32(), mlp.logical.to_u32()])?
+    enc.dispatch((total + 255u64) / 256u64, 1, 1, 256, 1, 1)?
+    mlp.down.project(m.exl3_k, enc, m.ffn_act, y, m.tmp_in, m.tmp_out, batch)?
+}
+
+priv fn SvgLmGpu.run_chunk(mut m: SvgLmGpu, tokens: [u32], img_first: u64, img_rows: u64, want_logits: bool)
+    needs { metal.MetalSys } fails { metal.Error } {
+    let rows = tokens.len()
+    let h = m.cfg.hidden_size
+    let heads = m.cfg.num_attention_heads
+    let head_dim = h / heads
+    let eps = m.cfg.rms_norm_eps.to_f32()
+    let theta = m.cfg.rope_theta.to_f32()
+    let scale = std.f32.pow(head_dim.to_f32(), -0.5f32)
+    let topk = m.cfg.num_experts_per_tok
+    let n_experts = m.cfg.n_routed_experts
+    let prefix = m.offset
+
+    // 1. Embed tokens (+ optional image features slice inside g.feat_buf).
+    let tb = std.bytes.Bytes.with_capacity(rows * 4)
+    for t in tokens { tb.push_u32_le(t) }
+    m.tokens_buf.write(0, tb.view_of())?
+    {
+        let cb = m.queue.new_command_buffer()?
+        defer cb.close()
+        let e = cb.compute_encoder()?
+        defer e.close()
+        let total = rows * h
+        e.set_pipeline(m.p_embed)?
+        e.set_buffer(0, m.embed, 0)?
+        e.set_buffer(1, m.tokens_buf, 0)?
+        e.set_buffer(2, m.feat_buf, 0)?
+        e.set_buffer(3, m.hidden_buf, 0)?
+        e.set_u32s(4, [rows.to_u32(), h.to_u32(), img_first.to_u32(), img_rows.to_u32()])?
+        e.dispatch((total + 255u64) / 256u64, 1, 1, 256, 1, 1)?
+        svg_lm_commit(e, cb)?
+    }
+
+    // 2. Transformer layers.
+    for li in 0..m.layers.len() {
+        let l = m.layers[li]
+        // Attention + pre-norm + residual + post-norm (+ router if MoE) in one submission.
+        {
+            let cb = m.queue.new_command_buffer()?
+            defer cb.close()
+            let e = cb.compute_encoder()?
+            defer e.close()
+            e.set_pipeline(m.p_rmsnorm)?
+            e.set_buffer(0, m.hidden_buf, 0)?
+            e.set_buffer(1, m.oproj_buf, 0)?
+            e.set_buffer(2, l.input_norm, 0)?
+            e.set_buffer(3, m.norm_buf, 0)?
+            e.set_u32s(4, [h.to_u32()])?
+            e.set_u32s(5, [eps.to_bits()])?
+            e.set_u32s(6, [0u32])?
+            e.dispatch(rows, 1, 1, 128, 1, 1)?
+
+            l.q_proj.project(m.exl3_k, e, m.norm_buf, m.q_buf, m.tmp_in, m.tmp_out, rows)?
+            l.k_proj.project(m.exl3_k, e, m.norm_buf, m.k_buf, m.tmp_in, m.tmp_out, rows)?
+            l.v_proj.project(m.exl3_k, e, m.norm_buf, m.v_buf, m.tmp_in, m.tmp_out, rows)?
+
+            let rope_total = rows * heads * (head_dim / 2u64)
+            e.set_pipeline(m.p_rope_kv)?
+            e.set_buffer(0, m.q_buf, 0)?
+            e.set_buffer(1, m.k_buf, 0)?
+            e.set_buffer(2, m.v_buf, 0)?
+            e.set_buffer(3, l.k_cache, 0)?
+            e.set_buffer(4, l.v_cache, 0)?
+            e.set_u32s(5, [rows.to_u32(), heads.to_u32(), head_dim.to_u32(), prefix.to_u32()])?
+            e.set_u32s(6, [theta.to_bits()])?
+            e.dispatch((rope_total + 255u64) / 256u64, 1, 1, 256, 1, 1)?
+
+            let qheads = rows * heads
+            e.set_pipeline(m.p_attn)?
+            e.set_buffer(0, m.q_buf, 0)?
+            e.set_buffer(1, l.k_cache, 0)?
+            e.set_buffer(2, l.v_cache, 0)?
+            e.set_buffer(3, m.att_buf, 0)?
+            e.set_u32s(4, [rows.to_u32(), heads.to_u32(), prefix.to_u32(), 0u32])?
+            e.set_u32s(5, [scale.to_bits()])?
+            e.dispatch((qheads + 3u64) / 4u64, 1, 1, 128, 1, 1)?
+
+            l.o_proj.project(m.exl3_k, e, m.att_buf, m.oproj_buf, m.tmp_in, m.tmp_out, rows)?
+
+            e.set_pipeline(m.p_rmsnorm)?
+            e.set_buffer(0, m.hidden_buf, 0)?
+            e.set_buffer(1, m.oproj_buf, 0)?
+            e.set_buffer(2, l.post_norm, 0)?
+            e.set_buffer(3, m.norm_buf, 0)?
+            e.set_u32s(4, [h.to_u32()])?
+            e.set_u32s(5, [eps.to_bits()])?
+            e.set_u32s(6, [1u32])?
+            e.dispatch(rows, 1, 1, 128, 1, 1)?
+
+            if !l.is_moe {
+                let .Some(mlp) = l.dense else { fail metal.Error { message: "missing dense MLP" } }
+                m.encode_mlp(e, mlp, m.norm_buf, m.ffn_out, rows)?
+                let total = rows * h
+                e.set_pipeline(m.p_add)?
+                e.set_buffer(0, m.hidden_buf, 0)?
+                e.set_buffer(1, m.ffn_out, 0)?
+                e.set_u32s(2, [total.to_u32()])?
+                e.dispatch((total + 255u64) / 256u64, 1, 1, 256, 1, 1)?
+            } else {
+                let .Some(gw) = l.gate_w else { fail metal.Error { message: "missing MoE gate" } }
+                e.set_pipeline(m.p_router)?
+                e.set_buffer(0, m.norm_buf, 0)?
+                e.set_buffer(1, gw, 0)?
+                e.set_buffer(2, m.idx_buf, 0)?
+                e.set_buffer(3, m.score_buf, 0)?
+                e.set_u32s(4, [rows.to_u32(), h.to_u32(), n_experts.to_u32(), topk.to_u32()])?
+                e.dispatch(rows, 1, 1, 32, 1, 1)?
+                let total = rows * h
+                e.set_pipeline(m.p_zero)?
+                e.set_buffer(0, m.moe_acc, 0)?
+                e.set_u32s(1, [total.to_u32()])?
+                e.dispatch((total + 255u64) / 256u64, 1, 1, 256, 1, 1)?
+            }
+            svg_lm_commit(e, cb)?
+        }
+
+        if l.is_moe {
+            // Read router decisions (rows * topk * 4 bytes each).
+            let nsel = rows * topk
+            let id_raw = Vec.filled<u8>(nsel * 4u64, 0u8)
+            let id_dst = id_raw.slice_mut(0, id_raw.len())
+            m.idx_buf.read(0, mut id_dst)?
+            let sc_vals = Vec.filled<f32>(nsel, 0.0f32)
+            let sc_dst = sc_vals.slice_mut(0, sc_vals.len())
+            m.score_buf.read_f32(0, mut sc_dst)?
+            let id_reader = std.bytes.Reader.new(id_raw.view_of())
+            let sel_ids = Vec.with_capacity<u32>(nsel)
+            for _ in 0..nsel { sel_ids.push(id_reader.u32_le() ?? 0u32) }
+
+            // Pack all active experts' row assignments once, then execute every
+            // active expert + shared experts + residual in a single command buffer.
+            let all_ids = std.bytes.Bytes.with_capacity(nsel * 4u64)
+            let all_wts = Vec.with_capacity<f32>(nsel)
+            let ex_off = Vec.with_capacity<u64>(n_experts)
+            let ex_cnt = Vec.with_capacity<u64>(n_experts)
+            let cursor = 0u64
+            for ex_i in 0..n_experts {
+                let start = cursor
+                let eid = ex_i.to_u32()
+                for r in 0..rows {
+                    for s_i in 0..topk {
+                        let at = r * topk + s_i
+                        if sel_ids[at] == eid {
+                            all_ids.push_u32_le(r.to_u32())
+                            all_wts.push(sc_vals[at])
+                            cursor += 1u64
+                        }
+                    }
+                }
+                ex_off.push(start)
+                ex_cnt.push(cursor - start)
+            }
+            if cursor > 0u64 {
+                m.row_ids_buf.write(0, all_ids.view_of())?
+                m.row_wts_buf.write_f32(0, all_wts.view_of())?
+            }
+
+            let .Some(sh) = l.shared else { fail metal.Error { message: "missing shared experts" } }
+            let cb = m.queue.new_command_buffer()?
+            defer cb.close()
+            let e = cb.compute_encoder()?
+            defer e.close()
+            for ex_i in 0..n_experts {
+                let cnt = ex_cnt[ex_i]
+                if cnt == 0u64 { continue }
+                let byte_off = ex_off[ex_i] * 4u64
+                let total = cnt * h
+                e.set_pipeline(m.p_gather)?
+                e.set_buffer(0, m.norm_buf, 0)?
+                e.set_buffer(1, m.row_ids_buf, byte_off)?
+                e.set_buffer(2, m.moe_in, 0)?
+                e.set_u32s(3, [cnt.to_u32()])?
+                e.set_u32s(4, [h.to_u32()])?
+                e.dispatch((total + 255u64) / 256u64, 1, 1, 256, 1, 1)?
+                e.memory_barrier(.Buffers)?
+                m.encode_mlp(e, l.experts[ex_i], m.moe_in, m.moe_out, cnt)?
+                e.memory_barrier(.Buffers)?
+                e.set_pipeline(m.p_scatter_add)?
+                e.set_buffer(0, m.moe_out, 0)?
+                e.set_buffer(1, m.row_ids_buf, byte_off)?
+                e.set_buffer(2, m.row_wts_buf, byte_off)?
+                e.set_buffer(3, m.moe_acc, 0)?
+                e.set_u32s(4, [cnt.to_u32()])?
+                e.set_u32s(5, [h.to_u32()])?
+                e.dispatch((total + 255u64) / 256u64, 1, 1, 256, 1, 1)?
+                e.memory_barrier(.Buffers)?
+            }
+
+            // Shared experts + routed sum + residual.
+            m.encode_mlp(e, sh, m.norm_buf, m.ffn_out, rows)?
+            e.memory_barrier(.Buffers)?
+            let total = rows * h
+            e.set_pipeline(m.p_add)?
+            e.set_buffer(0, m.moe_acc, 0)?
+            e.set_buffer(1, m.ffn_out, 0)?
+            e.set_u32s(2, [total.to_u32()])?
+            e.dispatch((total + 255u64) / 256u64, 1, 1, 256, 1, 1)?
+            e.memory_barrier(.Buffers)?
+            e.set_pipeline(m.p_add)?
+            e.set_buffer(0, m.hidden_buf, 0)?
+            e.set_buffer(1, m.moe_acc, 0)?
+            e.set_u32s(2, [total.to_u32()])?
+            e.dispatch((total + 255u64) / 256u64, 1, 1, 256, 1, 1)?
+            svg_lm_commit(e, cb)?
+        }
+    }
+
+    m.offset = prefix + rows
+
+    // 3. Final norm + lm_head on the last row only.
+    if want_logits {
+        let cb = m.queue.new_command_buffer()?
+        defer cb.close()
+        let e = cb.compute_encoder()?
+        defer e.close()
+        let last_off = (rows - 1u64) * h * 4u64
+        e.set_pipeline(m.p_rmsnorm)?
+        e.set_buffer(0, m.hidden_buf, last_off)?
+        e.set_buffer(1, m.hidden_buf, last_off)?
+        e.set_buffer(2, m.final_norm, 0)?
+        e.set_buffer(3, m.norm_buf, 0)?
+        e.set_u32s(4, [h.to_u32()])?
+        e.set_u32s(5, [eps.to_bits()])?
+        e.set_u32s(6, [0u32])?
+        e.dispatch(1, 1, 1, 128, 1, 1)?
+
+        e.set_pipeline(m.p_head)?
+        e.set_buffer(0, m.norm_buf, 0)?
+        e.set_buffer(1, m.lm_head, 0)?
+        e.set_buffer(2, m.logits_buf, 0)?
+        e.set_u32s(3, [m.cfg.vocab_size.to_u32()])?
+        e.set_u32s(4, [(h / 4u64).to_u32()])?
+        e.dispatch((m.cfg.vocab_size + 3u64) / 4u64, 1, 1, 128, 1, 1)?
+        svg_lm_commit(e, cb)?
+    }
+}
+
+/// Prefill the official prompt `BOS <image>*1057 " SVG:"` with [1057, 1280] vision features.
+pub fn SvgLmGpu.prefill_image(mut m: SvgLmGpu, features: [f32]) needs { metal.MetalSys } fails { metal.Error } {
+    let h = m.cfg.hidden_size
+    if features.len() != SVG_IMAGE_ROWS * h {
+        fail metal.Error { message: "image features length mismatch" }
+    }
+    let prompt = svg_prompt()
+    if prompt.len() > m.kv_capacity {
+        fail metal.Error { message: "Unlimited-SVG KV capacity smaller than prompt" }
+    }
+    m.reset()
+    let pos = 0u64
+    let full = prompt.len()
+    while pos < full {
+        let end = pos + SVG_LM_PREFILL_CHUNK
+        if end > full { end = full }
+        let chunk_ids = prompt[pos..end]
+        // Compute overlap between [pos, end) and the image span [1, 1 + SVG_IMAGE_ROWS).
+        let span_s = 1u64
+        let span_e = 1u64 + SVG_IMAGE_ROWS
+        let ov_s = if pos > span_s { pos } else { span_s }
+        let ov_e = if end < span_e { end } else { span_e }
+        let img_first = 0u64
+        let img_rows = 0u64
+        if ov_e > ov_s {
+            img_first = ov_s - pos
+            img_rows = ov_e - ov_s
+            let f_start = (ov_s - span_s) * h
+            let f_end = (ov_e - span_s) * h
+            m.feat_buf.write_f32(0, features[f_start..f_end])?
+        }
+        m.run_chunk(chunk_ids, img_first, img_rows, end == full)?
+        pos = end
+    }
+}
+
+/// Decode one token step; leaves logits in m.logits_buf.
+pub fn SvgLmGpu.step(mut m: SvgLmGpu, token: u32) needs { metal.MetalSys } fails { metal.Error } {
+    if m.offset >= m.kv_capacity || token.to_u64() >= m.cfg.vocab_size {
+        fail metal.Error { message: "Unlimited-SVG context full or invalid token" }
+    }
+    m.run_chunk([token], 0u64, 0u64, true)?
+}
+
+/// Greedy token on GPU (first index on ties).
+pub fn SvgLmGpu.argmax(m: SvgLmGpu) -> u32 needs { metal.MetalSys } fails { metal.Error } {
+    let cb = m.queue.new_command_buffer()?
+    defer cb.close()
+    let e = cb.compute_encoder()?
+    defer e.close()
+    e.set_pipeline(m.p_argmax)?
+    e.set_buffer(0, m.logits_buf, 0)?
+    e.set_buffer(1, m.argmax_buf, 0)?
+    e.set_u32s(2, [m.cfg.vocab_size.to_u32()])?
+    e.dispatch(1, 1, 1, 256, 1, 1)?
+    svg_lm_commit(e, cb)?
+    let raw = Vec.filled<u8>(4u64, 0u8)
+    let dst = raw.slice_mut(0, 4u64)
+    m.argmax_buf.read(0, mut dst)?
+    let reader = std.bytes.Reader.new(raw.view_of())
+    reader.u32_le() ?? 0u32
+}
+
+/// Copy full [vocab_size] FP32 logits to host (for sampling or parity checks).
+pub fn SvgLmGpu.read_logits(m: SvgLmGpu) -> Vec<f32> needs { metal.MetalSys } fails { metal.Error } {
+    let out = Vec.filled<f32>(m.cfg.vocab_size, 0.0f32)
+    let dst = out.slice_mut(0, out.len())
+    m.logits_buf.read_f32(0, mut dst)?
+    out
+}
+
+/// Run a text-only token prompt (for parity verification against the Rust oracle).
+pub fn SvgLmGpu.prefill_tokens(mut m: SvgLmGpu, tokens: [u32]) needs { metal.MetalSys } fails { metal.Error } {
+    if tokens.len() == 0u64 || tokens.len() > m.kv_capacity {
+        fail metal.Error { message: "invalid token prompt length" }
+    }
+    m.reset()
+    let pos = 0u64
+    let full = tokens.len()
+    while pos < full {
+        let end = pos + SVG_LM_PREFILL_CHUNK
+        if end > full { end = full }
+        m.run_chunk(tokens[pos..end], 0u64, 0u64, end == full)?
+        pos = end
+    }
+}

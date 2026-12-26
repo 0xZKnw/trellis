@@ -1,0 +1,1562 @@
+/// Isolated CPU handler tests with an in-memory Engine double and parsed HTTP
+/// bytes. No socket, child process, model loader, GPU or window is touched.
+namespace trellis_server
+
+pub struct MockEngine {
+    pub lines: Vec<str>,
+    pub sent: Vec<str>,
+    pub pos: u64,
+    /// 0: exhausted script is a poll timeout; 1: EOF; 2: I/O failure.
+    pub ending: u8,
+    pub ready: str = "{}",
+}
+
+impl Engine for MockEngine {
+    fn submit(mut e: Self, line: str) -> bool {
+        e.sent.push(line.clone())
+        true
+    }
+
+    fn ready_info(e: Self) -> str { e.ready.clone() }
+
+    fn next_event(mut e: Self, timeout_ms: u64) -> EnginePoll {
+        let _ = timeout_ms
+        if e.pos < e.lines.len() {
+            let i = e.pos
+            e.pos += 1u64
+            return EnginePoll.Event { line: e.lines[i].clone() }
+        }
+        if e.ending == 1u8 { return EnginePoll.Eof }
+        if e.ending == 2u8 { return EnginePoll.Failed }
+        EnginePoll.Timeout
+    }
+}
+
+priv const TEST_CREATED: u64 = 1_700_000_000u64
+priv const TEST_TOKEN: str = "test-token"
+priv const TEST_MODEL: str = "local/trellis"
+
+priv fn svg(value: str) -> std.json.Value {
+    std.json.Value.Str { value: value.clone() }
+}
+
+priv fn usage_line(rid: str, used: u64, limit: u64) -> str {
+    let o = std.json.object()
+    o.push("type", svg("context_usage"))
+    o.push("request_id", svg(rid))
+    o.push("used_tokens", std.json.Value.from_u64(used))
+    o.push("context_limit", std.json.Value.from_u64(limit))
+    std.json.encode<std.json.Value>(o.finish())
+}
+
+priv fn delta_line(rid: str, text: str) -> str {
+    let o = std.json.object()
+    o.push("type", svg("delta"))
+    o.push("request_id", svg(rid))
+    o.push("phase", svg("answer"))
+    o.push("text", svg(text))
+    std.json.encode<std.json.Value>(o.finish())
+}
+
+priv fn complete_line(rid: str, prompt: u64, generated: u64, reason: str, answer: str) -> str {
+    let stats = std.json.object()
+    stats.push("prompt_tokens", std.json.Value.from_u64(prompt))
+    stats.push("generated_tokens", std.json.Value.from_u64(generated))
+    stats.push("cached_prompt_tokens", std.json.Value.from_u64(0u64))
+    let o = std.json.object()
+    o.push("type", svg("complete"))
+    o.push("request_id", svg(rid))
+    o.push("stats", stats.finish())
+    o.push("stop_reason", svg(reason))
+    o.push("assistant_context", svg(answer))
+    std.json.encode<std.json.Value>(o.finish())
+}
+
+priv fn error_line(rid: str, message: str) -> str {
+    let o = std.json.object()
+    o.push("type", svg("error"))
+    o.push("request_id", svg(rid))
+    o.push("message", svg(message))
+    std.json.encode<std.json.Value>(o.finish())
+}
+
+priv fn new_api(move lines: Vec<str>, cfg: Config) -> Api<MockEngine> {
+    let engine = MockEngine { lines: move lines, sent: Vec.new<str>(), pos: 0u64, ending: 0u8 }
+    Api.new(move engine, TEST_TOKEN, TEST_MODEL, TEST_CREATED, cfg)
+}
+
+priv fn new_api_ending(move lines: Vec<str>, cfg: Config, ending: u8) -> Api<MockEngine> {
+    let engine = MockEngine { lines: move lines, sent: Vec.new<str>(), pos: 0u64, ending }
+    Api.new(move engine, TEST_TOKEN, TEST_MODEL, TEST_CREATED, cfg)
+}
+
+priv fn conn_one() -> http.ConnId {
+    http.ConnId { slot: 1u32, gen: 1u32 }
+}
+
+priv fn request_text(method: str, path: str, auth: Option<str>, body: str) -> str {
+    let out = "$method $path HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n"
+    match auth {
+        .Some(value) => {
+            out.push("Authorization: ")
+            out.push(value)
+            out.push("\r\n")
+        },
+        .None => {}
+    }
+    out.push("Content-Type: application/json\r\nContent-Length: ")
+    out.push_u64(body.len())
+    out.push("\r\n\r\n")
+    out.push(body)
+    out
+}
+
+priv fn dispatch_handler<H: http.StreamHandler + ?Discard>(
+    mut h: H,
+    conn: http.ConnId,
+    req: http.WireRequest,
+    rx: [u8],
+    date: [u8],
+    close: bool,
+    mut tx: std.bytes.Bytes,
+) -> http.StreamAction {
+    h.handle(conn, req, rx, date, close, mut tx)
+}
+
+pub struct CallResult {
+    pub raw: str,
+    pub action: http.StreamAction,
+}
+
+priv fn call_api(
+    mut api: Api<MockEngine>,
+    method: str,
+    path: str,
+    auth: Option<str>,
+    body: str,
+    conn: http.ConnId,
+) -> CallResult fails { std.Malformed } {
+    let raw_request = request_text(method, path, auth, body)
+    let rx = std.bytes.of_str(raw_request)
+    let scan = 0u64
+    let parsed = http.next_request_with_limits(rx.view_of(), mut scan, http.ConnLimits { max_body: 1_048_576u64 })
+    let req = match parsed {
+        http.Parsed.Whole { req } => req,
+        _ => fail std.Malformed { at: 0 },
+    }
+    let date: [u8] = b"Date: Thu, 01 Jan 1970 00:00:00 GMT\r\n"
+    let tx = std.bytes.Bytes.new()
+    let action = dispatch_handler(mut api, conn, req, rx.view_of(), date, true, mut tx)
+    let raw_response = std.bytes.Bytes.to_str(tx)?
+    if raw_response == HTTP_PREFIX {
+        api.pump()
+        let frames = api.take_frames()
+        assert frames.len() == 1u64 && frames[0].close_after && frames[0].conn_id == conn
+        raw_response.push(frames[0].bytes)
+        return CallResult { raw: raw_response, action: .Respond }
+    }
+    CallResult { raw: raw_response, action }
+}
+
+priv fn post_chat(mut api: Api<MockEngine>, body: str) -> CallResult fails { std.Malformed } {
+    let conn = conn_one()
+    call_api(mut api, "POST", "/v1/chat/completions", Option.Some("Bearer test-token"), body, conn)?
+}
+
+priv fn status_of(raw: str) -> u64 {
+    let digits = raw[9..12]
+    std.num.parse_u64(digits) ?? 0u64
+}
+
+priv fn body_of(raw: str) -> str fails { std.NotFound } {
+    let at = raw.find("\r\n\r\n")?
+    raw[at + 4u64..raw.len()].clone()
+}
+
+priv fn json_body(raw: str) -> std.json.Value fails { std.NotFound, std.json.Bad } {
+    let body = body_of(raw)?
+    std.json.decode_value_bytes(std.bytes.of_str(body), 32)?
+}
+
+priv fn text_field(value: std.json.Value, key: str) -> str {
+    if value.get_view(key) is .Some(field) && field.as_str() is .Some(text) { return text.clone() }
+    ""
+}
+
+priv fn u64_field(value: std.json.Value, key: str) -> u64 {
+    if value.get_view(key) is .Some(field) && field.as_u64() is .Some(n) { return n }
+    0u64
+}
+
+priv fn object_field(value: std.json.Value, key: str) -> std.json.Value {
+    if value.get_view(key) is .Some(field) { return field.to_owned() }
+    std.json.Value.Null
+}
+
+priv fn array_at(value: std.json.Value, index: u64) -> std.json.Value {
+    if value.at_view(index) is .Some(item) { return item.to_owned() }
+    std.json.Value.Null
+}
+
+priv fn array_field(value: std.json.Value, key: str) -> std.json.Value {
+    object_field(value, key)
+}
+
+priv fn error_code(doc: std.json.Value) -> str {
+    text_field(object_field(doc, "error"), "code")
+}
+
+priv fn error_param(doc: std.json.Value) -> str {
+    text_field(object_field(doc, "error"), "param")
+}
+
+priv fn first_choice(doc: std.json.Value) -> std.json.Value {
+    let choices = array_field(doc, "choices")
+    if choices.at_view(0u64) is .Some(choice) { return choice.to_owned() }
+    std.json.Value.Null
+}
+
+priv fn completion_text(doc: std.json.Value) -> str {
+    let choice = first_choice(doc)
+    text_field(object_field(choice, "message"), "content")
+}
+
+priv fn completion_finish(doc: std.json.Value) -> str {
+    let choice = first_choice(doc)
+    text_field(choice, "finish_reason")
+}
+
+test "HTTP facade requires bearer auth for every route and advertises models" {
+    let lines: Vec<str> = []
+    let api = new_api(move lines, Config {})
+    let conn = conn_one()
+
+    let missing = call_api(mut api, "GET", "/v1/models", Option.None, "", conn)?
+    assert status_of(missing.raw) == 401u64
+    assert missing.raw.contains("WWW-Authenticate: Bearer\r\n")
+    assert missing.raw.contains("Content-Type: application/json\r\n")
+    let missing_doc = json_body(missing.raw)?
+    assert error_code(missing_doc) == "invalid_api_key"
+    assert api.engine.sent.len() == 0u64
+
+    let wrong = call_api(mut api, "GET", "/v1/models", Option.Some("Bearer wrong"), "", conn)?
+    assert status_of(wrong.raw) == 401u64
+    assert api.engine.sent.len() == 0u64
+
+    let ok = call_api(mut api, "GET", "/v1/models", Option.Some("Bearer test-token"), "", conn)?
+    assert status_of(ok.raw) == 200u64
+    let doc = json_body(ok.raw)?
+    assert text_field(doc, "object") == "list"
+    let data = array_field(doc, "data")
+    assert data.len() == 1u64
+    let model = array_at(data, 0u64)
+    assert text_field(model, "id") == TEST_MODEL
+    assert text_field(model, "object") == "model"
+    assert text_field(model, "owned_by") == "trellis-blood"
+    assert u64_field(model, "created") == TEST_CREATED
+
+    let lower = call_api(mut api, "GET", "/v1/models", Option.Some("bearer test-token"), "", conn)?
+    assert status_of(lower.raw) == 200u64
+
+    let unknown = call_api(mut api, "GET", "/unknown", Option.Some("Bearer test-token"), "", conn)?
+    assert status_of(unknown.raw) == 404u64 && error_code(json_body(unknown.raw)?) == "not_found"
+
+    let post_models = call_api(mut api, "POST", "/v1/models", Option.Some("Bearer test-token"), "{}", conn)?
+    assert status_of(post_models.raw) == 405u64 && error_code(json_body(post_models.raw)?) == "method_not_allowed"
+
+    let get_chat = call_api(mut api, "GET", "/v1/chat/completions", Option.Some("Bearer test-token"), "", conn)?
+    assert status_of(get_chat.raw) == 405u64
+}
+
+test "non-streaming chat maps a real bridge turn to an OpenAI completion" {
+    let lines: Vec<str> = []
+    lines.push(usage_line("trellis-1", 3u64, 2048u64))
+    lines.push(delta_line("trellis-1", "Hi"))
+    lines.push(delta_line("trellis-1", "!"))
+    lines.push(complete_line("trellis-1", 4u64, 2u64, "stop", "Hi!"))
+    let api = new_api(move lines, Config {})
+    let body = r#"{"model":"local/trellis","messages":[{"role":"user","content":"hi"}],"max_tokens":16}"#
+    let res = post_chat(mut api, body)?
+    assert status_of(res.raw) == 200u64
+    assert res.raw.contains("Content-Type: application/json\r\n")
+    let doc = json_body(res.raw)?
+    assert text_field(doc, "object") == "chat.completion"
+    assert text_field(doc, "id") == "chatcmpl-1"
+    assert text_field(doc, "model") == TEST_MODEL
+    assert u64_field(doc, "created") == TEST_CREATED
+    assert completion_text(doc) == "Hi!"
+    assert completion_finish(doc) == "stop"
+    let usage = object_field(doc, "usage")
+    assert u64_field(usage, "prompt_tokens") == 4u64
+    assert u64_field(usage, "completion_tokens") == 2u64
+    assert u64_field(usage, "total_tokens") == 6u64
+
+    assert api.engine.sent.len() == 1u64
+    let sent = std.json.decode_value_bytes(std.bytes.of_str(api.engine.sent[0]), 32)?
+    assert text_field(sent, "type") == "generate"
+    assert text_field(sent, "request_id") == "trellis-1"
+    assert u64_field(sent, "max_tokens") == 16u64
+    let messages = array_field(sent, "messages")
+    let message = array_at(messages, 0u64)
+    assert text_field(message, "role") == "user" && text_field(message, "content") == "hi"
+    assert !Api.active(api)
+}
+
+priv fn sent_cache_owner(path: str, body: str) -> str fails { std.Malformed, std.json.Bad } {
+    let api = new_api([complete_line("trellis-1", 1u64, 0u64, "stop", "")], Config {})
+    let res = call_api(mut api, "POST", path, .Some("Bearer test-token"), body, conn_one())?
+    assert status_of(res.raw) == 200u64 && api.engine.sent.len() == 1u64
+    let line = api.engine.sent[0]
+    assert !line.contains("client-private")
+    let request = std.json.decode_value_bytes(std.bytes.of_str(line), 32)?
+    let owner = text_field(request, "conversation_id")
+    assert owner.starts_with("http:")
+    owner
+}
+
+test "cache owner distinguishes an explicit anon user from a missing user" {
+    let path = "/v1/chat/completions"
+    let guest = r#"{"messages":[{"role":"user","content":"Hi"}],"prompt_cache_key":"common"}"#
+    let named = r#"{"messages":[{"role":"user","content":"Hi"}],"prompt_cache_key":"common","user":"anon"}"#
+    assert sent_cache_owner(path, guest)? != sent_cache_owner(path, named)?
+}
+
+test "Anthropic cache owner isolates metadata user IDs without sending them to the engine" {
+    let path = "/v1/messages"
+    let body = r#"{"messages":[{"role":"user","content":"Hi"}],"metadata":{"user_id":"client-private-A"}}"#
+    let a = sent_cache_owner(path, body)?
+    assert a == sent_cache_owner(path, body)?
+    assert a != sent_cache_owner(path, body.replace("-A", "-B"))?
+    let api = new_api([], Config {})
+    for bad in ["[]", "{\"user_id\":42}", "{\"user_id\":\"\"}"] {
+        let invalid = "{\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],\"metadata\":$bad}"
+        let res = call_api(mut api, "POST", path, .Some("Bearer test-token"), invalid, conn_one())?
+        assert status_of(res.raw) == 400u64 && api.engine.sent.is_empty()
+    }
+}
+
+test "non-streaming chat preserves the length finish reason" {
+    let lines: Vec<str> = []
+    lines.push(delta_line("trellis-1", "abc"))
+    lines.push(complete_line("trellis-1", 2u64, 3u64, "length", "abc"))
+    let api = new_api(move lines, Config {})
+    let res = post_chat(mut api, r#"{"model":"local/trellis","messages":[{"role":"user","content":"hi"}],"max_tokens":3}"#)?
+    assert status_of(res.raw) == 200u64
+    let doc = json_body(res.raw)?
+    assert completion_text(doc) == "abc" && completion_finish(doc) == "length"
+    assert u64_field(object_field(doc, "usage"), "total_tokens") == 5u64
+}
+
+test "non-streaming validation failures return OpenAI errors without touching the engine" {
+    let cfg = Config {}
+    let cases: Vec<str> = []
+    cases.push(r#"{"model":17,"messages":[{"role":"user","content":"hi"}]}"#)
+    cases.push(r#"{"model":"local/trellis","messages":[{"role":"user","content":"hi"}],"n":5}"#)
+    cases.push(r#"{"model":"local/trellis","messages":[{"role":"user","content":"hi"}],"frequency_penalty":2.5}"#)
+    cases.push(r#"{"model":"local/trellis","messages":[{"role":"user","content":"hi"}],"seed":1.5}"#)
+    cases.push(r#"{"model":"local/trellis","messages":[{"role":"developer","content":"x"},{"role":"user","content":"hi"}]}"#)
+    cases.push(r#"{"model":"local/trellis","messages":[{"role":"user","content":"hi"},{"role":"system","content":"x"},{"role":"user","content":"hi"}]}"#)
+    cases.push(r#"{"model":"local/trellis","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"x"}]}"#)
+    cases.push(r#"{"model":"local/trellis","messages":[{"role":"user","content":"hi"}],"logprobs":true}"#)
+    cases.push("not json")
+    let expected_status: [u64; 9] = [400u64, 400u64, 400u64, 400u64, 400u64, 400u64, 400u64, 400u64, 400u64]
+    let expected_code: [str; 9] = [
+        "invalid_type", "invalid_value", "invalid_value", "invalid_type", "invalid_value",
+        "invalid_value", "invalid_value", "unsupported_feature", "invalid_json",
+    ]
+    let expected_param: [str; 9] = ["model", "n", "frequency_penalty", "seed", "messages[0].role", "messages[1].role", "messages", "logprobs", ""]
+    for i in 0..cases.len() {
+        let lines: Vec<str> = []
+        let api = new_api(move lines, cfg)
+        let res = post_chat(mut api, cases[i])?
+        let doc = json_body(res.raw)?
+        assert status_of(res.raw) == expected_status[i]
+        assert error_code(doc) == expected_code[i]
+        assert error_param(doc) == expected_param[i]
+        assert api.engine.sent.len() == 0u64
+    }
+}
+
+test "configured body and token limits return 413 and 400 before engine submission" {
+    let cfg = Config { max_body_bytes: 64u64, max_tokens_cap: 8u64 }
+    let api = new_api(Vec.new<str>(), cfg)
+    let large_body = r#"{"model":"local/trellis","messages":[{"role":"user","content":"this request is deliberately longer than sixty-four bytes"}]}"#
+    let too_large = post_chat(mut api, large_body)?
+    assert status_of(too_large.raw) == 413u64
+    assert error_code(json_body(too_large.raw)?) == "request_too_large"
+    assert api.engine.sent.len() == 0u64
+
+    let small_cfg = Config { max_tokens_cap: 8u64 }
+    let limited = new_api(Vec.new<str>(), small_cfg)
+    let over = post_chat(mut limited, r#"{"model":"local/trellis","messages":[{"role":"user","content":"hi"}],"max_tokens":9}"#)?
+    assert status_of(over.raw) == 400u64
+    let doc = json_body(over.raw)?
+    assert error_code(doc) == "invalid_value" && error_param(doc) == "max_tokens"
+    assert api.engine.sent.len() == 0u64
+}
+
+test "streaming chat emits OpenAI SSE chunks in order including usage and DONE" {
+    let lines: Vec<str> = []
+    lines.push(usage_line("trellis-1", 3u64, 2048u64))
+    lines.push(delta_line("trellis-1", "Hel"))
+    lines.push(delta_line("trellis-1", "lo\n"))
+    lines.push(complete_line("trellis-1", 5u64, 2u64, "stop", "Hello\n"))
+    let api = new_api(move lines, Config {})
+    let conn = conn_one()
+    let body = r#"{"model":"local/trellis","messages":[{"role":"user","content":"hi"}],"stream":true,"stream_options":{"include_usage":true},"max_tokens":16}"#
+    let res = post_chat(mut api, body)?
+    assert status_of(res.raw) == 200u64
+    assert res.raw.contains("Content-Type: text/event-stream\r\n")
+    assert res.raw.contains("Cache-Control: no-cache\r\n")
+    assert res.raw.contains("Connection: close\r\n")
+    assert !res.raw.contains("Content-Length:")
+    match res.action {
+        http.StreamAction.StartSse { config } => {
+            assert config.max_queue_bytes == 262_144u64
+        },
+        _ => assert false,
+    }
+
+    api.pump()
+    assert !Api.active(api)
+    let frames: Vec<StreamFrame> = Api.take_frames(mut api)
+    assert frames.len() == 6u64
+    let actual = ""
+    for i in 0..frames.len() {
+        assert frames[i].conn_id == conn
+        assert frames[i].close_after == (i == 5u64)
+        actual.push(frames[i].bytes)
+    }
+    let expected = llm_api.chunk_sse("chatcmpl-1", TEST_CREATED, TEST_MODEL, 0u64, Option.Some(llm_api.Role.Assistant), Option.None, Option.None)
+    expected.push(llm_api.chunk_sse("chatcmpl-1", TEST_CREATED, TEST_MODEL, 0u64, Option.None, Option.Some("Hel"), Option.None))
+    expected.push(llm_api.chunk_sse("chatcmpl-1", TEST_CREATED, TEST_MODEL, 0u64, Option.None, Option.Some("lo\n"), Option.None))
+    expected.push(llm_api.chunk_sse("chatcmpl-1", TEST_CREATED, TEST_MODEL, 0u64, Option.None, Option.None, Option.Some(llm_api.FinishReason.Stop)))
+    expected.push(llm_api.usage_chunk_sse("chatcmpl-1", TEST_CREATED, TEST_MODEL, llm_api.Usage.new(5u64, 2u64)))
+    expected.push(llm_api.done_sse())
+    assert actual == expected
+    let second = llm_api.chunk_sse("chatcmpl-1", TEST_CREATED, TEST_MODEL, 0u64, Option.None, Option.Some("lo\n"), Option.None)
+    assert second.find("\n\n")? == second.len() - 2u64
+    assert frames[2].bytes == second
+}
+
+test "streaming without usage omits usage chunk and preserves finish length" {
+    let lines: Vec<str> = []
+    lines.push(delta_line("trellis-1", "a\nb"))
+    lines.push(complete_line("trellis-1", 2u64, 4u64, "length", "a\nb"))
+    let api = new_api(move lines, Config {})
+    let body = r#"{"model":"local/trellis","messages":[{"role":"user","content":"hi"}],"stream":true,"max_tokens":4}"#
+    let res = post_chat(mut api, body)?
+    assert status_of(res.raw) == 200u64
+    api.pump()
+    assert !Api.active(api)
+    let frames = Api.take_frames(mut api)
+    assert frames.len() == 4u64
+    let actual = ""
+    for i in 0..frames.len() { actual.push(frames[i].bytes) }
+    let expected = llm_api.chunk_sse("chatcmpl-1", TEST_CREATED, TEST_MODEL, 0u64, Option.Some(llm_api.Role.Assistant), Option.None, Option.None)
+    expected.push(llm_api.chunk_sse("chatcmpl-1", TEST_CREATED, TEST_MODEL, 0u64, Option.None, Option.Some("a\nb"), Option.None))
+    expected.push(llm_api.chunk_sse("chatcmpl-1", TEST_CREATED, TEST_MODEL, 0u64, Option.None, Option.None, Option.Some(llm_api.FinishReason.Length)))
+    expected.push(llm_api.done_sse())
+    assert actual == expected
+}
+
+test "one in-flight turn returns 429, client disconnect drains the bridge, then work resumes" {
+    let lines: Vec<str> = []
+    lines.push(delta_line("trellis-1", "one"))
+    lines.push(complete_line("trellis-1", 3u64, 1u64, "stop", "one"))
+    let api = new_api(move lines, Config { queue_depth: 0u64 })
+    let conn = conn_one()
+    let req_body = r#"{"model":"local/trellis","messages":[{"role":"user","content":"hi"}],"stream":true}"#
+    let res = post_chat(mut api, req_body)?
+    assert status_of(res.raw) == 200u64
+    let busy = post_chat(mut api, r#"{"model":"local/trellis","messages":[{"role":"user","content":"second"}]}"#)?
+    assert status_of(busy.raw) == 429u64
+    assert error_code(json_body(busy.raw)?) == "server_busy"
+    assert api.engine.sent.len() == 1u64
+
+    // Client goes away: queued frames are discarded, bridge continues to be drained.
+    api.on_stream_close(conn, http.StreamCloseReason.PeerClosed)
+    assert Api.active(api)
+    api.pump()
+    assert !Api.active(api)
+    let drained = Api.take_frames(mut api)
+    assert drained.len() == 0u64
+
+    // The drained engine is free and can serve the next turn.
+    api.engine.lines.push(delta_line("trellis-2", "two"))
+    api.engine.lines.push(complete_line("trellis-2", 2u64, 1u64, "stop", "two"))
+    let next = post_chat(mut api, r#"{"model":"local/trellis","messages":[{"role":"user","content":"again"}]}"#)?
+    assert status_of(next.raw) == 200u64
+    assert completion_text(json_body(next.raw)?) == "two"
+    assert text_field(json_body(next.raw)?, "id") == "chatcmpl-2"
+    assert api.engine.sent.len() == 2u64
+}
+
+test "bridge error events return 502 but leave the engine usable" {
+    let lines: Vec<str> = []
+    lines.push(error_line("trellis-1", "first failed"))
+    lines.push(delta_line("trellis-2", "ok"))
+    lines.push(complete_line("trellis-2", 1u64, 1u64, "stop", "ok"))
+    let api = new_api(move lines, Config {})
+    let first = post_chat(mut api, r#"{"model":"local/trellis","messages":[{"role":"user","content":"one"}]}"#)?
+    assert status_of(first.raw) == 502u64
+    let first_doc = json_body(first.raw)?
+    assert error_code(first_doc) == "engine_error"
+    assert text_field(object_field(first_doc, "error"), "message").contains("first failed")
+    assert !Api.active(api)
+
+    let second = post_chat(mut api, r#"{"model":"local/trellis","messages":[{"role":"user","content":"two"}]}"#)?
+    assert status_of(second.raw) == 200u64
+    assert completion_text(json_body(second.raw)?) == "ok"
+    assert api.engine.sent.len() == 2u64
+}
+
+test "mid-stream protocol error emits an SSE error envelope and DONE then blocks the engine" {
+    let lines: Vec<str> = []
+    lines.push(delta_line("trellis-1", "par"))
+    lines.push(complete_line("trellis-1", 2u64, 1u64, "stop", "different"))
+    let api = new_api(move lines, Config {})
+    let req_body = r#"{"model":"local/trellis","messages":[{"role":"user","content":"hi"}],"stream":true}"#
+    let res = post_chat(mut api, req_body)?
+    assert status_of(res.raw) == 200u64
+    api.pump()
+    assert !Api.active(api)
+    let frames = Api.take_frames(mut api)
+    assert frames.len() == 3u64
+    let protocol = protocol_error("complete text does not match streamed deltas")
+    assert frames[2].bytes == sse_error_tail(protocol)
+    assert frames[2].close_after
+
+    let blocked = post_chat(mut api, r#"{"model":"local/trellis","messages":[{"role":"user","content":"again"}]}"#)?
+    assert status_of(blocked.raw) == 503u64
+    assert error_code(json_body(blocked.raw)?) == "engine_unavailable"
+    assert api.engine.sent.len() == 1u64
+}
+
+test "stream timeout emits 504 error frame and DONE, and non-stream timeout returns 504 JSON" {
+    let cfg = Config { turn_timeout_ms: 0u64 }
+    let lines: Vec<str> = []
+    lines.push(delta_line("trellis-1", "never"))
+    let api = new_api(move lines, cfg)
+    let req_body = r#"{"model":"local/trellis","messages":[{"role":"user","content":"hi"}],"stream":true}"#
+    let res = post_chat(mut api, req_body)?
+    assert status_of(res.raw) == 200u64
+    api.pump()
+    assert !Api.active(api)
+    let frames = Api.take_frames(mut api)
+    assert frames.len() == 2u64
+    assert frames[0].bytes == llm_api.chunk_sse("chatcmpl-1", TEST_CREATED, TEST_MODEL, 0u64, Option.Some(llm_api.Role.Assistant), Option.None, Option.None)
+    assert frames[1].bytes == sse_error_tail(engine_timeout_error())
+    assert frames[1].close_after
+    let blocked = post_chat(mut api, r#"{"model":"local/trellis","messages":[{"role":"user","content":"again"}]}"#)?
+    assert status_of(blocked.raw) == 503u64
+
+    let sync_api = new_api(Vec.new<str>(), cfg)
+    let timed = post_chat(mut sync_api, r#"{"model":"local/trellis","messages":[{"role":"user","content":"hi"}]}"#)?
+    assert status_of(timed.raw) == 504u64
+    assert error_code(json_body(timed.raw)?) == "engine_timeout"
+    assert api.engine.sent.len() == 1u64
+}
+
+test "engine EOF during a synchronous turn returns 502 and poisons further turns" {
+    let api = new_api_ending(Vec.new<str>(), Config { turn_timeout_ms: 1_000u64 }, 1u8)
+    let res = post_chat(mut api, r#"{"model":"local/trellis","messages":[{"role":"user","content":"hi"}]}"#)?
+    assert status_of(res.raw) == 502u64
+    assert error_code(json_body(res.raw)?) == "engine_error"
+    assert api.engine.sent.len() == 1u64
+
+    let blocked = post_chat(mut api, r#"{"model":"local/trellis","messages":[{"role":"user","content":"again"}]}"#)?
+    assert status_of(blocked.raw) == 503u64
+    assert error_code(json_body(blocked.raw)?) == "engine_unavailable"
+    assert api.engine.sent.len() == 1u64
+}
+
+test "Messages: system text, Unicode blocks, token usage and length" {
+    let events: Vec<str> = [usage_line("trellis-1", 8u64, 2048u64), delta_line("trellis-1", "été"),
+        complete_line("trellis-1", 8u64, 2u64, "length", "été")]
+    let api = new_api(move events, Config {})
+    let body = r#"{"model":"local/trellis","system":[{"type":"text","text":"fr"}],"messages":[{"role":"user","content":[{"type":"text","text":"été ?"}]}],"max_tokens":2}"#
+    let res = call_api(mut api, "POST", "/v1/messages", .Some("Bearer test-token"), body, conn_one())?
+    assert status_of(res.raw) == 200u64
+    let doc = json_body(res.raw)?
+    assert text_field(doc, "type") == "message" && text_field(doc, "stop_reason") == "max_tokens"
+    assert text_field(array_at(array_field(doc, "content"), 0u64), "text") == "été"
+    assert u64_field(object_field(doc, "usage"), "output_tokens") == 2u64
+    let sent = std.json.decode_value_bytes(std.bytes.of_str(api.engine.sent[0]), 32)?
+    assert text_field(array_at(array_field(sent, "messages"), 0u64), "role") == "system"
+    assert u64_field(sent, "max_tokens") == 2u64
+}
+
+test "Messages SSE: event ordering and one terminal frame" {
+    let events: Vec<str> = [usage_line("trellis-1", 8u64, 2048u64), delta_line("trellis-1", "abc"),
+        complete_line("trellis-1", 8u64, 1u64, "stop", "abc")]
+    let api = new_api(move events, Config {})
+    let body = r#"{"model":"local/trellis","messages":[{"role":"user","content":"Hi"}],"stream":true,"max_tokens":5}"#
+    let res = call_api(mut api, "POST", "/v1/messages", .Some("Bearer test-token"), body, conn_one())?
+    assert res.raw.contains("Content-Type: text/event-stream\r\n")
+    api.pump()
+    let frames = api.take_frames()
+    assert frames.len() == 3u64 && frames[2].close_after && !api.active()
+    assert frames[0].bytes.starts_with("event: message_start\n") && !frames[0].bytes.contains("event: content_block_start\n")
+    assert frames[1].bytes.starts_with("event: content_block_start\n") && frames[1].bytes.contains("event: content_block_delta\n")
+    assert frames[2].bytes.starts_with("event: content_block_stop\n")
+    assert frames[2].bytes.contains("event: message_delta\n") && frames[2].bytes.contains("event: message_stop\n")
+    assert !frames[2].bytes.contains("[DONE]")
+}
+
+test "Ollama: default NDJSON, escaped newline and final counters" {
+    for path in ["/api/chat", "/api/generate"] {
+        let events: Vec<str> = [usage_line("trellis-1", 8u64, 2048u64), delta_line("trellis-1", "a\nb"),
+            complete_line("trellis-1", 8u64, 2u64, "stop", "a\nb")]
+        let api = new_api(move events, Config {})
+        let body = if path == "/api/chat" {
+            r#"{"model":"local/trellis","messages":[{"role":"user","content":"Hi"}],"options":{"num_predict":5}}"#
+        } else { r#"{"model":"local/trellis","prompt":"Hi","options":{"num_predict":5}}"# }
+        let res = call_api(mut api, "POST", path, .Some("Bearer test-token"), body, conn_one())?
+        assert res.raw.contains("Content-Type: application/x-ndjson\r\n")
+        api.pump()
+        let frames = api.take_frames()
+        assert frames.len() == 2u64 && frames[1].close_after && !api.active()
+        let payload = std.json.decode_value_bytes(std.bytes.of_str(frames[0].bytes), 32)?
+        let final = std.json.decode_value_bytes(std.bytes.of_str(frames[1].bytes), 32)?
+        let text = if path == "/api/chat" { text_field(object_field(payload, "message"), "content") } else { text_field(payload, "response") }
+        assert text == "a\nb" && text_field(final, "done_reason") == "stop"
+        assert u64_field(final, "eval_count") == 2u64 && u64_field(final, "prompt_eval_count") == 8u64
+        let sent = std.json.decode_value_bytes(std.bytes.of_str(api.engine.sent[0]), 32)?
+        assert u64_field(sent, "max_tokens") == 5u64
+    }
+}
+
+test "API keys, origin policy and text-only rejections before engine dispatch" {
+    assert credentials_ok(.None, .Some(TEST_TOKEN), TEST_TOKEN)
+    assert !credentials_ok(.Some("Bearer wrong"), .Some(TEST_TOKEN), TEST_TOKEN)
+    assert !credentials_ok(.Some("Bearer test-token"), .Some("wrong"), TEST_TOKEN)
+    assert origin_allowed("http://127.0.0.1:8000") && !origin_allowed("https://example.org")
+    let api = new_api([], Config {})
+    let body = r#"{"model":"local/trellis","messages":[{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"AA=="}}]}],"max_tokens":4}"#
+    let res = call_api(mut api, "POST", "/v1/messages", .Some("Bearer test-token"), body, conn_one())?
+    assert status_of(res.raw) == 400u64 && text_field(json_body(res.raw)?, "type") == "error"
+    let ollama = call_api(mut api, "POST", "/api/generate", .Some("Bearer test-token"), r#"{"model":"local/trellis","prompt":"x","images":["AA=="]}"#, conn_one())?
+    assert status_of(ollama.raw) == 400u64 && !text_field(json_body(ollama.raw)?, "error").is_empty()
+    assert api.engine.sent.len() == 0u64
+}
+
+test "Bridge deadlines: progress renews the event budget inside the fixed turn budget" {
+    let cfg = Config {}
+    let end = cfg.turn_timeout_ms
+    assert end == 1_800_000u64 && cfg.event_timeout_ms == 300_000u64
+    assert event_deadline(10u64, end, cfg.event_timeout_ms) == 300010u64
+    assert event_deadline(299999u64, end, cfg.event_timeout_ms) == 599999u64
+    assert event_deadline(1799999u64, end, cfg.event_timeout_ms) == end
+    let events: Vec<str> = [
+        r#"{"type":"generation_status","request_id":"trellis-1","phase":"prefill","completed":128,"total":260}"#,
+        delta_line("trellis-1", "ok"), complete_line("trellis-1", 260u64, 1u64, "stop", "ok")]
+    let api = new_api(move events, cfg)
+    let res = post_chat(mut api, r#"{"model":"local/trellis","stream":true,"messages":[{"role":"user","content":"Hi"}]}"#)?
+    assert status_of(res.raw) == 200u64
+    api.pump()
+    let frames = api.take_frames()
+    assert frames.len() == 5u64 && !api.active()
+    assert frames[1].bytes == ": working\n\n"
+    for f in frames { assert !f.bytes.contains("generation_status") }
+    assert api.engine.sent[0].contains("prefill_progress")
+}
+
+test "Bridge progress keeps only matching SSE streams alive during prefill" {
+    let status = r#"{"type":"generation_status","request_id":"trellis-1","phase":"prefill","completed":128,"total":260,"tool_name":"private"}"#
+    for path in ["/v1/chat/completions", "/v1/messages", "/api/chat", "/api/generate"] {
+        let events: Vec<str> = [
+            r#"{"type":"generation_mode","request_id":"trellis-1"}"#,
+            status.clone(),
+        ]
+        let api = new_api(move events, Config {})
+        let body = if path == "/api/generate" { r#"{"prompt":"Hi","stream":true}"# }
+            else { r#"{"messages":[{"role":"user","content":"Hi"}],"stream":true}"# }
+        let res = call_api(mut api, "POST", path, .Some("Bearer test-token"), body, conn_one())?
+        assert status_of(res.raw) == 200u64
+        let _ = api.take_frames()
+        api.pump()
+        let frames = api.take_frames()
+        assert api.active()
+        if path == "/v1/chat/completions" || path == "/v1/messages" {
+            assert frames.len() == 1 && !frames[0].close_after
+            let expected = if path == "/v1/messages" { "event: ping\ndata: {\"type\":\"ping\"}\n\n" } else { ": working\n\n" }
+            assert frames[0].bytes == expected
+        } else { assert frames.is_empty() }
+    }
+    let api = new_api([status.replace("trellis-1", "wrong")], Config {})
+    let _ = post_chat(mut api, r#"{"messages":[{"role":"user","content":"Hi"}],"stream":true}"#)?
+    api.pump()
+    assert api.is_failed()
+    for frame in api.take_frames() { assert !frame.bytes.contains(": working") }
+}
+
+test "Ollama publishes measured bridge durations in nanoseconds for JSON and NDJSON" {
+    let line = r#"{"type":"complete","request_id":"trellis-1","stats":{"prompt_tokens":12,"generated_tokens":3,"prefill_ns":123456789,"decode_ns":7654321},"stop_reason":"length","assistant_context":"ok"}"#
+    for stream in [false, true] {
+        let events: Vec<str> = [delta_line("trellis-1", "ok"), line.clone()]
+        let api = new_api(move events, Config {})
+        let body = if stream { r#"{"model":"local/trellis","prompt":"Hi"}"# }
+            else { r#"{"model":"local/trellis","prompt":"Hi","stream":false}"# }
+        let res = call_api(mut api, "POST", "/api/generate", .Some("Bearer test-token"), body, conn_one())?
+        assert status_of(res.raw) == 200u64
+        let doc = if stream {
+            api.pump()
+            let frames = api.take_frames()
+            assert frames.len() == 2u64
+            std.json.decode_value_bytes(std.bytes.of_str(frames[1].bytes), 32)?
+        } else { json_body(res.raw)? }
+        assert u64_field(doc, "prompt_eval_duration") == 123456789u64
+        assert u64_field(doc, "eval_duration") == 7654321u64
+        assert u64_field(doc, "load_duration") == 0u64 && u64_field(doc, "total_duration") > 0u64
+    }
+}
+
+test "Messages: separate a matched Unicode stop sequence from a natural end" {
+    let line = r#"{"type":"complete","request_id":"trellis-1","stats":{"prompt_tokens":7,"generated_tokens":3},"stop_reason":"stop","stop_sequence":"été","assistant_context":"ok"}"#
+    for stream in [false, true] {
+        let events: Vec<str> = [delta_line("trellis-1", "ok"), line.clone()]
+        let api = new_api(move events, Config {})
+        let body = if stream {
+            r#"{"model":"local/trellis","messages":[{"role":"user","content":"Hi"}],"stop_sequences":["fin","été"],"stream":true,"max_tokens":5}"#
+        } else {
+            r#"{"model":"local/trellis","messages":[{"role":"user","content":"Hi"}],"stop_sequences":["fin","été"],"max_tokens":5}"#
+        }
+        let res = call_api(mut api, "POST", "/v1/messages", .Some("Bearer test-token"), body, conn_one())?
+        assert status_of(res.raw) == 200u64
+        let sent = std.json.decode_value_bytes(std.bytes.of_str(api.engine.sent[0]), 32)?
+        assert array_at(array_field(sent, "stop"), 1u64).as_str() is .Some("été")
+        if stream {
+            api.pump()
+            let frames = api.take_frames()
+            assert frames.len() == 3u64 && !frames[1].bytes.contains("été")
+            assert frames[2].bytes.contains("\"stop_reason\":\"stop_sequence\",\"stop_sequence\":\"été\"")
+        } else {
+            let doc = json_body(res.raw)?
+            assert text_field(doc, "stop_reason") == "stop_sequence" && text_field(doc, "stop_sequence") == "été"
+            assert text_field(array_at(array_field(doc, "content"), 0u64), "text") == "ok"
+        }
+    }
+}
+
+priv fn pending_chat(mut api: Api<MockEngine>, slot: u32, stream: bool) -> str fails { std.Malformed } {
+    let conn = http.ConnId { slot, gen: 1u32 }
+    let body = if stream { r#"{"model":"chat","messages":[{"role":"user","content":"Hi"}],"stream":true}"# }
+        else { r#"{"messages":[{"role":"user","content":"Hi"}]}"# }
+    let rx = std.bytes.of_str(request_text("POST", "/v1/chat/completions", .Some("Bearer test-token"), body))
+    let scan = 0u64
+    let req = match http.next_request_with_limits(rx.view_of(), mut scan, http.ConnLimits { max_body: 1_048_576u64 }) {
+        http.Parsed.Whole { req } => req,
+        _ => fail std.Malformed { at: 0 },
+    }
+    let tx = std.bytes.Bytes.new()
+    let _ = dispatch_handler(mut api, conn, req, rx.view_of(), b"Date: Thu, 01 Jan 1970 00:00:00 GMT\r\n", true, mut tx)
+    std.bytes.Bytes.to_str(tx)?
+}
+
+test "FIFO: long JSON leaves the server responsive, queues SSE and refuses overflow" {
+    let api = new_api([], Config { queue_depth: 2u64 })
+    let head = pending_chat(mut api, 1u32, false)?
+    assert head == HTTP_PREFIX && api.active()
+    assert pending_chat(mut api, 2u32, true)? == HTTP_PREFIX
+    assert pending_chat(mut api, 3u32, false)? == HTTP_PREFIX
+    assert status_of(pending_chat(mut api, 4u32, false)?) == 429u64
+    let health = call_api(mut api, "GET", "/health", .Some("Bearer test-token"), "", http.ConnId { slot: 5u32, gen: 1u32 })?
+    assert status_of(health.raw) == 200u64 && health.raw.contains("\"busy\":true")
+    assert api.engine.sent.len() == 1u64
+    for i in 1..4u64 {
+        let rid = "trellis-$i"
+        api.engine.lines.push(delta_line(rid, "ok"))
+        api.engine.lines.push(complete_line(rid, 2u64, 1u64, "stop", "ok"))
+        api.pump()
+        let frames = api.take_frames()
+        assert api.engine.sent.len() == i && !frames.is_empty()
+        for f in frames { assert f.conn_id.slot.to_u64() == i }
+        let response = head.clone()
+        response.push(frames[0].bytes)
+        assert status_of(response) == 200u64
+        if i == 2u64 {
+            assert response.contains("Content-Type: text/event-stream")
+            assert frames[frames.len() - 1u64].bytes == llm_api.done_sse()
+        } else {
+            assert frames.len() == 1u64 && frames[0].close_after
+            let doc = json_body(response)?
+            assert text_field(doc, "model") == TEST_MODEL && completion_text(doc) == "ok"
+        }
+    }
+    assert !api.active()
+}
+
+test "bridge bursts yield after 64 events so the reactor can cancel a live turn" {
+    let api = new_api([], Config {})
+    let _ = pending_chat(mut api, 1u32, true)?
+    for i in 0..64u64 {
+        api.engine.lines.push(usage_line("trellis-1", i, 2048u64))
+    }
+    api.engine.lines.push(delta_line("trellis-1", "late"))
+    api.engine.lines.push(complete_line("trellis-1", 64u64, 1u64, "stop", "late"))
+    api.pump()
+    assert api.engine.pos == 64u64 && api.active()
+    api.on_stream_close(conn_one(), .PeerClosed)
+    assert api.take_cancel()
+    api.pump()
+    assert api.engine.pos == 66u64 && !api.active() && api.take_frames().is_empty()
+}
+
+test "FIFO: only a live active connection may cancel the child" {
+    let api = new_api([], Config {})
+    let _ = pending_chat(mut api, 1u32, false)?
+    let _ = pending_chat(mut api, 2u32, true)?
+    let _ = pending_chat(mut api, 3u32, false)?
+    api.on_stream_close(http.ConnId { slot: 2u32, gen: 1u32 }, .PeerClosed)
+    api.on_stream_close(http.ConnId { slot: 1u32, gen: 0u32 }, .PeerClosed)
+    assert !api.take_cancel()
+    api.on_stream_close(conn_one(), .PeerClosed)
+    assert api.take_cancel() && !api.take_cancel()
+    api.engine.lines.push(r#"{"type":"cancelled","request_id":"trellis-1"}"#)
+    api.pump()
+    assert api.active() && api.take_frames().is_empty()
+    api.engine.lines.push(error_line("trellis-3", "no context"))
+    api.pump()
+    let frames = api.take_frames()
+    assert frames.len() == 1u64 && frames[0].conn_id.slot == 3u32 && frames[0].bytes.starts_with("502 ")
+    assert !api.active() && api.engine.sent.len() == 2u64 && !api.take_cancel()
+}
+
+test "FIFO: expiry and fatal engine errors release waiting clients without dispatch" {
+    for expire in [true, false] {
+        let api = new_api([], Config { queue_timeout_ms: if expire { 0u64 } else { 10000u64 } })
+        let _ = pending_chat(mut api, 1u32, false)?
+        let _ = pending_chat(mut api, 2u32, true)?
+        if !expire { api.engine.ending = 1u8 }
+        api.pump()
+        let first = api.take_frames()
+        assert first.len() == 1u64 && first[0].close_after
+        if expire {
+            assert first[0].conn_id.slot == 2u32 && first[0].bytes.starts_with("429 ")
+            assert api.active() && !api.take_cancel()
+        } else {
+            assert first[0].conn_id.slot == 1u32 && first[0].bytes.starts_with("502 ")
+            api.pump()
+            let next = api.take_frames()
+            assert next.len() == 1u64 && next[0].bytes.starts_with("503 ") && !api.active()
+        }
+        assert api.engine.sent.len() == 1u64
+    }
+}
+
+test "Single model: alias, absent model, n_predict, greedy defaults and signed seeds" {
+    for body in [
+        r#"{"model":null,"messages":[{"role":"user","content":"Hi"}],"n_predict":7000,"seed":-9223372036854775808}"#,
+        r#"{"model":"alias","messages":[{"role":"user","content":"Hi"}],"max_tokens":-1,"seed":-1}"#,
+        r#"{"messages":[{"role":"user","content":"Hi"}]}"#,
+    ] {
+        let api = new_api([complete_line("trellis-1", 2u64, 1u64, "stop", "")], Config {})
+        let res = post_chat(mut api, body)?
+        assert status_of(res.raw) == 200u64
+        assert text_field(json_body(res.raw)?, "model") == TEST_MODEL
+        let sent = std.json.decode_value_bytes(std.bytes.of_str(api.engine.sent[0]), 32)?
+        assert u64_field(sent, "max_tokens") == (if body.contains("n_predict") { 7000u64 } else { 327680u64 })
+        assert sent.get_view("temperature") is .Some(t) && t.as_f64() == .Some(0.0)
+        if body.contains("n_predict") { assert u64_field(sent, "seed") == 9223372036854775808u64 }
+        else if body.contains("alias") { assert u64_field(sent, "seed") == 18446744073709551615u64 }
+    }
+}
+
+test "API: reject repeated credentials and origins before dispatch, including mixed case" {
+    let api = new_api([], Config {})
+    let body = r#"{"model":"local/trellis","messages":[{"role":"user","content":"Hi"}],"max_tokens":3}"#
+    for fields in [
+        "Bearer test-token\r\nAUTHORIZATION: Bearer test-token",
+        "Bearer test-token \t\r\nX-Trace: ok\r\naUtHoRiZaTiOn: Bearer other",
+        "Bearer test-token\r\nx-api-key: test-token\r\nX-Api-Key: test-token",
+        "Bearer test-token\r\nx-api-key: test-token\r\nx-api-key:",
+    ] {
+        let res = call_api(mut api, "POST", "/v1/chat/completions", .Some(fields.clone()), body, conn_one())?
+        assert status_of(res.raw) == 401u64
+        assert !res.raw.contains("test-token")
+    }
+    for method in ["OPTIONS", "POST"] {
+        let fields = "Bearer test-token\r\nOrigin: http://localhost\r\noRIGIN: http://localhost"
+        let res = call_api(mut api, method, "/v1/messages", .Some(fields), body, conn_one())?
+        assert status_of(res.raw) == 403u64 && !res.raw.contains("Access-Control-Allow-Origin:")
+    }
+    assert api.engine.sent.is_empty()
+}
+
+test "API: accept one valid header per credential type and ignore header text in the body" {
+    let api = new_api([], Config {})
+    let fields = "Bearer test-token\r\nX-Api-Key: test-token\r\nOrigin: http://localhost:9000"
+    let res = call_api(mut api, "GET", "/v1/models", .Some(fields), "\r\nAuthorization: Bearer other\r\n", conn_one())?
+    assert status_of(res.raw) == 200u64
+    assert res.raw.contains("Access-Control-Allow-Origin: http://localhost:9000")
+}
+
+test "Single message larger than 64 KiB survives transport intact" {
+    let payload = ""
+    for i in 0..6600u64 { payload.push("0123456789") }
+    let body = "{\"messages\":[{\"role\":\"user\",\"content\":\""
+    body.push(payload)
+    body.push("\"}],\"max_tokens\":1}")
+    let api = new_api([complete_line("trellis-1", 23000u64, 1u64, "stop", "")], Config {})
+    let res = post_chat(mut api, body)?
+    assert status_of(res.raw) == 200u64 && api.engine.sent[0].contains(payload)
+}
+
+test "API: n=2 collects two choices sequentially and forwards logit_bias and image_url" {
+    let events: Vec<str> = [
+        delta_line("trellis-1", "first"), complete_line("trellis-1", 10u64, 2u64, "stop", "first"),
+        delta_line("trellis-2", "second"), complete_line("trellis-2", 10u64, 3u64, "stop", "second"),
+    ]
+    let api = new_api(move events, Config {})
+    api.engine.ready = r#"{"images_supported":true}"#
+    let body = r#"{"model":"local/trellis","messages":[{"role":"user","content":[{"type":"text","text":"hi"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}}]}],"n":2,"seed":7,"logit_bias":{"12":3.5},"max_tokens":8}"#
+    let res = post_chat(mut api, body)?
+    assert status_of(res.raw) == 200u64
+    assert api.engine.sent.len() == 2u64
+    assert api.engine.sent[0].contains("\"seed\":7") && api.engine.sent[0].contains("\"logit_bias\":{\"12\":3.5}")
+    assert api.engine.sent[0].contains("\"type\":\"image_url\"")
+    assert api.engine.sent[1].contains("\"seed\":8")
+    let doc = json_body(res.raw)?
+    let choices = doc.get_view("choices") ?? std.json.Value.Null
+    assert choices.len() == 2u64
+    assert text_field(choices.at(0u64) ?? std.json.Value.Null, "finish_reason") == "stop"
+    let usage = doc.get_view("usage") ?? std.json.Value.Null
+    assert (usage.get_view("completion_tokens") ?? std.json.Value.Null).as_u64() == .Some(5u64)
+}
+
+test "API: embeddings OpenAI (float/base64), Ollama (/api/embed, /api/embeddings) and mutual exclusion" {
+    let emb_ready = r#"{"embeddings_supported":true,"chat_supported":false,"embedding_dimensions":2,"context_limit":512,"model_context_limit":128000}"#
+    let emb_ev = r#"{"type":"embeddings","request_id":"emb-1","data":[[0.6,0.8],[1.0,0.0]],"prompt_tokens":7}"#
+    let api = Api.new(
+        MockEngine { ready: emb_ready, lines: [emb_ev], pos: 0u64, sent: [], ending: 0u8 },
+        TEST_TOKEN,
+        "LiquidAI/LFM2.5-Embedding-350M",
+        TEST_CREATED,
+        Config {},
+    )
+    // OpenAI float
+    let r1 = call_api(mut api, "POST", "/v1/embeddings", .Some("Bearer test-token"), r#"{"model":"m","input":["a","b"]}"#, conn_one())?
+    assert status_of(r1.raw) == 200u64
+    let d1 = json_body(r1.raw)?
+    assert text_field(d1, "object") == "list"
+    assert (d1.get_view("data") ?? std.json.Value.Null).len() == 2u64
+    assert u64_field(d1.get_view("usage") ?? std.json.Value.Null, "prompt_tokens") == 7u64
+    assert api.engine.sent[0].contains("\"type\":\"embed\"")
+
+    // OpenAI base64
+    api.engine.lines = [r#"{"type":"embeddings","request_id":"emb-2","data":[[1.0,0.0]],"prompt_tokens":2}"#]
+    api.engine.pos = 0u64
+    let r2 = call_api(mut api, "POST", "/v1/embeddings", .Some("Bearer test-token"), r#"{"input":"hi","encoding_format":"base64","dimensions":2}"#, conn_one())?
+    assert status_of(r2.raw) == 200u64
+    assert r2.raw.contains("\"embedding\":\"AACAPwAAAAA=\"")
+
+    // Dimensions mismatch & empty input rejected
+    let r_dim = call_api(mut api, "POST", "/v1/embeddings", .Some("Bearer test-token"), r#"{"input":"hi","dimensions":512}"#, conn_one())?
+    assert status_of(r_dim.raw) == 400u64
+    let r_empty = call_api(mut api, "POST", "/v1/embeddings", .Some("Bearer test-token"), r#"{"input":""}"#, conn_one())?
+    assert status_of(r_empty.raw) == 400u64
+
+    // Ollama /api/embed & legacy /api/embeddings
+    api.engine.lines = [r#"{"type":"embeddings","request_id":"emb-3","data":[[0.6,0.8]],"prompt_tokens":3}"#]
+    api.engine.pos = 0u64
+    let r3 = call_api(mut api, "POST", "/api/embed", .Some("Bearer test-token"), r#"{"input":"hi","truncate":false}"#, conn_one())?
+    assert status_of(r3.raw) == 200u64 && r3.raw.contains("\"embeddings\":[[0.6,0.8]]") && r3.raw.contains("\"prompt_eval_count\":3")
+    assert api.engine.sent[2].contains("\"truncate\":false")
+
+    api.engine.lines = [r#"{"type":"embeddings","request_id":"emb-4","data":[[0.0,1.0]],"prompt_tokens":2}"#]
+    api.engine.pos = 0u64
+    let r4 = call_api(mut api, "POST", "/api/embeddings", .Some("Bearer test-token"), r#"{"prompt":"hi"}"#, conn_one())?
+    assert status_of(r4.raw) == 200u64 && r4.raw.contains("\"embedding\":[0.0,1.0]")
+
+    // Chat refused on embedding-only model; capabilities + show updated
+    let r_chat = call_api(mut api, "POST", "/v1/chat/completions", .Some("Bearer test-token"), r#"{"messages":[{"role":"user","content":"hi"}]}"#, conn_one())?
+    assert status_of(r_chat.raw) == 400u64 && r_chat.raw.contains("unsupported_feature")
+    let r_cap = call_api(mut api, "GET", "/v1/capabilities", .Some("Bearer test-token"), "", conn_one())?
+    assert status_of(r_cap.raw) == 200u64 && r_cap.raw.contains("\"embeddings\":true") && r_cap.raw.contains("\"chat\":false")
+    let r_show = call_api(mut api, "POST", "/api/show", .Some("Bearer test-token"), "{}", conn_one())?
+    assert status_of(r_show.raw) == 200u64 && r_show.raw.contains("\"capabilities\":[\"embedding\"]")
+}
+
+test "api recovers cleanly via replace_engine after engine EOF" {
+    let api = new_api_ending(Vec.new<str>(), Config {}, 1u8)
+    let req = r#"{"model":"local/trellis","messages":[{"role":"user","content":"hi"}]}"#
+    let r1 = call_api(mut api, "POST", "/v1/chat/completions", .Some("Bearer test-token"), req, conn_one())?
+    assert status_of(r1.raw) == 502u64
+    assert api.is_failed()
+    let r_fail = call_api(mut api, "POST", "/v1/chat/completions", .Some("Bearer test-token"), req, conn_one())?
+    assert status_of(r_fail.raw) == 503u64
+
+    let fresh = MockEngine {
+        lines: [
+            usage_line("trellis-2", 4u64, 4096u64),
+            delta_line("trellis-2", "ok"),
+            complete_line("trellis-2", 4u64, 1u64, "stop", "ok"),
+        ],
+        sent: Vec.new<str>(),
+        pos: 0u64,
+        ending: 0u8,
+    }
+    let (api, _old) = Api.replace_engine(move api, move fresh)
+    assert !api.is_failed()
+    let r2 = call_api(mut api, "POST", "/v1/chat/completions", .Some("Bearer test-token"), req, conn_one())?
+    assert status_of(r2.raw) == 200u64
+    api.pump()
+    assert !api.is_failed()
+}
+
+test "streaming OpenAI and Anthropic emit tool_calls/tool_use with matching finish_reason" {
+    let tc_ev_oai = r#"{"type":"complete","request_id":"trellis-1","stats":{"prompt_tokens":10,"generated_tokens":6},"stop_reason":"tool_calls","assistant_context":"Checking.","visible_content":"Checking.","tool_calls":[{"id":"call_r0_0","type":"function","function":{"name":"lookup","arguments":"{\"q\":\"Paris\"}"}}]}"#
+    let oai_lines: Vec<str> = [delta_line("trellis-1", "Checking."), tc_ev_oai]
+    let api_oai = new_api(move oai_lines, Config {})
+    api_oai.engine.ready = r#"{"tool_calls_supported":true}"#
+    let req_oai = r#"{"model":"local/trellis","stream":true,"messages":[{"role":"user","content":"weather in Paris"}],"tools":[{"type":"function","function":{"name":"lookup"}}],"parallel_tool_calls":false,"prompt_cache_key":"conv1"}"#
+    let res_oai = call_api(mut api_oai, "POST", "/v1/chat/completions", .Some("Bearer test-token"), req_oai, conn_one())?
+    assert status_of(res_oai.raw) == 200u64
+    assert api_oai.engine.sent[0].contains("\"parallel_tool_calls\":false")
+    assert api_oai.engine.sent[0].contains("\"reuse_prompt_cache\":true")
+    api_oai.pump()
+    let frames = api_oai.take_frames()
+    let joined = ""
+    for f in frames { joined.push(f.bytes) }
+    assert joined.contains("\"tool_calls\":[{\"index\":0,\"id\":\"call_${api_oai.tool_scope}_1_0\"")
+    assert joined.contains("\"finish_reason\":\"tool_calls\"")
+    assert joined.contains("data: [DONE]")
+    assert !joined.contains("<tool_call>")
+
+    let tc_ev_anth = r#"{"type":"complete","request_id":"trellis-1","stats":{"prompt_tokens":10,"generated_tokens":6},"stop_reason":"tool_calls","assistant_context":"","visible_content":"","tool_calls":[{"id":"call_r0_0","type":"function","function":{"name":"lookup","arguments":"{\"q\":\"Paris\"}"}}]}"#
+    let anth_lines: Vec<str> = [tc_ev_anth]
+    let api_anth = new_api(move anth_lines, Config {})
+    api_anth.engine.ready = r#"{"tool_calls_supported":true}"#
+    let req_anth = r#"{"model":"local/trellis","stream":true,"max_tokens":32,"messages":[{"role":"user","content":"weather"}],"tools":[{"name":"lookup","input_schema":{"type":"object"}}]}"#
+    let res_anth = call_api(mut api_anth, "POST", "/v1/messages", .Some("Bearer test-token"), req_anth, conn_one())?
+    assert status_of(res_anth.raw) == 200u64
+    api_anth.pump()
+    let aframes = api_anth.take_frames()
+    let ajoined = ""
+    for f in aframes { ajoined.push(f.bytes) }
+    assert ajoined.contains("\"type\":\"tool_use\",\"id\":\"toolu_${api_anth.tool_scope}_1_0\"")
+    assert ajoined.contains("\"type\":\"input_json_delta\"")
+    assert ajoined.contains("\"stop_reason\":\"tool_use\"")
+    assert ajoined.contains("event: message_stop")
+}
+
+test "structured output rejects bad schemas before submitting and never streams an invalid prefix" {
+    let req = r#"{"messages":[{"role":"user","content":"JSON"}],"response_format":{"type":"json_schema","json_schema":{"schema":{"type":"object","oneOf":[{"required":["yes"]},{"required":["no"]}]}}}}"#
+    let blocked = new_api([], Config {})
+    for malformed in [
+        r#"{"type":"json_schema"}"#,
+        r#"{"type":"json_schema","json_schema":{}}"#,
+        r#"{"type":"json_schema","json_schema":{"schema":{"$ref":"x"}}}"#,
+        r#"{"type":"json_schema","json_schema":{"schema":{"properties":{"x":{"pattern":"."}}}}}"#,
+        r#"{"type":"json_schema","json_schema":{"schema":{"oneOf":[]}}}"#,
+        r#"{"type":"json_schema","json_schema":{"schema":{"type":["string","foo"]}}}"#,
+        r#"{"type":"json_schema","json_schema":{"schema":{"maximum":9007199254740992}}}"#,
+    ] {
+        let body = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"response_format\":$malformed}"
+        assert status_of(post_chat(mut blocked, body)?.raw) == 400u64
+    }
+    assert blocked.engine.sent.is_empty()
+    for raw in [r#"{"bad":1}"#, r#"{"yes":1,"no":2}"#, r#"{"bad""#, ""] {
+        let events: Vec<str> = [delta_line("trellis-1", raw), complete_line("trellis-1", 2u64, 1u64, "length", raw)]
+        let api = new_api(events.clone(), Config {})
+        let bad = post_chat(mut api, req)?
+        assert status_of(bad.raw) == 502u64 && !bad.raw.contains("\"content\"") && !api.is_failed()
+        let stream = new_api(events.clone(), Config {})
+        let res = post_chat(mut stream, req.replace("{\"messages\":", "{\"stream\":true,\"messages\":"))?
+        assert status_of(res.raw) == 200u64
+        stream.pump()
+        let frames = stream.take_frames()
+        let wire = ""
+        for f in frames { wire.push(f.bytes) }
+        assert wire.contains("\"error\"") && !wire.contains("\"content\"") && wire.contains("[DONE]")
+    }
+    let valid = r#"{"yes":true}"#
+    let good = new_api([delta_line("trellis-1", valid), complete_line("trellis-1", 2u64, 3u64, "stop", valid)], Config {})
+    assert status_of(post_chat(mut good, req)?.raw) == 200u64
+}
+
+test "structured SSE publishes exactly one complete validated value per turn" {
+    let api = new_api([delta_line("trellis-1", "{")], Config {})
+    let req = r#"{"messages":[{"role":"user","content":"JSON"}],"response_format":{"type":"json_object"},"stream":true}"#
+    let _ = post_chat(mut api, req)?
+    api.pump()
+    let started = api.take_frames()
+    assert started.len() == 1u64 && !started[0].bytes.contains("\"content\"")
+    api.engine.lines.push(delta_line("trellis-1", "}"))
+    api.engine.lines.push(complete_line("trellis-1", 3u64, 2u64, "stop", "{}"))
+    api.pump()
+    let ended = api.take_frames()
+    assert ended.len() == 3u64 && ended[0].bytes.contains("\"content\":\"{}\"")
+    assert ended[2].bytes.contains("[DONE]")
+}
+
+test "Ollama tool calls round-trip with object arguments, result names and assistant thinking" {
+    let answer = r#"{"type":"complete","request_id":"trellis-1","stats":{"prompt_tokens":10,"generated_tokens":6},"stop_reason":"tool_calls","assistant_context":"","visible_content":"","tool_calls":[{"id":"call_r0_0","type":"function","function":{"name":"lookup","arguments":"{\"q\":\"Paris\"}"}}]}"#
+    let req = r#"{"model":"local/trellis","stream":false,"messages":[{"role":"user","content":"weather"}],"tools":[{"type":"function","function":{"name":"lookup"}}]}"#
+    let api = new_api([answer.clone()], Config {})
+    api.engine.ready = r#"{"tool_calls_supported":true}"#
+    let response = call_api(mut api, "POST", "/api/chat", .Some("Bearer test-token"), req, conn_one())?
+    let msg = object_field(json_body(response.raw)?, "message")
+    let calls = array_field(msg, "tool_calls")
+    let call = array_at(calls, 0u64)
+    assert call.get_view("id") is .None
+    assert text_field(object_field(object_field(call, "function"), "arguments"), "q") == "Paris"
+    let replay = r#"{"messages":[{"role":"assistant","content":"","thinking":"weather","tool_calls":"CALLS"},{"role":"tool","tool_name":"lookup","content":"sunny"}]}"#.replace("\"CALLS\"", calls.encode())
+    let chat = ollama_chat_to_chat(std.bytes.of_str(replay), "m", Config {}.llm_limits())?
+    let parsed = llm_api.parse_request_with_limits(std.bytes.of_str(chat.body), Config {}.llm_limits())?
+    let line = generate_line(parsed, "r", Config {})?
+    assert line.contains("\"id\":\"call_ollama_1\"") && line.contains("\"arguments\":{\"q\":\"Paris\"}")
+    assert line.contains("\"name\":\"lookup\"") && line.contains("\"reasoning_content\":\"weather\"")
+    let stream = new_api([answer], Config {})
+    stream.engine.ready = api.engine.ready.clone()
+    let _ = call_api(mut stream, "POST", "/api/chat", .Some("Bearer test-token"), req.replace("false", "true"), conn_one())?
+    stream.pump()
+    let frames = stream.take_frames()
+    assert frames.len() == 1u64 && frames[0].bytes.contains("\"arguments\":{\"q\":\"Paris\"}")
+    assert frames[0].bytes.contains("\"done\":false}\n{") && frames[0].bytes.contains("\"done\":true")
+}
+
+test "reasoning remains separate or is omitted on every stream" {
+    for path in ["/v1/chat/completions", "/v1/messages", "/api/chat", "/api/generate"] {
+        let events: Vec<str> = [delta_line("trellis-1", "<thi"), delta_line("trellis-1", "nk>secret</th"), delta_line("trellis-1", "ink>Yes"),
+            complete_line("trellis-1", 2u64, 3u64, "stop", "<think>secret</think>Yes")]
+        let api = new_api(move events, Config {})
+        let body = if path == "/api/generate" { r#"{"prompt":"Hi","stream":true}"# }
+            else if path == "/v1/messages" { r#"{"messages":[{"role":"user","content":"Hi"}],"stream":true,"thinking":{"type":"enabled","display":"omitted"}}"# }
+            else { r#"{"messages":[{"role":"user","content":"Hi"}],"stream":true}"# }
+        let res = call_api(mut api, "POST", path, .Some("Bearer test-token"), body, conn_one())?
+        assert status_of(res.raw) == 200u64
+        api.pump()
+        let frames = api.take_frames()
+        let wire = ""
+        for f in frames { wire.push(f.bytes) }
+        assert !wire.contains("<thi") && !wire.contains("</th") && wire.contains("Yes")
+        if path == "/v1/messages" {
+            assert !wire.contains("secret") && wire.contains("\"signature\":\"\"")
+            assert wire.contains("\"index\":1,\"delta\":{\"type\":\"text_delta\"")
+        } else if path == "/v1/chat/completions" {
+            assert wire.contains("\"reasoning_content\":\"secret\"")
+        } else {
+            assert wire.contains("\"thinking\":\"secret\"")
+        }
+    }
+    let events: Vec<str> = [r#"{"type":"delta","request_id":"trellis-1","phase":"thinking","text":"secret"}"#,
+        delta_line("trellis-1", "Yes"), complete_line("trellis-1", 2u64, 3u64, "stop", "Yes")]
+    let explicit = new_api(move events, Config {})
+    let res = post_chat(mut explicit, r#"{"messages":[{"role":"user","content":"hi"}]}"#)?
+    assert res.raw.contains("\"reasoning_content\":\"secret\"") && res.raw.contains("\"content\":\"Yes\"")
+}
+
+test "embeddings reject inconsistent batches, invalid numbers and mismatched IDs" {
+    for ev in [
+        r#"{"type":"embeddings","request_id":"wrong","data":[[1,2]],"prompt_tokens":1}"#,
+        r#"{"type":"embeddings","request_id":"emb-1","data":[[1,2]]}"#,
+        r#"{"type":"embeddings","request_id":"emb-1","data":[[1],[2]],"prompt_tokens":1}"#,
+        r#"{"type":"embeddings","request_id":"emb-1","data":[[1]],"prompt_tokens":1}"#,
+        r#"{"type":"embeddings","request_id":"emb-1","data":[[1,null]],"prompt_tokens":1}"#,
+        r#"{"type":"embeddings","request_id":"emb-1","data":[[1,1e99]],"prompt_tokens":1}"#,
+    ] {
+        let api = new_api([ev.clone()], Config {})
+        api.engine.ready = r#"{"embeddings_supported":true,"embedding_dimensions":2}"#
+        let res = call_api(mut api, "POST", "/v1/embeddings", .Some("Bearer test-token"), r#"{"input":"hi"}"#, conn_one())?
+        assert status_of(res.raw) == 502u64 && !api.active() && api.is_failed()
+    }
+}
+
+test "embeddings allow health checks while waiting and drain cancellation before next admission" {
+    let api = new_api([], Config { queue_depth: 1u64 })
+    api.engine.ready = r#"{"embeddings_supported":true,"embedding_dimensions":2}"#
+    for slot in [1u32, 2u32] {
+        let rx = std.bytes.of_str(request_text("POST", "/v1/embeddings", .Some("Bearer test-token"), r#"{"input":"hi"}"#))
+        let scan = 0u64
+        let req = match http.next_request_with_limits(rx.view_of(), mut scan, http.ConnLimits { max_body: 1_048_576u64 }) {
+            http.Parsed.Whole { req } => req,
+            _ => fail std.Malformed { at: 0 },
+        }
+        let tx = std.bytes.Bytes.new()
+        let _ = dispatch_handler(mut api, http.ConnId { slot, gen: 1u32 }, req, rx.view_of(), b"Date: Thu, 01 Jan 1970 00:00:00 GMT\r\n", true, mut tx)
+        assert std.bytes.Bytes.to_str(tx)? == HTTP_PREFIX && api.active()
+    }
+    assert api.engine.sent.len() == 1u64
+    let health = call_api(mut api, "GET", "/health", .Some("Bearer test-token"), "", http.ConnId { slot: 3u32, gen: 1u32 })?
+    assert status_of(health.raw) == 200u64
+    api.stream_broken(conn_one())
+    assert api.take_cancel()
+    api.engine.lines = [r#"{"type":"cancelled","request_id":"emb-1"}"#, r#"{"type":"embeddings","request_id":"emb-2","data":[[0,1]],"prompt_tokens":1}"#]
+    api.pump()
+    assert api.take_frames().is_empty()
+    api.pump()
+    let frames = api.take_frames()
+    assert api.engine.sent.len() == 2u64 && frames.len() == 1u64 && frames[0].conn_id.slot == 2u32
+    assert frames[0].bytes.starts_with("200 ") && !api.active()
+}
+
+test "serve without a key is limited to loopback authorities and origins" {
+    let api = new_api([], Config {})
+    api.token = ""
+    for host in ["localhost", "127.1.2.3:8000", "[::1]", "[0:0:0:0:0:0:0:1]:8000", "evil.example", "127.0.0.1.example", "127.0.0.1@evil", "[::1]:8000/x", "[::1]:70000", "localhost\r\nHost: evil.example", "127.0.0.1\r\nOrigin: https://evil.example"] {
+        let allowed = host == "localhost" || host == "127.1.2.3:8000" || host == "[::1]" || host == "[0:0:0:0:0:0:0:1]:8000"
+        let rx = std.bytes.of_str(request_text("GET", "/v1/models", .None, "").replace("Host: 127.0.0.1", "Host: $host"))
+        let scan = 0u64
+        let req = match http.next_request_with_limits(rx.view_of(), mut scan, http.ConnLimits { max_body: 1_048_576u64 }) {
+            http.Parsed.Whole { req } => req,
+            _ => { assert !allowed; continue },
+        }
+        let tx = std.bytes.Bytes.new()
+        let _ = dispatch_handler(mut api, conn_one(), req, rx.view_of(), b"Date: Thu, 01 Jan 1970 00:00:00 GMT\r\n", true, mut tx)
+
+        assert status_of(std.bytes.Bytes.to_str(tx)?) == if allowed { 200u64 } else { 403u64 }
+    }
+}
+
+test "omitted and null seeds vary across requests while explicit seeds preserve all 64 bits" {
+    let events: Vec<str> = []
+    for i in 1u64..7u64 {
+        events.push(delta_line("trellis-$i", "ok"))
+        events.push(complete_line("trellis-$i", 1u64, 1u64, "stop", "ok"))
+    }
+    let api = new_api(move events, Config {})
+    // Pin the RNG stream for a deterministic check independent of machine timing.
+    api.origin_ms = 0u64
+    let body = r#"{"messages":[{"role":"user","content":"Hi"}],"temperature":0.8}"#
+    for input in [body.clone(), body.clone(), body.replace("0.8}", "0.8,\"seed\":null}"),
+        body.replace("0.8}", "0.8,\"seed\":0}"), body.replace("0.8}", "0.8,\"seed\":0}"),
+        body.replace("0.8}", "0.8,\"seed\":18446744073709551615}")] {
+        assert status_of(post_chat(mut api, input)?.raw) == 200u64
+    }
+    let seeds: Vec<u64> = []
+    for line in api.engine.sent {
+        let wire = decode(line)?
+        assert wire.get_view("seed") is .Some(_)
+        seeds.push(u64_field(wire, "seed"))
+    }
+    assert seeds.len() == 6u64
+    assert seeds[0] != seeds[1] && seeds[0] != seeds[2] && seeds[1] != seeds[2]
+    assert seeds[3] == 0u64 && seeds[4] == 0u64 && seeds[5] == 18446744073709551615u64
+}
+
+test "API scopes repeated bridge tool IDs to each choice and converts Anthropic IDs" {
+    let calls = r#"[{"id":"call_0","type":"function","function":{"name":"weather","arguments":"{\"city\":\"Paris\"}"}},{"id":"call_1","type":"function","function":{"name":"hours","arguments":{}}}]"#
+    let lines = Vec.new<str>()
+    for seq in 1..4u64 {
+        lines.push("{\"type\":\"complete\",\"request_id\":\"trellis-$seq\",\"stats\":{\"prompt_tokens\":10,\"generated_tokens\":6},\"stop_reason\":\"tool_calls\",\"assistant_context\":\"\",\"tool_calls\":$calls}")
+    }
+    let api = new_api(move lines, Config {})
+    api.engine.ready = r#"{"tool_calls_supported":true}"#
+    let req = r#"{"messages":[{"role":"user","content":"weather"}],"tools":[{"type":"function","function":{"name":"weather"}},{"type":"function","function":{"name":"hours"}}]}"#
+    for seq in 1..3u64 {
+        let response = post_chat(mut api, req)?
+        let choice = array_at(array_field(json_body(response.raw)?, "choices"), 0u64)
+        let tc = array_field(object_field(choice, "message"), "tool_calls")
+        assert text_field(choice, "finish_reason") == "tool_calls"
+        assert text_field(array_at(tc, 0u64), "id") == "call_${api.tool_scope}_${seq}_0"
+        assert text_field(array_at(tc, 1u64), "id") == "call_${api.tool_scope}_${seq}_1"
+        assert text_field(object_field(array_at(tc, 1u64), "function"), "arguments") == "{}"
+    }
+    let anth = r#"{"max_tokens":32,"messages":[{"role":"user","content":"weather"}],"tools":[{"name":"weather","input_schema":{"type":"object"}},{"name":"hours","input_schema":{"type":"object"}}]}"#
+    let response = call_api(mut api, "POST", "/v1/messages", .Some("Bearer test-token"), anth, conn_one())?
+    let blocks = array_field(json_body(response.raw)?, "content")
+    assert text_field(array_at(blocks, 0u64), "id") == "toolu_${api.tool_scope}_3_0"
+    assert text_field(array_at(blocks, 1u64), "id") == "toolu_${api.tool_scope}_3_1"
+    assert object_field(array_at(blocks, 1u64), "input").is_object()
+}
+
+test "API refuses malformed tool replies before raw JSON enters a response" {
+    for calls in ["null", "[]", "false", "[{}]", r#"[{"function":{"name":"","arguments":"{}"}}]"#,
+        r#"[{"function":{"name":"look","arguments":"not JSON"}}]"#, r#"[{"function":{"name":"look","arguments":"[]"}}]"#] {
+        let line = "{\"type\":\"complete\",\"request_id\":\"trellis-1\",\"stats\":{\"prompt_tokens\":10,\"generated_tokens\":6},\"stop_reason\":\"tool_calls\",\"assistant_context\":\"\",\"tool_calls\":$calls}"
+        let api = new_api([line], Config {})
+        api.engine.ready = r#"{"tool_calls_supported":true}"#
+        let req = r#"{"max_tokens":32,"messages":[{"role":"user","content":"look"}],"tools":[{"name":"look","input_schema":{"type":"object"}}]}"#
+        let response = call_api(mut api, "POST", "/v1/messages", .Some("Bearer test-token"), req, conn_one())?
+        assert status_of(response.raw) == 502u64 && api.is_failed()
+        assert text_field(json_body(response.raw)?, "type") == "error"
+    }
+    let line = r#"{"type":"complete","request_id":"r","stats":{"prompt_tokens":1,"generated_tokens":2},"stop_reason":"stop","assistant_context":"","tool_calls":[{"function":{"name":"look","arguments":"{}"}}]}"#
+    let accepted = try { let _ = parse_event(line)?; true } catch { ProtocolError { .. } => false }
+    assert !accepted
+}
+
+test "tool history resolves out-of-order results by ID with trimmed history fallback" {
+    let req = r#"{"messages":[{"role":"assistant","tool_calls":[{"id":"a","function":{"name":"weather","arguments":"   "}},{"id":"b","function":{"name":"clock","arguments":null}},{"id":"c","function":{"name":"ping"}}]},{"role":"tool","tool_call_id":"b","name":"wrong","content":"12:34"},{"role":"tool","tool_call_id":"a","content":"sunny"},{"role":"tool","tool_call_id":"c","content":"yes"},{"role":"tool","tool_call_id":"trimmed","name":"earlier","content":"ok"}]}"#
+    let api = new_api([complete_line("trellis-1", 5u64, 2u64, "stop", "")], Config {})
+    assert status_of(post_chat(mut api, req)?.raw) == 200u64
+    let messages = array_field(decode(api.engine.sent[0])?, "messages")
+    assert text_field(array_at(messages, 1u64), "name") == "clock"
+    assert text_field(array_at(messages, 2u64), "name") == "weather"
+    assert text_field(array_at(messages, 3u64), "name") == "ping"
+    assert text_field(array_at(messages, 4u64), "name") == "earlier"
+    let calls = array_field(array_at(messages, 0u64), "tool_calls")
+    for i in 0u64..3u64 {
+        let call = array_at(calls, i)
+        assert text_field(call, "type") == "function"
+        let args = object_field(object_field(call, "function"), "arguments")
+        assert args.is_object() && args.len() == 0u64
+    }
+}
+
+test "tool history rejects duplicate IDs and invalid calls before starting a stream" {
+    let template = r#"{"messages":[{"role":"assistant","tool_calls":[{"id":"a","function":{"name":"ok"}}]},{"role":"tool","tool_call_id":"a","content":"done"},{"role":"assistant","tool_calls":[CALL]},{"role":"tool","tool_call_id":"b","content":"done"}],"stream":true}"#
+    for call in [
+        r#"{"id":"a","function":{"name":"duplicate"}}"#,
+        r#"{"id":"","function":{"name":"empty"}}"#,
+        r#"{"function":{"name":"absent"}}"#,
+        r#"{"id":"b","type":"unknown","function":{"name":"wrong"}}"#,
+        r#"{"id":"b","function":{"name":""}}"#,
+        r#"{"id":"b","function":{"name":"bad","arguments":"{"}}"#,
+        r#"{"id":"b","function":{"name":"bad","arguments":"[]"}}"#,
+        r#"{"id":"b","function":{"name":"bad","arguments":false}}"#,
+    ] {
+        let api = new_api([], Config {})
+        let raw = post_chat(mut api, template.replace("CALL", call))?.raw
+        assert status_of(raw) == 400u64 && api.engine.sent.is_empty()
+        assert error_param(json_body(raw)?).starts_with("messages[2].tool_calls")
+    }
+}
+
+test "tool history matches Ollama names in order within one assistant turn" {
+    let req = r#"{"messages":[{"role":"assistant","tool_calls":[{"function":{"name":"a","arguments":{}}},{"function":{"name":"b"}},{"function":{"name":"a","arguments":{}}},{"function":{"name":"a","arguments":{}}}]},{"role":"tool","tool_name":"b","content":"B"},{"role":"tool","tool_call_id":"call_ollama_1","content":"A1"},{"role":"tool","tool_name":"a","content":"A3"},{"role":"assistant","content":"ok"},{"role":"tool","tool_name":"a","content":"other"}],"stream":false}"#
+    let api = new_api([complete_line("trellis-1", 5u64, 2u64, "stop", "")], Config {})
+    let response = call_api(mut api, "POST", "/api/chat", .Some("Bearer test-token"), req, conn_one())?
+    assert status_of(response.raw) == 200u64
+    let messages = array_field(decode(api.engine.sent[0])?, "messages")
+    assert text_field(array_at(messages, 1u64), "tool_call_id") == "call_ollama_2"
+    assert text_field(array_at(messages, 2u64), "name") == "a"
+    assert text_field(array_at(messages, 3u64), "tool_call_id") == "call_ollama_3"
+    assert array_at(messages, 5u64).get_view("tool_call_id") is .None
+}
+
+test "API does not repeat tool IDs when conversation history crosses a server restart" {
+    let line = r#"{"type":"complete","request_id":"trellis-1","stats":{"prompt_tokens":10,"generated_tokens":6},"stop_reason":"tool_calls","assistant_context":"","tool_calls":[{"id":"call_0","function":{"name":"ping","arguments":"{}"}}]}"#
+    let req = r#"{"messages":[{"role":"user","content":"start"}],"tools":[{"type":"function","function":{"name":"ping"}}]}"#
+    let before = new_api([line.clone()], Config {})
+    let old = object_field(first_choice(json_body(post_chat(mut before, req)?.raw)?), "message")
+    let prior = text_field(array_at(array_field(old, "tool_calls"), 0u64), "id")
+    let raw = old.encode()
+    let history = "[$raw,{\"role\":\"tool\",\"tool_call_id\":\"$prior\",\"content\":\"ok\"}]"
+    let after = new_api([line], Config {})
+    let replay = req.replace(r#"[{"role":"user","content":"start"}]"#, history)
+    let msg = object_field(first_choice(json_body(post_chat(mut after, replay)?.raw)?), "message")
+    let next = text_field(array_at(array_field(msg, "tool_calls"), 0u64), "id")
+    assert !next.is_empty() && prior != next
+}
+
+test "offered tools preserve deep schemas, default parameters and omit provider flags" {
+    let schema = "{\"type\":\"string\"}"
+    for i in 0u64..16u64 { schema = "{\"type\":\"object\",\"properties\":{\"$i\":$schema}}" }
+    let req = r#"{"messages":[{"role":"user","content":"read"}],"tools":[{"type":"function","function":{"name":"read","description":"Read files","strict":true,"parameters":SCHEMA}},{"type":"function","function":{"name":"mcp.server:list-all_2","parameters":null}}]}"#.replace("SCHEMA", schema)
+    let api = new_api([complete_line("trellis-1", 5u64, 2u64, "stop", "")], Config {})
+    api.engine.ready = r#"{"tool_calls_supported":true}"#
+    assert status_of(post_chat(mut api, req)?.raw) == 200u64
+    let doc = std.json.decode_value_bytes(std.bytes.of_str(api.engine.sent[0]), 96)?
+    let tools = array_field(doc, "tools")
+    assert tools.len() == 2u64
+    let read = object_field(array_at(tools, 0u64), "function")
+    assert text_field(read, "description") == "Read files" && read.get_view("strict") is .None
+    assert object_field(read, "parameters").encode() == schema
+    let list = object_field(array_at(tools, 1u64), "function")
+    assert text_field(list, "name") == "mcp.server:list-all_2"
+    assert object_field(list, "parameters").encode() == r#"{"type":"object","properties":{}}"#
+}
+
+test "offered tools reject malformed schemas and impossible choices before streaming" {
+    let req = r#"{"messages":[{"role":"user","content":"read"}],"stream":true,EXTRA}"#
+    for extra in [
+        r#""tools":[{"type":"function"}]"#,
+        r#""tools":[{"type":"function","function":{"name":"bad name"}}]"#,
+        r#""tools":[{"type":"function","function":{"name":"read","description":0}}]"#,
+        r#""tools":[{"type":"function","function":{"name":"read","parameters":[]}}],"tool_choice":"none""#,
+        r#""tools":[{"type":"function","function":{"name":"read"}},{"type":"function","function":{"name":"read"}}]"#,
+        r#""tools":[{"type":"function","function":{"name":"read"}}],"tool_choice":{"type":"function","function":{"name":"read"}}"#,
+        r#""tools":[],"tool_choice":"required""#,
+        r#""tools":[{"type":"function","function":{"name":"read"}}],"response_format":{"type":"json_object"}"#,
+    ] {
+        let api = new_api([], Config {})
+        api.engine.ready = r#"{"tool_calls_supported":true}"#
+        let raw = post_chat(mut api, req.replace("EXTRA", extra))?.raw
+        assert status_of(raw) == 400u64 && api.engine.sent.is_empty()
+    }
+}
+
+test "offered tools enforce Rust limits on names and total count" {
+    let label = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let over = label.clone()
+    over.push("x")
+    let req = r#"{"messages":[{"role":"user","content":"read"}],"tools":[TOOLS]}"#
+    let tools = "{\"type\":\"function\",\"function\":{\"name\":\"$label\"}}"
+    for i in 1u64..128u64 {
+        tools.push(",{\"type\":\"function\",\"function\":{\"name\":\"tool_$i\"}}")
+    }
+    let api = new_api([
+        complete_line("trellis-1", 5u64, 2u64, "stop", ""),
+        complete_line("trellis-2", 5u64, 2u64, "stop", ""),
+    ], Config {})
+    api.engine.ready = r#"{"tool_calls_supported":true}"#
+    let full = req.replace("TOOLS", tools)
+    assert status_of(post_chat(mut api, full)?.raw) == 200u64
+    assert status_of(post_chat(mut api, full.replace(label, over))?.raw) == 400u64
+    tools.push(",{\"type\":\"function\",\"function\":{\"name\":\"extra\"}}")
+    assert status_of(post_chat(mut api, req.replace("TOOLS", tools))?.raw) == 400u64
+    assert api.engine.sent.len() == 1u64
+}
+
+test "offered tools set to none allow structured output and are absent from the prompt" {
+    let req = r#"{"messages":[{"role":"user","content":"read"}],"tools":[{"type":"function","function":{"name":"read"}}],"tool_choice":"none","response_format":{"type":"json_object"}}"#
+    let api = new_api([delta_line("trellis-1", "{}"), complete_line("trellis-1", 5u64, 2u64, "stop", "{}")], Config {})
+    assert status_of(post_chat(mut api, req)?.raw) == 200u64
+    assert decode(api.engine.sent[0])?.get_view("tools") is .None
+}
+
+test "offered tools in Anthropic skip provider-side tools and preserve explicit choices" {
+    let req = r#"{"messages":[{"role":"user","content":"read"}],"max_tokens":5,"tools":[{"name":"web_search","type":"web_search_20250305"},{"name":"read","type":"custom","input_schema":{"type":"object"}}],"tool_choice":{"type":"any"}}"#
+    let api = new_api([complete_line("trellis-1", 5u64, 2u64, "stop", "")], Config {})
+    api.engine.ready = r#"{"tool_calls_supported":true}"#
+    let response = call_api(mut api, "POST", "/v1/messages", .Some("Bearer test-token"), req, conn_one())?
+    assert status_of(response.raw) == 200u64
+    let doc = decode(api.engine.sent[0])?
+    let tools = array_field(doc, "tools")
+    assert tools.len() == 1u64 && text_field(object_field(array_at(tools, 0u64), "function"), "name") == "read"
+    assert text_field(doc, "tool_choice") == "required"
+    let named = req.replace(r#""type":"any""#, r#""type":"tool","name":"read""#)
+    let refused = call_api(mut api, "POST", "/v1/messages", .Some("Bearer test-token"), named, conn_one())?
+    assert status_of(refused.raw) == 400u64 && api.engine.sent.len() == 1u64
+    let wrong = call_api(mut api, "POST", "/v1/messages", .Some("Bearer test-token"), req.replace("custom", "unsupported"), conn_one())?
+    assert status_of(wrong.raw) == 400u64 && api.engine.sent.len() == 1u64
+}
+
+test "offered tools retain arguments at the replay limit and reject excessive nesting" {
+    let args = "{}"
+    for i in 1u64..90u64 { args = "{\"$i\":$args}" }
+    let template = r#"{"type":"complete","request_id":"trellis-1","stats":{"prompt_tokens":10,"generated_tokens":6},"stop_reason":"tool_calls","assistant_context":"","tool_calls":[{"id":"call_0","function":{"name":"ping","arguments":ARGS}}]}"#
+    let req = r#"{"messages":[{"role":"user","content":"start"}],"tools":[{"type":"function","function":{"name":"ping"}}]}"#
+    for depth in 90u64..92u64 {
+        for encoded in [args.clone(), jstr(args)] {
+            let api = new_api([template.replace("ARGS", encoded)], Config {})
+            api.engine.ready = r#"{"tool_calls_supported":true}"#
+            let response = post_chat(mut api, req)?
+            if depth == 90u64 {
+                assert status_of(response.raw) == 200u64
+                let msg = object_field(first_choice(json_body(response.raw)?), "message")
+                let call = array_at(array_field(msg, "tool_calls"), 0u64)
+                assert text_field(object_field(call, "function"), "arguments") == args
+            } else {
+                assert status_of(response.raw) == 502u64
+            }
+            let history = r#"{"messages":[{"role":"assistant","tool_calls":[{"id":"a","function":{"name":"ping","arguments":ARGS}}]},{"role":"tool","tool_call_id":"a","content":"ok"}]}"#.replace("ARGS", encoded)
+            let replay = new_api([complete_line("trellis-1", 5u64, 2u64, "stop", "")], Config {})
+            let raw = post_chat(mut replay, history)?.raw
+            if depth == 90u64 {
+                assert status_of(raw) == 200u64
+                let bridge = std.json.decode_value_bytes(std.bytes.of_str(replay.engine.sent[0]), 96)?
+                let msg = array_at(array_field(bridge, "messages"), 0u64)
+                let call = array_at(array_field(msg, "tool_calls"), 0u64)
+                assert object_field(object_field(call, "function"), "arguments").encode() == args
+            } else {
+                assert status_of(raw) == 400u64 && replay.engine.sent.is_empty()
+            }
+        }
+        args = "{\"x\":$args}"
+    }
+}
+
+test "offered tools fail before streaming when the bridge explicitly lacks support" {
+    let req = r#"{"messages":[{"role":"user","content":"read"}],"stream":true,"tools":[{"type":"function","function":{"name":"read"}}]}"#
+    let api = new_api([], Config {})
+    api.engine.ready = r#"{"tool_calls_supported":false}"#
+    let raw = post_chat(mut api, req)?.raw
+    assert status_of(raw) == 400u64 && api.engine.sent.is_empty()
+    assert error_param(json_body(raw)?) == "tools"
+}
+
+priv fn cached_line(rid: str, prompt: u64, generated: u64, cached: str) -> str {
+    let line = complete_line(rid, prompt, generated, "stop", "")
+    line.replace("\"cached_prompt_tokens\":0", "\"cached_prompt_tokens\":$cached")
+}
+
+test "cache accounting splits only Anthropic input and keeps totals in OpenAI and Ollama" {
+    for path in ["/v1/chat/completions", "/v1/messages", "/api/chat"] {
+        for stream in ["false", "true"] {
+            let req = "{\"messages\":[{\"role\":\"user\",\"content\":\"probe\"}],\"stream\":$stream"
+            if stream == "true" && path == "/v1/chat/completions" { req.push(",\"stream_options\":{\"include_usage\":true}") }
+            if path == "/v1/messages" { req.push(",\"max_tokens\":8") }
+            req.push("}")
+            let api = new_api([cached_line("trellis-1", 5u64, 2u64, "3")], Config {})
+            let response = call_api(mut api, "POST", path, .Some("Bearer test-token"), req, conn_one())?
+            assert status_of(response.raw) == 200u64
+            let raw = response.raw.clone()
+            if stream == "true" {
+                api.pump()
+                let frames = api.take_frames()
+                for frame in frames { raw.push(frame.bytes) }
+            }
+            if path == "/v1/chat/completions" {
+                assert raw.contains("\"prompt_tokens_details\":{\"cached_tokens\":3}")
+                assert raw.contains("\"prompt_tokens\":5") && raw.contains("\"completion_tokens\":2")
+                assert raw.contains("\"total_tokens\":7")
+            } else if path == "/v1/messages" {
+                assert raw.contains("\"input_tokens\":2") && raw.contains("\"output_tokens\":2")
+                assert raw.contains("\"cache_read_input_tokens\":3") && raw.contains("\"cache_creation_input_tokens\":0")
+            } else {
+                assert raw.contains("\"prompt_eval_count\":5") && raw.contains("\"eval_count\":2")
+            }
+        }
+    }
+}
+
+test "cache accounting clamps each choice and resets between requests" {
+    let api = new_api([
+        cached_line("trellis-1", 5u64, 1u64, "2"),
+        cached_line("trellis-2", 5u64, 2u64, "5"),
+        cached_line("trellis-3", 5u64, 3u64, "90"),
+        cached_line("trellis-4", 5u64, 4u64, "\"invalid\""),
+        cached_line("trellis-5", 5u64, 1u64, "-1"),
+    ], Config {})
+    let req = r#"{"messages":[{"role":"user","content":"probe"}],"n":4}"#
+    let response = json_body(post_chat(mut api, req)?.raw)?
+    let usage = object_field(response, "usage")
+    assert array_field(response, "choices").len() == 4u64
+    assert u64_field(usage, "prompt_tokens") == 20u64 && u64_field(usage, "completion_tokens") == 10u64
+    assert u64_field(usage, "total_tokens") == 30u64
+    assert u64_field(object_field(usage, "prompt_tokens_details"), "cached_tokens") == 12u64
+    let again = post_chat(mut api, req.replace(":4", ":1"))?.raw
+    assert again.contains("\"prompt_tokens_details\":{\"cached_tokens\":0}")
+    assert again.contains("\"total_tokens\":6")
+}
+
+test "cache accounting rejects zero prompts and excess generated tokens on any choice" {
+    let req = r#"{"messages":[{"role":"user","content":"probe"}],"n":2,"max_tokens":3}"#
+    for bad in [cached_line("trellis-2", 0u64, 1u64, "0"), cached_line("trellis-2", 5u64, 4u64, "2")] {
+        let api = new_api([cached_line("trellis-1", 5u64, 3u64, "5"), bad.clone()], Config {})
+        let raw = post_chat(mut api, req)?.raw
+        assert status_of(raw) == 502u64 && !raw.contains("\"choices\"")
+    }
+}
+
+test "Reasoning requests preserve ordinary answers when the engine reports no thinking support" {
+    for path in ["/v1/chat/completions", "/v1/messages", "/api/chat", "/api/generate"] {
+        let template = if path == "/api/generate" { r#"{"prompt":"Hi","stream":STREAM,"think":true}"# }
+            else if path == "/api/chat" { r#"{"messages":[{"role":"user","content":"Hi"}],"stream":STREAM,"think":true}"# }
+            else if path == "/v1/messages" { r#"{"messages":[{"role":"user","content":"Hi"}],"stream":STREAM,"thinking":{"type":"adaptive","display":"omitted"}}"# }
+            else { r#"{"messages":[{"role":"user","content":"Hi"}],"stream":STREAM,"reasoning_effort":"high"}"# }
+        for stream in [false, true] {
+            let body = template.replace("STREAM", if stream { "true" } else { "false" })
+            let api = new_api([delta_line("trellis-1", "Été"), complete_line("trellis-1", 2, 1, "stop", "Été")], Config {})
+            api.engine.ready = r#"{"reasoning_effort_supported":false}"#
+            let res = call_api(mut api, "POST", path, .Some("Bearer test-token"), body, conn_one())?
+            assert status_of(res.raw) == 200
+            let wire = res.raw
+            api.pump()
+            for f in api.take_frames() { wire.push(f.bytes) }
+            assert wire.contains("Été") && !wire.contains("reasoning_content") && !wire.contains("\"thinking\"")
+        }
+    }
+    // A real marker remains authoritative, as does a template which preopens thinking.
+    for supports in [false, true] {
+        let raw = if supports { "secret</think>Yes" } else { "<think>secret</think>Yes" }
+        let api = new_api([delta_line("trellis-1", raw), complete_line("trellis-1", 2, 4, "stop", raw)], Config {})
+        api.engine.ready = if supports { r#"{"reasoning_effort_supported":true}"# } else { r#"{"reasoning_effort_supported":false}"# }
+        let res = post_chat(mut api, r#"{"messages":[{"role":"user","content":"Hi"}],"reasoning_effort":"high"}"#)?
+        assert res.raw.contains("\"reasoning_content\":\"secret\"") && res.raw.contains("\"content\":\"Yes\"")
+    }
+}

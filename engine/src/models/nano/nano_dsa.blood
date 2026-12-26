@@ -1,0 +1,1050 @@
+/// Long-context FP8 DSA cache, 4-head indexer, global top-2048 selection and
+/// block-sparse attention for Mistral 5 Nano (NemoChonk).
+///
+/// Functional port of the Rust reference:
+///   - native/shaders/nemochonk_fp8_write.metal + nemo_dsa_fp8.h
+///   - native/shaders/nemo_dsa_index.metal / nemo_dsa_index_tile.metal
+///   - native/shaders/nemo_dsa_attention.metal / nemo_dsa_reduce.metal
+///   - native/src/nemochonk/dsa.rs + dsa/sparse.rs
+///
+/// Only compiled/allocated when Nano capacity > 2048 (long mode). Capacity
+/// <= 2048 never instantiates NanoDsa, never loads the 7 indexer tensors and
+/// never allocates any DSA/snapshot buffer, keeping the dense path untouched.
+namespace lfm3
+
+const NANO_DSA_MSL: str = """
+#include <metal_stdlib>
+using namespace metal;
+
+constant uint ND_HIDDEN = 3072u;
+constant uint ND_QUERY_DIM = 640u;
+constant uint ND_TOP_K = 2048u;
+constant uint ND_STRIDE = 20480u;
+constant uint ND_KV_WORDS = 132u;
+constant uint ND_KEYS_WORDS = 32u;
+constant uint ND_PAGES = 16u;
+constant uint ND_THREADS = 256u;
+
+// Exact IEEE binary16 -> binary32 widening (same as the reference host cast).
+inline float nd_h2f(ushort h) {
+    const uint sign = (uint(h) & 0x8000u) << 16u;
+    const uint exp = (uint(h) >> 10u) & 0x1fu;
+    const uint mant = uint(h) & 0x3ffu;
+    if (exp == 0u) {
+        if (mant == 0u) return as_type<float>(sign);
+        uint m = mant;
+        uint e = 113u;
+        while ((m & 0x400u) == 0u) {
+            m <<= 1u;
+            e -= 1u;
+        }
+        return as_type<float>(sign | (e << 23u) | ((m & 0x3ffu) << 13u));
+    }
+    if (exp == 31u) {
+        if (mant == 0u) return as_type<float>(sign | 0x7f800000u);
+        return as_type<float>(sign | 0x7fc00000u | (mant << 13u));
+    }
+    return as_type<float>(sign | ((exp + 112u) << 23u) | (mant << 13u));
+}
+
+// IEEE binary32 -> binary16 round-to-nearest-even (finite, signed zero, inf).
+inline ushort nd_f2h(float x) {
+    const uint u = as_type<uint>(x);
+    const uint sign = (u >> 16u) & 0x8000u;
+    const uint mag = u & 0x7fffffffu;
+    if (mag >= 0x7f800000u) {
+        if (mag > 0x7f800000u) return ushort(sign | 0x7e00u);
+        return ushort(sign | 0x7c00u);
+    }
+    const uint exp = mag >> 23u;
+    const uint mant = mag & 0x7fffffu;
+    if (exp > 112u) {
+        const uint m = (mant + 0x0fffu + ((mant >> 13u) & 1u)) >> 13u;
+        uint h = ((exp - 112u) << 10u) + m;
+        if (h >= 0x7c00u) h = 0x7c00u;
+        return ushort(sign | h);
+    }
+    if (exp < 102u) return ushort(sign);
+    const uint sig = 0x800000u | mant;
+    const uint shift = 126u - exp;
+    uint q = sig >> shift;
+    const uint rem = sig & ((1u << shift) - 1u);
+    const uint halfbit = 1u << (shift - 1u);
+    if (rem > halfbit || (rem == halfbit && (q & 1u) != 0u)) q += 1u;
+    return ushort(sign | q);
+}
+
+// Same four-code E4M3FN unpack as native/shaders/nemo_dsa_fp8.h.
+inline float4 nd_unpack(uint word) {
+    uint4 bytes = (uint4(word) >> uint4(0u, 8u, 16u, 24u)) & 255u;
+    uint4 mag = bytes & 127u;
+    float4 value = select(as_type<float4>((mag + 960u) << 20u),
+                          float4(mag) * (1.0f / 512.0f), mag < 8u);
+    return as_type<float4>(as_type<uint4>(value) | ((bytes & 128u) << 24u));
+}
+
+// Convert raw safetensors payload to FP32: code 0 F32, 1 BF16, 2 F16.
+kernel void nd_cast_f32(
+    device const uchar* src [[buffer(0)]],
+    device float* dst [[buffer(1)]],
+    constant uint* p [[buffer(2)]],
+    uint gid [[thread_position_in_grid]])
+{
+    const uint n = p[0];
+    const uint code = p[1];
+    if (gid >= n) return;
+    if (code == 0u) {
+        device const float* f = reinterpret_cast<device const float*>(src);
+        dst[gid] = f[gid];
+    } else if (code == 1u) {
+        const ushort b = ushort(src[2u * gid]) | (ushort(src[2u * gid + 1u]) << 8u);
+        dst[gid] = as_type<float>(uint(b) << 16u);
+    } else {
+        const ushort b = ushort(src[2u * gid]) | (ushort(src[2u * gid + 1u]) << 8u);
+        dst[gid] = nd_h2f(b);
+    }
+}
+
+// y[tok, row] = sum_col W[row, col] * x[tok, col]. FP32 weights [rows, cols].
+kernel void nd_dense_f32(
+    device const float* x [[buffer(0)]],
+    device const float* w [[buffer(1)]],
+    device float* y [[buffer(2)]],
+    constant uint* p [[buffer(3)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    const uint t = p[0];
+    const uint rows = p[1];
+    const uint cols = p[2];
+    threadgroup float partial[8];
+    const uint row = group.x;
+    const uint tok = group.y;
+    if (row >= rows || tok >= t) return;
+    const ulong wb = ulong(row) * ulong(cols);
+    const ulong xb = ulong(tok) * ulong(cols);
+    float acc = 0.0f;
+    for (uint k = tid; k < cols; k += ND_THREADS) {
+        acc += w[wb + ulong(k)] * x[xb + ulong(k)];
+    }
+    acc = simd_sum(acc);
+    if (lane == 0u) partial[sg] = acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        float v = lane < 8u ? partial[lane] : 0.0f;
+        v = simd_sum(v);
+        if (lane == 0u) y[ulong(tok) * ulong(rows) + ulong(row)] = v;
+    }
+}
+
+// LayerNorm without weight (eps) then affine weight/bias over dim 128 or 3072.
+kernel void nd_layernorm_affine(
+    device const float* x [[buffer(0)]],
+    device const float* w [[buffer(1)]],
+    device const float* b [[buffer(2)]],
+    device float* y [[buffer(3)]],
+    constant uint* p [[buffer(4)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    const uint dim = p[0];
+    const uint t = p[1];
+    const float eps = as_type<float>(p[2]);
+    if (row >= t) return;
+    threadgroup float partial[8];
+    const ulong base = ulong(row) * ulong(dim);
+    float sum = 0.0f;
+    for (uint j = tid; j < dim; j += ND_THREADS) sum += x[base + ulong(j)];
+    sum = simd_sum(sum);
+    if (lane == 0u) partial[sg] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        float v = lane < 8u ? partial[lane] : 0.0f;
+        v = simd_sum(v);
+        if (lane == 0u) partial[0] = v;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float mean = partial[0] / float(dim);
+    float var = 0.0f;
+    for (uint j = tid; j < dim; j += ND_THREADS) {
+        const float d = x[base + ulong(j)] - mean;
+        var += d * d;
+    }
+    var = simd_sum(var);
+    if (lane == 0u) partial[sg] = var;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        float v = lane < 8u ? partial[lane] : 0.0f;
+        v = simd_sum(v);
+        if (lane == 0u) partial[0] = v;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv = precise::rsqrt(partial[0] / float(dim) + eps);
+    for (uint j = tid; j < dim; j += ND_THREADS) {
+        const float nx = (x[base + ulong(j)] - mean) * inv;
+        y[base + ulong(j)] = (nx * w[j]) + b[j];
+    }
+}
+
+// Pack k[256], v[256], index key[128] to the 640-wide FP16 row used by the
+// reference FP8 writer (k at 0, v at 256, key at 512). Stored as raw u16 bits.
+kernel void nd_pack_rows(
+    device const float* k [[buffer(0)]],
+    device const float* v [[buffer(1)]],
+    device const float* key [[buffer(2)]],
+    device ushort* out [[buffer(3)]],
+    constant uint* p [[buffer(4)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_threadgroup]])
+{
+    const uint t = p[0];
+    const uint row = group.y;
+    const uint g = group.x;
+    if (row >= t || g >= 5u) return;
+    const ulong ob = ulong(row) * 640ul + ulong(g) * 128ul + ulong(lane) * 4ul;
+    for (uint i = 0u; i < 4u; ++i) {
+        const uint j = g * 128u + lane * 4u + i;
+        float x;
+        if (g < 2u) {
+            x = k[ulong(row) * 256ul + ulong(j)];
+        } else if (g < 4u) {
+            x = v[ulong(row) * 256ul + ulong(j - 256u)];
+        } else {
+            x = key[ulong(row) * 128ul + ulong(j - 512u)];
+        }
+        out[ob + ulong(i)] = nd_f2h(x);
+    }
+}
+
+// FP8 E4M3FN writer: one lane per four inputs, five groups of 128 values per
+// row. Groups 0..3 (K/V) land in kv[row, 0..128) words + scale words 128..131;
+// group 4 (index key) lands in keys[row] + scales[row]. Exact port of
+// nemochonk_fp8_write.metal, with a global row base for append.
+kernel void nd_fp8_write(
+    device const ushort* x [[buffer(0)]],
+    device uint* kv [[buffer(1)]],
+    device uint* keys [[buffer(2)]],
+    device float* scales [[buffer(3)]],
+    constant uint* p [[buffer(4)]],
+    uint group_id [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_threadgroup]])
+{
+    const uint base_row = p[0];
+    const uint rows = p[1];
+    const uint row = group_id / 5u;
+    const uint group = group_id % 5u;
+    if (row >= rows) return;
+    const ulong xb = ulong(row) * 640ul + ulong(group) * 128ul + ulong(lane) * 4ul;
+    float v[4];
+    float a[4];
+    float peak4 = 0.0f;
+    for (uint i = 0u; i < 4u; ++i) {
+        v[i] = nd_h2f(x[xb + ulong(i)]);
+        a[i] = fabs(v[i]);
+        peak4 = max(peak4, a[i]);
+    }
+    const float peak = simd_max(peak4);
+    const uint bits = as_type<uint>(peak);
+    const uint exponent = (bits >> 23u) - 8u + uint((bits & 0x7fffffu) > 0x600000u);
+    const uint scale_bits = bits == 0u ? 0u : (exponent << 23u);
+    const float inv = as_type<float>(bits == 0u ? 0u : ((254u - exponent) << 23u));
+    uint word = 0u;
+    for (uint i = 0u; i < 4u; ++i) {
+        const float s = a[i] * inv;
+        const uint b = as_type<uint>(s);
+        const uint mag = b < 0x3c800000u ? uint(rint(s * 512.0f))
+            : (((b + 0x7ffffu + ((b >> 20u) & 1u)) >> 20u) - 960u);
+        const uint sign = (uint(x[xb + ulong(i)]) >> 8u) & 128u;
+        word |= (sign | min(mag, 126u)) << (8u * i);
+    }
+    const ulong g = ulong(base_row + row);
+    if (group < 4u) {
+        kv[g * 132ul + ulong(group) * 32ul + ulong(lane)] = word;
+        if (lane == 0u) kv[g * 132ul + 128ul + ulong(group)] = scale_bits;
+    } else {
+        keys[g * 32ul + ulong(lane)] = word;
+        if (lane == 0u) scales[g] = as_type<float>(scale_bits);
+    }
+}
+
+// Reference decode for verification/oracle use: decompress a row range.
+kernel void nd_fp8_read(
+    device const uint* kv [[buffer(0)]],
+    device const uint* keys [[buffer(1)]],
+    device const float* scales [[buffer(2)]],
+    device float* result [[buffer(3)]],
+    constant uint* p [[buffer(4)]],
+    uint t [[thread_position_in_grid]])
+{
+    const uint rows = p[0];
+    const uint row = t / 160u;
+    const uint group = (t / 32u) % 5u;
+    const uint lane = t % 32u;
+    if (row >= rows) return;
+    uint word;
+    float scale;
+    if (group < 4u) {
+        word = kv[ulong(row) * 132ul + ulong(group) * 32ul + ulong(lane)];
+        scale = as_type<float>(kv[ulong(row) * 132ul + 128ul + ulong(group)]);
+    } else {
+        word = keys[ulong(row) * 32ul + ulong(lane)];
+        scale = scales[row];
+    }
+    for (uint i = 0u; i < 4u; ++i) {
+        const uint code = (word >> (8u * i)) & 255u;
+        const uint mag = code & 127u;
+        const float value = mag < 8u ? float(mag) * (1.0f / 512.0f)
+            : as_type<float>((mag + 960u) << 20u);
+        result[ulong(t) * 4ul + ulong(i)] =
+            as_type<float>(as_type<uint>(value * scale) | ((code & 128u) << 24u));
+    }
+}
+
+// Indexer query: 4 heads of 128 FP32 query values, each block quantized to
+// E4M3FN via an FP16 round exactly like Page::encode(index_query).
+kernel void nd_query_quantize(
+    device const float* q [[buffer(0)]],
+    device float* out [[buffer(1)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_threadgroup]])
+{
+    const uint row = group.y;
+    const uint g = group.x;
+    if (g >= 5u) return;
+    const ulong ob = ulong(row) * 640ul + ulong(g) * 128ul + ulong(lane) * 4ul;
+    if (g == 4u) {
+        for (uint i = 0u; i < 4u; ++i) out[ob + ulong(i)] = 0.0f;
+        return;
+    }
+    ushort h[4];
+    float a[4];
+    float peak4 = 0.0f;
+    for (uint i = 0u; i < 4u; ++i) {
+        const uint j = g * 128u + lane * 4u + i;
+        h[i] = nd_f2h(q[ulong(row) * 512ul + ulong(j)]);
+        a[i] = fabs(nd_h2f(h[i]));
+        peak4 = max(peak4, a[i]);
+    }
+    const float peak = simd_max(peak4);
+    const uint bits = as_type<uint>(peak);
+    const uint exponent = (bits >> 23u) - 8u + uint((bits & 0x7fffffu) > 0x600000u);
+    const uint scale_bits = bits == 0u ? 0u : (exponent << 23u);
+    const float scale = as_type<float>(scale_bits);
+    const float inv = as_type<float>(bits == 0u ? 0u : ((254u - exponent) << 23u));
+    for (uint i = 0u; i < 4u; ++i) {
+        const float s = a[i] * inv;
+        const uint b = as_type<uint>(s);
+        const uint mag = b < 0x3c800000u ? uint(rint(s * 512.0f))
+            : (((b + 0x7ffffu + ((b >> 20u) & 1u)) >> 20u) - 960u);
+        const uint clamped = min(mag, 126u);
+        const float value = clamped < 8u ? float(clamped) * (1.0f / 512.0f)
+            : as_type<float>((clamped + 960u) << 20u);
+        const uint sign = (uint(h[i]) >> 8u) & 128u;
+        out[ob + ulong(i)] = as_type<float>(as_type<uint>(value * scale) | (sign << 24u));
+    }
+}
+
+// Indexer cost for one page: same ordering and arithmetic as
+// nemo_dsa_index.metal. Costs are ascending-argsort keys: -value*scale.
+// p = [first, page_base, end].
+kernel void nd_index_cost(
+    device const float* query [[buffer(0)]],
+    device const float* weights [[buffer(1)]],
+    device const uint* keys [[buffer(2)]],
+    device const float* scales [[buffer(3)]],
+    device float* costs [[buffer(4)]],
+    constant uint* p [[buffer(5)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_threadgroup]])
+{
+    const uint col = group.x;
+    const uint row = group.y;
+    const uint first = p[0];
+    const uint page_base = p[1];
+    const uint end = p[2];
+    if (int(col) > int(first) - int(page_base) + int(row)) {
+        if (lane == 0u) {
+            costs[ulong(row) * ulong(end) + ulong(page_base + col)] = INFINITY;
+        }
+        return;
+    }
+    const uint key_id = page_base + col;
+    const float4 k = nd_unpack(keys[ulong(key_id) * 32ul + ulong(lane)]) * scales[key_id];
+    float value = 0.0f;
+    for (uint h = 0u; h < 4u; ++h) {
+        const uint start = row * 640u + h * 128u + lane * 4u;
+        const float4 q = float4(query[start], query[start + 1u], query[start + 2u], query[start + 3u]);
+        const float score = simd_sum(dot(k, q));
+        value += max(score, 0.0f) * weights[row * 4u + h];
+    }
+    if (lane == 0u) {
+        costs[ulong(row) * ulong(end) + ulong(key_id)] = -value * 0.04419417382415922f;
+    }
+}
+
+inline ulong nd_sort_key(float v, uint col) {
+    uint bits = as_type<uint>(v);
+    if (v == 0.0f) bits = 0u;
+    const uint ord = (bits & 0x80000000u) != 0u ? ~bits : (bits ^ 0x80000000u);
+    return (ulong(ord) << 32) | ulong(col);
+}
+
+// Stable ascending argsort top-2048: selects the 2048 smallest
+// (ordered cost, token id) pairs for each query row, sorted by that unique
+// 64-bit key. Radix-select over 8 bytes then bitonic-sort the winners.
+kernel void nd_select(
+    device const float* costs [[buffer(0)]],
+    device uint* selected [[buffer(1)]],
+    constant uint* p [[buffer(2)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]])
+{
+    const uint end = p[0];
+    const uint nrows = p[1];
+    if (row >= nrows) return;
+    threadgroup ulong winners[2048];
+    threadgroup uint hist[256];
+    threadgroup uint chosen[1];
+    threadgroup ulong prefix[1];
+    threadgroup uint collected[1];
+    if (tid == 0u) {
+        chosen[0] = 0u;
+        prefix[0] = 0ul;
+        collected[0] = 0u;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint rank = 2047u;
+    for (uint pass = 0u; pass < 8u; ++pass) {
+        hist[tid] = 0u;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint shift = 56u - pass * 8u;
+        for (uint col = tid; col < end; col += 256u) {
+            const ulong key = nd_sort_key(costs[ulong(row) * ulong(end) + ulong(col)], col);
+            bool match = pass == 0u;
+            if (!match) {
+                match = (key >> (shift + 8u)) == (prefix[0] >> (shift + 8u));
+            }
+            if (match) {
+                const uint b = uint((key >> shift) & 255ul);
+                atomic_fetch_add_explicit(
+                    reinterpret_cast<threadgroup atomic_uint*>(&hist[b]), 1u, memory_order_relaxed);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+            uint acc = 0u;
+            uint pick = 255u;
+            for (uint b = 0u; b < 256u; ++b) {
+                const uint count = hist[b];
+                if (rank < acc + count) {
+                    pick = b;
+                    rank -= acc;
+                    break;
+                }
+                acc += count;
+            }
+            chosen[0] = pick;
+            const ulong mask = ~(255ul << shift);
+            prefix[0] = (prefix[0] & mask) | (ulong(pick) << shift);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    const ulong threshold = prefix[0];
+    for (uint col = tid; col < end; col += 256u) {
+        const ulong key = nd_sort_key(costs[ulong(row) * ulong(end) + ulong(col)], col);
+        if (key <= threshold) {
+            const uint pos = atomic_fetch_add_explicit(
+                reinterpret_cast<threadgroup atomic_uint*>(&collected[0]), 1u, memory_order_relaxed);
+            if (pos < ND_TOP_K) winners[pos] = key;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint N = ND_TOP_K;
+    for (uint k = 2u; k <= N; k <<= 1u) {
+        for (uint j = k >> 1u; j > 0u; j >>= 1u) {
+            for (uint i = tid; i < N; i += 256u) {
+                const uint ixj = i ^ j;
+                if (ixj > i) {
+                    const ulong a = winners[i];
+                    const ulong b = winners[ixj];
+                    const bool ascending = (i & k) == 0u;
+                    if (ascending ? (a > b) : (a < b)) {
+                        winners[i] = b;
+                        winners[ixj] = a;
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+    for (uint i = tid; i < ND_TOP_K; i += 256u) {
+        selected[ulong(row) * ND_TOP_K + ulong(i)] = uint(winners[i] & 0xfffffffful);
+    }
+}
+
+// Sparse MQA attention: one SIMD group per (query head, 64-selected split),
+// 32 splits per head. Same online softmax and selected-id causal skip as
+// nemo_dsa_attention.metal; kv points to the flat page-blocked FP8 KV plane.
+// p = [first].
+kernel void nd_attention(
+    device const float* q [[buffer(0)]],
+    device const uint* selected [[buffer(1)]],
+    device const uint* kv [[buffer(2)]],
+    device float* parts [[buffer(3)]],
+    constant uint* p [[buffer(4)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_threadgroup]])
+{
+    const uint split = group.x;
+    const uint head = group.y;
+    const uint row = head / 16u;
+    const uint first = p[0];
+    const uint base = head * 256u + lane * 4u;
+    const float4 qa = float4(q[base], q[base + 1u], q[base + 2u], q[base + 3u]);
+    const float4 qb = float4(q[base + 128u], q[base + 129u], q[base + 130u], q[base + 131u]);
+    float4 va = float4(0.0f);
+    float4 vb = float4(0.0f);
+    float total = 0.0f;
+    float peak = -FLT_MAX;
+    for (uint j = 0u; j < 64u; ++j) {
+        const uint id = selected[ulong(row) * ND_TOP_K + ulong(split * 64u + j)];
+        if (id > first + row || id >= ND_PAGES * ND_STRIDE) continue;
+        device const uint* pr = kv + ulong(id) * ND_KV_WORDS;
+        const float4 ka = nd_unpack(pr[lane]) * as_type<float>(pr[128u]);
+        const float4 kb = nd_unpack(pr[lane + 32u]) * as_type<float>(pr[129u]);
+        const float score = simd_sum(dot(qa, ka) + dot(qb, kb)) * 0.0625f;
+        const float next = fmax(peak, score);
+        const float old = precise::exp(peak - next);
+        const float weight = precise::exp(score - next);
+        va = va * old + nd_unpack(pr[lane + 64u]) * (weight * as_type<float>(pr[130u]));
+        vb = vb * old + nd_unpack(pr[lane + 96u]) * (weight * as_type<float>(pr[131u]));
+        total = total * old + weight;
+        peak = next;
+    }
+    const uint out = (head * 32u + split) * 258u;
+    parts[out + 4u * lane + 0u] = va.x;
+    parts[out + 4u * lane + 1u] = va.y;
+    parts[out + 4u * lane + 2u] = va.z;
+    parts[out + 4u * lane + 3u] = va.w;
+    parts[out + 128u + 4u * lane + 0u] = vb.x;
+    parts[out + 128u + 4u * lane + 1u] = vb.y;
+    parts[out + 128u + 4u * lane + 2u] = vb.z;
+    parts[out + 128u + 4u * lane + 3u] = vb.w;
+    if (lane == 0u) {
+        parts[out + 256u] = peak;
+        parts[out + 257u] = total;
+    }
+}
+
+// Reduce the 32 online-softmax splits per head and write y[head, 256].
+// p = [n].
+kernel void nd_reduce(
+    device const float* parts [[buffer(0)]],
+    device float* result [[buffer(1)]],
+    constant uint* p [[buffer(2)]],
+    uint head [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_threadgroup]])
+{
+    const uint n = p[0];
+    if (head >= n * 16u) return;
+    const uint base = head * 32u * 258u;
+    const uint part = base + lane * 258u;
+    const float peak = parts[part + 256u];
+    const float max_peak = simd_max(peak);
+    const float factor = precise::exp(peak - max_peak);
+    const float denom = simd_sum(parts[part + 257u] * factor);
+    float4 a = float4(0.0f);
+    float4 b = float4(0.0f);
+    for (uint i = 0u; i < 32u; ++i) {
+        const float w = simd_broadcast(factor, i);
+        const uint off = base + 258u * i + lane * 4u;
+        a += float4(parts[off], parts[off + 1u], parts[off + 2u], parts[off + 3u]) * w;
+        b += float4(parts[off + 128u], parts[off + 129u], parts[off + 130u], parts[off + 131u]) * w;
+    }
+    const uint out = head * 256u + lane * 4u;
+    result[out + 0u] = a.x / denom;
+    result[out + 1u] = a.y / denom;
+    result[out + 2u] = a.z / denom;
+    result[out + 3u] = a.w / denom;
+    result[out + 128u + 0u] = b.x / denom;
+    result[out + 128u + 1u] = b.y / denom;
+    result[out + 128u + 2u] = b.z / denom;
+    result[out + 128u + 3u] = b.w / denom;
+}
+"""
+
+pub struct NanoDsa {
+    cast_pipe: metal.Pipeline,
+    dense_pipe: metal.Pipeline,
+    norm_pipe: metal.Pipeline,
+    quant_pipe: metal.Pipeline,
+    pack_pipe: metal.Pipeline,
+    write_pipe: metal.Pipeline,
+    index_pipe: metal.Pipeline,
+    select_pipe: metal.Pipeline,
+    attn_pipe: metal.Pipeline,
+    reduce_pipe: metal.Pipeline,
+    q_norm: metal.Buffer,
+    key_raw: metal.Buffer,
+    key_out: metal.Buffer,
+    query_q: metal.Buffer,
+    query: metal.Buffer,
+    weights: metal.Buffer,
+    packed: metal.Buffer,
+    costs: metal.Buffer,
+    selected: metal.Buffer,
+    parts: metal.Buffer,
+    capacity: u64,
+}
+
+priv fn nano_dsa_pipeline(dev: metal.Device, lib: metal.Library, name: str) -> metal.Pipeline needs { metal.MetalSys } fails { metal.Error } {
+    let f = lib.new_function(name)?
+    defer f.close()
+    let p = dev.new_pipeline(f)?
+    if p.max_threads() < 256u64 || p.thread_execution_width() != 32u64 {
+        p.close()
+        fail metal.Error { message: "lfm3: NanoDsa $name requires 32-lane SIMD and 256 threads" }
+    }
+    p
+}
+
+priv fn nano_dsa_need(buf: metal.Buffer, bytes: u64, label: str) needs { metal.MetalSys } fails { metal.Error } {
+    if buf.length() < bytes {
+        fail metal.Error { message: "lfm3: NanoDsa $label buffer too small" }
+    }
+}
+
+/// Compile all DSA/indexer/attention kernels and allocate reusable scratch.
+/// Called only for long mode (capacity > 2048).
+pub fn NanoDsa.new(dev: metal.Device, capacity: u64) -> NanoDsa needs { metal.MetalSys } fails { metal.Error } {
+    if !nano_long_active(capacity) {
+        fail metal.Error { message: "lfm3: NanoDsa requires long-mode capacity in 2049..=327680" }
+    }
+    let opts = metal.CompileOptions.new()
+    defer opts.close()
+    opts.set_fast_math(false)
+    let lib = dev.new_library_with_options(NANO_DSA_MSL, opts)?
+    defer lib.close()
+    let cast_pipe = nano_dsa_pipeline(dev, lib, "nd_cast_f32")?
+    errdefer cast_pipe.close()
+    let dense_pipe = nano_dsa_pipeline(dev, lib, "nd_dense_f32")?
+    errdefer dense_pipe.close()
+    let norm_pipe = nano_dsa_pipeline(dev, lib, "nd_layernorm_affine")?
+    errdefer norm_pipe.close()
+    let quant_pipe = nano_dsa_pipeline(dev, lib, "nd_query_quantize")?
+    errdefer quant_pipe.close()
+    let pack_pipe = nano_dsa_pipeline(dev, lib, "nd_pack_rows")?
+    errdefer pack_pipe.close()
+    let write_pipe = nano_dsa_pipeline(dev, lib, "nd_fp8_write")?
+    errdefer write_pipe.close()
+    let index_pipe = nano_dsa_pipeline(dev, lib, "nd_index_cost")?
+    errdefer index_pipe.close()
+    let select_pipe = nano_dsa_pipeline(dev, lib, "nd_select")?
+    errdefer select_pipe.close()
+    let attn_pipe = nano_dsa_pipeline(dev, lib, "nd_attention")?
+    errdefer attn_pipe.close()
+    let reduce_pipe = nano_dsa_pipeline(dev, lib, "nd_reduce")?
+    errdefer reduce_pipe.close()
+
+    let q_norm = dev.new_buffer(NANO_DSA_TOP_BLOCK * NANO_DSA_INDEX_NORM * 4u64)?
+    errdefer q_norm.close()
+    let key_raw = dev.new_buffer(NANO_DSA_TOP_BLOCK * NANO_DSA_INDEX_KEY * 4u64)?
+    errdefer key_raw.close()
+    let key_out = dev.new_buffer(NANO_DSA_TOP_BLOCK * NANO_DSA_INDEX_KEY * 4u64)?
+    errdefer key_out.close()
+    let query_q = dev.new_buffer(NANO_DSA_TOP_BLOCK * NANO_DSA_INDEX_QUERY * 4u64)?
+    errdefer query_q.close()
+    let query = dev.new_buffer(NANO_DSA_TOP_BLOCK * NANO_REF_DSA_WIDTH_ELEMS * 4u64)?
+    errdefer query.close()
+    let weights = dev.new_buffer(NANO_DSA_TOP_BLOCK * NANO_DSA_INDEX_WEIGHTS * 4u64)?
+    errdefer weights.close()
+    let packed = dev.new_buffer(NANO_DSA_TOP_BLOCK * NANO_REF_DSA_WIDTH_ELEMS * 2u64)?
+    errdefer packed.close()
+    let costs = dev.new_buffer(NANO_DSA_TOP_BLOCK * capacity * 4u64)?
+    errdefer costs.close()
+    let selected = dev.new_buffer(NANO_DSA_TOP_BLOCK * NANO_REF_DSA_TOP_K * 4u64)?
+    errdefer selected.close()
+    let parts = dev.new_buffer(NANO_DSA_TOP_BLOCK * NANO_LONG_MQA_HEADS * 32u64 * 258u64 * 4u64)?
+    errdefer parts.close()
+    NanoDsa {
+        cast_pipe, dense_pipe, norm_pipe, quant_pipe, pack_pipe, write_pipe,
+        index_pipe, select_pipe, attn_pipe, reduce_pipe,
+        q_norm, key_raw, key_out, query_q, query, weights, packed,
+        costs, selected, parts, capacity,
+    }
+}
+
+pub fn NanoDsa.close(move d: NanoDsa) needs { metal.MetalSys } {
+    d.parts.close()
+    d.selected.close()
+    d.costs.close()
+    d.packed.close()
+    d.weights.close()
+    d.query.close()
+    d.query_q.close()
+    d.key_out.close()
+    d.key_raw.close()
+    d.q_norm.close()
+    d.reduce_pipe.close()
+    d.attn_pipe.close()
+    d.select_pipe.close()
+    d.index_pipe.close()
+    d.write_pipe.close()
+    d.pack_pipe.close()
+    d.quant_pipe.close()
+    d.norm_pipe.close()
+    d.dense_pipe.close()
+    d.cast_pipe.close()
+}
+
+/// Promote a raw safetensors indexer tensor (F32/BF16/F16) to FP32 on GPU.
+/// dtype code: 0 F32, 1 BF16, 2 F16.
+pub fn NanoDsa.cast_raw(
+    d: NanoDsa,
+    queue: metal.Queue,
+    raw: metal.Buffer,
+    dst: metal.Buffer,
+    elems: u64,
+    code: u32,
+) needs { metal.MetalSys } fails { metal.Error } {
+    if elems == 0u64 || elems > 4294967295u64 || code > 2u32 {
+        fail metal.Error { message: "lfm3: invalid DSA indexer cast" }
+    }
+    let item = if code == 0u32 { 4u64 } else { 2u64 }
+    nano_dsa_need(raw, elems * item, "cast raw")?
+    nano_dsa_need(dst, elems * 4u64, "cast dst")?
+    let cb = queue.new_command_buffer()?
+    let enc = cb.compute_encoder()?
+    let encode_error: Option<str> = try {
+        enc.set_pipeline(d.cast_pipe)?
+        enc.set_buffers(0u64, [raw.at(0u64), dst.at(0u64)])?
+        let p: [u32; 2] = [elems.to_u32(), code]
+        enc.set_u32s(2u64, p)?
+        enc.dispatch((elems + 255u64) / 256u64, 1u64, 1u64, 256u64, 1u64, 1u64)?
+        enc.memory_barrier(.Buffers)?
+        Option<str>.None
+    } catch {
+        metal.Error { message } => Option<str>.Some(message),
+    }
+    enc.end()?
+    enc.close()
+    match encode_error {
+        .Some(message) => {
+            cb.close()
+            fail metal.Error { message: message }
+        }
+        .None => {}
+    }
+    cb.commit()?
+    cb.wait()?
+    cb.close()
+}
+
+/// Append t rows (1..=32) of packed K/V/index-key FP8 rows for one DSA layer.
+/// row_base is the absolute token position of row 0. x, k, v hold t contiguous
+/// rows (stride 3072 / 256 / 256 floats).
+pub fn NanoDsa.append_layer(
+    d: NanoDsa,
+    b: MoeBank,
+    enc: metal.Encoder,
+    layer: u64,
+    x: metal.Buffer,
+    k: metal.Buffer,
+    v: metal.Buffer,
+    row_base: u64,
+    t: u64,
+) needs { metal.MetalSys } fails { metal.Error } {
+    if t == 0u64 || t > NANO_DSA_TOP_BLOCK || row_base >= NANO_LONG_TEXT_CONTEXT || t > NANO_LONG_TEXT_CONTEXT - row_base {
+        fail metal.Error { message: "lfm3: invalid Nano DSA append range" }
+    }
+    if !nano_ref_dsa_append_ok(NANO_LONG_CONFIG_MAX_POSITIONS, row_base, t) {
+        fail metal.Error { message: "lfm3: Nano DSA append beyond reference context" }
+    }
+    if nano_dsa_layer_ordinal(layer) < 0i64 {
+        fail metal.Error { message: "lfm3: Nano DSA append on non-DSA layer $layer" }
+    }
+    let root = "$NANO_ROOT.layers.$layer"
+    let idx = "$root.mixer.indexer_"
+    let wk = b.get("${idx}wk.weight")?
+    let knw = b.get("${idx}k_norm.weight")?
+    let knb = b.get("${idx}k_norm.bias")?
+    let kv = b.get("$root.mixer.dsa.kv")?
+    let keys = b.get("$root.mixer.dsa.keys")?
+    let scales = b.get("$root.mixer.dsa.scales")?
+    nano_dsa_need(x, t * NANO_DSA_INDEX_NORM * 4u64, "append x")?
+    nano_dsa_need(k, t * NANO_LONG_MQA_DIM * 4u64, "append k")?
+    nano_dsa_need(v, t * NANO_LONG_MQA_DIM * 4u64, "append v")?
+    nano_dsa_need(wk, NANO_DSA_INDEX_KEY * NANO_DSA_INDEX_NORM * 4u64, "indexer wk")?
+    nano_dsa_need(knw, NANO_DSA_INDEX_KEY * 4u64, "indexer k_norm w")?
+    nano_dsa_need(knb, NANO_DSA_INDEX_KEY * 4u64, "indexer k_norm b")?
+    nano_dsa_need(kv, (row_base + t) * NANO_DSA_KV_ROW_BYTES, "dsa kv")?
+    nano_dsa_need(keys, (row_base + t) * NANO_DSA_KEYS_ROW_BYTES, "dsa keys")?
+    nano_dsa_need(scales, (row_base + t) * 4u64, "dsa scales")?
+
+    // key_raw = wk [128, 3072] * x
+    let dp: [u32; 3] = [t.to_u32(), NANO_DSA_INDEX_KEY.to_u32(), NANO_DSA_INDEX_NORM.to_u32()]
+    enc.set_pipeline(d.dense_pipe)?
+    enc.set_buffers(0u64, [x.at(0u64), wk.at(0u64), d.key_raw.at(0u64)])?
+    enc.set_u32s(3u64, dp)?
+    enc.dispatch(NANO_DSA_INDEX_KEY, t, 1u64, 256u64, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+
+    // key = layernorm(key_raw, 1e-6) * k_norm.weight + k_norm.bias
+    let np: [u32; 3] = [NANO_DSA_INDEX_KEY.to_u32(), t.to_u32(), NANO_DSA_INDEX_NORM_EPS.to_bits()]
+    enc.set_pipeline(d.norm_pipe)?
+    enc.set_buffers(0u64, [d.key_raw.at(0u64), knw.at(0u64), knb.at(0u64), d.key_out.at(0u64)])?
+    enc.set_u32s(4u64, np)?
+    enc.dispatch(t, 1u64, 1u64, 256u64, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+
+    // packed = fp16(k, v, key)
+    let pp: [u32; 1] = [t.to_u32()]
+    enc.set_pipeline(d.pack_pipe)?
+    enc.set_buffers(0u64, [k.at(0u64), v.at(0u64), d.key_out.at(0u64), d.packed.at(0u64)])?
+    enc.set_u32s(4u64, pp)?
+    enc.dispatch(5u64, t, 1u64, 32u64, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+
+    // Append FP8 row planes at absolute rows row_base..row_base+t.
+    let wp: [u32; 2] = [row_base.to_u32(), t.to_u32()]
+    enc.set_pipeline(d.write_pipe)?
+    enc.set_buffers(0u64, [d.packed.at(0u64), kv.at(0u64), keys.at(0u64), scales.at(0u64)])?
+    enc.set_u32s(4u64, wp)?
+    enc.dispatch(t * 5u64, 1u64, 1u64, 32u64, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+}
+
+/// Compute the FP8-quantized indexer query [t, 640] and head weights [t, 4].
+pub fn NanoDsa.index_query(
+    d: NanoDsa,
+    b: MoeBank,
+    enc: metal.Encoder,
+    layer: u64,
+    x: metal.Buffer,
+    t: u64,
+) needs { metal.MetalSys } fails { metal.Error } {
+    if t == 0u64 || t > NANO_DSA_TOP_BLOCK {
+        fail metal.Error { message: "lfm3: invalid Nano DSA index query batch" }
+    }
+    let idx = "$NANO_ROOT.layers.$layer.mixer.indexer_"
+    let qnw = b.get("${idx}q_input_norm.weight")?
+    let qnb = b.get("${idx}q_input_norm.bias")?
+    let wqb = b.get("${idx}wq_b.weight")?
+    let wpr = b.get("${idx}weights_proj.weight")?
+    nano_dsa_need(x, t * NANO_DSA_INDEX_NORM * 4u64, "query x")?
+    nano_dsa_need(qnw, NANO_DSA_INDEX_NORM * 4u64, "q_input_norm w")?
+    nano_dsa_need(qnb, NANO_DSA_INDEX_NORM * 4u64, "q_input_norm b")?
+    nano_dsa_need(wqb, NANO_DSA_INDEX_QUERY * NANO_DSA_INDEX_NORM * 4u64, "wq_b")?
+    nano_dsa_need(wpr, NANO_DSA_INDEX_WEIGHTS * NANO_DSA_INDEX_NORM * 4u64, "weights_proj")?
+
+    let np: [u32; 3] = [NANO_DSA_INDEX_NORM.to_u32(), t.to_u32(), NANO_DSA_INDEX_NORM_EPS.to_bits()]
+    enc.set_pipeline(d.norm_pipe)?
+    enc.set_buffers(0u64, [x.at(0u64), qnw.at(0u64), qnb.at(0u64), d.q_norm.at(0u64)])?
+    enc.set_u32s(4u64, np)?
+    enc.dispatch(t, 1u64, 1u64, 256u64, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+
+    let dp: [u32; 3] = [t.to_u32(), NANO_DSA_INDEX_QUERY.to_u32(), NANO_DSA_INDEX_NORM.to_u32()]
+    enc.set_pipeline(d.dense_pipe)?
+    enc.set_buffers(0u64, [d.q_norm.at(0u64), wqb.at(0u64), d.query_q.at(0u64)])?
+    enc.set_u32s(3u64, dp)?
+    enc.dispatch(NANO_DSA_INDEX_QUERY, t, 1u64, 256u64, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+
+    let wp: [u32; 3] = [t.to_u32(), NANO_DSA_INDEX_WEIGHTS.to_u32(), NANO_DSA_INDEX_NORM.to_u32()]
+    enc.set_buffers(0u64, [x.at(0u64), wpr.at(0u64), d.weights.at(0u64)])?
+    enc.set_u32s(3u64, wp)?
+    enc.dispatch(NANO_DSA_INDEX_WEIGHTS, t, 1u64, 256u64, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+
+    enc.set_pipeline(d.quant_pipe)?
+    enc.set_buffers(0u64, [d.query_q.at(0u64), d.query.at(0u64)])?
+    enc.dispatch(5u64, t, 1u64, 32u64, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+}
+
+/// Global top-2048 selection + block sparse attention for n queries (1..=32)
+/// at absolute positions first..first+n. q/y/x are buffers with element
+/// offsets pointing at the first query row of the block.
+pub fn NanoDsa.sparse_block(
+    d: NanoDsa,
+    b: MoeBank,
+    enc: metal.Encoder,
+    layer: u64,
+    q: metal.Buffer,
+    y: metal.Buffer,
+    x: metal.Buffer,
+    q_elem_off: u64,
+    y_elem_off: u64,
+    x_elem_off: u64,
+    first: u64,
+    n: u64,
+) needs { metal.MetalSys } fails { metal.Error } {
+    if n == 0u64 || n > NANO_DSA_TOP_BLOCK {
+        fail metal.Error { message: "lfm3: Nano DSA sparse block must have 1..=32 queries" }
+    }
+    if first + n > NANO_LONG_TEXT_CONTEXT || first + n > d.capacity || first + n <= NANO_DENSE_CONTEXT {
+        fail metal.Error { message: "lfm3: Nano DSA sparse block outside long context" }
+    }
+    let end = nano_dsa_index_end(first, n)
+    if end > d.capacity || end > NANO_LONG_TEXT_CONTEXT {
+        fail metal.Error { message: "lfm3: Nano DSA sparse end exceeds capacity" }
+    }
+    nano_dsa_need(x, x_elem_off * 4u64 + n * NANO_DSA_INDEX_NORM * 4u64, "sparse x")?
+    nano_dsa_need(q, q_elem_off * 4u64 + n * NANO_LONG_MQA_HEADS * NANO_LONG_MQA_DIM * 4u64, "sparse q")?
+    nano_dsa_need(y, y_elem_off * 4u64 + n * NANO_LONG_MQA_HEADS * NANO_LONG_MQA_DIM * 4u64, "sparse y")?
+    let root = "$NANO_ROOT.layers.$layer"
+    let keys = b.get("$root.mixer.dsa.keys")?
+    let scales = b.get("$root.mixer.dsa.scales")?
+    let kv = b.get("$root.mixer.dsa.kv")?
+    nano_dsa_need(keys, end * NANO_DSA_KEYS_ROW_BYTES, "sparse keys")?
+    nano_dsa_need(scales, end * 4u64, "sparse scales")?
+    nano_dsa_need(kv, end * NANO_DSA_KV_ROW_BYTES, "sparse kv")?
+
+    let xq = x.at(x_elem_off * 4u64)
+    let idx = "$root.mixer.indexer_"
+    let qnw = b.get("${idx}q_input_norm.weight")?
+    let qnb = b.get("${idx}q_input_norm.bias")?
+    let wqb = b.get("${idx}wq_b.weight")?
+    let wpr = b.get("${idx}weights_proj.weight")?
+    nano_dsa_need(qnw, NANO_DSA_INDEX_NORM * 4u64, "q_input_norm w")?
+    nano_dsa_need(qnb, NANO_DSA_INDEX_NORM * 4u64, "q_input_norm b")?
+    nano_dsa_need(wqb, NANO_DSA_INDEX_QUERY * NANO_DSA_INDEX_NORM * 4u64, "wq_b")?
+    nano_dsa_need(wpr, NANO_DSA_INDEX_WEIGHTS * NANO_DSA_INDEX_NORM * 4u64, "weights_proj")?
+    let np: [u32; 3] = [NANO_DSA_INDEX_NORM.to_u32(), n.to_u32(), NANO_DSA_INDEX_NORM_EPS.to_bits()]
+    enc.set_pipeline(d.norm_pipe)?
+    enc.set_buffers(0u64, [xq, qnw.at(0u64), qnb.at(0u64), d.q_norm.at(0u64)])?
+    enc.set_u32s(4u64, np)?
+    enc.dispatch(n, 1u64, 1u64, 256u64, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+    let dp: [u32; 3] = [n.to_u32(), NANO_DSA_INDEX_QUERY.to_u32(), NANO_DSA_INDEX_NORM.to_u32()]
+    enc.set_pipeline(d.dense_pipe)?
+    enc.set_buffers(0u64, [d.q_norm.at(0u64), wqb.at(0u64), d.query_q.at(0u64)])?
+    enc.set_u32s(3u64, dp)?
+    enc.dispatch(NANO_DSA_INDEX_QUERY, n, 1u64, 256u64, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+    let wp: [u32; 3] = [n.to_u32(), NANO_DSA_INDEX_WEIGHTS.to_u32(), NANO_DSA_INDEX_NORM.to_u32()]
+    enc.set_buffers(0u64, [xq, wpr.at(0u64), d.weights.at(0u64)])?
+    enc.set_u32s(3u64, wp)?
+    enc.dispatch(NANO_DSA_INDEX_WEIGHTS, n, 1u64, 256u64, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+    enc.set_pipeline(d.quant_pipe)?
+    enc.set_buffers(0u64, [d.query_q.at(0u64), d.query.at(0u64)])?
+    enc.dispatch(5u64, n, 1u64, 32u64, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+
+    // Indexer costs per 20,480-token page covering columns [0, end)
+    let pages = nano_ref_dsa_pages_used(end)
+    let page: u64 = 0u64
+    while page < pages {
+        let page_base = page * NANO_REF_DSA_STRIDE
+        let width = nano_dsa_page_width(page, end)
+        if width > 0u64 {
+            let ip: [u32; 3] = [first.to_u32(), page_base.to_u32(), end.to_u32()]
+            enc.set_pipeline(d.index_pipe)?
+            enc.set_buffers(0u64, [
+                d.query.at(0u64), d.weights.at(0u64),
+                keys.at(0u64), scales.at(0u64), d.costs.at(0u64),
+            ])?
+            enc.set_u32s(5u64, ip)?
+            enc.dispatch(width, n, 1u64, 32u64, 1u64, 1u64)?
+        }
+        page += 1u64
+    }
+    enc.memory_barrier(.Buffers)?
+
+    // Stable ascending argsort top-2048 (one threadgroup per query row)
+    let sp: [u32; 2] = [end.to_u32(), n.to_u32()]
+    enc.set_pipeline(d.select_pipe)?
+    enc.set_buffers(0u64, [d.costs.at(0u64), d.selected.at(0u64)])?
+    enc.set_u32s(2u64, sp)?
+    enc.dispatch(n, 1u64, 1u64, 256u64, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+
+    // Sparse attention per 64-selected split (32 splits/head)
+    let ap: [u32; 1] = [first.to_u32()]
+    enc.set_pipeline(d.attn_pipe)?
+    enc.set_buffers(0u64, [
+        q.at(q_elem_off * 4u64), d.selected.at(0u64), kv.at(0u64), d.parts.at(0u64),
+    ])?
+    enc.set_u32s(4u64, ap)?
+    enc.dispatch(32u64, n * NANO_LONG_MQA_HEADS, 1u64, 32u64, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+
+    // Reduce the 32 splits and write y rows
+    let rp: [u32; 1] = [n.to_u32()]
+    enc.set_pipeline(d.reduce_pipe)?
+    enc.set_buffers(0u64, [d.parts.at(0u64), y.at(y_elem_off * 4u64)])?
+    enc.set_u32s(2u64, rp)?
+    enc.dispatch(n * NANO_LONG_MQA_HEADS, 1u64, 1u64, 32u64, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+}
+
+/// Exact blit copy between the 8 per-layer DSA caches and one contiguous
+/// snapshot. Each layer slot stores kv (rows*528 B), keys (rows*128 B) and
+/// scales (rows*4 B) at fixed max_rows plane offsets. rows <= max_rows.
+pub fn nano_dsa_snapshot_copy(
+    b: MoeBank,
+    snap: metal.Buffer,
+    rows: u64,
+    max_rows: u64,
+    restore: bool,
+) needs { metal.MetalSys } fails { metal.Error } {
+    if rows == 0u64 || rows > max_rows || max_rows == 0u64 {
+        fail metal.Error { message: "lfm3: invalid Nano DSA snapshot range" }
+    }
+    let need_bytes = NANO_DSA_LAYERS * max_rows * NANO_REF_DSA_ROW_BYTES
+    if snap.length() < need_bytes {
+        fail metal.Error { message: "lfm3: Nano DSA snapshot buffer too small" }
+    }
+    let kv_bytes = rows * NANO_DSA_KV_ROW_BYTES
+    let keys_bytes = rows * NANO_DSA_KEYS_ROW_BYTES
+    let scales_bytes = rows * 4u64
+    let cb = b.queue.new_command_buffer()?
+    let blit = cb.blit_encoder()?
+    let copy_error: Option<str> = try {
+        for layer in 0..40u64 {
+            let ord_i = nano_dsa_layer_ordinal(layer)
+            if ord_i < 0i64 { continue }
+            let ord = ord_i.to_u64()
+            let root = "$NANO_ROOT.layers.$layer.mixer.dsa"
+            let kv = b.get("$root.kv")?
+            let keys = b.get("$root.keys")?
+            let scales = b.get("$root.scales")?
+            if kv.length() < kv_bytes || keys.length() < keys_bytes || scales.length() < scales_bytes {
+                fail metal.Error { message: "lfm3: Nano DSA cache buffer too small for snapshot" }
+            }
+            let o_kv = nano_dsa_snapshot_kv_offset(ord, max_rows)
+            let o_keys = nano_dsa_snapshot_keys_offset(ord, max_rows)
+            let o_scales = nano_dsa_snapshot_scales_offset(ord, max_rows)
+            if restore {
+                blit.copy_buffer(snap, o_kv, kv, 0u64, kv_bytes)?
+                blit.copy_buffer(snap, o_keys, keys, 0u64, keys_bytes)?
+                blit.copy_buffer(snap, o_scales, scales, 0u64, scales_bytes)?
+            } else {
+                blit.copy_buffer(kv, 0u64, snap, o_kv, kv_bytes)?
+                blit.copy_buffer(keys, 0u64, snap, o_keys, keys_bytes)?
+                blit.copy_buffer(scales, 0u64, snap, o_scales, scales_bytes)?
+            }
+        }
+        Option<str>.None
+    } catch {
+        metal.Error { message } => Option<str>.Some(message),
+    }
+    blit.end()?
+    blit.close()
+    match copy_error {
+        .Some(message) => {
+            cb.close()
+            fail metal.Error { message: message }
+        }
+        .None => {}
+    }
+    cb.commit()?
+    cb.wait()?
+    cb.close()
+}

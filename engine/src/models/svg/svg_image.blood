@@ -1,0 +1,430 @@
+/// Image preprocessing for Unlimited-SVG: PIL ImageOps.pad geometry, DIV255 white blending,
+/// antialiased bicubic grid resize (torch/PIL Keys cubic a=-0.5), PIL fixed-point RGB bicubic
+/// resize/pad, BF16 normalization and a minimal PPM reader (port of unlimited_svg_vision.rs).
+namespace lfm3
+
+pub struct SvgCubicRow {
+    pub first: u64,
+    pub weights: Vec<f64>,
+}
+
+pub struct SvgPilRow {
+    pub first: u64,
+    pub weights: Vec<i64>,
+}
+
+pub fn svg_zeros_f64(n: u64) -> Vec<f64> {
+    let v = Vec.with_capacity<f64>(n)
+    for _ in 0..n {
+        v.push(0.0f64)
+    }
+    v
+}
+
+pub fn svg_zeros_f32(n: u64) -> Vec<f32> {
+    let v = Vec.with_capacity<f32>(n)
+    for _ in 0..n {
+        v.push(0.0f32)
+    }
+    v
+}
+
+pub fn svg_zeros_u8(n: u64) -> Vec<u8> {
+    let v = Vec.with_capacity<u8>(n)
+    for _ in 0..n {
+        v.push(0u8)
+    }
+    v
+}
+
+/// Python's round() (half to even) of a float, matching the Rust round_half_even helper.
+pub fn svg_round_half_even(x: f64) -> i64 {
+    let floor = x.floor()
+    let diff = x - floor
+    let r = floor.to_i64()
+    if diff > 0.5f64 || (diff == 0.5f64 && r % 2i64 != 0i64) {
+        r += 1i64
+    }
+    r
+}
+
+/// PIL ImageOps.pad geometry: (resized width, resized height, left, top) for a square target.
+pub fn svg_pad_geometry(width: u64, height: u64, side: u64) -> (u64, u64, u64, u64) {
+    let w = side
+    let h = side
+    let image_ratio = width.to_f64() / height.to_f64()
+    if image_ratio != 1.0f64 {
+        if image_ratio > 1.0f64 {
+            h = svg_round_half_even(height.to_f64() / width.to_f64() * side.to_f64()).to_u64()
+        } else {
+            w = svg_round_half_even(width.to_f64() / height.to_f64() * side.to_f64()).to_u64()
+        }
+    }
+    if w < 1u64 { w = 1u64 }
+    if h < 1u64 { h = 1u64 }
+    let left = svg_round_half_even((side - w).to_f64() * 0.5f64).to_u64()
+    let top = svg_round_half_even((side - h).to_f64() * 0.5f64).to_u64()
+    (w, h, left, top)
+}
+
+/// PIL paste(rgba, mask=alpha) onto white: DIV255(white * (255 - a) + c * a).
+pub fn svg_blend_on_white(c: u8, a: u8) -> u8 {
+    let au = a.to_u64()
+    let cu = c.to_u64()
+    let value = 255u64 * (255u64 - au) + cu * au
+    let tmp = value + 128u64
+    (((tmp >> 8u64) + tmp) >> 8u64).to_u8()
+}
+
+/// torch aa_filter (Keys cubic, a = -0.5), as used by antialiased bicubic and PIL BICUBIC.
+pub fn svg_cubic(x: f64) -> f64 {
+    let a = -0.5f64
+    let ax = x.abs()
+    if ax < 1.0f64 {
+        ((a + 2.0f64) * ax - (a + 3.0f64)) * ax * ax + 1.0f64
+    } else if ax < 2.0f64 {
+        ((a * ax - 5.0f64 * a) * ax + 8.0f64 * a) * ax - 4.0f64 * a
+    } else {
+        0.0f64
+    }
+}
+
+/// Per output index: (first input index, normalized weights) of the separable antialiased
+/// cubic filter (torch _upsample_bicubic2d_aa, align_corners=False; PIL precompute_coeffs).
+pub fn svg_aa_cubic_coefficients(input: u64, output: u64) -> Vec<SvgCubicRow> {
+    let rows = Vec.with_capacity<SvgCubicRow>(output)
+    let scale = input.to_f64() / output.to_f64()
+    let filterscale = if scale > 1.0f64 { scale } else { 1.0f64 }
+    let support = 2.0f64 * filterscale
+    let inverse = 1.0f64 / filterscale
+    for index in 0..output {
+        let center = (index.to_f64() + 0.5f64) * scale
+        let first_raw = (center - support + 0.5f64).to_i64()
+        let first = if first_raw < 0i64 { 0u64 } else { first_raw.to_u64() }
+        let last_raw = (center + support + 0.5f64).to_i64()
+        let last = if last_raw < 0i64 {
+            0u64
+        } else if last_raw.to_u64() > input {
+            input
+        } else {
+            last_raw.to_u64()
+        }
+        let weights = Vec.with_capacity<f64>(if last > first { last - first } else { 0u64 })
+        let total: f64 = 0.0f64
+        let x = first
+        while x < last {
+            let w = svg_cubic((x.to_f64() - center + 0.5f64) * inverse)
+            weights.push(w)
+            total += w
+            x += 1u64
+        }
+        if total != 0.0f64 {
+            for i in 0..weights.len() {
+                weights[i] = weights[i] / total
+            }
+        }
+        rows.push(SvgCubicRow { first, weights })
+    }
+    rows
+}
+
+/// Antialiased bicubic resize of a (side, side, channels) f32 grid to (out, out, channels):
+/// width pass then height pass, f64 accumulation, f32 result.
+pub fn svg_resize_grid_bicubic_aa(grid: [f32], side: u64, channels: u64, out: u64) -> Vec<f32> {
+    let coeffs = svg_aa_cubic_coefficients(side, out)
+    let horizontal = svg_zeros_f64(side * out * channels)
+    for y in 0..side {
+        for x in 0..out {
+            let row = coeffs[x]
+            let first = row.first
+            let nw = row.weights.len()
+            for c in 0..channels {
+                let sum: f64 = 0.0f64
+                for j in 0..nw {
+                    sum += row.weights[j] * grid[(y * side + first + j) * channels + c].to_f64()
+                }
+                horizontal[(y * out + x) * channels + c] = sum
+            }
+        }
+    }
+    let result = svg_zeros_f32(out * out * channels)
+    for y in 0..out {
+        let row = coeffs[y]
+        let first = row.first
+        let nw = row.weights.len()
+        for x in 0..out {
+            for c in 0..channels {
+                let sum: f64 = 0.0f64
+                for j in 0..nw {
+                    sum += row.weights[j] * horizontal[((first + j) * out + x) * channels + c]
+                }
+                result[(y * out + x) * channels + c] = sum.to_f32()
+            }
+        }
+    }
+    result
+}
+
+/// torch F.interpolate(mode="linear", align_corners=False) of (length, channels) rows to (out, channels).
+pub fn svg_resize_rows_linear(rows: [f32], length: u64, channels: u64, out: u64) -> Vec<f32> {
+    let result = svg_zeros_f32(out * channels)
+    let scale = length.to_f64() / out.to_f64()
+    for index in 0..out {
+        let raw = scale * (index.to_f64() + 0.5f64) - 0.5f64
+        let source = if raw > 0.0f64 { raw } else { 0.0f64 }
+        let low_raw = source.to_u64()
+        let low = if low_raw > length - 1u64 { length - 1u64 } else { low_raw }
+        let high = if low < length - 1u64 { low + 1u64 } else { low }
+        let lambda = source - low.to_f64()
+        for c in 0..channels {
+            let value = (1.0f64 - lambda) * rows[low * channels + c].to_f64()
+                + lambda * rows[high * channels + c].to_f64()
+            result[index * channels + c] = value.to_f32()
+        }
+    }
+    result
+}
+
+/// Index table R[q][k] = table[q - k + size - 1] of shape (size, size, channels).
+pub fn svg_relative_table(table: [f32], size: u64, channels: u64) -> Vec<f32> {
+    let out = svg_zeros_f32(size * size * channels)
+    for q in 0..size {
+        for k in 0..size {
+            let src_row = q + size - 1u64 - k
+            for c in 0..channels {
+                out[(q * size + k) * channels + c] = table[src_row * channels + c]
+            }
+        }
+    }
+    out
+}
+
+/// PIL precompute_coeffs + normalize_coeffs_8bpc for BICUBIC (fixed point, 22 fractional bits).
+pub fn svg_pil_coefficients(input: u64, output: u64) -> Vec<SvgPilRow> {
+    let rows = svg_aa_cubic_coefficients(input, output)
+    let out = Vec.with_capacity<SvgPilRow>(rows.len())
+    for i in 0..rows.len() {
+        let row = rows[i]
+        let weights = Vec.with_capacity<i64>(row.weights.len())
+        for j in 0..row.weights.len() {
+            let w = row.weights[j]
+            let scaled = w * 4194304.0f64
+            let fixed = if w < 0.0f64 {
+                (-0.5f64 + scaled).to_i64()
+            } else {
+                (0.5f64 + scaled).to_i64()
+            }
+            weights.push(fixed)
+        }
+        out.push(SvgPilRow { first: row.first, weights })
+    }
+    out
+}
+
+pub fn svg_clip8(value: i64) -> u8 {
+    if value >= 1073741824i64 {
+        255u8
+    } else if value <= 0i64 {
+        0u8
+    } else {
+        (value >> 22i64).to_u8()
+    }
+}
+
+/// PIL 8-bit BICUBIC resize of RGB8 (horizontal pass first when the width changes, then vertical).
+pub fn svg_resize_rgb_bicubic(rgb: [u8], width: u64, height: u64, out_w: u64, out_h: u64) -> Vec<u8> {
+    let current = rgb.to_vec()
+    let cur_w = width
+    if out_w != width {
+        let coeffs = svg_pil_coefficients(width, out_w)
+        let next = svg_zeros_u8(out_w * height * 3u64)
+        for y in 0..height {
+            for x in 0..out_w {
+                let row = coeffs[x]
+                let first = row.first
+                let nw = row.weights.len()
+                for c in 0..3u64 {
+                    let sum = 1i64 << 21i64
+                    for j in 0..nw {
+                        sum += current[(y * cur_w + first + j) * 3u64 + c].to_i64() * row.weights[j]
+                    }
+                    next[(y * out_w + x) * 3u64 + c] = svg_clip8(sum)
+                }
+            }
+        }
+        current = next
+        cur_w = out_w
+    }
+    if out_h != height {
+        let coeffs = svg_pil_coefficients(height, out_h)
+        let next = svg_zeros_u8(cur_w * out_h * 3u64)
+        for y in 0..out_h {
+            let row = coeffs[y]
+            let first = row.first
+            let nw = row.weights.len()
+            for x in 0..cur_w {
+                for c in 0..3u64 {
+                    let sum = 1i64 << 21i64
+                    for j in 0..nw {
+                        sum += current[((first + j) * cur_w + x) * 3u64 + c].to_i64() * row.weights[j]
+                    }
+                    next[(y * cur_w + x) * 3u64 + c] = svg_clip8(sum)
+                }
+            }
+        }
+        current = next
+    }
+    current
+}
+
+/// PIL ImageOps.pad(..., method=BICUBIC, color=...): resize then center on a side x side canvas.
+pub fn svg_pad_bicubic(rgb: [u8], width: u64, height: u64, side: u64, color: [u8; 3]) -> Vec<u8> {
+    let geom = svg_pad_geometry(width, height, side)
+    let w = geom.0
+    let h = geom.1
+    let left = geom.2
+    let top = geom.3
+    let resized = if w == width && h == height {
+        rgb.to_vec()
+    } else {
+        svg_resize_rgb_bicubic(rgb, width, height, w, h)
+    }
+    let out = Vec.with_capacity<u8>(side * side * 3u64)
+    for _ in 0..side * side {
+        out.push(color[0])
+        out.push(color[1])
+        out.push(color[2])
+    }
+    for y in 0..h {
+        let dst = ((top + y) * side + left) * 3u64
+        let src = y * w * 3u64
+        for k in 0..w * 3u64 {
+            out[dst + k] = resized[src + k]
+        }
+    }
+    out
+}
+
+/// Round an f32 to BF16 (round-to-nearest-even) and widen back to f32, like astype(BFloat16).astype(Float32).
+pub fn svg_bf16_round_f32(x: f32) -> f32 {
+    let bits = x.to_bits()
+    let exp = (bits >> 23u32) & 0xFFu32
+    let frac = bits & 0x7FFFFFu32
+    let out: u32 = if exp == 0xFFu32 && frac != 0u32 {
+        (bits >> 16u32) | 0x0040u32
+    } else {
+        let lsb = (bits >> 16u32) & 1u32
+        let bias = 0x7FFFu32 + lsb
+        let rounded = (bits + bias) & 0xFFFF0000u32
+        rounded >> 16u32
+    }
+    std.f32.from_bits(out << 16u32)
+}
+
+/// Normalize padded RGB8 (x/255 - 0.5)/0.5 and round to BF16 like load_image in Rust.
+pub fn svg_normalize_rgb_bf16(padded_rgb: [u8]) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(padded_rgb.len())
+    for v in padded_rgb {
+        let x = (v.to_f32() / 255.0f32 - 0.5f32) / 0.5f32
+        out.push(svg_bf16_round_f32(x))
+    }
+    out
+}
+
+// ------------------------------------------------------------------ PPM input (P6 / P3)
+
+fn svg_ppm_skip(data: [u8], pos: u64) -> u64 {
+    let n = data.len()
+    let p = pos
+    while p < n {
+        let b = data[p]
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 12u8 {
+            p += 1u64
+        } else if b == 35u8 {
+            // '#' comment to end of line
+            while p < n && data[p] != 10u8 {
+                p += 1u64
+            }
+        } else {
+            break
+        }
+    }
+    p
+}
+
+fn svg_ppm_read_int(data: [u8], pos: u64) -> (u64, u64) fails { SvgError } {
+    let p = svg_ppm_skip(data, pos)
+    let n = data.len()
+    let begin = p
+    let value: u64 = 0u64
+    while p < n {
+        let b = data[p]
+        if b >= 48u8 && b <= 57u8 {
+            value = value * 10u64 + (b - 48u8).to_u64()
+            p += 1u64
+        } else {
+            break
+        }
+    }
+    if p == begin {
+        fail SvgError { message: "invalid PPM header" }
+    }
+    (value, p)
+}
+
+/// Decode binary P6 or ASCII P3 PPM with maxval 255 into (width, height, RGB8).
+pub fn svg_decode_ppm(data: [u8]) -> (u64, u64, Vec<u8>) fails { SvgError } {
+    let pos0: u64 = 0u64
+    let pos = svg_ppm_skip(data, pos0)
+    if pos + 2u64 > data.len() || data[pos] != 80u8 {
+        fail SvgError { message: "unsupported image format (expected P6/P3 PPM)" }
+    }
+    let kind = data[pos + 1u64]
+    if kind != 54u8 && kind != 51u8 {
+        fail SvgError { message: "unsupported PPM magic (expected P6 or P3)" }
+    }
+    pos += 2u64
+    let wres = svg_ppm_read_int(data, pos)?
+    let hres = svg_ppm_read_int(data, wres.1)?
+    let mres = svg_ppm_read_int(data, hres.1)?
+    let width = wres.0
+    let height = hres.0
+    let maxval = mres.0
+    pos = mres.1
+    if width == 0u64 || height == 0u64 || maxval != 255u64 {
+        fail SvgError { message: "unsupported PPM dimensions or maxval (expected maxval 255)" }
+    }
+    if width > 65536u64 || height > 65536u64 || width * height > 16777216u64 {
+        fail SvgError { message: "PPM exceeds the 4096 x 4096 image budget" }
+    }
+    let count = width * height * 3u64
+    let out = Vec.with_capacity<u8>(count)
+    if kind == 54u8 {
+        // Binary P6: exactly one whitespace byte separates maxval from raster.
+        if pos >= data.len() {
+            fail SvgError { message: "truncated PPM raster" }
+        }
+        if data[pos] == 13u8 && pos + 1u64 < data.len() && data[pos + 1u64] == 10u8 {
+            pos += 2u64
+        } else {
+            pos += 1u64
+        }
+        if data.len() - pos < count {
+            fail SvgError { message: "truncated PPM raster" }
+        }
+        for i in 0..count {
+            out.push(data[pos + i])
+        }
+    } else {
+        pos = svg_ppm_skip(data, pos)
+        for _ in 0..count {
+            let r = svg_ppm_read_int(data, pos)?
+            if r.0 > 255u64 {
+                fail SvgError { message: "PPM sample out of range" }
+            }
+            out.push(r.0.to_u8())
+            pos = r.1
+        }
+    }
+    (width, height, out)
+}

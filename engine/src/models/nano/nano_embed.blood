@@ -1,0 +1,208 @@
+/// Mistral 5 Nano (NemoChonk) EXL3-SC token embedding decoder.
+///
+/// Decodes one embedding row from the rotated trellis table
+/// `embed_tokens.trellis` (I16 [262144, 1164]) and its Hadamard signs
+/// `embed_tokens.signs` (F16 [12, 256]) into the initial wide-residual state
+/// `streams` (FP32 [3, 3072], each of the three rows equal to the row).
+///
+/// Both installed Nano checkpoints (WynnD QAD and turboderp, EXL3 2.12 bpw)
+/// store byte-identical embedding tensors; only their safetensors shard
+/// offsets differ, so the same decoder serves both.
+///
+/// Layout (ExLlamaV3 TableEmbedding / ngram_codec dequant_rows): the hidden
+/// size 3072 is 12 groups of 256 positions. Each group is a ring of 97
+/// little-endian I16 words: word 0 is an F16 scale, words 1..96 hold 256
+/// 6-bit symbols packed consecutively (a ring wrap reads word 0 of the
+/// stream again). Position i decodes the low 16 bits of the symbols stacked
+/// at i, i-1 and i-2 (6 bits each, bit 0 first) through the EXL3 mul1
+/// codebook, multiplies by the scale, applies the unnormalised 256-point
+/// Walsh-Hadamard butterfly in FP32, multiplies by 1/sqrt(256) and the
+/// position's sign, and rounds to F16 before widening to FP32. The explicit
+/// conversions retain subnormal embedding values.
+namespace lfm3
+
+const NANO_EMBED_VOCAB: u64 = 262144u64
+const NANO_EMBED_HIDDEN: u64 = 3072u64
+const NANO_EMBED_GROUPS: u64 = 12u64
+const NANO_EMBED_GROUP: u64 = 256u64
+const NANO_EMBED_RING_WORDS: u64 = 97u64
+const NANO_EMBED_ROW_WORDS: u64 = 1164u64
+const NANO_EMBED_TRELLIS_BYTES: u64 = NANO_EMBED_VOCAB * NANO_EMBED_ROW_WORDS * 2u64
+const NANO_EMBED_SIGNS_BYTES: u64 = NANO_EMBED_GROUPS * NANO_EMBED_GROUP * 2u64
+const NANO_EMBED_STREAMS_BYTES: u64 = 3u64 * NANO_EMBED_HIDDEN * 4u64
+
+const NANO_EMBED_MSL: str = """
+#include <metal_stdlib>
+using namespace metal;
+
+// Exact IEEE binary16 -> binary32 widening (finite and infinite inputs).
+inline float ne_half_to_f32(uint h) {
+    const uint sign = (h & 0x8000u) << 16u;
+    const uint exp = (h >> 10u) & 0x1fu;
+    const uint mant = h & 0x3ffu;
+    if (exp == 0u) {
+        if (mant == 0u) return as_type<float>(sign);
+        uint m = mant;
+        uint e = 113u;
+        while ((m & 0x400u) == 0u) {
+            m <<= 1u;
+            e -= 1u;
+        }
+        return as_type<float>(sign | (e << 23u) | ((m & 0x3ffu) << 13u));
+    }
+    if (exp == 31u) return as_type<float>(sign | 0x7f800000u | (mant << 13u));
+    return as_type<float>(sign | ((exp + 112u) << 23u) | (mant << 13u));
+}
+
+// Exact binary32 -> binary16 round-to-nearest-even, including subnormals.
+inline uint ne_f32_to_half(float x) {
+    const uint u = as_type<uint>(x);
+    const uint sign = (u >> 16u) & 0x8000u;
+    const uint mag = u & 0x7fffffffu;
+    if (mag >= 0x7f800000u) {
+        if (mag > 0x7f800000u) return sign | 0x7e00u;
+        return sign | 0x7c00u;
+    }
+    const uint exp = mag >> 23u;
+    const uint mant = mag & 0x7fffffu;
+    if (exp > 112u) {
+        const uint m = (mant + 0x0fffu + ((mant >> 13u) & 1u)) >> 13u;
+        uint h = ((exp - 112u) << 10u) + m;
+        if (h >= 0x7c00u) h = 0x7c00u;
+        return sign | h;
+    }
+    if (exp < 102u) return sign;
+    const uint sig = 0x800000u | mant;
+    const uint shift = 126u - exp;
+    uint q = sig >> shift;
+    const uint rem = sig & ((1u << shift) - 1u);
+    const uint halfbit = 1u << (shift - 1u);
+    if (rem > halfbit || (rem == halfbit && (q & 1u) != 0u)) q += 1u;
+    return sign | q;
+}
+
+// 6-bit symbol i of a 96-word group stream; the ring wraps at both ends.
+inline uint ne_symbol(device const ushort* stream, uint i) {
+    const uint bit = i * 6u;
+    const uint w = bit >> 4u;
+    const uint w1 = (w == 95u) ? 0u : (w + 1u);
+    const uint window = uint(stream[w]) | (uint(stream[w1]) << 16);
+    return (window >> (bit & 15u)) & 63u;
+}
+
+// EXL3 mul1 codebook: 16-bit state -> F16 codeword widened to FP32.
+// The FP32 sum reproduces the reference F64 product+add and F16 rounding
+// for every possible sum (0x6400..0x67fc).
+inline float ne_mul1(uint state) {
+    const uint bits = state * 0x83dcd12du;
+    const uint sum = 0x6400u + (bits & 255u) + ((bits >> 8u) & 255u)
+        + ((bits >> 16u) & 255u) + (bits >> 24u);
+    // sum is in 0x6400..0x67fc (normal half, exponent 25), so the exact
+    // binary32 widening is (sum << 13) + (112 << 23).
+    const float h = as_type<float>((sum << 13u) + 0x38000000u);
+    const float inv = as_type<float>(0x3bddc000u);
+    const float bias = as_type<float>(0xc1262000u);
+    return ne_half_to_f32(ne_f32_to_half(h * inv + bias));
+}
+
+// One threadgroup of 256 threads per hidden group (12 groups in x).
+// Butterfly stages 1..16 pair lanes inside each 32-lane warp with
+// simd_shuffle_xor; stages 32/64/128 exchange through two ping-pong
+// threadgroup buffers (three barriers total instead of sixteen).
+kernel void nano_embed_decode(
+    device const ushort* trellis [[buffer(0)]],
+    device const ushort* signs [[buffer(1)]],
+    device float* streams [[buffer(2)]],
+    constant uint* params [[buffer(3)]],
+    uint g [[threadgroup_position_in_grid]],
+    uint i [[thread_index_in_threadgroup]]) {
+    if (g >= 12u || i >= 256u) return;
+    const ulong base = ulong(params[0]) * 1164ul + ulong(g) * 97ul;
+    const float scale = ne_half_to_f32(uint(trellis[base]));
+    device const ushort* stream = trellis + base + 1ul;
+    const uint state = (ne_symbol(stream, i)
+        | (ne_symbol(stream, (i + 255u) & 255u) << 6u)
+        | (ne_symbol(stream, (i + 254u) & 255u) << 12u)) & 0xffffu;
+    threadgroup float buf_a[256];
+    threadgroup float buf_b[256];
+    float v = ne_mul1(state) * scale;
+    for (uint h = 1u; h < 32u; h <<= 1u) {
+        const float peer = simd_shuffle_xor(v, ushort(h));
+        v = (i & h) ? (peer - v) : (v + peer);
+    }
+    buf_a[i] = v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    v = (i & 32u) ? (buf_a[i ^ 32u] - v) : (v + buf_a[i ^ 32u]);
+    buf_b[i] = v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    v = (i & 64u) ? (buf_b[i ^ 64u] - v) : (v + buf_b[i ^ 64u]);
+    buf_a[i] = v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    v = (i & 128u) ? (buf_a[i ^ 128u] - v) : (v + buf_a[i ^ 128u]);
+    const uint out = g * 256u + i;
+    const float y = ne_half_to_f32(ne_f32_to_half(
+        (v * 0.0625f) * ne_half_to_f32(uint(signs[out]))));
+    streams[out] = y;
+    streams[3072u + out] = y;
+    streams[6144u + out] = y;
+}
+"""
+
+/// Compiled Nano embedding decoder pipeline (one per device).
+pub struct NanoEmbed {
+    pipeline: metal.Pipeline,
+}
+
+/// Compile the embedding kernel with fast math disabled.
+pub fn NanoEmbed.new(dev: metal.Device) -> NanoEmbed needs { metal.MetalSys } fails { metal.Error } {
+    let opts = metal.CompileOptions.new()
+    defer opts.close()
+    opts.set_fast_math(false)
+    let lib = dev.new_library_with_options(NANO_EMBED_MSL, opts)?
+    defer lib.close()
+    let f = lib.new_function("nano_embed_decode")?
+    defer f.close()
+    let pipeline = dev.new_pipeline(f)?
+    if pipeline.max_threads() < NANO_EMBED_GROUP {
+        pipeline.close()
+        fail metal.Error { message: "lfm3: NanoEmbed requires 256 threads per threadgroup" }
+    }
+    NanoEmbed { pipeline }
+}
+
+/// Release the pipeline. Close only after queued work using it has completed.
+pub fn NanoEmbed.close(move e: NanoEmbed) needs { metal.MetalSys } {
+    e.pipeline.close()
+}
+
+/// Append the embedding decode for `token` to `enc`: `trellis` is the whole
+/// I16 [262144, 1164] table, `signs` the F16 [12, 256] table, and `streams`
+/// the FP32 [3, 3072] wide-residual output (all three rows identical).
+/// Ends with a buffer memory barrier so later dispatches can read `streams`.
+pub fn NanoEmbed.encode(
+    e: NanoEmbed,
+    enc: metal.Encoder,
+    trellis: metal.Buffer,
+    signs: metal.Buffer,
+    streams: metal.Buffer,
+    token: u64,
+) needs { metal.MetalSys } fails { metal.Error } {
+    if token >= NANO_EMBED_VOCAB {
+        fail metal.Error { message: "lfm3: NanoEmbed token out of range" }
+    }
+    if trellis.length() != NANO_EMBED_TRELLIS_BYTES {
+        fail metal.Error { message: "lfm3: NanoEmbed trellis must be I16 [262144, 1164]" }
+    }
+    if signs.length() != NANO_EMBED_SIGNS_BYTES {
+        fail metal.Error { message: "lfm3: NanoEmbed signs must be F16 [12, 256]" }
+    }
+    if streams.length() < NANO_EMBED_STREAMS_BYTES {
+        fail metal.Error { message: "lfm3: NanoEmbed streams must hold FP32 [3, 3072]" }
+    }
+    enc.set_pipeline(e.pipeline)?
+    enc.set_buffers(0u64, [trellis.at(0u64), signs.at(0u64), streams.at(0u64)])?
+    let params: [u32; 2] = [token.to_u32(), 0u32]
+    enc.set_u32s(3u64, params)?
+    enc.dispatch(NANO_EMBED_GROUPS, 1u64, 1u64, NANO_EMBED_GROUP, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+}

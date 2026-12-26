@@ -1687,22 +1687,46 @@ pub fn Q4Mtp.capture_prefill_hidden(mut mt: Q4Mtp, m: Q4Model, ids: [u32], start
     mt.has_hidden = true
 }
 
-/// One complete greedy speculative decode cycle: draft `width` tokens (via prompt
+priv fn q4mtp_accept_row(proposals: [u32], row: u64, id: u32) -> bool {
+    row < proposals.len() && id == proposals[row] && !nb_is_eos("qwen4_moe", id)
+}
+
+// Draw only until the first mismatch. Later rows were conditioned on a
+// rejected proposal, so sampling them would corrupt both the RNG and history.
+priv fn q4mtp_sample_rows(mt: Q4Mtp, proposals: [u32], mut history: Vec<u32>, prompt_len: u64,
+    mut draw: TargetDraw) -> Vec<u32> needs { metal.MetalSys } fails { metal.Error } {
+    let n = history.len()
+    let picks = Vec.with_capacity<u32>(1u64 + proposals.len())
+    let logits = Vec.filled<f32>(Q4MD_VOCAB, 0.0f32)
+    for row in 0..proposals.len() + 1u64 {
+        let dst = logits.slice_mut(0u64, Q4MD_VOCAB)
+        mt.verify_logits.read_f32(row * Q4MD_VOCAB, mut dst)?
+        let id = target_pick(mut draw, mut logits, history[prompt_len..])?
+        picks.push(id)
+        if !q4mtp_accept_row(proposals, row, id) { break }
+        history.push(id)
+    }
+    history.truncate(n)
+    picks
+}
+
+/// One complete speculative decode cycle: draft `width` tokens (via prompt
 /// lookup or MTP head with Q4M-EVICT confidence truncation), verify `[anchor, drafts...]`
 /// in one trunk pass, commit accepted prefix + bonus token.
-pub fn Q4Mtp.cycle(mut mt: Q4Mtp, mut m: Q4Model, anchor: u32, max_emit: u64, history: [u32]) -> Vec<u32>
+fn Q4Mtp.cycle(mut mt: Q4Mtp, mut m: Q4Model, anchor: u32, max_emit: u64, mut history: Vec<u32>, prompt_len: u64, mut draw: TargetDraw) -> Vec<u32>
     needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, metal.MetalSys } fails { metal.Error } {
     let remaining = if m.capacity > m.pos { m.capacity - m.pos } else { 0u64 }
     let width = mt.depth
     if max_emit < width + 1u64 { width = if max_emit > 1u64 { max_emit - 1u64 } else { 0u64 } }
     if remaining < width + 1u64 { width = if remaining > 1u64 { remaining - 1u64 } else { 0u64 } }
     if width == 0u64 || !mt.has_hidden || mt.pos + 1u64 != m.pos {
-        let logits = m.step(anchor, true)?
-        let best = 0u32
-        let best_v = logits[0]
-        for i in 1..logits.len() {
-            if logits[i] > best_v { best_v = logits[i]; best = i.to_u32() }
+        // Keep the draft and trunk aligned for a cached next turn even when
+        // this turn has room for only the final ordinary token.
+        if mt.has_hidden && mt.pos + 1u64 == m.pos {
+            mt.extend_one(m, mt.last_hidden, 0u64, anchor)?
         }
+        let logits = m.step(anchor, true)?
+        let best = target_pick(mut draw, mut logits, history[prompt_len..])?
         let cb = mt.queue.new_command_buffer()?
         defer cb.close()
         let bl = cb.blit_encoder()?
@@ -1716,7 +1740,7 @@ pub fn Q4Mtp.cycle(mut mt: Q4Mtp, mut m: Q4Model, anchor: u32, max_emit: u64, hi
 
     let t_d0 = std.perf.now_ns()
     // 1a. Try prompt lookup first (zero MTP head compute on repeated code/text spans).
-    let proposals = if mt.lookup { q4mtp_prompt_lookup(history, anchor, width) } else { Vec.new<u32>() }
+    let proposals = if mt.lookup { q4mtp_prompt_lookup(history.view_of(), anchor, width) } else { Vec.new<u32>() }
     let used_lookup = proposals.len() > 0u64
     if used_lookup {
         mt.lookup_hits += 1u64
@@ -1784,11 +1808,7 @@ pub fn Q4Mtp.cycle(mut mt: Q4Mtp, mut m: Q4Model, anchor: u32, max_emit: u64, hi
 
     if width == 0u64 {
         let logits = m.step(anchor, true)?
-        let best = 0u32
-        let best_v = logits[0]
-        for i in 1..logits.len() {
-            if logits[i] > best_v { best_v = logits[i]; best = i.to_u32() }
-        }
+        let best = target_pick(mut draw, mut logits, history[prompt_len..])?
         let cb = mt.queue.new_command_buffer()?
         defer cb.close()
         let bl = cb.blit_encoder()?
@@ -1808,9 +1828,12 @@ pub fn Q4Mtp.cycle(mut mt: Q4Mtp, mut m: Q4Model, anchor: u32, max_emit: u64, hi
     for p in proposals { ver.push(p) }
     let base_pos = m.pos
     let (greedy, ple_prevs, ple_curs) = q4mtp_verify_rows(mut m, mut mt, ver.view_of())?
+    let picks = if sampling_mode(draw.settings) is .Greedy { move greedy } else {
+        q4mtp_sample_rows(mt, proposals.view_of(), mut history, prompt_len, mut draw)?
+    }
     let t_c0 = std.perf.now_ns()
     let accepted = 0u64
-    while accepted < width && proposals[accepted] == greedy[accepted] {
+    while accepted + 1u64 < picks.len() && q4mtp_accept_row(proposals.view_of(), accepted, picks[accepted]) {
         accepted += 1u64
     }
     let retained = 1u64 + accepted
@@ -1835,6 +1858,6 @@ pub fn Q4Mtp.cycle(mut mt: Q4Mtp, mut m: Q4Model, anchor: u32, max_emit: u64, hi
     mt.accepted += accepted
     let out = Vec.with_capacity<u32>(retained)
     for i in 0..accepted { out.push(proposals[i]) }
-    out.push(greedy[accepted])
+    out.push(picks[accepted])
     out
 }

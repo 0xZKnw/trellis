@@ -396,27 +396,32 @@ priv struct RankDecision {
 // For bounded top-k, penalties and ranking run directly after the vocabulary
 // projection. The host samples only the surviving scores, in descending order.
 // Rank one is deterministic and consumes no RNG draw.
-priv fn sample_ranked_token(ids: [u32], scores: [f32], options: sampling.Options, mut rng: sampling.Rng) -> u32
-    fails { sampling.Error } {
-    if ids.len() == 0 || ids.len() != scores.len() {
-        fail sampling.Error { message: "ranked candidates must be nonempty and aligned" }
+priv fn sample_ranked_token(ids: [u32], scores: [f32], mut rng: TargetDraw) -> u32
+    fails { metal.Error } {
+    if ids.len() == 0 || ids.len() != scores.len() || ids.len() > 128u64 {
+        fail metal.Error { message: "ranked candidates must be nonempty and aligned" }
     }
-    if ids.len() == 1 {
-        return ids[0]
+    if ids.len() == 1 { return ids[0] }
+    // GPU readback is score-ordered. Reindex by token before the draw, so
+    // exact and bounded paths use identical cumulative probability order.
+    let sorted = Vec.with_capacity<NbCand>(ids.len())
+    for i in 0..ids.len() { sorted.push(NbCand { token: ids[i], score: scores[i].to_f64() }) }
+    sorted.sort_unstable_by { a, b =>
+        if a.token < b.token { std.Ordering.Less }
+        else if a.token > b.token { std.Ordering.Greater }
+        else { std.Ordering.Equal }
     }
-    let filtered = sampling.Options { temperature: options.temperature, top_p: options.top_p, min_p: options.min_p }
-    let index = sampling.sample_with_rng(scores, filtered, mut rng)?
-    if index.to_u64() >= ids.len() {
-        fail sampling.Error { message: "sampled rank index is out of range" }
-    }
-    ids[index.to_u64()]
+    let row = Vec.with_capacity<f32>(ids.len())
+    for c in sorted { row.push(c.score.to_f32()) }
+    let index = target_pick(mut rng, mut row, [])?
+    sorted[index.to_u64()].token
 }
 
 // Compare one target draw against the draft proposal. A mismatch emits the
 // target token and ends the block; a bonus row (no proposal) always ends it.
-priv fn ranked_decision(ids: [u32], scores: [f32], options: sampling.Options, mut rng: sampling.Rng, proposed: Option<u32>)
-    -> RankDecision fails { sampling.Error } {
-    let token = sample_ranked_token(ids, scores, options, mut rng)?
+priv fn ranked_decision(ids: [u32], scores: [f32], mut rng: TargetDraw, proposed: Option<u32>)
+    -> RankDecision fails { metal.Error } {
+    let token = sample_ranked_token(ids, scores, mut rng)?
     match proposed {
         .Some(want) => {
             let matched = token == want
@@ -485,18 +490,15 @@ priv fn sample_logits_full_freq(
     sampling.sample_filtered_with_rng(logits.view_of(), options, recent, [], mut rng)?
 }
 
-priv fn choose_token(model: Model, mut logits: Vec<f32>, mode: Output, settings: TurnOptions, mut rng: sampling.Rng) -> u32
-    needs { metal.MetalSys } fails { metal.Error, sampling.Error } {
+priv fn choose_token(model: Model, mut logits: Vec<f32>, mode: Output, mut rng: TargetDraw) -> u32
+    needs { metal.MetalSys } fails { metal.Error } {
     if mode == .Greedy { return model.selector.read()? }
-    let opts = settings.sampling_options
     if mode is .Ranked { k, .. } {
         let ranked = model.ranker.read(k)?
-        return sample_ranked_token(ranked.ids.view_of(), ranked.scores.view_of(), opts, mut rng)?
+        return sample_ranked_token(ranked.ids.view_of(), ranked.scores.view_of(), mut rng)?
     }
-    let count = model.history.len()
-    let start = if count > 20 { count - 20 } else { 0u64 }
-    let recent = model.history[start..count]
-    sample_logits_full_freq(mut logits, opts, recent, model.history.view_of(), settings.presence, settings.frequency, mut rng)?
+    let start = rng.prompt_len
+    target_pick(mut rng, mut logits, model.history[start..])?
 }
 
 priv fn turn_event(kind: str, rid: str) -> std.json.ObjectBuilder {
@@ -515,7 +517,39 @@ priv fn send_delta(rid: str, text: str, mut answer: str) needs { std.sys.Stdio }
     bridge_send(delta.finish())?
 }
 
-priv fn bridge_generate(mut model: Model, tokenizer: tokenizers.Tokenizer, request: std.json.Value, capacity: u64, watcher: std.sys.SignalWatcher)
+/// Legacy private bridge clients send neither field and own their process.
+/// Explicit owners use a disjoint namespace, including the HTTP adapter.
+priv fn lfm3_cache_owner(request: std.json.Value) -> str fails { CliError } {
+    if request.get_view("reuse_prompt_cache") is .None && request.get_view("conversation_id") is .None {
+        return "private"
+    }
+    let id = nb_cache_owner(request)?
+    if id.is_empty() { "".clone() } else { "conversation:$id" }
+}
+
+/// A loaded draft stays resident when set_dflash switches it off. A request
+/// override lasts for one turn, including an override of the proposal width.
+priv fn lfm3_turn_draft(request: std.json.Value, loaded: bool, enabled: bool, width: u64) -> (bool, u64) fails { CliError } {
+    let use_draft = enabled
+    let proposal_width = width
+    if request.get_view("dflash2") is .Some(flag) {
+        let .Some(on) = flag.as_bool() else { fail CliError { message: "dflash2 must be a boolean" } }
+        use_draft = on
+    }
+    if request.get_view("lfm3_dflash_width") is .Some(w) {
+        let .Some(n) = w.as_u64() else { fail CliError { message: "lfm3_dflash_width must be an integer" } }
+        if n < 1u64 || n > MAX_DRAFT_WIDTH { fail CliError { message: "lfm3_dflash_width must be in 1..15" } }
+        if !use_draft && request.get_view("dflash2") is .Some(_) {
+            fail CliError { message: "lfm3_dflash_width conflicts with dflash2:false" }
+        }
+        use_draft = true
+        proposal_width = n
+    }
+    if use_draft && !loaded { fail CliError { message: "start the bridge with --dflash2 DIR first" } }
+    (use_draft, proposal_width)
+}
+
+priv fn bridge_generate(mut model: Model, tokenizer: tokenizers.Tokenizer, request: std.json.Value, capacity: u64, watcher: std.sys.SignalWatcher, dflash_enabled: bool, width: u64)
     needs { std.sys.Stdio, metal.MetalSys, std.sys.Signals } fails { CliError, metal.Error, tokenizers.Error, std.sys.IoError, sampling.Error } {
     let begin = std.perf.now_ns()
     let rid = req_string(request, "request_id")?
@@ -548,21 +582,21 @@ priv fn bridge_generate(mut model: Model, tokenizer: tokenizers.Tokenizer, reque
     if ids.len() >= capacity { fail CliError { message: "prompt fills the available context" } }
     let settings = turn_options(request, capacity - ids.len())?
     let budget = make_budget(ids.len(), settings.limit, capacity)?
-    let mode = if json_constrained { Output.Logits } else { sampling_mode(settings) }
+    let mode = if json_constrained { Output.Logits } else { target_mode(settings) }
     let logit_bias = turn_logit_bias(request, CLI_VOCAB_SIZE)?
     if !logit_bias.is_empty() { mode = Output.Logits }
-    let enabled = model.speculation is .Some(_)
-    if request.get_view("dflash2") is .Some(flag) {
-        let .Some(on) = flag.as_bool() else { fail CliError { message: "dflash2 must be a boolean" } }
-        if on && !enabled { fail CliError { message: "start the bridge with --dflash2 DIR first" } }
-        enabled = on
+    let (enabled, turn_width) = lfm3_turn_draft(request, model.speculation is .Some(_), dflash_enabled, width)?
+    match move model.speculation {
+        .Some(sp) => { sp.width = turn_width; model.speculation = .Some(sp) },
+        .None => { model.speculation = .None },
     }
-    let drafting = enabled && !json_constrained && logit_bias.is_empty() && settings.frequency == 0.0f32 && ids.len() < DRAFT_CONTEXT && settings.limit > 2
+    let drafting = enabled && !json_constrained && logit_bias.is_empty() && ids.len() < DRAFT_CONTEXT && settings.limit > 2
     if drafting && !model.drafting { model.valid = false }
     model.drafting = drafting
     model.counters = DraftCounters {}
-    let rng = sampling.Rng.seeded(settings.seed)
-    let sampled_draws = if mode is .Ranked { k, .. } { k > 1 } else { mode == .Logits }
+    let rng = TargetDraw.new(settings)
+    rng.prompt_len = ids.len()
+    let sampled_draws = settings.sampling_options.temperature > 0.0f32 && settings.sampling_options.top_k != 1u32
     let decoder = tokenizers.Decoder.new()
     let raw_answer = ""
     let emitted_answer = ""
@@ -589,7 +623,7 @@ priv fn bridge_generate(mut model: Model, tokenizer: tokenizers.Tokenizer, reque
     let last = prefill_end
     let pending: Vec<u32> = []
     let cursor: u64 = 0
-    let block_rng_start = sampling.Rng.seeded(0)
+    let block_rng_start = rng
     let block_rng_active = false
     let emitted = Vec.new<u32>()
     while !budget.done() {
@@ -608,7 +642,7 @@ priv fn bridge_generate(mut model: Model, tokenizer: tokenizers.Tokenizer, reque
             json_pick_constrained_token_lfm3(logits.view_of(), tokenizer, raw_answer, json_require_obj, json_schema.clone(), CLI_EOS_ID)
         } else {
             if !logit_bias.is_empty() { apply_logit_bias(mut logits, logit_bias.view_of()) }
-            choose_token(model, mut logits, mode, settings, mut rng)?
+            choose_token(model, mut logits, mode, mut rng)?
         }
         emitted.push(id)
         last = std.perf.now_ns()
@@ -628,7 +662,7 @@ priv fn bridge_generate(mut model: Model, tokenizer: tokenizers.Tokenizer, reque
                     rng = block_rng_start
                     let draws: u64 = 0
                     while draws < cursor {
-                        let _ = rng.next_unit()
+                        let _ = target_uniform(mut rng)
                         draws += 1
                     }
                 }
@@ -644,7 +678,7 @@ priv fn bridge_generate(mut model: Model, tokenizer: tokenizers.Tokenizer, reque
                 } else {
                     block_rng_start = rng
                     block_rng_active = false
-                    pending = sampled_block(mut model, id, settings.limit - budget.count(), mode, settings, mut rng)?
+                    pending = verify_block(mut model, id, settings.limit - budget.count(), mode, mut rng)?
                     cursor = 0
                     if pending.len() == 0 {
                         logits = model.forward([id], mode)?
@@ -665,6 +699,9 @@ priv fn bridge_generate(mut model: Model, tokenizer: tokenizers.Tokenizer, reque
     raw_answer.push(tail2)
     send_delta(rid, tsf.feed(tail2), mut emitted_answer)?
     send_delta(rid, tsf.finish(), mut emitted_answer)?
+    if json_constrained && !json_output_valid(raw_answer, json_require_obj, json_schema) {
+        fail CliError { message: "incomplete or invalid structured JSON output" }
+    }
     let parsed_raw = if has_tools {
         parse_tool_calls_for_arch("lfm3", raw_answer)
     } else {
@@ -695,6 +732,8 @@ priv fn bridge_generate(mut model: Model, tokenizer: tokenizers.Tokenizer, reque
     stats.push("prefill_tps", std.json.Value.from_f64(prefill))
     stats.push("decode_tps", std.json.Value.from_f64(decode))
     stats.push("dflash_blocks", std.json.Value.from_u64(model.counters.blocks))
+    stats.push("dflash_active", bridge_json_bool(drafting))
+    stats.push("lfm3_dflash_width", std.json.Value.from_u64(if drafting { turn_width } else { 0u64 }))
     stats.push("dflash_proposed", std.json.Value.from_u64(model.counters.proposed))
     stats.push("dflash_accepted", std.json.Value.from_u64(model.counters.accepted))
     let complete = turn_event("complete", rid)

@@ -6,7 +6,10 @@ namespace lfm3
 
 const DRAFT_CONTEXT: u64 = 32768
 const DEFAULT_DRAFT_WIDTH: u64 = 3
-const MAX_DRAFT_WIDTH: u64 = WT_CONV_WIDTH - 1
+const MAX_DRAFT_WIDTH: u64 = DF_MAX_WIDTH
+// A proposal can span several verification batches. A batch cannot write
+// the same ring slot twice before its acceptance boundary is known.
+const MAX_VERIFY_ROWS: u64 = WT_CONV_WIDTH
 
 @derive(Copy)
 priv struct DraftCounters {
@@ -44,7 +47,7 @@ priv fn close_speculation(move s: Speculation) needs { metal.MetalSys } {
 priv fn load_speculation(dev: metal.Device, dir: str, capacity: u64, width: u64, head: metal.Buffer) -> Speculation
     needs { metal.MetalSys, std.sys.Fs, std.sys.Env } fails { metal.Error } {
     if width == 0 || width > MAX_DRAFT_WIDTH {
-        fail metal.Error { message: "expected 1..6 DFlash2 proposals" }
+        fail metal.Error { message: "expected 1..15 DFlash2 proposals" }
     }
     let draft = Draft.load(dev, dir, head, if capacity < DRAFT_CONTEXT { capacity } else { DRAFT_CONTEXT })?
     errdefer draft.close()
@@ -66,7 +69,7 @@ kernel void capture_hidden(device const float4 *x [[buffer(0)]],
     errdefer copy.close()
     let backup = dev.new_buffer(WT_CONV_WIDTH * (CONV_LAYERS * HIDDEN + 10 * KV_DIM) * 4)?
     errdefer backup.close()
-    let max_rows = MAX_DRAFT_WIDTH + 1
+    let max_rows = MAX_VERIFY_ROWS
     let scores = dev.new_buffer(max_rows * MODEL_VOCAB_SIZE * 4)?
     errdefer scores.close()
     let readers = Vec.with_capacity<sampling_metal.Greedy>(max_rows)
@@ -86,7 +89,7 @@ priv fn capture_tap(s: Speculation, enc: metal.Encoder, x: metal.Buffer, plane: 
     enc.memory_barrier(.Buffers)?
 }
 
-// Each block has at most seven inputs, so no ring slot is written twice.
+// Each verification batch has at most seven inputs, so no ring slot is written twice.
 // The rollback copies just the suffix, splitting a wrap into two blits.
 priv fn ring_copy(blit: metal.Blit, ring: metal.Buffer, backup: metal.Buffer, base: u64,
     stride: u64, size: u64, pos: u64, skip: u64, count: u64, restore: bool)
@@ -107,6 +110,7 @@ priv fn ring_copy(blit: metal.Blit, ring: metal.Buffer, backup: metal.Buffer, ba
 
 priv fn Speculation.rings(s: Speculation, cb: metal.CommandBuffer, m: Model, skip: u64, count: u64)
     needs { metal.MetalSys } fails { metal.Error } {
+    if skip > count || count > MAX_VERIFY_ROWS { fail metal.Error { message: "invalid DFlash2 ring range" } }
     if skip == count { return }
     let blit = cb.blit_encoder()?
     defer blit.close()
@@ -131,23 +135,16 @@ priv fn proposal_count(pos: u64, remaining: u64, width: u64) -> u64 {
     if n < DRAFT_CONTEXT - pos { n } else { DRAFT_CONTEXT - pos - 1 }
 }
 
-priv fn Speculation.verify(s: Speculation, m: Model, anchor: u32, width: u64) -> Vec<u32>
+priv fn Speculation.verify(s: Speculation, m: Model, tokens: [u32]) -> Vec<u32>
     needs { metal.MetalSys } fails { metal.Error } {
-    let proposed = s.draft.propose(m.queue, m.bundle.embedding, anchor, m.pos, width)?
-    if proposed.len() != width { fail metal.Error { message: "wrong DFlash2 proposal count" } }
-    let tokens = Vec.with_capacity<u32>(width + 1)
-    tokens.push(anchor)
-    for id in proposed {
-        if id.to_u64() >= MODEL_VOCAB_SIZE { fail metal.Error { message: "invalid DFlash2 proposal" } }
-        tokens.push(id)
-    }
+    let width = tokens.len() - 1u64
     let rows = tokens.len()
     let cb = m.queue.new_command_buffer()?
     defer cb.close()
     s.rings(cb, m, 0, rows)?
     let enc = cb.compute_encoder()?
     defer enc.close()
-    encode_rows(m, enc, tokens.view_of())?
+    encode_rows(m, enc, tokens)?
     m.ops.norm_batch(enc, m.x, m.bundle.embedding_norm, m.normed, rows)?
     if FastHead.has_mpp_batch(m.fast_head) {
         m.fast_head.encode_batch(enc, m.normed, m.bundle.lm_head, s.scores, rows)?
@@ -169,15 +166,7 @@ priv fn Speculation.verify(s: Speculation, m: Model, anchor: u32, width: u64) ->
     }
     // ids.len() equals the anchor plus accepted nonterminal proposals.
     // Full KV is append-only: a rejected suffix is simply unreachable.
-    let commit = m.queue.new_command_buffer()?
-    defer commit.close()
-    s.rings(commit, m, ids.len(), rows)?
-    let append = commit.compute_encoder()?
-    defer append.close()
-    s.draft.append(append, s.taps, m.pos, ids.len())?
-    append.end()?
-    commit.commit()?
-    commit.wait()?
+    s.commit_verified(m, ids.len(), rows)?
     ids
 }
 
@@ -224,37 +213,28 @@ priv fn Speculation.commit_verified(s: Speculation, m: Model, kept: u64, rows: u
 priv fn Speculation.verify_ranked(
     s: Speculation,
     m: Model,
-    anchor: u32,
-    width: u64,
+    tokens: [u32],
     k: u64,
     repetition: f32,
     presence: f32,
-    options: sampling.Options,
-    mut rng: sampling.Rng,
+    mut rng: TargetDraw,
 ) -> Vec<u32> needs { metal.MetalSys } fails { metal.Error, sampling.Error } {
     if k == 0 || k > 128u64 {
         fail metal.Error { message: "ranked DFlash2 verification requires k in 1..=128" }
     }
-    let proposed = s.draft.propose(m.queue, m.bundle.embedding, anchor, m.pos, width)?
-    if proposed.len() != width { fail metal.Error { message: "wrong DFlash2 proposal count" } }
-    let tokens = Vec.with_capacity<u32>(width + 1)
-    tokens.push(anchor)
-    for id in proposed {
-        if id.to_u64() >= MODEL_VOCAB_SIZE { fail metal.Error { message: "invalid DFlash2 proposal" } }
-        tokens.push(id)
-    }
+    let width = tokens.len() - 1u64
     let rows = tokens.len()
     let cb = m.queue.new_command_buffer()?
     defer cb.close()
     s.rings(cb, m, 0, rows)?
     let enc = cb.compute_encoder()?
     defer enc.close()
-    encode_rows(m, enc, tokens.view_of())?
+    encode_rows(m, enc, tokens)?
     m.ops.norm_batch(enc, m.x, m.bundle.embedding_norm, m.normed, rows)?
     // Exact FP16 head, bit-identical per row to sequential target Ops.head.
     m.ops.inner.head_batch(enc, m.normed, m.bundle.lm_head, s.scores, MODEL_VOCAB_SIZE, HIDDEN, rows)?
     for row in 0..rows {
-        let recent = recent_for_row(m.history.view_of(), m.pos, tokens.view_of(), row)
+        let recent = recent_for_row(m.history.view_of(), m.pos, tokens, row)
         m.ranker.encode_row(enc, s.scores, MODEL_VOCAB_SIZE, k, recent.view_of(), repetition, presence, row)?
     }
     enc.end()?
@@ -265,7 +245,7 @@ priv fn Speculation.verify_ranked(
     for row in 0..rows {
         let ranked = m.ranker.read_row(k, row)?
         let proposal: Option<u32> = if row < width { Option<u32>.Some(tokens[row + 1]) } else { Option<u32>.None }
-        let decision = ranked_decision(ranked.ids.view_of(), ranked.scores.view_of(), options, mut rng, proposal)?
+        let decision = ranked_decision(ranked.ids.view_of(), ranked.scores.view_of(), mut rng, proposal)?
         ids.push(decision.token)
         if decision.done { break }
     }
@@ -279,27 +259,17 @@ priv fn Speculation.verify_ranked(
 priv fn Speculation.verify_logits(
     s: Speculation,
     m: Model,
-    anchor: u32,
-    width: u64,
-    options: sampling.Options,
-    presence: f32,
-    mut rng: sampling.Rng,
+    tokens: [u32],
+    mut rng: TargetDraw,
 ) -> Vec<u32> needs { metal.MetalSys } fails { metal.Error, sampling.Error } {
-    let proposed = s.draft.propose(m.queue, m.bundle.embedding, anchor, m.pos, width)?
-    if proposed.len() != width { fail metal.Error { message: "wrong DFlash2 proposal count" } }
-    let tokens = Vec.with_capacity<u32>(width + 1)
-    tokens.push(anchor)
-    for id in proposed {
-        if id.to_u64() >= MODEL_VOCAB_SIZE { fail metal.Error { message: "invalid DFlash2 proposal" } }
-        tokens.push(id)
-    }
+    let width = tokens.len() - 1u64
     let rows = tokens.len()
     let cb = m.queue.new_command_buffer()?
     defer cb.close()
     s.rings(cb, m, 0, rows)?
     let enc = cb.compute_encoder()?
     defer enc.close()
-    encode_rows(m, enc, tokens.view_of())?
+    encode_rows(m, enc, tokens)?
     m.ops.norm_batch(enc, m.x, m.bundle.embedding_norm, m.normed, rows)?
     m.ops.inner.head_batch(enc, m.normed, m.bundle.lm_head, s.scores, MODEL_VOCAB_SIZE, HIDDEN, rows)?
     enc.end()?
@@ -307,12 +277,18 @@ priv fn Speculation.verify_logits(
     cb.wait()?
 
     let ids = Vec.with_capacity<u32>(rows)
+    let generated = Vec.new<u32>()
+    let penalties = rng.settings.frequency != 0.0f32 || rng.settings.presence != 0.0f32 ||
+        rng.settings.sampling_options.repetition_penalty != 1.0f32
+    if penalties {
+        for id in m.history[rng.prompt_len..] { generated.push(id) }
+    }
     for row in 0..rows {
         let logits = std.Vec.filled<f32>(MODEL_VOCAB_SIZE, 0.0f32)
         let dst = logits.slice_mut(0, MODEL_VOCAB_SIZE)
         s.scores.read_f32(row * MODEL_VOCAB_SIZE, mut dst)?
-        let recent = recent_for_row(m.history.view_of(), m.pos, tokens.view_of(), row)
-        let token = sample_logits_full(mut logits, options, recent.view_of(), presence, mut rng)?
+        if penalties { generated.push(tokens[row]) }
+        let token = target_pick(mut rng, mut logits, generated.view_of())?
         ids.push(token)
         let done = if row < width {
             token != tokens[row + 1] || token == CLI_EOS_ID
@@ -325,67 +301,76 @@ priv fn Speculation.verify_logits(
     ids
 }
 
-// Verify one non-greedy preliminary block and return the target-sampled pending
-// tokens. An empty result means no speculation is available (short remaining
-// allowance or draft context boundary) and the caller falls back to one target
-// forward step.
-priv fn sampled_block(
+priv fn draft_chunk_end(first: u64, count: u64) -> u64 {
+    if count - first > MAX_VERIFY_ROWS { first + MAX_VERIFY_ROWS } else { count }
+}
+
+priv fn draft_continue(tokens: [u32], next: u64, output: u32) -> bool {
+    next < tokens.len() && output != CLI_EOS_ID && output == tokens[next]
+}
+
+// Propose once at the requested width. A full seven-row verification batch
+// commits seven inputs. Its last prediction doubles as the first input to
+// the next batch only if it matches the corresponding proposal. No extra
+// proposal, sample or position advance occurs at a batch boundary.
+priv fn verify_block(
     mut m: Model,
     anchor: u32,
     remaining: u64,
     mode: Output,
-    settings: TurnOptions,
-    mut rng: sampling.Rng,
+    mut rng: TargetDraw,
 ) -> Vec<u32> needs { metal.MetalSys } fails { metal.Error, sampling.Error } {
     if !m.valid || remaining == 0 || remaining > m.capacity - m.pos || anchor.to_u64() >= MODEL_VOCAB_SIZE {
         fail metal.Error { message: "invalid DFlash2 block" }
     }
-    if m.drafting && m.speculation is .Some(s) {
-        let width = proposal_count(m.pos, remaining, s.width)
-        if width > 0 {
-            m.valid = false
-            let ids = match mode {
-                .Ranked { k, repetition, presence } => s.verify_ranked(
-                    m, anchor, width, k, repetition, presence, settings.sampling_options, mut rng,
-                )?,
-                .Logits => s.verify_logits(
-                    m, anchor, width, settings.sampling_options, settings.presence, mut rng,
-                )?,
-                _ => fail metal.Error { message: "unsupported sampled DFlash2 mode" },
-            }
-            m.history.push(anchor)
-            for i in 1..ids.len() { m.history.push(ids[i - 1]) }
-            m.pos += ids.len()
-            m.counters.blocks += 1
-            m.counters.proposed += width
-            m.counters.accepted += ids.len() - 1
-            m.valid = true
-            return ids
-        }
+    if !m.drafting { return Vec.new<u32>() }
+    let .Some(s) = m.speculation else { return Vec.new<u32>() }
+    let width = proposal_count(m.pos, remaining, s.width)
+    if width == 0u64 { return Vec.new<u32>() }
+    m.valid = false
+    let proposed = s.draft.propose(m.queue, m.bundle.embedding, anchor, m.pos, width)?
+    if proposed.len() != width { fail metal.Error { message: "wrong DFlash2 proposal count" } }
+    let tokens = Vec.with_capacity<u32>(width + 1u64)
+    tokens.push(anchor)
+    for id in proposed {
+        if id.to_u64() >= MODEL_VOCAB_SIZE { fail metal.Error { message: "invalid DFlash2 proposal" } }
+        tokens.push(id)
     }
-    Vec.new<u32>()
+    let out = Vec.with_capacity<u32>(tokens.len())
+    while out.len() < tokens.len() {
+        let start = out.len()
+        let end = draft_chunk_end(start, tokens.len())
+        let batch = tokens[start..end]
+        let ids = match mode {
+            .Greedy => s.verify(m, batch)?,
+            .Ranked { k, repetition, presence } => s.verify_ranked(
+                m, batch, k, repetition, presence, mut rng,
+            )?,
+            .Logits => s.verify_logits(m, batch, mut rng)?,
+            _ => fail metal.Error { message: "unsupported DFlash2 mode" },
+        }
+        if ids.is_empty() || ids.len() > batch.len() { fail metal.Error { message: "invalid DFlash2 result length" } }
+        for i in 0..ids.len() {
+            m.history.push(batch[i])
+            out.push(ids[i])
+        }
+        m.pos += ids.len()
+        if ids.len() < batch.len() || !draft_continue(tokens.view_of(), out.len(), ids[ids.len() - 1u64]) { break }
+    }
+    m.counters.blocks += 1
+    m.counters.proposed += width
+    m.counters.accepted += out.len() - 1u64
+    m.valid = true
+    out
 }
 
 priv fn greedy_block(mut m: Model, anchor: u32, remaining: u64) -> Vec<u32>
     needs { metal.MetalSys } fails { metal.Error } {
-    if !m.valid || remaining == 0 || remaining > m.capacity - m.pos || anchor.to_u64() >= MODEL_VOCAB_SIZE {
-        fail metal.Error { message: "invalid DFlash2 block" }
-    }
-    if m.drafting && m.speculation is .Some(s) {
-        let width = proposal_count(m.pos, remaining, s.width)
-        if width > 0 {
-            m.valid = false
-            let ids = s.verify(m, anchor, width)?
-            m.history.push(anchor)
-            for i in 1..ids.len() { m.history.push(ids[i - 1]) }
-            m.pos += ids.len()
-            m.counters.blocks += 1
-            m.counters.proposed += width
-            m.counters.accepted += ids.len() - 1
-            m.valid = true
-            return ids
-        }
-    }
+    let opts = TurnOptions { sampling_options: sampling.Options { temperature: 0.0 }, presence: 0.0, seed: 0u64, limit: remaining }
+    let rng = TargetDraw.new(opts)
+    let ids = try { verify_block(mut m, anchor, remaining, .Greedy, mut rng)? }
+        catch { sampling.Error { message } => fail metal.Error { message }, _ => ? }
+    if !ids.is_empty() { return ids }
     let _ = m.forward([anchor], .Greedy)?
     [m.selector.read()?]
 }

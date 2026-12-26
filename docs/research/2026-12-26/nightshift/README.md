@@ -1,5 +1,9 @@
 # Qualification sur Apple M5 du 26 décembre 2026
 
+Le [bilan de la migration](MORNING_REPORT.md) résume les correctifs, le
+paquet local et ses limites. Les [résultats par modèle](RESULTS.md)
+distinguent les paires comparables des passages isolés.
+
 Le [journal des expériences](EXPERIMENTS.md) relie chaque résultat à sa
 révision et aux mesures brutes. Le [plan](PLAN.md) décrit les conditions de
 test. Les [profils Metal](PROFILES.md) détaillent le temps GPU. Le [guide de

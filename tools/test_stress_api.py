@@ -1,0 +1,84 @@
+"""Checks for the loopback stress runner. No model or GPU required."""
+
+import io
+import itertools
+import unittest
+from argparse import Namespace
+from http.client import HTTPResponse
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+import stress_api as api
+
+
+class StressAPI(unittest.TestCase):
+    def test_schedule_balances_clients_and_replays_every_prompt(self):
+        for start in range(0, 48, 12):
+            cases = [api.workload(i, 17) for i in range(start, start + 12)]
+            coverage = {(i % 2, path, body["stream"]) for i, (path, body, _) in enumerate(cases)}
+            self.assertEqual(coverage, set(itertools.product([0, 1], api.ROUTES, [True, False])))
+            for (p, body, prompt), (q, other, replay) in zip(cases[:6], cases[6:]):
+                self.assertEqual((p, prompt), (q, replay))
+                self.assertNotEqual(body.pop("stream"), other.pop("stream"))
+                for item in (body, other):
+                    item.pop("stream_options", None)
+                self.assertEqual(body, other)
+                self.assertEqual(body.get("max_tokens") or body["options"]["num_predict"], 17)
+
+    def test_reject_inconsistent_counts_finish_reasons_and_too_many_tokens(self):
+        row = {
+            "usage": {"prompt_tokens": 2, "completion_tokens": 3, "total_tokens": 5},
+            "choices": [{"finish_reason": "stop"}],
+        }
+        self.assertEqual(api.accounting([row], api.CHAT, 3), (2, 3, "stop"))
+        for bad in [
+            {"total_tokens": 6},
+            {"completion_tokens": 0, "total_tokens": 2},
+            {"completion_tokens": 4, "total_tokens": 6},
+            {"prompt_tokens": True, "total_tokens": 4},
+        ]:
+            with self.assertRaises(ValueError):
+                api.accounting([{**row, "usage": {**row["usage"], **bad}}], api.CHAT, 3)
+        for reasons in [[], ["stop", "stop"], ["unknown"]]:
+            invalid = {**row, "choices": [{"finish_reason": r} for r in reasons]}
+            with self.assertRaises(ValueError):
+                api.accounting([invalid], api.CHAT, 3)
+
+    def parse(self, body: bytes, route: str = api.CHAT):
+        mime = b"application/x-ndjson" if route == api.OLLAMA else b"text/event-stream"
+        wire = b"HTTP/1.1 200 OK\r\nContent-Type: " + mime + b"\r\n\r\n" + body
+        sock = Mock()
+        sock.makefile.return_value = io.BytesIO(wire)
+        with HTTPResponse(sock) as res:
+            res.begin()
+            return list(api.events(res, route, b"private-key"))
+
+    def test_require_the_right_terminator_for_each_protocol(self):
+        done = b"data: [DONE]\n\n"
+        self.assertEqual(self.parse('data: {"text":"🍀"}\n\n'.encode() + done), [{"text": "🍀"}])
+        self.assertEqual(self.parse(b'{"done":true}\n', api.OLLAMA), [{"done": True}])
+        for wire, path in [
+            (b'data: {"done":true}\n', api.CHAT),
+            (b'data: {"type":"message_start"}\n', api.MESSAGES),
+            (b'{"done":false}\n', api.OLLAMA),
+            (done * 2, api.CHAT),
+            (b'data: {"text":"private-key"}\n' + done, api.CHAT),
+            (b'data: {"error":{}}\n' + done, api.CHAT),
+            (b'data: {"text":"\xf0\x9f"}\n' + done, api.CHAT),
+        ]:
+            with self.assertRaises(ValueError):
+                self.parse(wire, path)
+
+    def test_abort_before_start_on_critical_pressure_or_3_gib_swap_growth(self):
+        with patch.object(api.bench, "system_memory", return_value=(1, 200)) as memory:
+            run = api.Run(Namespace(metal=None), io.StringIO(), Path("."))
+            memory.return_value = (2, 3271)
+            self.assertEqual(run.pressure(), (2, 3271))
+            for state in [(4, 200), (1, 3272)]:
+                memory.return_value = state
+                with self.assertRaises(ValueError):
+                    run.pressure()
+
+
+if __name__ == "__main__":
+    unittest.main()

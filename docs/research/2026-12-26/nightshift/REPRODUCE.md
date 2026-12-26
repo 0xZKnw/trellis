@@ -119,3 +119,15 @@ python3 -B tools/bench_media.py embed --model "$EMB" --power-source Battery \
 ```
 
 Le premier moteur sert de référence pour chaque entrée. Un écart hors tolérance entre les deux moteurs fait échouer la seconde commande, même en mode diagnostic. Les empreintes restent dans le rapport sans les vecteurs ni les textes.
+
+## Serveur local à deux clients
+
+```sh
+python3 -B tools/stress_api.py --server "$SERVER" --requests 100 \
+  --output "$OUT/http-fixture.jsonl"
+python3 -B tools/stress_api.py --server "$SERVER" --metal "$LFM" \
+  --engine "$NEW" --requests 60 --tokens 32 --power-source Battery \
+  --output "$OUT/http-metal.jsonl"
+```
+
+Le serveur écoute sur la boucle locale avec un secret jetable et des répertoires isolés. Sans modèle le pont est un processus de test, seul mode dans lequel le banc lui envoie SIGTERM pour vérifier la reprise. Ajouter `--seconds 1800` pour une mesure d’endurance et `--draft "$DRAFT"` pour le brouillon LFM. Les codes provoqués hors séquence et les échecs inattendus sont comptés séparément.

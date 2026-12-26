@@ -317,3 +317,19 @@ Sur `129b807`, à l’expiration de la minuterie de sauvegarde pendant une conve
 L’identifiant lié au compteur de N29 pouvait réapparaître après relance complète du serveur. L’échec a été reproduit avec le premier appel d’une ancienne conversation réinjecté dans un nouveau processus logique. Le préfixe associe maintenant l’heure de démarrage et le compteur monotone de haute résolution, puis la séquence de requête et l’index de l’appel. Un remplacement du moteur dans le même serveur conserve cette séquence. Il s’agit d’identification des appels, sans propriété d’authentification.
 
 87/87 tests du serveur avec dépendances gelées, 11/11 outils en release. Typage, lint sans nouvel avis, `make verify-vendor`, build release et 60 requêtes du serveur sur loopback avec moteur simulé, 30 paires concordantes, aucune erreur inattendue. La régression cible deux instances de l’API démarrées dans la même seconde.
+
+## N39 — Trois expériences DFlash2 à parité vérifiée, toutes écartées
+
+Départ `ba87a90`, applications signées, préfixes froids à chaque requête, 3 paires par charge et 128 jetons, M5. [Première passe de A](dflash-compact-15.jsonl) à largeur 15 en 5 bpw sur batterie. Médiane des variations appariées du décodage −5,70 %, −5,47 % et −4,33 % pour texte, code et comptage. Le préremplissage a lui aussi baissé. À cette largeur, A n’affecte directement que les petits lots de validation. [Démarrage interrompu](dflash-aborted.jsonl) lors des compilations CPU, mesures exclues de l’analyse. [Reprise isolée](dflash-candidates.jsonl) à largeur 3 sur secteur, y compris les quatre lignes de projection visées par B. Aucun mélange des alimentations. Les 45 comparaisons des trois variantes aux références de largeur 3 donnent les mêmes signatures de jetons, texte, flux et arrêt. Les pourcentages sont les médianes des ratios appariés.
+
+| Variante | 5 bpw texte | 5 bpw code | 5 bpw comptage à 0,6 | 8 bpw texte | 8 bpw code |
+|---|---:|---:|---:|---:|---:|
+| A, lecture directe des petits lots du brouillon | +0,33 % | +1,21 % | −1,69 % | +0,13 % | +2,88 % |
+| B, quatre accumulateurs explicites du vérificateur | +0,51 % | −0,43 % | −0,43 % | +1,24 % | +2,61 % |
+| C, proposition et première vérification gloutonne dans la même commande | +0,63 % | +1,08 % | −3,63 % | +2,34 % | +1,95 % |
+
+- A retire le double tampon partagé de `compact_rows`. 35 cas synthétiques sur Metal contre l’ancien shader puis un oracle scalaire avec sentinelles. Les 64 générations accélérées de `check_acceleration.py` reproduisent les références. Indexation des sept formes, 1–4 lignes et décalage 0 ou 1 contrôlés sous CBMC, 57 propriétés et cinq cas atteints pour le contrôle autonome.
+- B supprime une allocation locale visible dans le code intermédiaire Metal sans réordonner les produits. Sur les deux exports, comparaison des scores complets puis d’une continuation après restauration. 13 propriétés d’adressage CBMC, cinq cas atteints.
+- C enchaîne la première vérification sur le tampon GPU de propositions. Sur chaque export, contrôle des propositions, des scores et de la continuation à la position 255, largeurs 1, 3, 6, 7 et 15. 4 096 000 composantes par export. Contrôle du masque, de l’ancre et des accès aux propositions, 47 propriétés CBMC et cinq cas atteints.
+
+Les différences en largeur 3 sont faibles et non uniformes. Le temps total du code 8 bpw avec C varie de −0,54 % seulement. Les trois variantes restent hors production. Copies de travail isolées conservées localement dans `.bench/nightshift-20261226/rejected/` (`tree.patch`, `projection-b.patch`, `fused.patch`). Pour rejouer, appliquer une seule variante à la révision indiquée et utiliser les cas `text:454:128:0`, `code:453:128:0` et, en 5 bpw, `count:0:128:0.6` de `tools/bench_trellis.py` avec contexte 8 192 et le brouillon de référence.

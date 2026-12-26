@@ -1,7 +1,7 @@
 # trellis-server
 
 Serveur HTTP de génération de texte, natif Blood, pour le bridge JSONL réel de
-`lfm3_blood`. Il écoute uniquement sur `127.0.0.1`, exige une clé locale et
+`lfm3_blood`. Il écoute par défaut sur `127.0.0.1` et
 utilise une copie adaptée de `blood-llm-api` dans `llm_api/` ainsi
 que le paquet officiel Blood `http`.
 
@@ -48,34 +48,45 @@ export TRELLIS_BLOOD_SERVER_TOKEN="$(openssl rand -hex 32)"
 - `--engine` : exécutable du moteur (obligatoire).
 - `--model` : répertoire du modèle (obligatoire). Son nom de base est l'identifiant
   exposé par `/v1/models` et renvoyé même si le client utilise un alias.
-- `--port` : port de boucle locale, `1..=65535`, défaut `8787`.
+- `--port` : port TCP, `1..=65535`, défaut `8787`.
 - `--context-length` : `0..=327680`, défaut `2048` ; transmis à
   `ENGINE bridge MODEL --context-length N`.
 
-Le jeton est lu sur l’entrée standard avec `--api-key-stdin` ou, par défaut, dans
-`TRELLIS_BLOOD_SERVER_TOKEN` (1 à 512 caractères ASCII visibles, sans espace).
-Aucune option CLI ne transporte de jeton. Le serveur refuse de démarrer si le
-jeton ou le modèle sont invalides. Le moteur enfant reçoit uniquement
+La commande `trellis serve MODEL` accepte aussi un alias du registre et
+utilise le port `8000` et le contexte automatique `0` par défaut. Les options
+`--dflash-draft DIR --dflash-mode 1..3` activent DFlash2 sur LFM3.
+`--draft-width 1..15` permet d'indiquer une largeur explicite. Pour Qwen4,
+`--mtp-head DIR` active la tête intégrée au modèle. Ce modèle ne lit pas de
+poids externes dans `DIR`. DFlash2 et MTP s'excluent mutuellement.
+
+Le serveur direct exige un jeton. `trellis serve` autorise le mode sans clé
+uniquement si le serveur écoute en boucle locale et si l'en-tête `Host`
+désigne aussi une adresse locale. Fournir le jeton sur l'entrée standard
+avec `--api-key-stdin` ou dans `TRELLIS_BLOOD_SERVER_TOKEN` (1 à 512 caractères
+ASCII visibles, sans espace). L'option compatible `--api-key KEY` laisse
+le jeton visible dans les arguments du processus. Elle est incompatible
+avec `--api-key-stdin`. Le moteur enfant reçoit uniquement
 `HOME`, `PATH`, `USER`, `TMPDIR`, `LANG`, `LC_ALL` et `TRELLIS_BLOOD_DFLASH2`
 lorsqu’ils sont définis. Cette dernière variable désigne le dossier local
 du brouillon BF16 facultatif. Le jeton reste dans le processus serveur.
 
 ### Ligne de disponibilité
 
-Une fois le listener loopback, le reactor HTTP et le watcher de signaux
+Une fois le listener, le reactor HTTP et le watcher de signaux
 effectivement ouverts, `serve` écrit sur stdout une seule ligne JSONL constante :
 
 ```json
 {"type":"ready"}
 ```
 
-Elle ne contient jamais le jeton ni la configuration. Le listener est créé par
-`http.listen_on(http.LOOPBACK, port)` ; `http.LOOPBACK` vaut `2130706433`
-(`127.0.0.1`). Le code n'utilise jamais `http.ANY_ADDR`.
+Elle ne contient jamais le jeton ni la configuration. `--host` accepte
+`localhost`, une adresse IPv4 ou une adresse IPv6 comme `::1`. Une adresse
+non locale expose le service sur le réseau choisi. La clé y est obligatoire
+et le serveur parle HTTP en clair. Les origines CORS restent locales.
 
 ## API
 
-Les requêtes de génération et de consultation exigent `Authorization: Bearer <clé>`
+Quand une clé est configurée, chaque requête exige `Authorization: Bearer <clé>`
 ou `x-api-key: <clé>`. Si les deux figurent dans la requête, les deux doivent
 être valides. Une clé invalide ou un champ d’authentification répété donne
 `401`. Le serveur refuse aussi les en-têtes `Origin` répétés ou non locaux
@@ -104,9 +115,9 @@ curl -sN http://127.0.0.1:8787/v1/chat/completions \
 - Une erreur moteur en cours de flux produit `data: {"error":{...}}` suivi de
   `data: [DONE]` dans une même trame SSE, puis ferme le flux.
 
-- `POST /v1/messages` : messages texte Anthropic, blocs de texte, système,
+- `POST /v1/messages` : messages Anthropic, blocs de texte, système, documents texte, images, outils et réflexion,
   réponse JSON ou événements SSE jusqu’à `message_stop`.
-- `POST /api/chat` et `POST /api/generate` : texte Ollama, NDJSON par défaut,
+- `POST /api/chat` et `POST /api/generate` : texte et images Ollama, NDJSON par défaut,
   JSON avec `stream: false`. Modèle déjà chargé ; `keep_alive` et les options
   d’allocation ne pilotent pas le processus. Ces adaptateurs utilisent le
   modèle unique du serveur. `GET /api/tags`, `/api/ps`, `/api/version` et
@@ -132,11 +143,18 @@ curl -sN http://127.0.0.1:8787/v1/chat/completions \
   - `multiple_choices: true` : `n` dans `1..=4` en mode non-streaming (`stream: true` + `n > 1` refusé), exécution séquentielle avec cumul `usage`.
   - `embeddings` / `chat` : lorsque le serveur charge `LFM2.5-Embedding-350M` (`BF16`, Metal 4 MPP `matmul2d`), il expose `POST /v1/embeddings` (sortie `float` ou `base64` f32 LE, paramètre `dimensions`), `POST /api/embed`, `POST /api/embeddings` et `/api/show` (`["embedding"]`), et refuse les routes de chat en `400 unsupported_feature`. Sur les modèles de chat, les routes d’embedding renvoient `400 unsupported_feature`.
 
+Le serveur vérifie chaque sortie structurée avant de la publier, y compris
+en streaming. Un schéma invalide ou non pris en charge donne `400`. Une
+réponse invalide du moteur donne `502` ou un événement d'erreur si les
+en-têtes sont déjà partis. Les schémas sont limités à 64 Kio et 32 niveaux,
+les sorties structurées à 1 Mio. Les requêtes d’embedding utilisent la
+même file et les mêmes délais que les conversations.
+
 ### Limites par défaut
 
 | Limite | Valeur |
 | --- | --- |
-| Corps de requête | 8 388 608 octets (défaut `llm_api` ; ligne moteur limitée à 8 000 000 octets) |
+| Corps de requête | 16 777 216 octets (défaut serveur ; ligne moteur limitée à 8 000 000 octets) |
 | Messages | 128 |
 | Octets par message aplati | 8 000 000, puis contrôle de la ligne entière |
 | `max_tokens` par défaut | Contexte restant, dans la limite de 327 680 |
@@ -153,8 +171,9 @@ du bridge : `n` dans `1..=4` (non-streaming), rôle `developer` refusé,
 d'outil sur Qwen4/NemoChonk). Les alias du client sont admis ; la réponse nomme
 toujours le modèle chargé.
 Température par défaut : 0. `n_predict` est un alias de `max_tokens`, `-1`
-sélectionne le contexte restant. Les valeurs négatives de `seed` conservent
-leurs 64 bits. Un corps trop grand donne `413 request_too_large`.
+sélectionne le contexte restant. Une graine `seed` absente ou nulle en JSON
+déclenche un tirage par requête. Le zéro explicite reste déterministe.
+Les graines entières signées et non signées conservent leurs 64 bits. Un corps trop grand donne `413 request_too_large`.
 
 ## Protocole bridge réel
 
@@ -167,14 +186,20 @@ puis envoie une ligne `generate` par tour :
 ```
 
 Les événements `generation_status` de préremplissage Qwen et Nano renouvellent le délai
-d’inactivité. Ils restent internes au serveur. Le serveur consomme aussi les événements `context_usage`, `delta` (`phase: "answer"`),
+d’inactivité. Ils restent internes au serveur. Le serveur consomme aussi les événements `context_usage`, `delta` (`phase: "answer"` ou `phase: "thinking"`),
 `complete` (`stats.prompt_tokens`, `stats.generated_tokens`, `stop_reason`, `stop_sequence` si reconnue,
 `assistant_context`) et `error`. Le texte final doit correspondre exactement à la
-concaténation des deltas ; `stop_reason` est traduit en `stop` ou `length`. Toute
+concaténation des deltas de réponse. Le champ `stop_reason` devient `stop`, `length` ou `tool_calls`. Toute
 dérive de protocole, `request_id` inattendu ou événement inconnu donne
 `502 engine_protocol_error`.
 
 ## Arrêt, processus et SIGTERM
+
+Les deux commandes `trellis serve` et `lfm3_blood serve` conservent leur PID
+et leur entrée standard en remplaçant le processus de lancement. La surveillance
+des signaux démarre avant le chargement du modèle. La vérification CPU
+`python3 -B tools/test_serve.py ./lfm3_blood server/build/trellis-server`
+se lance depuis la racine du dépôt, avec un moteur factice.
 
 - Le serveur et le bridge sont dans **deux groupes de processus différents** :
   `spawn_io(..., SpawnOptions.piped())` place l'enfant dans son propre groupe

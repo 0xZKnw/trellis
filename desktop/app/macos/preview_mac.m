@@ -370,6 +370,29 @@ static OSStatus trellis_hotkey_handler(EventHandlerCallRef next, EventRef event,
     return noErr;
 }
 
+// Blood owns the NSVisualEffectView. Only a real Cocoa window may expose
+// it, and only when the user's accessibility preferences allow transparency.
+uint32_t trellis_mac_sidebar_enabled(uint64_t host) {
+    if (!host || !NSThread.isMainThread) return 0u;
+    @autoreleasepool {
+        if (!blood_mac_nswindow(host)) return 0u;
+        static dispatch_once_t watch;
+        dispatch_once(&watch, ^{
+            // One process-wide observer. No retained window or Blood pointer.
+            [NSWorkspace.sharedWorkspace.notificationCenter
+                addObserverForName:NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification
+                object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
+                    (void)note;
+                    // Wake an idle poll so the next reconciliation reads the new value.
+                    [NSApp postEvent:[NSEvent otherEventWithType:NSEventTypeApplicationDefined
+                        location:NSZeroPoint modifierFlags:0 timestamp:0 windowNumber:0
+                        context:nil subtype:0 data1:0 data2:0] atStart:NO];
+                }];
+        });
+        return NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceTransparency ? 0u : 1u;
+    }
+}
+
 uint32_t trellis_mac_poll_launcher(void) {
     trellis_event_init_lock();
     [gEventLock lock];

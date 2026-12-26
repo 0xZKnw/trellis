@@ -6,6 +6,32 @@ workspace and the application bundle are independent of the installed app.
 The port is under development. Visual parity, model coverage and inference
 speed have separate validation requirements.
 
+## Workbench
+
+New profiles open in Workbench. Existing profiles keep their selected style.
+Choose **Settings → Appearance → Workbench** (or **Réglages → Apparence →
+Atelier**) to switch. Use the sidebar button or Control–Command–S to move
+between the icon rail and the project and conversation list.
+
+![Workbench home with collapsed sidebar](../docs/desktop/workbench/home.png)
+
+Command–K searches conversations and commands. Command–T opens the unsent
+draft. Control–Tab and Shift–Control–Tab cycle through open chats. Command–W
+closes a tab and keeps its conversation in history. Open tabs are local to
+the current session. Each conversation retains its own draft.
+
+The right sidebar contains generation controls and measurements from the
+last completed reply in that chat. It docks on wide windows and floats over
+the conversation in narrow ones. macOS supplies the sidebar material. Menus
+and floating panels blur the underlying scene in Metal. Reduce Transparency
+selects opaque surfaces.
+
+The [expanded sidebar](../docs/desktop/workbench/sidebar.png),
+[search palette](../docs/desktop/workbench/search.png) and
+[floating inspector](../docs/desktop/workbench/inspector.png) use
+disposable sample conversations and metrics. Headless images show a solid
+sidebar because there is no desktop behind the window.
+
 ## Build
 
 From a fresh checkout, run `bash tools/build/checkout_blood.sh .. all` at
@@ -227,7 +253,7 @@ entry point and shared state live in `package.blood`, `main.blood` and
   can include up to 64 steps and four snapshots. This tool captures just the
   rendered page and has no access to the Mac desktop.
 - Settings has seven tabs: General, Appearance, Models & memory,
-  Conversations, Connections, Privacy and Updates. Appearance covers the five
+  Conversations, Connections, Privacy and Updates. Appearance covers the six
   styles, system/light/dark theme, neutral/rose/amber/custom accent with a hex
   field, reading width, text size 12–24 pt, density, font, bubbles and sidebar
   width. Models & memory adds Battery, Balanced and Performance presets

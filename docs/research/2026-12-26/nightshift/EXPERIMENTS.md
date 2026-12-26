@@ -773,3 +773,9 @@ Sur `9e32111`, une obligation d’outil déjà satisfaite persistait dans les to
 Parent `194d210`. La sélection du propriétaire de cache ignorait `memory_saver` si la requête activait aussi la réutilisation. La priorité va à la désactivation, même pour le mode privé historique de LFM3. Les valeurs non booléennes sont rejetées. Cette règle concerne le droit de réutiliser un préfixe. Elle ne revendique pas la libération de tous les buffers GPU ni de nouvelles capacités mémoire pour les modèles.
 
 Vérification statique, deux tests dédiés sous ASan, treize contrôles de cache sous garde et trois contrôles de propriétaire sous UBSan. Présence ou absence d’un identifiant, réutilisation explicite, mode privé, préfixe Qwen4 et drapeaux mal formés.
+
+## N98 — Comparateur des parcours d’inférence Muse
+
+Sur `38c655f`, ajout du [banc MB-04](REPRODUCE.md#matrice-muse-en-usage-réel). Un seul processus à la fois sur le GPU. Entrées synthétiques, sortie JSONL sans contenu des réponses ni chemins personnels. Les phases de chauffe et les deux délais du premier événement et de la première réponse visible sont séparés. Les erreurs d’isolation n’exposent que le type de défaillance. La fenêtre de stabilisation de ce banc passe de 2 à 12 secondes après deux interruptions pour activité concurrente et compteurs GPU encore élevés. Les seuils de refus, la source d’énergie et la vérification de la mémoire GPU restent identiques. Le refus avant chargement à GPU occupé a été confirmé.
+
+31/31 tests Python 3.12 du comparateur et des deux outils sous-jacents, 7/7 ciblés sous Python 3.9, Ruff et mypy. CrossHair confirme trois contrats sur l’évaluation des réponses inobservables, les outils manquants et le nombre de variantes. Les simulations de processus testent aussi l’annulation par signal et la reprise, la suppression des contenus et le verrou en cas d’erreur. Elles ne mesurent pas la vitesse GPU.

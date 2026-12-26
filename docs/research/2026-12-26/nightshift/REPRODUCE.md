@@ -213,3 +213,20 @@ for name in q4 cyb; do
   python3 -B tools/inference/bench_pairs.py "qbt-$name.jsonl" prior cand --strict
 done
 ```
+
+## Matrice Muse en usage réel
+
+Le chemin `$MUSE` désigne la cible 3 bpw et `$MUSE_DRAFT` son assistant distinct. Construire la référence Rust de la PR 330 en release à `ed21c13e31546cdfaa95108e7a849a26aa9dfe99` avec les fonctionnalités `mlx,chat`. Une version installée antérieure à cette PR ne suffit pas. Préparer les deux exécutables, choisir le même verrou que les autres essais, lancer une seule commande à la fois sur secteur.
+
+```sh
+PYTHONPATH=tools/inference python3 -B -m unittest test_bench_muse
+PYTHONPATH=tools/inference crosshair check --analysis_kind=asserts --report_all tools/proofs/muse_bench_laws.py
+python3 -B tools/inference/bench_muse.py \
+  --rust "$RUST_MUSE" --rust-rev ed21c13e31546cdfaa95108e7a849a26aa9dfe99 \
+  --blood "$ENGINE" --blood-rev "$(git rev-parse HEAD)" --model "$MUSE" \
+  --draft "$MUSE_DRAFT" --lock "$GPU_LOCK" --power-source AC --tokens 256 --warmup \
+  --arms all --pairs 1 --case hello-xhigh --case hello-low --case code \
+  --case fr --case weather --case cancel --output "$OUT/muse-pilot.jsonl"
+```
+
+Utiliser le SHA des sources de l’exécutable s’il diffère du commit courant. Refaire la comparaison des assistants avec `--arms dflash --pairs 5` et un autre fichier. Tester `--case doc127` à part, d’abord avec `--arms rust-ar` puis avec `--arms blood`. La référence de la PR en DFlash2 s’interrompt à la vérification de ce document. Un fichier sans ligne finale `finished` est une tentative incomplète. Le statut de chaque réponse, la présence du texte attendu, le flux et les empreintes des jetons doivent être contrôlés avant la vitesse. Le cas xhigh à 64 tokens peut ne produire que de la réflexion. Conserver cette absence de réponse visible dans le bilan.

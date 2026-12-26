@@ -393,12 +393,82 @@ uint64_t trellis_mac_poll_deeplink(uint8_t *outBuf, uint64_t outCap) {
     return (uint64_t)utf8.length;
 }
 
+// Register with the window so a transparent overlay cannot swallow mouse
+// input or be skipped during hit testing. Keep Blood's normal delegate.
+@interface TrellisDropTarget : NSObject <NSWindowDelegate, NSDraggingDestination>
+@property(nonatomic, weak) id<NSWindowDelegate> owner;
+@property(nonatomic, weak) NSWindow *window;
+@property(nonatomic) uint32_t route;
+@property(nonatomic) uint32_t pendingRoute;
+@property(nonatomic, copy) NSArray<NSString *> *pending;
+@end
+static TrellisDropTarget *gTrellisDropTarget;
+@implementation TrellisDropTarget
+- (BOOL)respondsToSelector:(SEL)action {
+    return [super respondsToSelector:action] || [self.owner respondsToSelector:action];
+}
+- (id)forwardingTargetForSelector:(SEL)action {
+    return [self.owner respondsToSelector:action] ? self.owner : [super forwardingTargetForSelector:action];
+}
+- (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)sender {
+    if (!self.route || self.pending.count || sender.draggingSource == self ||
+        ![sender.draggingPasteboard availableTypeFromArray:@[NSPasteboardTypeFileURL]]) return NSDragOperationNone;
+    NSUInteger count = sender.draggingPasteboard.pasteboardItems.count;
+    if (!count || count > (self.route == 1 ? 8u : 1u)) return NSDragOperationNone;
+    return sender.draggingSourceOperationMask & NSDragOperationCopy;
+}
+- (BOOL)performDragOperation:(id<NSDraggingInfo>)sender {
+    if ([self draggingEntered:sender] == NSDragOperationNone) return NO;
+    NSArray<NSPasteboardItem *> *items = sender.draggingPasteboard.pasteboardItems;
+    NSMutableArray *paths = [NSMutableArray arrayWithCapacity:items.count];
+    for (NSPasteboardItem *item in items) {
+        NSString *value = [item stringForType:NSPasteboardTypeFileURL];
+        NSURL *url = value.length ? [NSURL URLWithString:value] : nil;
+        if (!url.isFileURL || (url.host.length && ![url.host isEqual:@"localhost"]) || !url.path.isAbsolutePath ||
+            [url.path lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > 4096) return NO;
+        [paths addObject:url.path];
+    }
+    self.pending = paths;
+    self.pendingRoute = self.route;
+    [NSApp postEvent:[NSEvent otherEventWithType:NSEventTypeApplicationDefined location:NSZeroPoint
+        modifierFlags:0 timestamp:0 windowNumber:self.window.windowNumber context:nil
+        subtype:0 data1:0 data2:0] atStart:NO];
+    return YES;
+}
+@end
+
+static void trellis_install_drop_target(NSWindow *window) {
+    if (!window || (gTrellisDropTarget && window.delegate == gTrellisDropTarget)) return;
+    TrellisDropTarget *destination = [TrellisDropTarget new];
+    destination.window = window;
+    destination.owner = window.delegate;
+    gTrellisDropTarget = destination;
+    window.delegate = destination;
+    [window registerForDraggedTypes:@[NSPasteboardTypeFileURL]];
+}
+
+uint64_t trellis_mac_drop(uint32_t route, uint8_t *buf, uint64_t cap) {
+    @autoreleasepool {
+        TrellisDropTarget *view = gTrellisDropTarget;
+        if (!view || !buf || !cap || !NSThread.isMainThread) return 0;
+        view.route = route;
+        if (view.pendingRoute != route) view.pending = nil;
+        if (!view.pending.count) return 0;
+        NSData *bytes = [view.pending.firstObject dataUsingEncoding:NSUTF8StringEncoding];
+        view.pending = [view.pending subarrayWithRange:NSMakeRange(1, view.pending.count - 1)];
+        if (!bytes.length || bytes.length > cap) return 0;
+        memcpy(buf, bytes.bytes, bytes.length);
+        return (uint64_t)bytes.length;
+    }
+}
+
 void trellis_mac_menubar_install(uint64_t host) {
     @autoreleasepool {
         if (gStatusItem || !host) return;
         trellis_event_init_lock();
         NSWindow *window = (__bridge NSWindow *)blood_mac_nswindow(host);
         if (!window) return;
+        trellis_install_drop_target(window);
         gMenuTarget = [TrellisMenuTarget new];
         gMenuTarget.window = window;
         // Handle trellis:// deep links via AppleEvent kAEGetURL (no auto-download).
@@ -966,22 +1036,26 @@ uint64_t trellis_mac_sha256_file(const uint8_t *pathBytes, uint64_t pathLen, uin
 }
 
 // Opens the native macOS file chooser (NSOpenPanel) synchronously on the main thread.
-uint64_t trellis_mac_pick_file(uint8_t *outBuf, uint64_t outCap) {
+static uint64_t trellis_commit_selection(NSModalResponse response, NSURL *url, uint8_t *out, uint64_t cap) {
+    if (response != NSModalResponseOK || !out || !url.isFileURL || !url.path.isAbsolutePath ||
+        (url.host.length && ![url.host isEqual:@"localhost"])) return 0;
+    NSData *utf8 = [url.path dataUsingEncoding:NSUTF8StringEncoding];
+    if (!utf8.length || utf8.length > cap) return 0;
+    memcpy(out, utf8.bytes, utf8.length);
+    return utf8.length;
+}
+
+uint64_t trellis_mac_pick_file(uint8_t *outBuf, uint64_t outCap, uint32_t folder) {
     if (!outBuf || outCap == 0) return 0;
     __block uint64_t written = 0;
     void (^block)(void) = ^{
         @autoreleasepool {
             NSOpenPanel *panel = [NSOpenPanel openPanel];
-            panel.canChooseFiles = YES;
-            panel.canChooseDirectories = NO;
+            panel.canChooseFiles = !folder;
+            panel.canChooseDirectories = folder != 0;
             panel.allowsMultipleSelection = NO;
-            if ([panel runModal] == NSModalResponseOK && panel.URL.isFileURL) {
-                NSData *utf8 = [panel.URL.path dataUsingEncoding:NSUTF8StringEncoding];
-                if (utf8.length > 0 && utf8.length <= outCap) {
-                    memcpy(outBuf, utf8.bytes, (size_t)utf8.length);
-                    written = (uint64_t)utf8.length;
-                }
-            }
+            NSModalResponse response = [panel runModal];
+            written = trellis_commit_selection(response, panel.URL, outBuf, outCap);
         }
     };
     if ([NSThread isMainThread]) block();
@@ -1064,46 +1138,104 @@ int32_t trellis_mac_pdf_extract(const uint8_t *pdfBytes, uint64_t pdfLen,
     }
 }
 
-// Transcribes an imported local audio file using on-device Speech.framework.
-// Returns byte count (>=0), -1 unauthorized/unavailable, -2 corrupt/failed, -3 timeout, -4 write error.
+// Speech permission and session state live on the UI thread. The desktop
+// polls pending operations, so authorisation callbacks never start recording.
+// 1 = authorised, 0 = awaiting a decision, -1 = denied or restricted.
+static int trellis_speech_access(void) {
+    static BOOL pending;
+    switch ([SFSpeechRecognizer authorizationStatus]) {
+        case SFSpeechRecognizerAuthorizationStatusAuthorized: return 1;
+        case SFSpeechRecognizerAuthorizationStatusNotDetermined:
+            if (!pending) {
+                pending = YES;
+                [SFSpeechRecognizer requestAuthorization:^(SFSpeechRecognizerAuthorizationStatus result) {
+                    (void)result;
+                    dispatch_async(dispatch_get_main_queue(), ^{ pending = NO; });
+                }];
+            }
+            return 0;
+        default: return -1;
+    }
+}
+
+static SFSpeechRecognizer *trellis_local_recognizer(NSString *locale) {
+    NSLocale *loc = [NSLocale localeWithLocaleIdentifier:locale.length ? locale : @"fr-FR"];
+    SFSpeechRecognizer *rec = [[SFSpeechRecognizer alloc] initWithLocale:loc];
+    if (!rec.isAvailable || !rec.supportsOnDeviceRecognition) return nil;
+    rec.queue = [NSOperationQueue mainQueue];
+    return rec;
+}
+
+@interface TrellisAudioImport : NSObject
+@property NSString *path;
+@property SFSpeechRecognizer *recognizer;
+@property SFSpeechRecognitionTask *task;
+@property NSString *text;
+@property NSTimeInterval deadline;
+@property BOOL done;
+@end
+@implementation TrellisAudioImport
+@end
+
+// Returns byte count (>=0), -1 unavailable, -2 failed, -3 timeout, -4 write
+// error, -5 awaiting speech consent or -6 transcribing. Never requests a mic.
 int32_t trellis_mac_audio_transcribe(const uint8_t *audioBytes, uint64_t audioLen,
                                      const uint8_t *localeBytes, uint64_t localeLen,
                                      const uint8_t *outBytes, uint64_t outLen) {
+    static TrellisAudioImport *job;
     @autoreleasepool {
+        // An empty input and destination cancel an in-flight import.
+        if (!audioLen && !outLen) { [job.task cancel]; job = nil; return 0; }
         if (!audioBytes || !audioLen || !outBytes || !outLen) return -2;
         if (![[NSBundle mainBundle] bundleIdentifier]) return -1;
         NSString *audioPath = [[NSString alloc] initWithBytes:audioBytes length:audioLen encoding:NSUTF8StringEncoding];
         NSString *outPath = [[NSString alloc] initWithBytes:outBytes length:outLen encoding:NSUTF8StringEncoding];
         if (!audioPath.length || !outPath.length) return -2;
-        struct stat st;
-        if (lstat(audioPath.fileSystemRepresentation, &st) != 0 || !S_ISREG(st.st_mode)) return -2;
-        if ([SFSpeechRecognizer authorizationStatus] != SFSpeechRecognizerAuthorizationStatusAuthorized) return -1;
-        NSString *locStr = (localeBytes && localeLen > 0)
-            ? [[NSString alloc] initWithBytes:localeBytes length:localeLen encoding:NSUTF8StringEncoding]
-            : @"fr-FR";
-        SFSpeechRecognizer *rec = [[SFSpeechRecognizer alloc] initWithLocale:[NSLocale localeWithLocaleIdentifier:locStr ?: @"fr-FR"]];
-        if (!rec || !rec.isAvailable) return -1;
-        NSURL *url = [NSURL fileURLWithPath:audioPath];
-        SFSpeechURLRecognitionRequest *req = [[SFSpeechURLRecognitionRequest alloc] initWithURL:url];
-        if (rec.supportsOnDeviceRecognition) req.requiresOnDeviceRecognition = YES;
-
-        __block NSString *resultText = nil;
-        __block BOOL failed = NO;
-        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-        SFSpeechRecognitionTask *task = [rec recognitionTaskWithRequest:req resultHandler:^(SFSpeechRecognitionResult *res, NSError *err) {
-            if (res && res.bestTranscription.formattedString.length) {
-                resultText = [res.bestTranscription.formattedString copy];
-            }
-            if (err) { failed = YES; dispatch_semaphore_signal(sem); }
-            else if (res && res.isFinal) { dispatch_semaphore_signal(sem); }
-        }];
-        long timedOut = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC));
-        if (timedOut != 0) {
-            [task cancel];
+        if (job && ![job.path isEqualToString:audioPath]) {
+            [job.task cancel];
+            job = nil;
+        }
+        if (job && [SFSpeechRecognizer authorizationStatus] != SFSpeechRecognizerAuthorizationStatusAuthorized) {
+            [job.task cancel];
+            job = nil;
+            return -1;
+        }
+        if (!job) {
+            struct stat st;
+            if (lstat(audioPath.fileSystemRepresentation, &st) != 0 || !S_ISREG(st.st_mode)) return -2;
+            int access = trellis_speech_access();
+            if (access <= 0) return access ? -1 : -5;
+            NSString *loc = localeBytes && localeLen
+                ? [[NSString alloc] initWithBytes:localeBytes length:localeLen encoding:NSUTF8StringEncoding] : nil;
+            SFSpeechRecognizer *rec = trellis_local_recognizer(loc);
+            if (!rec) return -1;
+            SFSpeechURLRecognitionRequest *req = [[SFSpeechURLRecognitionRequest alloc]
+                initWithURL:[NSURL fileURLWithPath:audioPath]];
+            req.requiresOnDeviceRecognition = YES;
+            req.shouldReportPartialResults = NO;
+            job = [TrellisAudioImport new];
+            job.path = audioPath;
+            job.recognizer = rec;
+            job.deadline = NSProcessInfo.processInfo.systemUptime + 30;
+            __weak TrellisAudioImport *current = job;
+            job.task = [rec recognitionTaskWithRequest:req resultHandler:^(SFSpeechRecognitionResult *res, NSError *err) {
+                TrellisAudioImport *owner = current;
+                if (!owner || owner.done || (!err && !res.isFinal)) return;
+                owner.text = err ? nil : [res.bestTranscription.formattedString copy];
+                owner.done = YES;
+            }];
+            if (!job.task) { job = nil; return -2; }
+        }
+        if (!job.done) {
+            if (NSProcessInfo.processInfo.systemUptime < job.deadline) return -6;
+            [job.task cancel];
+            job = nil;
             return -3;
         }
-        if (failed && !resultText.length) return -2;
-        NSData *utf8 = [(resultText ?: @"") dataUsingEncoding:NSUTF8StringEncoding];
+        NSString *resultText = job.text;
+        job = nil;
+        if (!resultText) return -2;
+        NSData *utf8 = [resultText dataUsingEncoding:NSUTF8StringEncoding];
         int fd = open(outPath.fileSystemRepresentation, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
         if (fd < 0) return -4;
         const uint8_t *ptr = (const uint8_t *)utf8.bytes;
@@ -1119,133 +1251,171 @@ int32_t trellis_mac_audio_transcribe(const uint8_t *audioBytes, uint64_t audioLe
     }
 }
 
-// ---------------------------------------------------------------------------
-// Native macOS microphone dictation (Speech.framework + AVAudioEngine).
-// ---------------------------------------------------------------------------
-
-static NSLock *gDictLock;
 static AVAudioEngine *gDictAudio;
 static SFSpeechRecognizer *gDictRec;
 static SFSpeechAudioBufferRecognitionRequest *gDictReq;
 static SFSpeechRecognitionTask *gDictTask;
+static NSString *gDictLocale;
 static NSString *gDictText = @"";
-static int32_t gDictState = 0; // 0 = idle, 1 = listening, -1 = denied/unavailable
-
-static void trellis_dict_init_lock(void) {
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{ gDictLock = [NSLock new]; });
-}
+static int32_t gDictState; // 0 idle, 1 listening, 2 awaiting permission, -1 unavailable
+static uint64_t gDictSession;
 
 void trellis_mac_dictation_stop(void) {
-    trellis_dict_init_lock();
-    AVAudioEngine *audio = nil;
-    SFSpeechAudioBufferRecognitionRequest *req = nil;
-    SFSpeechRecognitionTask *task = nil;
-    [gDictLock lock];
-    audio = gDictAudio; gDictAudio = nil;
-    req = gDictReq; gDictReq = nil;
-    task = gDictTask; gDictTask = nil;
-    if (gDictState == 1) gDictState = 0;
-    [gDictLock unlock];
-    if (audio) {
-        [audio.inputNode removeTapOnBus:0];
-        [audio stop];
+    gDictSession++;
+    gDictState = 0;
+    if (gDictAudio) {
+        [gDictAudio.inputNode removeTapOnBus:0];
+        [gDictAudio stop];
+        gDictAudio = nil;
     }
-    if (req) [req endAudio];
-    if (task) [task cancel];
+    [gDictReq endAudio];
+    [gDictTask cancel];
+    gDictTask = nil;
+    gDictReq = nil;
+    gDictRec = nil;
+}
+
+static int32_t trellis_dictation_ready(void) {
+    static BOOL micPending;
+    AVAuthorizationStatus mic = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio];
+    if (mic != AVAuthorizationStatusAuthorized && mic != AVAuthorizationStatusNotDetermined) return -1;
+    int speech = trellis_speech_access();
+    if (speech <= 0) return speech ? -1 : 2;
+    if (!gDictRec) gDictRec = trellis_local_recognizer(gDictLocale);
+    if (!gDictRec) return -1;
+    if (mic == AVAuthorizationStatusNotDetermined) {
+        if (!micPending) {
+            micPending = YES;
+            [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio completionHandler:^(BOOL granted) {
+                (void)granted;
+                dispatch_async(dispatch_get_main_queue(), ^{ micPending = NO; });
+            }];
+        }
+        return 2;
+    }
+
+    AVAudioEngine *engine = [AVAudioEngine new];
+    SFSpeechAudioBufferRecognitionRequest *req = [SFSpeechAudioBufferRecognitionRequest new];
+    req.shouldReportPartialResults = YES;
+    req.requiresOnDeviceRecognition = YES;
+    AVAudioInputNode *input = engine.inputNode;
+    AVAudioFormat *fmt = [input outputFormatForBus:0];
+    if (!fmt || fmt.sampleRate <= 0 || fmt.channelCount == 0) return -1;
+    AVAudioNodeTapBlock tap = ^(AVAudioPCMBuffer *buf, AVAudioTime *when) {
+        (void)when;
+        [req appendAudioPCMBuffer:buf];
+    };
+    NSError *err = nil;
+#if defined(__MAC_27_0) && __MAC_OS_X_VERSION_MAX_ALLOWED >= __MAC_27_0
+    if (@available(macOS 27.0, *)) {
+        if (![input installTapOnBus:0 bufferSize:1024 format:fmt error:&err block:tap]) return -1;
+    }
+#endif
+#if !defined(__MAC_27_0) || __MAC_OS_X_VERSION_MIN_REQUIRED < __MAC_27_0
+#if defined(__MAC_27_0) && __MAC_OS_X_VERSION_MAX_ALLOWED >= __MAC_27_0
+    else
+#endif
+    {
+        [input installTapOnBus:0 bufferSize:1024 format:fmt block:tap];
+    }
+#endif
+    [engine prepare];
+    if (![engine startAndReturnError:&err]) {
+        [input removeTapOnBus:0];
+        return -1;
+    }
+    gDictAudio = engine;
+    gDictReq = req;
+    uint64_t session = gDictSession;
+    gDictTask = [gDictRec recognitionTaskWithRequest:req resultHandler:^(SFSpeechRecognitionResult *res, NSError *taskErr) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (session != gDictSession) return;
+            if (res.bestTranscription.formattedString.length) gDictText = [res.bestTranscription.formattedString copy];
+            if (taskErr || res.isFinal) {
+                trellis_mac_dictation_stop();
+                if (taskErr) gDictState = -1;
+            }
+        });
+    }];
+    if (!gDictTask) { trellis_mac_dictation_stop(); return -1; }
+    return 1;
 }
 
 int32_t trellis_mac_dictation_start(const uint8_t *localeBytes, uint64_t localeLen) {
     @autoreleasepool {
-        trellis_dict_init_lock();
         trellis_mac_dictation_stop();
-        if (![[NSBundle mainBundle] bundleIdentifier]) {
-            [gDictLock lock]; gDictState = -1; [gDictLock unlock];
-            return -1;
-        }
-        NSString *locStr = (localeBytes && localeLen > 0)
-            ? [[NSString alloc] initWithBytes:localeBytes length:localeLen encoding:NSUTF8StringEncoding]
-            : @"fr-FR";
-        NSLocale *loc = locStr.length ? [NSLocale localeWithLocaleIdentifier:locStr] : [NSLocale currentLocale];
-        SFSpeechRecognizer *rec = [[SFSpeechRecognizer alloc] initWithLocale:loc];
-        if (!rec || !rec.isAvailable) {
-            [gDictLock lock]; gDictState = -1; [gDictLock unlock];
-            return -1;
-        }
-        [gDictLock lock];
         gDictText = @"";
-        gDictState = 1;
-        gDictRec = rec;
-        [gDictLock unlock];
-
-        [SFSpeechRecognizer requestAuthorization:^(SFSpeechRecognizerAuthorizationStatus auth) {
-            if (auth != SFSpeechRecognizerAuthorizationStatusAuthorized) {
-                [gDictLock lock]; gDictState = -1; [gDictLock unlock];
-                return;
-            }
-            dispatch_async(dispatch_get_main_queue(), ^{
-                AVAudioEngine *engine = [AVAudioEngine new];
-                SFSpeechAudioBufferRecognitionRequest *req = [SFSpeechAudioBufferRecognitionRequest new];
-                req.shouldReportPartialResults = YES;
-                if (rec.supportsOnDeviceRecognition) req.requiresOnDeviceRecognition = YES;
-                AVAudioInputNode *input = engine.inputNode;
-                AVAudioFormat *fmt = [input outputFormatForBus:0];
-                if (!fmt || fmt.sampleRate <= 0 || fmt.channelCount == 0) {
-                    [gDictLock lock]; gDictState = -1; [gDictLock unlock];
-                    return;
-                }
-                [input installTapOnBus:0 bufferSize:1024 format:fmt block:^(AVAudioPCMBuffer *buf, AVAudioTime *when) {
-                    (void)when;
-                    [req appendAudioPCMBuffer:buf];
-                }];
-                [engine prepare];
-                NSError *err = nil;
-                if (![engine startAndReturnError:&err]) {
-                    [input removeTapOnBus:0];
-                    [gDictLock lock]; gDictState = -1; [gDictLock unlock];
-                    return;
-                }
-                SFSpeechRecognitionTask *task = [rec recognitionTaskWithRequest:req resultHandler:^(SFSpeechRecognitionResult *res, NSError *taskErr) {
-                    [gDictLock lock];
-                    if (res && res.bestTranscription.formattedString.length) {
-                        gDictText = [res.bestTranscription.formattedString copy];
-                    }
-                    if (taskErr || (res && res.isFinal)) {
-                        if (gDictState == 1) gDictState = 0;
-                    }
-                    [gDictLock unlock];
-                    if (taskErr || (res && res.isFinal)) {
-                        trellis_mac_dictation_stop();
-                    }
-                }];
-                [gDictLock lock];
-                gDictAudio = engine;
-                gDictReq = req;
-                gDictTask = task;
-                [gDictLock unlock];
-            });
-        }];
-        return 1;
+        if (![[NSBundle mainBundle] bundleIdentifier]) return (gDictState = -1);
+        gDictLocale = localeBytes && localeLen
+            ? [[NSString alloc] initWithBytes:localeBytes length:localeLen encoding:NSUTF8StringEncoding] : nil;
+        gDictState = trellis_dictation_ready();
+        return gDictState;
     }
 }
 
 int32_t trellis_mac_dictation_state(void) {
-    trellis_dict_init_lock();
-    [gDictLock lock];
-    int32_t st = gDictState;
-    [gDictLock unlock];
-    return st;
+    if (gDictState == 2) gDictState = trellis_dictation_ready();
+    if (gDictState == 1 && ([SFSpeechRecognizer authorizationStatus] != SFSpeechRecognizerAuthorizationStatusAuthorized ||
+        [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio] != AVAuthorizationStatusAuthorized)) {
+        trellis_mac_dictation_stop();
+        gDictState = -1;
+    }
+    return gDictState;
 }
 
 uint64_t trellis_mac_dictation_copy_text(uint8_t *outBuf, uint64_t outCap) {
-    trellis_dict_init_lock();
     if (!outBuf || outCap == 0) return 0;
-    [gDictLock lock];
     NSData *utf8 = [gDictText dataUsingEncoding:NSUTF8StringEncoding];
-    [gDictLock unlock];
-    if (!utf8 || utf8.length == 0) return 0;
-    uint64_t n = (uint64_t)utf8.length;
-    if (n > outCap) n = outCap;
+    if (!utf8.length) return 0;
+    uint64_t n = MIN(outCap, (uint64_t)utf8.length);
     memcpy(outBuf, utf8.bytes, (size_t)n);
     return n;
+}
+
+// Studio keeps filesystem authority in Blood. AppKit returns edited UTF-8 only.
+static int64_t trellis_edit_with(const uint8_t *path, uint64_t pathLen,
+        const uint8_t *input, uint64_t inputLen, uint8_t *out, uint64_t cap, uint32_t french,
+        NSModalResponse (^present)(NSAlert *)) {
+    if (![NSThread isMainThread] || !out || !path || !pathLen || (!input && inputLen) || inputLen > cap) return -2;
+    @autoreleasepool {
+        NSString *title = [[NSString alloc] initWithBytes:path length:pathLen encoding:NSUTF8StringEncoding];
+        NSString *text = inputLen ? [[NSString alloc] initWithBytes:input length:inputLen encoding:NSUTF8StringEncoding] : @"";
+        if (!title || !text) return -2;
+        NSAlert *alert = [[NSAlert alloc] init];
+        alert.messageText = title;
+        alert.informativeText = french ? @"Relisez les modifications avant de les appliquer au projet." :
+                                         @"Review the changes before applying them to the project.";
+        [alert addButtonWithTitle:french ? @"Relire" : @"Review"];
+        [alert addButtonWithTitle:french ? @"Annuler" : @"Cancel"];
+        NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(0,0,600,370)];
+        scroll.hasVerticalScroller = YES;
+        scroll.borderType = NSBezelBorder;
+        NSTextView *view = [[NSTextView alloc] initWithFrame:scroll.contentView.bounds];
+        view.font = [NSFont monospacedSystemFontOfSize:13 weight:NSFontWeightRegular];
+        view.richText = NO;
+        view.allowsUndo = YES;
+        view.automaticQuoteSubstitutionEnabled = NO;
+        view.automaticDashSubstitutionEnabled = NO;
+        view.automaticTextReplacementEnabled = NO;
+        view.automaticSpellingCorrectionEnabled = NO;
+        view.continuousSpellCheckingEnabled = NO;
+        view.textContainerInset = NSMakeSize(10,10);
+        view.verticallyResizable = YES;
+        view.autoresizingMask = NSViewWidthSizable;
+        view.string = text;
+        scroll.documentView = view;
+        alert.accessoryView = scroll;
+        alert.window.initialFirstResponder = view;
+        if (present(alert) != NSAlertFirstButtonReturn) return -1;
+        NSData *bytes = [view.string dataUsingEncoding:NSUTF8StringEncoding];
+        if (!bytes || bytes.length > cap) return -2;
+        if (bytes.length) memcpy(out, bytes.bytes, bytes.length);
+        return (int64_t)bytes.length;
+    }
+}
+
+int64_t trellis_mac_studio_edit(const uint8_t *path, uint64_t pathLen,
+        const uint8_t *input, uint64_t inputLen, uint8_t *out, uint64_t cap, uint32_t french) {
+    return trellis_edit_with(path, pathLen, input, inputLen, out, cap, french,
+                             ^NSModalResponse(NSAlert *alert) { return [alert runModal]; });
 }

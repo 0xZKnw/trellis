@@ -245,3 +245,105 @@ fn qc_ldl(x: [f32], samples: u64, n: u64) -> Vec<f32>
     }
     h
 }
+
+// A codeword is a 16-bit window ending at the last bit of its symbol.
+// The circular bitstream stores consecutive words in swapped pairs.
+priv fn qc_word(data: [u8], base: u64, logical: u64) -> u32 {
+    let pos = base + (logical ^ 1u64) * 2u64
+    data[pos].to_u32() | (data[pos + 1u64].to_u32() << 8u32)
+}
+
+fn qc_restore(module: QcModule, rows: u64, cols: u64, k: u64) -> Vec<f32>
+    needs { QcAccel } fails { metal.Error } {
+    let data = module.packed.view_of()
+    let h = qc_hadamard()
+    let out = Vec.filled<f32>(rows * cols, 0.0f32)
+    let inner = Vec.filled<f32>(128u64 * cols, 0.0f32)
+    let left = Vec.filled<f32>(128u64 * cols, 0.0f32)
+    let words = 16u64 * k
+    for block in 0u64..rows / 128u64 {
+        for tile in 0u64..(8u64 * (cols / 16u64)) {
+            let base = (block * 8u64 * (cols / 16u64) + tile) * words * 2u64
+            let row = tile / (cols / 16u64) * 16u64
+            let col = tile % (cols / 16u64) * 16u64
+            for t in 0u64..256u64 {
+                let start = ((256u64 + t + 1u64) * k - 16u64) % (256u64 * k)
+                let j = start / 16u64
+                let pair = (qc_word(data, base, j) << 16u32) | qc_word(data, base, (j + 1u64) % words)
+                let state = (pair >> (16u64 - start % 16u64).to_u32()) & 65535u32
+                let r = row + (t / 8u64 % 4u64) * 2u64 + t % 2u64 + (t & 2u64) * 4u64
+                let c = col + t / 32u64 + (t & 4u64) * 2u64
+                inner[r * cols + c] = qc_mcg(state)
+            }
+        }
+        qc_matmul(128, 128, cols, 128, h, inner, mut left)?
+        for i in 0u64..128u64 {
+            let row = block * 128u64 + i
+            let d = module.suh[row]
+            for j in 0u64..cols { out[row * cols + j] = left[i * cols + j] * d }
+        }
+    }
+    let right = Vec.filled<f32>(rows * 128u64, 0.0f32)
+    let part = Vec.filled<f32>(rows * 128u64, 0.0f32)
+    for block in 0u64..cols / 128u64 {
+        let start = block * 128u64
+        for i in 0u64..rows {
+            for j in 0u64..128u64 { part[i * 128u64 + j] = out[i * cols + start + j] }
+        }
+        qc_matmul(rows, 128, 128, 128, part, h, mut right)?
+        for i in 0u64..rows {
+            for j in 0u64..128u64 {
+                let w = right[i * 128u64 + j] * module.svh[start + j]
+                out[i * cols + start + j] = w.to_f16().to_f32()
+            }
+        }
+    }
+    out
+}
+
+// Score fractional candidates against dense calibration outputs. Keep at
+// most one full [samples, outputs] array and 128 converted rows at a time.
+fn qc_output_rms(module: QcModule, weights: [f32], xs: [f32], k: u64)
+    -> f64 needs { QcAccel } fails { metal.Error } {
+    let rows = module.suh.len()
+    let cols = module.svh.len()
+    if rows == 0 { fail metal.Error { message: "Empty EXL3 input scale" } }
+    let samples = xs.len() / rows
+    qc_validate(rows, cols, samples, k, weights.len(), xs.len())?
+    if module.packed.len() != rows * cols * k / 8u64 {
+        fail metal.Error { message: "Invalid EXL3 candidate length" }
+    }
+    let restored = qc_restore(module, rows, cols, k)?
+    let count = samples * cols
+    let original = Vec.filled<f32>(count, 0.0f32)
+    let dst = original.slice_mut(0, count)
+    if QcAccel.transposed(samples, rows, cols, xs, weights, mut dst) != 0 {
+        fail metal.Error { message: "EXL3 reference projection failed" }
+    }
+    let energy = qc_sum_squares(original, 0, count).to_f64()
+    let y = Vec.filled<f32>(128u64 * cols, 0.0f32)
+    let at = 0u64
+    while at < samples {
+        let n = if samples - at < 128u64 { samples - at } else { 128u64 }
+        qc_matmul(n, rows, cols, rows, xs[at * rows..(at + n) * rows], restored, mut y)?
+        for j in 0u64..n * cols { original[at * cols + j] = y[j] - original[at * cols + j] }
+        at += n
+    }
+    let error = qc_sum_squares(original, 0, count).to_f64()
+    let rms = (error / count.to_f64()).sqrt() / ((energy / count.to_f64()).sqrt() + 1e-20f64)
+    if !rms.is_finite() { fail metal.Error { message: "Nonfinite EXL3 candidate error" } }
+    rms
+}
+
+priv fn qc_sum_squares(x: [f32], start: u64, count: u64) -> f32 {
+    if count > 128u64 {
+        let half = count / 16u64 * 8u64
+        return qc_sum_squares(x, start, half) + qc_sum_squares(x, start + half, count - half)
+    }
+    let v = [0.0f32; 8]
+    for i in 0u64..count {
+        let a = x[start + i]
+        v[i % 8u64] += a * a
+    }
+    ((v[0] + v[1]) + (v[2] + v[3])) + ((v[4] + v[5]) + (v[6] + v[7]))
+}

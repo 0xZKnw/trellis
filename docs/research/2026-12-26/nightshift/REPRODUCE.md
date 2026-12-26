@@ -153,3 +153,28 @@ Sur un M5, exécuter `TB_EMBED_METAL=1 BLOOD_NO_VERDICT_CACHE=1 python3 -B tools
 ## Anneau de Muse
 
 `sh tools/verify_muse_ring.sh` exécute les contrôles d’adresses. L’option `--cbmc` ajoute la vérification symbolique. `TB_METAL_RECOVERY=1 BLOOD_NO_VERDICT_CACHE=1 python3 -B tools/build_lfm3.py --test` exécute entre autres le test des noyaux QK et attention sur GPU. Dans un espace préparé on peut cibler `blood test lfm3 -k 'Muse sliding' --release` avec le même environnement.
+
+## Projections Mul1 de Muse
+
+Sur M5, MUSE désigne le répertoire du modèle local Muse-Glimmer 1.5 30B 3 bpw. Pour la comparaison isolée, compiler les deux applications depuis `bab47d3`, en appliquant uniquement la différence de `patches/exl3/{kernels,exl3}.blood` de N43 au candidat. Les commandes `blood test` se lancent dans le workspace préparé par `tools/build_lfm3.py` avec les tests de N43 copiés dans les deux versions. Les empreintes dépendent des poids, du matériel et de la pile Metal. Comparer les deux fichiers sur la même machine.
+
+```sh
+sh tools/verify_mul1.sh
+sh tools/verify_mul1.sh --cbmc
+TB_MUL1_PARITY=1 BLOOD_NO_VERDICT_CACHE=1 \
+  blood test lfm3 -k 'Mul1 coalesced' --release
+TB_MUSE_PROJECTION_CHECKPOINT="$MUSE" BLOOD_NO_VERDICT_CACHE=1 \
+  blood test lfm3 -k 'Muse fixed rows' --release --timeout 360 --show-output \
+  > "$OUT/muse-rows.log" 2>&1
+grep '^muse-v1' "$OUT/muse-rows.log" > "$OUT/muse-rows.txt"
+```
+
+Depuis la racine du dépôt, sur secteur, avec deux exécutables signés dans leurs applications respectives.
+
+```sh
+python3 -B tools/bench_trellis.py --model "$MUSE" --context-length 2048 \
+  --variant prior 0 "$BEFORE" --variant cand 0 "$AFTER" --pairs 5 \
+  --case text:320:128:0 --power-source AC --output "$OUT/muse-paired.jsonl"
+```
+
+Pour les contrôles avec les mêmes binaires, remplacer le modèle et la charge par LFM3 v2 5 ou 8 bpw avec `text:454:128:0`, Qwen4 avec `text:64:32:0` ou Nano avec `text:0:24:0`. L’exploration utilise trois paires, la confirmation en inverse l’ordre initial sur cinq paires.

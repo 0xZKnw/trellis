@@ -351,3 +351,26 @@ Contrôles communs de N40 et test spécifique sous garde, ASan et UBSan. `blood 
 Sur `9a3470f`, sept cas échouaient, dont la perte d’un schéma, un objet valide à profondeur 90 transformé en 502, des entrées invalides déjà en réponse 200 et le refus de combiner `tool_choice: none` avec une sortie structurée. Les outils du client sont vérifiés avant admission, avec les limites HTTP de Rust de 128 fonctions et 64 caractères ASCII par nom. Le choix nominatif non implémenté reçoit une réponse 400 qui propose de n’offrir que cette fonction et d’exiger un appel. Les choix `any` d’Anthropic et `required` d’OpenAI sont conservés. Les outils distants d’Anthropic sans schéma d’entrée ne sont pas offerts au moteur.
 
 94/94 tests du serveur avec dépendances gelées, 18/18 outils en release, typage, `make verify-vendor`, build release et lint sans nouvel avis. Six tests Python, Ruff, mypy et contrôle CrossHair du constructeur de fixture pour les deux valeurs booléennes. Serveur réel et moteur simulé sur loopback, 60 requêtes, 30 paires, 0 échec inattendu, médiane 12,138 ms, p95 19,358 ms. Les trois parcours en streaming hors mesure atteignent 90 niveaux, avec vérification du schéma et des arguments. Pour N38, trois processus serveur successifs et six requêtes avec rejeu de l’historique donnent trois identifiants distincts.
+
+## N43 — Muse-Glimmer 3 bpw, lectures contiguës du poids Mul1
+
+Le profil N03 attribuait 89,3 % du préremplissage Metal à `qmm` et 74,2 % de la suite à `qmv`. Sur la base `bab47d3` avec fenêtre déjà corrigée, les voies Mul1 regroupent les lectures d’une tuile de poids et placent les produits partiels dans l’ordre des anciennes voies avant la réduction SIMD. Même table, mêmes poids et même précision. Spécialisation limitée aux lignes multiples de 128, débits de 2,5 à 4 bits pour la projection unitaire et de 2,5 ou 3,5 bits pour les lots de huit. L’ancien chemin traite les autres formes.
+
+[Essai initial](muse-pilot.jsonl) de trois paires, 184 entrées et 24 sorties sur batterie. 3,86 → 6,86 jetons/s en décodage. [Variantes](muse-variants.jsonl) sur la même charge. B, extraction des symboles sur 32 bits, perd 3,1 % au décodage. C, 16 lignes au lieu de huit, gagne 3,8 % en décodage mais perd 25,6 % au préremplissage. Choix de A. La [première série longue](muse-power-change.jsonl) a été arrêtée au changement d’alimentation, sans combiner ses mesures avec le secteur.
+
+[Confirmation sur secteur](muse-paired.jsonl), cinq paires alternées en processus séparés, contexte 2 048, 508 entrées, 128 sorties gloutonnes, graine 42, aucun préfixe réutilisé. Cinq signatures identiques pour les jetons, le texte, le flux et l’arrêt. Médianes des valeurs absolues et variation médiane des paires.
+
+| Mesure | Avant | Après | Variation |
+|---|---:|---:|---:|
+| Préremplissage en jetons/s | 31,00 | 43,25 | +39,6 % |
+| Décodage utile en jetons/s | 3,86 | 6,93 | +79,4 % |
+| Premier jeton en secondes | 16,388 | 11,745 | −28,4 % |
+| Requête chaude en secondes | 49,258 | 30,055 | −39,0 % |
+| Chargement du processus en ms | 1 895 | 1 903 | +0,5 % |
+| Pic physique du processus en Mio | 10 227 | 10 224 | −0,01 % |
+
+Plages de décodage 3,834–3,906 et 6,769–7,017. Plages de temps mur 48,855–50,113 s et 29,771–30,507 s. Le [nouveau profil](muse-profile.jsonl) de 184 entrées et huit sorties donne 84,6 % de la phase initiale à `qmm8c` et 56,3 % de la suite à `qmv_coal16`. La projection reste la première cible. Ces pourcentages de la sonde instrumentée ne déterminent pas le gain applicatif.
+
+54 comparaisons synthétiques sur l’appareil avec la projection générique, toutes les valeurs FP16 identiques, lots de 1 à 65 dont les queues, lignes de 16 à 19 968. Vérifié en release, ASan et UBSan. [Empreintes du modèle](muse-control.txt) identiques pour les 202 048 scores FP32 et le cache KV actif de chacune des 52 couches à sept étapes successives. 275/275 tests en release avec les entrées Metal sur demande, typage et aucun nouvel avis sur le test. Le script hôte extrait les expressions du shader. CBMC 6.11.0 vérifie 106 propriétés pour chacune des 24 combinaisons de taille de ligne et de débit, 256 threads, indices de lot 0..7 et 156 itérations au maximum. Trois cibles atteintes. Une permutation erronée des voies est rejetée. Le contrôle initial utilisait une fonction non reconnue par CBMC pour les variables symboliques. Il a été corrigé et découpé par forme. Cette vérification porte sur les adresses et la permutation, les résultats flottants ont été comparés sur Metal.
+
+[Contrôles des autres modèles](muse-other-models.jsonl), 12/12 paires concordantes. En décodage, −0,23 % sur LFM3 5 bpw et −0,47 % sur Nano turboderp. La première série signale −8,80 % sur LFM3 8 et −8,30 % sur Qwen4. La vitesse se rétablit à la troisième répétition sur LFM3 8. [Cinq paires supplémentaires dans l’ordre inverse](muse-other-models-recheck.jsonl) pour ces deux modèles, dix signatures concordantes. Écarts respectifs −0,58 % et −0,26 % en décodage, +0,08 % et −0,14 % en préremplissage. La régression initiale n’est pas reproduite, sa cause reste indéterminée. Les variations des autres modèles ne constituent pas des gains. Décision de garder A sur les formes vérifiées.

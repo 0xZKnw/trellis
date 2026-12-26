@@ -44,7 +44,7 @@ Les tests de [check_acceleration.py](tools/check_acceleration.py) utilisent une 
 |---|---|---|
 | LFM3 1.7B EXL3 5 et 8 bpw | Trois prompts par modèle, températures 0 et 0,55, 75 jetons maximum, DFlash2 désactivé puis largeurs 6, 7, 8, 14 et 15 | 30 comparaisons identiques. Une désactivation du draft reste effective si la requête omet le réglage. |
 | Qwen4 35B et Cyber-Frost 35B | Deux prompts par modèle, températures 0 et 0,6, 16 jetons maximum, MTP désactivé puis profondeurs 1, 2 et 3 | 12 comparaisons identiques. L’image, le JSON contraint et `logit_bias` utilisent le décodage ordinaire. |
-| Mistral 5 Nano turboderp et WynnD QAD | Deux prompts par modèle, température 0, 16 jetons maximum, MTP désactivé puis profondeurs 1 et 2 | 8 comparaisons identiques. MTP reste expérimental, activé sur demande en texte glouton dans les 2 048 premières positions. |
+| Mistral 5 Nano turboderp et WynnD QAD | Deux prompts gloutons et trois échantillonnés par modèle, 16 ou 64 jetons maximum, MTP désactivé puis profondeurs 1 et 2 | [20 comparaisons identiques](docs/research/2026-12-26/nightshift/nano-coupled.txt) avec le chemin autorégressif Blood. MTP expérimental sur demande dans les 2 048 premières positions. Le sampling requiert aussi `MLXL3_NEMO_MTP_COUPLED=1`. |
 
 Sur les deux LFM3, Qwen4 et Cyber-Frost, le compteur de jetons réutilisés donne successivement **0, 13, 0, 0, 0** à froid, en prolongement, après changement de conversation, après désactivation puis à la divergence. Sur Qwen4 avec image, le prolongement identique réutilise **95 jetons**. Une image différente de même taille invalide le cache. Le premier jeton concorde avec le calcul sans cache.
 

@@ -249,3 +249,17 @@ Avant le correctif, trois tests échouaient sur l’installation concurrente, le
 Le bridge repart de `call_0` à chaque tour. Dans le serveur de `1a606c8`, deux tours pouvaient donc partager un identifiant, et un résultat incohérent obtenait une réponse 200. Échecs reproduits avant correction. Chaque appel sortant est identifié par la requête du serveur et sa position. Le préfixe Anthropic est `toolu_`. La fonction, l’objet d’arguments et le motif d’arrêt sont vérifiés avant conversion. Une sortie moteur incohérente est signalée comme erreur de passerelle.
 
 83/83 tests serveur sous verrou de dépendances, `blood check`, `make verify-vendor`, build release et quatre tests ciblés en release. Cinq tests Python, Ruff et mypy. Sur loopback, 60 requêtes du serveur réel avec moteur synthétique, 30 paires streaming et JSON identiques, aucune erreur inattendue. Le contrôle distinct des outils parcourt six échanges appel → résultat → réponse (trois protocoles dans les deux modes), dont un caractère UTF-8 partagé entre écritures et les compteurs d’usage. La charge chronométrée et le parcours Metal restent inchangés.
+
+## N30 — Nano, MTP échantillonné sur demande
+
+Extension de N25. La tête propose un ou deux identifiants. Le modèle cible reste seul responsable du tirage et ne lit la ligne suivante que si le jeton émis correspond. En cas de divergence ou d’arrêt, restauration GDP et relecture du seul préfixe retenu. La vérification utilise le même ordre de réduction que le décodage unitaire. Le préremplissage initial ne change pas. Le mode glouton garde son chemin habituel. Aucun changement de défaut. L’activation de MTP et `MLXL3_NEMO_MTP_COUPLED=1` sont toutes deux nécessaires. Blood utilise ses profondeurs 1 et 2 sans imposer le paramètre de fenêtre interne de Rust.
+
+Sur la base de `ba87a90`, 33 tests CPU en développement, release, garde, ASan et UBSan. 3 456 trajectoires bornées, puis 64 graines par frontière de rejet et bonus. Échec attendu d’une mutation qui continue après arrêt. Sur les deux checkpoints, le test Metal compare les 262 144 scores FP32, 32 états et historiques GDP et huit paires de caches MQA sur leur partie vivante, à chaque rejet forcé, au bonus et à la continuation. Égalité bit à bit. Le test exige une variable de checkpoint pour réellement exécuter Metal.
+
+[Bridge de production](nano-coupled.txt), 10 références AR et 20 tours MTP. Identifiants, arrêt, compte et texte identiques, dont 12 tours échantillonnés à 0,55, 0,6 et 0,85, graine 42. Aucune affirmation sur le débit ou l’identité avec le générateur aléatoire Rust. Commandes sur chaque modèle séparément dans le répertoire de test préparé par `tools/build_lfm3.py` pour la première et depuis le dépôt pour la seconde.
+
+```sh
+TB_NANO_COUPLED_TEST_CHECKPOINT="$NANO" BLOOD_NO_VERDICT_CACHE=1 \
+  blood test lfm3 -k 'Nano coupled Metal' --release --timeout 360 --show-output
+MLXL3_NEMO_MTP_COUPLED=1 python3 -B tools/check_acceleration.py --engine "$ENGINE" "$NANO"
+```

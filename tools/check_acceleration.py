@@ -131,6 +131,11 @@ def verify(binary: Path, model: Path, draft: Path | None) -> None:
         prompts.append(
             (0.0, "What is the capital of Portugal? Answer in one sentence.")
         )
+        if os.environ.get("MLXL3_NEMO_MTP_COUPLED") == "1":
+            prompts += [
+                (0.6, "Count from 1 to 25 in English. Only give the numbers."),
+                (0.85, "Explique en français les couleurs du ciel au crépuscule."),
+            ]
     # On LFM3 v2 5 bpw the different reduction order of wide EXL3 projections
     # first changed ID 123 of a 516-token code prompt. Keep the whole turn.
     cases = [(t, text, 75 if family == "lfm3" else 16) for t, text in prompts]
@@ -139,6 +144,8 @@ def verify(binary: Path, model: Path, draft: Path | None) -> None:
     if family == "qwen4_moe":
         # A 523-token prefill exposed a verification-only reduction mismatch.
         cases.append((0.0, Case("text", 454, 128, 0).prompt(), 128))
+    if family == "nemochonk" and os.environ.get("MLXL3_NEMO_MTP_COUPLED") == "1":
+        cases.append((0.55, Case("text", 454, 64, 0.55).prompt(), 64))
     with bridge(binary, model, *options) as process:
         for index, (temperature, text, limit) in enumerate(cases):
             baseline = None
@@ -166,6 +173,8 @@ def verify(binary: Path, model: Path, draft: Path | None) -> None:
                     messages=[{"role": "user", "content": text}],
                 )
                 stats = result["stats"]
+                if family == "nemochonk" and temperature:
+                    assert stats["mtp_sampling"] is bool(width), stats
                 proposed = stats[mode + "_proposed"]
                 accepted = stats[mode + "_accepted"]
                 print(

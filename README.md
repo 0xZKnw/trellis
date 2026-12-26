@@ -112,7 +112,7 @@ and answer share this budget. Request a smaller allocation with
 | Model | Maximum requested context | Attention above 2,048 tokens | Multimodal / Tools / JSON |
 | --- | ---: | --- | --- |
 | LFM3 1.7B (5/8 bpw) | 262,144 | hybrid | DFlash2 (1–15 proposals), `tool_calls`, `json_schema`, stdio MCP (`set_mcp`) |
-| Mistral 5 Nano (`turboderp` / `WynnD QAD`) | 327,680 | DSA + prefix cache | Experimental MTP (SC heads, greedy, depth 1–2), `reasoning_effort`, `tool_calls`, `json_schema`, stdio MCP (`set_mcp`), native Metal EXL3 Pixtral vision (`lfm3/nano_vision.blood`, 30 layers streamed, 0 audio tensors in local exports) |
+| Mistral 5 Nano (`turboderp` / `WynnD QAD`) | 327,680 | DSA + prefix cache | Experimental MTP (SC heads, depth 1–2, sampling by opt-in), `reasoning_effort`, `tool_calls`, `json_schema`, stdio MCP (`set_mcp`), native Metal EXL3 Pixtral vision (`lfm3/nano_vision.blood`, 30 layers streamed, 0 audio tensors in local exports) |
 | Qwen4 and Cyber-Frost 35B | 262,144 | QSA (40/40 resident on 24 GiB Macs via 18 GiB auto budget) | opt-in MTP (`--mtp`, `set_mtp`), `reasoning_effort`, `tool_calls`, `json_schema`, stdio MCP (`set_mcp`), native BF16 Metal vision + interleaved M-RoPE (`lfm3/q4_vision.blood`) |
 | Muse-Glimmer 1.5 30B | 32,768 | 2,048-slot sliding ring; global every 4th layer; FP16 KV | `reasoning_effort`, prefix reuse, `Mul1Mpp`, `tool_calls`, stdio MCP (`set_mcp`), native Metal EXL3 vision (`lfm3/muse_vision.blood`, 50 layers streamed) |
 | LFM2.5-Embedding-350M | — | Bidirectional BF16, Metal 4 MPP `matmul2d` `32×64` | Native embeddings (`/v1/embeddings` float & base64, `/api/embed`, `/api/embeddings`) |
@@ -201,7 +201,16 @@ bridge. It is off by default. Start with `--mtp --mtp-depth 1` or send
 least three output tokens. The draft uses dense attention up to 2,048
 positions. The target can keep generating past that boundary using ordinary
 decoding. Nano MTP rebuilds its prompt state each turn and skips speculation
-for images, logit bias and constrained JSON.
+for images, logit bias, constrained JSON, tools or active reasoning. Set
+`"mtp":false` on a request to disable it for that turn.
+
+To try sampled Nano MTP, start the bridge with both
+`MLXL3_NEMO_MTP_COUPLED=1` and `--mtp`, then use a positive temperature.
+The draft proposes greedy candidates. The target samples once per output
+token and keeps only matching proposals. Check `stats.mtp_sampling` and
+`stats.mtp_proposed` to confirm that the path ran. The environment flag
+alone does not enable MTP. This mode is experimental and can be slower
+than ordinary sampling.
 
 For a CPU reference check with the original Unlimited-SVG EXL3 8 bpw
 weights, set `TB_SVG_CHECKPOINT` to the checkpoint directory when running

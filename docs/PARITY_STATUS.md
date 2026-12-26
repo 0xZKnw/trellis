@@ -1,4 +1,22 @@
-# Trellis Blood 0.1.0, build 3 — parité fonctionnelle sur Mac
+# Trellis Blood 0.1.0 — parité fonctionnelle sur Mac
+
+## Build 7, qualification du 26 décembre 2026
+
+Le [bilan de migration](research/2026-12-26/nightshift/MORNING_REPORT.md)
+couvre le candidat Blood `acc44107` intégré à Trellis `9b6afcc0`.
+Il documente l’import de profils Rust, les réponses et appels d’outils sur
+cinq modèles locaux, Muse avec DFlash2 et TensorOps, le test HTTP de
+30 minutes et les contrôles du paquet signé localement. Les
+[mesures par modèle](research/2026-12-26/nightshift/RESULTS.md)
+précisent les cas où les sorties ou les performances diffèrent.
+
+Le périmètre reste celui des familles disponibles sur ce Mac. Une fenêtre
+configurée à 1 048 576 positions ne constitue pas un essai à cette longueur.
+Les chiffres et empreintes de l’audit initial ci-dessous correspondent au
+build 3.
+
+## Audit initial du build 3
+
 
 **Périmètre** — Bureau macOS Apple Silicon, moteur Metal, ligne de commande et API des familles communes. Les modèles absents restent hors périmètre. Windows, CUDA et les formats QTIP, GLQ, EXLR8 et FITQ suivent les exclusions de l’audit initial.
 

@@ -243,3 +243,43 @@ python3 -B tools/inference/stress_api.py \
 ```
 
 Le client alterne flux et réponse complète pour deux connexions et les trois routes. Comparer les signatures, les comptes de jetons et la cause d’arrêt. Le contrôle distinct de réutilisation exige une reprise pour le même propriétaire, puis zéro jeton repris lors d’un changement. Observer les échantillons sous charge, les ressources après chauffe, le nombre de processus survivants et le code de sortie. Les temps de cette épreuve de stabilité ne servent pas à classer les moteurs.
+
+## Bureau, réflexion et lecture d’un projet jetable
+
+Depuis la racine, après compilation du paquet et récupération des dépendances de `desktop`, définir `MODEL` comme chemin absolu du modèle. Pour LFM3 ou Muse avec assistant, définir aussi `ASSISTANT` sur le brouillon compatible. Sinon, le laisser vide. Utiliser une nouvelle invocation par modèle et vérifier au préalable la disponibilité de la machine. Le [test du bureau](../../../../desktop/app/engine/agent_live_tests.blood) s’exécute dans un profil de test. L’environnement ci-dessous isole en plus les fichiers auxiliaires du compilateur.
+
+```sh
+export TB_REASONING_ENGINE="$PWD/desktop/dist/Trellis Blood.app/Contents/MacOS/lfm3_blood"
+export TB_REASONING_MODEL="${MODEL:?absolute checkpoint path required}"
+export TB_REASONING_DRAFT="${ASSISTANT:-}"
+export BLOOD="$(command -v blood)"
+"$BLOOD" --version
+PYTHONPATH=tools/build python3 -B - <<'PY'
+import os, subprocess, tempfile
+from pathlib import Path
+from gpu_lock import default_lock_path
+from verify_packages import gpu_lock
+with tempfile.TemporaryDirectory() as home, gpu_lock(default_lock_path()):
+    cache = os.environ.get("BLOOD_CACHE_DIR", str(Path.home() / ".cache/blood"))
+    env = {k: os.environ[k] for k in ("PATH", "TB_REASONING_MODEL", "TB_REASONING_ENGINE", "TB_REASONING_DRAFT")}
+    env.update(HOME=home, CFFIXED_USER_HOME=home, USER="probe", TMPDIR=home+"/",
+               LANG="en_US.UTF-8", XDG_CACHE_HOME=home+"/.cache", BLOOD_CACHE_DIR=cache,
+               BLOOD_DB=home+"/db", BLOOD_NO_VERDICT_CACHE="1",
+               TB_QWEN_RAM_BUDGET_MIB="10240")
+    subprocess.run([os.environ["BLOOD"], "test", "app/engine/agent_live_tests.blood",
+                    "-k", "Desktop live:", "--release", "--timeout", "780",
+                    "--show-output"], env=env, cwd="desktop", timeout=850, check=True)
+PY
+```
+
+Utiliser le compilateur 0.0.23. La campagne ajoute un garde local de pression mémoire et de variation du swap autour de ce processus. Celui-ci n’est pas requis pour les tests CPU et n’est pas inclus dans la commande ci-dessus. Ne pas lancer un essai d’inférence en parallèle de l’application active sur le même GPU. Le test vérifie les canaux, le contenu attendu, le transcript de l’outil et le fichier final. Il ne valide pas les performances.
+
+Les scènes de démonstration utilisent le moteur de rendu de l’application et des messages de test, sans historique réel. Pour reproduire la [bulle compacte](../../../desktop/workbench/thinking.png) ou la [version développée](../../../desktop/workbench/thinking-open.png), utiliser le GPU libre, en série.
+
+```sh
+for scene in workbench-new workbench-thinking workbench-thinking-open workbench-answer
+do
+  "desktop/dist/Trellis Blood.app/Contents/MacOS/trellis" \
+    --scene "$scene" --frames 3 --wide --headless-render "$PWD/$scene.png"
+done
+```

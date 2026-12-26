@@ -1,0 +1,172 @@
+/// The assistant always attends to the entire trained 16-token block.
+/// Only the selector and raw LM head use the requested proposal width.
+namespace lfm3
+
+priv const MD_MSL: str = """
+#include <metal_stdlib>
+#include <metal_simdgroup_matrix>
+using namespace metal;
+
+inline float md_bf(ushort p) { return as_type<float>(uint(p)<<16); }
+inline float md_half(float a) { return float(half(a)); }
+
+// The table contains just two BF16 vectors, the anchor and mask.
+// This path uses no target embedding normalization or logit softcap.
+kernel void md_embed(device const ushort *table [[buffer(0)]],
+                     device float *residual [[buffer(1)]], uint i [[thread_position_in_grid]]) {
+    uint src = (i<6656u ? 0u : 6656u) + i%6656u;
+    residual[i] = md_half(md_bf(table[src]));
+}
+
+kernel void md_norm(device const float *x [[buffer(0)]], device const ushort *weight [[buffer(1)]],
+                    device float *y [[buffer(2)]], uint row [[threadgroup_position_in_grid]],
+                    uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                    uint sg [[simdgroup_index_in_threadgroup]]) {
+    x+=6656u*row; y+=6656u*row;
+    threadgroup float part[8];
+    float sum=0.f;
+    for(uint i=tid;i<6656u;i+=256u) sum+=x[i]*x[i];
+    sum=simd_sum(sum);
+    if(!lane) part[sg]=sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float r=precise::rsqrt(simd_sum(lane<8u?part[lane]:0.f)/6656.f+1e-5f);
+    for(uint i=tid;i<6656u;i+=256u) y[i]=md_half(x[i]*r*md_bf(weight[i]));
+}
+
+// 16 rows of F16-representable X times W[cols,6656] F16, in 16x8 tiles.
+// Each SIMD group owns eight columns. Accumulate in FP32, round once to F16.
+inline void md_store_half(simdgroup_float8x8 v, device float *dst, uint stride) {
+    v.thread_elements()[0]=md_half(v.thread_elements()[0]);
+    v.thread_elements()[1]=md_half(v.thread_elements()[1]);
+    simdgroup_store(v,dst,stride);
+}
+kernel void md_dense(device const float *x [[buffer(0)]], device const half *w [[buffer(1)]],
+                     device float *y [[buffer(2)]], constant uint &cols [[buffer(3)]],
+                     uint tile [[threadgroup_position_in_grid]]) {
+    uint col=tile*8u;
+    simdgroup_float8x8 lo=make_filled_simdgroup_matrix<float,8,8>(0.f);
+    simdgroup_float8x8 hi=make_filled_simdgroup_matrix<float,8,8>(0.f);
+    for(uint k=0;k<6656u;k+=8u) {
+        simdgroup_float8x8 a,b,weight;
+        simdgroup_half8x8 packed;
+        simdgroup_load(a,x+k,6656);
+        simdgroup_load(b,x+8u*6656u+k,6656);
+        simdgroup_load(packed,w+col*6656u+k,6656,ulong2(0),true);
+        weight.thread_elements()[0]=float(packed.thread_elements()[0]);
+        weight.thread_elements()[1]=float(packed.thread_elements()[1]);
+        simdgroup_multiply_accumulate(lo,a,weight,lo);
+        simdgroup_multiply_accumulate(hi,b,weight,hi);
+    }
+    md_store_half(lo,y+col,cols);
+    md_store_half(hi,y+8u*cols+col,cols);
+}
+
+// Coefficients are [row,side,tap,group]. Both taps use the output row's
+// coefficients, but tap one reads the preceding input row, never the prefix.
+inline uint md_coef_index(uint row,uint side,uint tap,uint c) {
+    return ((row*2u+side)*2u+tap)*416u+c/16u;
+}
+kernel void md_conv(device const float *x [[buffer(0)]], device const float *coef [[buffer(1)]],
+                    device const ushort *base [[buffer(2)]], device float *y [[buffer(3)]],
+                    constant uint &side [[buffer(4)]], uint i [[thread_position_in_grid]]) {
+    uint row=i/6656u, c=i%6656u;
+    float acc=0.f;
+    for(uint t=0;t<2u && t<=row;t++) {
+        float k=md_bf(base[(side*2u+t)*6656u+c])+coef[md_coef_index(row,side,t,c)];
+        acc+=k*x[i-t*6656u];
+    }
+    y[i]=side?y[i]+acc:md_half(acc);
+}
+
+kernel void md_swiglu(device float *gate [[buffer(0)]], device const float *up [[buffer(1)]],
+                      uint i [[thread_position_in_grid]]) {
+    float x=gate[i];
+    gate[i]=md_half((x*(1.f/(1.f+precise::exp(-x))))*up[i]);
+}
+
+// A 2048-position committed ring followed by 16 speculative slots per
+// layer. The latter are overwritten on every propose, never on append.
+inline uint md_slot(uint start,uint row,uint proposal) {
+    return proposal ? 2048u+row : (start+row)%2048u;
+}
+inline uint md_context(uint start,uint row) {
+    return start<2047u-row ? start : 2047u-row;
+}
+inline uint md_visible_slot(uint start,uint context,uint t) {
+    return t<context ? (start-context+t)%2048u : 2048u+(t-context);
+}
+
+// Eight KV heads always. The next 32 groups emit queries only for a block.
+// RoPE rotates split halves, after weighted RMS norm and the specified F16 cast.
+kernel void md_qk(device float *q [[buffer(0)]], device const float *k [[buffer(1)]],
+                  device const float *v [[buffer(2)]], device half *kv [[buffer(3)]],
+                  device const ushort *qn [[buffer(4)]], device const ushort *kn [[buffer(5)]],
+                  constant uint2 &cfg [[buffer(6)]], uint2 g [[threadgroup_position_in_grid]],
+                  uint lane [[thread_index_in_simdgroup]]) {
+    uint row=g.y, pos=cfg.x+row;
+    bool query=g.x>=8u;
+    uint h=query?g.x-8u:g.x;
+    uint a=h*128u+lane;
+    if(query) q+=row*4096u;
+    k+=row*1024u; v+=row*1024u;
+    device const float *x=query?q:k;
+    device const ushort *w=query?qn:kn;
+    float4 z=float4(x[a],x[a+32],x[a+64],x[a+96]);
+    float inv=precise::rsqrt(simd_sum(dot(z,z))/128.f+1e-5f);
+    float4 scale=float4(md_bf(w[lane]),md_bf(w[lane+32]),md_bf(w[lane+64]),md_bf(w[lane+96]));
+    z=float4(half4(z*inv*scale));
+    float2 ang=float(pos)*precise::pow(float2(500000.f),-float2(lane,lane+32u)/64.f);
+    float2 cs=precise::cos(ang),sn=precise::sin(ang);
+    z=float4(z.xy*cs-z.zw*sn,z.zw*cs+z.xy*sn);
+    uint slot=md_slot(cfg.x,row,cfg.y);
+    for(uint j=0;j<4u;j++) {
+        uint at=a+j*32u;
+        if(query) q[at]=md_half(z[j]);
+        else {
+            kv[slot*2048u+at]=half(z[j]);
+            kv[slot*2048u+1024u+at]=half(v[at]);
+        }
+    }
+}
+
+// Non-causal GQA. Row j drops max(0, context_length+j+1-2048) old
+// positions, then sees ALL sixteen new positions including the future masks.
+kernel void md_attention(device const float4 *q [[buffer(0)]], device const half4 *kv [[buffer(1)]],
+                         device float4 *y [[buffer(2)]], constant uint &start [[buffer(3)]],
+                         uint2 g [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                         uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float maxima[8],sums[8];
+    threadgroup float4 partial[256];
+    uint context=md_context(start,g.y);
+    uint ix=g.y*1024u+g.x*32u+lane;
+    float4 query=q[ix];
+    uint head=(g.x/4u)*32u+lane;
+    float peak=-INFINITY,total=0.f;
+    float4 acc=0.f;
+    for(uint t=sg;t<context+16u;t+=8u) {
+        uint slot=md_visible_slot(start,context,t);
+        uint at=slot*512u+head;
+        float score=simd_sum(dot(query,float4(kv[at])))*(0.08838834764831845f*1.4426950408889634f);
+        float next=max(peak,score);
+        float old=exp2(peak-next), p=exp2(score-next);
+        acc=acc*old+float4(kv[at+256u])*p;
+        total=total*old+p;
+        peak=next;
+    }
+    if(!lane) { maxima[sg]=peak; sums[sg]=total; }
+    partial[tid]=acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if(!sg) {
+        float global_peak=maxima[0];
+        for(uint i=1;i<8;i++) global_peak=max(global_peak,maxima[i]);
+        float sum=0.f;
+        float4 result=0.f;
+        for(uint i=0;i<8;i++) {
+            float rebase=exp2(maxima[i]-global_peak);
+            sum+=sums[i]*rebase;
+            result+=partial[i*32u+lane]*rebase;
+        }
+        y[ix]=float4(half4(result/sum));
+    }
+}
+"""

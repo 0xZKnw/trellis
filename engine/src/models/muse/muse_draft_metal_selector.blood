@@ -1,0 +1,126 @@
+/// Muse selector. Same F32 scores, eight shards, and unscaled greedy edges
+/// as Trellis' DFlash selector (derived from IncoAI Splash, Apache-2.0).
+namespace lfm3
+
+priv const MD_SELECTOR_MSL: str = """
+inline bool md_beats(float a,uint ai,float b,uint bi) {
+    return a>b || (a==b && ai<bi);
+}
+inline void md_insert(thread float *scores, thread uint *ids, float value, uint id) {
+    if(!md_beats(value,id,scores[15],ids[15])) return;
+#pragma unroll
+    for(uint i=15;i>0;i--) {
+        bool better=md_beats(value,id,scores[i-1],ids[i-1]);
+        if(md_beats(value,id,scores[i],ids[i])) {
+            scores[i]=better?scores[i-1]:value;
+            ids[i]=better?ids[i-1]:id;
+        }
+    }
+    if(md_beats(value,id,scores[0],ids[0])) { scores[0]=value; ids[0]=id; }
+}
+template<uint N> inline void md_pop(thread float *scores,thread uint *ids) {
+#pragma unroll
+    for(uint i=0;i<N-1u;i++) { scores[i]=scores[i+1]; ids[i]=ids[i+1]; }
+    scores[N-1u]=-INFINITY;
+    ids[N-1u]=0xffffffffu;
+}
+
+// Logit rows are padded to the raw EXL3 head width (202112). Each of the
+// eight shards covers exactly 25256 valid logits. Never score padding.
+kernel void md_top(device const float *logits [[buffer(0)]], device float *scores [[buffer(1)]],
+                   device uint *ids [[buffer(2)]], uint group [[threadgroup_position_in_grid]],
+                   uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                   uint sg [[simdgroup_index_in_threadgroup]]) {
+    uint first=(group%8u)*25256u;
+    device const float4 *row=(device const float4 *)(logits+(group/8u)*202112u+first);
+    float v[16]; uint t[16];
+    for(uint i=0;i<16u;i++) { v[i]=-INFINITY; t[i]=0xffffffffu; }
+    for(uint i=tid;i<6314u;i+=256u) {
+        float4 x=row[i];
+        for(uint j=0;j<4u;j++) md_insert(v,t,x[j],first+i*4u+j);
+    }
+    threadgroup float sv[2][8];
+    threadgroup uint st[2][8];
+    for(uint r=0;r<16u;r++) {
+        float best=simd_max(v[0]);
+        uint id=simd_min(v[0]==best?t[0]:0xffffffffu);
+        uint b=r&1u;
+        if(!lane) { sv[b][sg]=best; st[b][sg]=id; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        best=sv[b][0]; id=st[b][0];
+        for(uint j=1;j<8u;j++) {
+            if(md_beats(sv[b][j],st[b][j],best,id)) { best=sv[b][j]; id=st[b][j]; }
+        }
+        if(tid==r) { scores[group*16u+r]=best; ids[group*16u+r]=id; }
+        if(t[0]==id) md_pop<16>(v,t);
+    }
+}
+
+inline uint md_merge(device const float *scores,device const uint *ids,uint row,uint lane,thread float &value) {
+    float v[4]; uint t[4];
+    uint first=row*128u+lane*4u;
+    for(uint i=0;i<4;i++) { v[i]=scores[first+i]; t[i]=ids[first+i]; }
+    uint token=0xffffffffu;
+    for(uint r=0;r<16u;r++) {
+        float best=simd_max(v[0]);
+        uint id=simd_min(v[0]==best?t[0]:0xffffffffu);
+        if(lane==r) { value=best; token=id; }
+        if(t[0]==id) md_pop<4>(v,t);
+    }
+    return token;
+}
+
+// Read only completed partial lists. A group computes its predecessor
+// list independently, so no inter-group synchronization is required.
+kernel void md_edges(device const float *scores [[buffer(0)]], device const uint *ids [[buffer(1)]],
+                     device const float *selector [[buffer(2)]], device const ushort *pre [[buffer(3)]],
+                     device const ushort *post [[buffer(4)]], device uint *candidates [[buffer(5)]],
+                     device float *unary [[buffer(6)]], device float *edges [[buffer(7)]],
+                     constant uint &anchor [[buffer(8)]], uint pos [[threadgroup_position_in_grid]],
+                     uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup uint prev[16],next[16];
+    if(sg==0u) {
+        float v=0.f;
+        uint token=md_merge(scores,ids,pos,lane,v);
+        if(lane<16u) {
+            candidates[pos*16u+lane]=token;
+            unary[pos*16u+lane]=v;
+            next[lane]=min(token,202047u);
+        }
+    } else if(sg==1u) {
+        float v=0.f;
+        uint token=pos?md_merge(scores,ids,pos-1u,lane,v):anchor;
+        if(lane<16u) prev[lane]=min(token,202047u);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for(uint task=sg;task<(pos?32u:2u);task+=8u) {
+        uint p=task/2u, c0=(task%2u)*8u;
+        float context[8];
+        for(uint j=0;j<8u;j++) {
+            uint dim=j*32u+lane;
+            context[j]=md_bf(pre[prev[p]*256u+dim])*selector[pos*256u+dim];
+        }
+        for(uint c=c0;c<c0+8u;c++) {
+            float dotp=0.f;
+            for(uint j=0;j<8u;j++) dotp+=context[j]*md_bf(post[next[c]*256u+j*32u+lane]);
+            dotp=simd_sum(dotp);
+            if(!lane) edges[(pos*16u+p)*16u+c]=dotp;
+        }
+    }
+}
+
+kernel void md_pick(device const uint *cand [[buffer(0)]], device const float *unary [[buffer(1)]],
+                    device const float *edges [[buffer(2)]], device uint *tokens [[buffer(3)]],
+                    constant uint &width [[buffer(4)]]) {
+    uint previous=0u;
+    for(uint pos=0u;pos<width;pos++) {
+        uint base=pos*16u,off=(base+previous)*16u;
+        uint winner=0u;
+        for(uint i=1;i<16u;i++) {
+            if(unary[base+i]+edges[off+i]>unary[base+winner]+edges[off+winner]) winner=i;
+        }
+        previous=winner;
+        tokens[pos]=cand[base+winner];
+    }
+}
+"""

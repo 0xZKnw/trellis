@@ -273,6 +273,19 @@ priv fn q4mtp_close_compact(move c: Q4MtpCompactHead) needs { metal.MetalSys } {
     c.weight.close()
 }
 
+priv fn q4mtp_close_optional(move head: Option<Q4MtpCompactHead>) needs { metal.MetalSys } {
+    if move head is .Some(c) { q4mtp_close_compact(move c) }
+}
+
+// Record non-retaining handles for rollback during construction only.
+// On success Q4Mtp.close owns the buffers, and the list is just discarded.
+priv fn q4mtp_alloc(dev: metal.Device, mut pending: Vec<metal.Buffer>, bytes: u64)
+    -> metal.Buffer needs { metal.MetalSys } fails { metal.Error } {
+    let buf = dev.new_buffer(bytes)?
+    pending.push(buf.clone())
+    buf
+}
+
 /// Complete built-in MTP head and trunk verification snapshot storage for Qwen4-MoE.
 pub struct Q4Mtp {
     proj: lfm3_qwen.QwenProjection,
@@ -504,7 +517,7 @@ priv fn q4mtp_check_config(dir: str, shards: NanoShards) -> bool needs { std.sys
     first.as_str() == .Some("full_attention")
 }
 
-priv fn q4mtp_store_buf(mut w: Weights, key: str, move buf: metal.Buffer) needs { metal.MetalSys } fails { metal.Error } {
+priv fn q4mtp_store_buf(mut w: Weights, key: str, move buf: metal.Buffer) {
     w.name_index.insert(key.clone(), w.buffers.len())
     w.buffers.push(buf)
 }
@@ -513,7 +526,7 @@ priv fn q4mtp_load_tensor(dev: metal.Device, mut shards: NanoShards, mut w: Weig
     needs { std.sys.Fs, metal.MetalSys } fails { metal.Error } {
     shards.require(name, dtype, shape)?
     let buf = shards.upload(dev, name)?
-    q4mtp_store_buf(mut w, name, move buf)?
+    q4mtp_store_buf(mut w, name, move buf)
 }
 
 priv fn q4mtp_load_linear(dev: metal.Device, mut shards: NanoShards, mut w: Weights, marker: metal.Buffer, name: str, rows: u64, cols: u64, rate2: u64)
@@ -530,14 +543,17 @@ priv fn q4mtp_load_linear(dev: metal.Device, mut shards: NanoShards, mut w: Weig
         fail metal.Error { message: "lfm3: invalid EXL3 Mul1 marker in $name" }
     }
     let suh = dev.new_buffer(rows * 2u64)?
+    errdefer suh.close()
     shards.copy_into("$name.suh", suh)?
     let svh = dev.new_buffer(cols * 2u64)?
+    errdefer svh.close()
     shards.copy_into("$name.svh", svh)?
     let packed = dev.new_buffer(m.packed_bytes())?
+    errdefer packed.close()
     shards.copy_into("$name.trellis", packed)?
-    q4mtp_store_buf(mut w, "$name.trellis", move packed)?
-    q4mtp_store_buf(mut w, "$name.suh", move suh)?
-    q4mtp_store_buf(mut w, "$name.svh", move svh)?
+    q4mtp_store_buf(mut w, "$name.trellis", move packed)
+    q4mtp_store_buf(mut w, "$name.suh", move suh)
+    q4mtp_store_buf(mut w, "$name.svh", move svh)
     w.matrix_index.insert(name.clone(), w.matrices.len())
     w.matrices.push(m)
 }
@@ -566,14 +582,23 @@ priv fn q4mtp_ensure_expert(mut mt: Q4Mtp, mut shards: NanoShards, dev: metal.De
     if mt.experts[id].loaded { return }
     let p = "$Q4MTP_LAYER.mlp.experts.$id"
     let gate_t = dev.new_buffer(mt.gate_mat.packed_bytes())?
+    errdefer gate_t.close()
     let gate_h = dev.new_buffer(Q4MD_HIDDEN * 2u64)?
+    errdefer gate_h.close()
     let gate_v = dev.new_buffer(Q4MD_EXPERT_DIM * 2u64)?
+    errdefer gate_v.close()
     let up_t = dev.new_buffer(mt.gate_mat.packed_bytes())?
+    errdefer up_t.close()
     let up_h = dev.new_buffer(Q4MD_HIDDEN * 2u64)?
+    errdefer up_h.close()
     let up_v = dev.new_buffer(Q4MD_EXPERT_DIM * 2u64)?
+    errdefer up_v.close()
     let down_t = dev.new_buffer(mt.down_mat.packed_bytes())?
+    errdefer down_t.close()
     let down_h = dev.new_buffer(Q4MD_EXPERT_DIM * 2u64)?
+    errdefer down_h.close()
     let down_v = dev.new_buffer(Q4MD_HIDDEN * 2u64)?
+    errdefer down_v.close()
 
     shards.copy_into("$p.gate_proj.trellis", gate_t)?
     shards.copy_into("$p.gate_proj.suh", gate_h)?
@@ -829,6 +854,7 @@ pub fn Q4Mtp.try_load_opts(dev: metal.Device, dir: str, mut bank: MoeBank, capac
             matrix_index: std.Map.with_capacity<str, u64>(32u64),
             matrices: Vec.with_capacity<exl3.Matrix>(32u64),
         }
+        errdefer weights.close()
         q4mtp_load_tensor(dev, mut bank.shards, mut weights, "mtp.pre_fc_norm_embedding.weight", "BF16", [Q4MD_HIDDEN])?
         q4mtp_load_tensor(dev, mut bank.shards, mut weights, "mtp.pre_fc_norm_hidden.weight", "F16", [Q4MD_WIDTH])?
         q4mtp_load_linear(dev, mut bank.shards, mut weights, marker, "mtp.fc_embedding", Q4MD_HIDDEN, Q4MD_HIDDEN, 8u64)?
@@ -860,36 +886,39 @@ pub fn Q4Mtp.try_load_opts(dev: metal.Device, dir: str, mut bank: MoeBank, capac
         let gate_mat = exl3.Matrix.new(Q4MD_HIDDEN, Q4MD_EXPERT_DIM, 8u64, .Mul1)?
         let down_mat = exl3.Matrix.new(Q4MD_EXPERT_DIM, Q4MD_HIDDEN, 8u64, .Mul1)?
 
+        let pending = Vec.new<metal.Buffer>()
+        errdefer close_buffers(move pending)
         let kv_bytes = if long_mode { qwen_long_kv_bytes(capacity) } else { capacity * Q4MD_CACHE_ROW_ELEMS * 4u64 }
-        let kcache = dev.new_buffer(kv_bytes)?
-        let vcache = dev.new_buffer(kv_bytes)?
-        let blocks = if long_mode { dev.new_buffer(qwen_long_blocks_bytes(capacity))? } else { metal.Buffer.empty() }
-        let itail = if long_mode { dev.new_buffer(QL_TAIL_BYTES)? } else { metal.Buffer.empty() }
-        let saved_itail = if long_mode { dev.new_buffer(QL_TAIL_BYTES)? } else { metal.Buffer.empty() }
+        let kcache = q4mtp_alloc(dev, mut pending, kv_bytes)?
+        let vcache = q4mtp_alloc(dev, mut pending, kv_bytes)?
+        let blocks = if long_mode { q4mtp_alloc(dev, mut pending, qwen_long_blocks_bytes(capacity))? } else { metal.Buffer.empty() }
+        let itail = if long_mode { q4mtp_alloc(dev, mut pending, QL_TAIL_BYTES)? } else { metal.Buffer.empty() }
+        let saved_itail = if long_mode { q4mtp_alloc(dev, mut pending, QL_TAIL_BYTES)? } else { metal.Buffer.empty() }
 
         let compact: Option<Q4MtpCompactHead> = if (std.sys.Env.var("TB_QWEN4_MTP_COMPACT") ?? "") == "0" {
             .None
         } else {
             q4mtp_find_compact(dev, queue, bank, q4_logits_pipe)
         }
+        errdefer q4mtp_close_optional(move compact)
         let max_logits = Q4MD_VOCAB
         let gdn_state_snaps = Vec.with_capacity<metal.Buffer>(30u64)
         let gdn_hist_snaps = Vec.with_capacity<metal.Buffer>(30u64)
         for _l in 0..30u64 {
-            gdn_state_snaps.push(dev.new_buffer(Q4MTP_MAX_DEPTH * Q4MD_STATE_ELEMS * 4u64)?)
-            gdn_hist_snaps.push(dev.new_buffer(Q4MTP_MAX_DEPTH * Q4MTP_HISTORY_BYTES)?)
+            gdn_state_snaps.push(q4mtp_alloc(dev, mut pending, Q4MTP_MAX_DEPTH * Q4MD_STATE_ELEMS * 4u64)?)
+            gdn_hist_snaps.push(q4mtp_alloc(dev, mut pending, Q4MTP_MAX_DEPTH * Q4MTP_HISTORY_BYTES)?)
         }
         let ple_h0_snaps = Vec.with_capacity<metal.Buffer>(Q4MTP_MAX_VERIFY)
         let ple_h1_snaps = Vec.with_capacity<metal.Buffer>(Q4MTP_MAX_VERIFY)
         for _r in 0..Q4MTP_MAX_VERIFY {
-            ple_h0_snaps.push(dev.new_buffer(Q4PLE_HISTORY_BYTES)?)
-            ple_h1_snaps.push(dev.new_buffer(Q4PLE_HISTORY_BYTES)?)
+            ple_h0_snaps.push(q4mtp_alloc(dev, mut pending, Q4PLE_HISTORY_BYTES)?)
+            ple_h1_snaps.push(q4mtp_alloc(dev, mut pending, Q4PLE_HISTORY_BYTES)?)
         }
         let qsa_pre_itails = Vec.with_capacity<metal.Buffer>(10u64)
         let qsa_raw_snaps = Vec.with_capacity<metal.Buffer>(10u64)
         for _q in 0..10u64 {
-            qsa_pre_itails.push(if long_mode { dev.new_buffer(QL_TAIL_BYTES)? } else { metal.Buffer.empty() })
-            qsa_raw_snaps.push(if long_mode { dev.new_buffer(Q4MTP_MAX_VERIFY * 128u64 * 4u64)? } else { metal.Buffer.empty() })
+            qsa_pre_itails.push(if long_mode { q4mtp_alloc(dev, mut pending, QL_TAIL_BYTES)? } else { metal.Buffer.empty() })
+            qsa_raw_snaps.push(if long_mode { q4mtp_alloc(dev, mut pending, Q4MTP_MAX_VERIFY * 128u64 * 4u64)? } else { metal.Buffer.empty() })
         }
 
         .Some(Q4Mtp {
@@ -898,46 +927,46 @@ pub fn Q4Mtp.try_load_opts(dev: metal.Device, dir: str, mut bank: MoeBank, capac
             experts, gate_mat, down_mat, compact,
             long_mode, capacity, pos: 0u64,
             kcache, vcache, blocks, itail, saved_itail,
-            emb_raw: dev.new_buffer(Q4MD_WIDTH * 4u64)?,
-            emb_norm: dev.new_buffer(Q4MD_HIDDEN * 4u64)?,
-            emb_proj: dev.new_buffer(Q4MD_HIDDEN * 4u64)?,
-            hid_in: dev.new_buffer(Q4MD_WIDTH * 4u64)?,
-            hid_norm: dev.new_buffer(Q4MD_WIDTH * 4u64)?,
-            hid_proj: dev.new_buffer(Q4MD_WIDTH * 4u64)?,
-            hid_slice_in: dev.new_buffer(Q4MD_HIDDEN * 4u64)?,
-            hid_slice_out: dev.new_buffer(Q4MD_HIDDEN * 4u64)?,
-            streams: dev.new_buffer(Q4MD_WIDTH * 4u64)?,
-            mixed: dev.new_buffer(Q4MD_HIDDEN * 4u64)?,
-            branch: dev.new_buffer(Q4MD_HIDDEN * 4u64)?,
-            gate_attn: dev.new_buffer(Q4MD_HC * 4u64)?,
-            gate_mlp: dev.new_buffer(Q4MD_HC * 4u64)?,
-            mlp_in: dev.new_buffer(Q4MD_HIDDEN * 4u64)?,
-            q: dev.new_buffer(Q4MD_QSA_Q * 4u64)?,
-            k: dev.new_buffer(Q4MD_QSA_KV * 4u64)?,
-            v: dev.new_buffer(Q4MD_QSA_KV * 4u64)?,
-            mix_y: dev.new_buffer(Q4MD_QSA_OUT * 4u64)?,
-            scores: dev.new_buffer(Q4MD_EXPERTS * 4u64)?,
-            ids: dev.new_buffer(Q4MD_TOP * 4u64)?,
-            wts: dev.new_buffer(Q4MD_TOP * 4u64)?,
-            shared_gate: dev.new_buffer(4u64)?,
-            gate_out: dev.new_buffer(Q4MD_EXPERT_DIM * 4u64)?,
-            up_out: dev.new_buffer(Q4MD_EXPERT_DIM * 4u64)?,
-            expert_out: dev.new_buffer(Q4MD_HIDDEN * 4u64)?,
-            total: dev.new_buffer(Q4MD_HIDDEN * 4u64)?,
-            final_y: dev.new_buffer(Q4MD_HIDDEN * 4u64)?,
-            logits: dev.new_buffer(max_logits * 4u64)?,
-            argmax_out: dev.new_buffer(Q4MTP_MAX_VERIFY * 4u64)?,
-            logprob_out: dev.new_buffer(Q4MTP_MAX_VERIFY * 4u64)?,
+            emb_raw: q4mtp_alloc(dev, mut pending, Q4MD_WIDTH * 4u64)?,
+            emb_norm: q4mtp_alloc(dev, mut pending, Q4MD_HIDDEN * 4u64)?,
+            emb_proj: q4mtp_alloc(dev, mut pending, Q4MD_HIDDEN * 4u64)?,
+            hid_in: q4mtp_alloc(dev, mut pending, Q4MD_WIDTH * 4u64)?,
+            hid_norm: q4mtp_alloc(dev, mut pending, Q4MD_WIDTH * 4u64)?,
+            hid_proj: q4mtp_alloc(dev, mut pending, Q4MD_WIDTH * 4u64)?,
+            hid_slice_in: q4mtp_alloc(dev, mut pending, Q4MD_HIDDEN * 4u64)?,
+            hid_slice_out: q4mtp_alloc(dev, mut pending, Q4MD_HIDDEN * 4u64)?,
+            streams: q4mtp_alloc(dev, mut pending, Q4MD_WIDTH * 4u64)?,
+            mixed: q4mtp_alloc(dev, mut pending, Q4MD_HIDDEN * 4u64)?,
+            branch: q4mtp_alloc(dev, mut pending, Q4MD_HIDDEN * 4u64)?,
+            gate_attn: q4mtp_alloc(dev, mut pending, Q4MD_HC * 4u64)?,
+            gate_mlp: q4mtp_alloc(dev, mut pending, Q4MD_HC * 4u64)?,
+            mlp_in: q4mtp_alloc(dev, mut pending, Q4MD_HIDDEN * 4u64)?,
+            q: q4mtp_alloc(dev, mut pending, Q4MD_QSA_Q * 4u64)?,
+            k: q4mtp_alloc(dev, mut pending, Q4MD_QSA_KV * 4u64)?,
+            v: q4mtp_alloc(dev, mut pending, Q4MD_QSA_KV * 4u64)?,
+            mix_y: q4mtp_alloc(dev, mut pending, Q4MD_QSA_OUT * 4u64)?,
+            scores: q4mtp_alloc(dev, mut pending, Q4MD_EXPERTS * 4u64)?,
+            ids: q4mtp_alloc(dev, mut pending, Q4MD_TOP * 4u64)?,
+            wts: q4mtp_alloc(dev, mut pending, Q4MD_TOP * 4u64)?,
+            shared_gate: q4mtp_alloc(dev, mut pending, 4u64)?,
+            gate_out: q4mtp_alloc(dev, mut pending, Q4MD_EXPERT_DIM * 4u64)?,
+            up_out: q4mtp_alloc(dev, mut pending, Q4MD_EXPERT_DIM * 4u64)?,
+            expert_out: q4mtp_alloc(dev, mut pending, Q4MD_HIDDEN * 4u64)?,
+            total: q4mtp_alloc(dev, mut pending, Q4MD_HIDDEN * 4u64)?,
+            final_y: q4mtp_alloc(dev, mut pending, Q4MD_HIDDEN * 4u64)?,
+            logits: q4mtp_alloc(dev, mut pending, max_logits * 4u64)?,
+            argmax_out: q4mtp_alloc(dev, mut pending, Q4MTP_MAX_VERIFY * 4u64)?,
+            logprob_out: q4mtp_alloc(dev, mut pending, Q4MTP_MAX_VERIFY * 4u64)?,
             gdn_state_snaps, gdn_hist_snaps,
-            ple_row_buf: dev.new_buffer(Q4MTP_MAX_VERIFY * Q4MD_WIDTH * 4u64)?,
+            ple_row_buf: q4mtp_alloc(dev, mut pending, Q4MTP_MAX_VERIFY * Q4MD_WIDTH * 4u64)?,
             ple_h0_snaps, ple_h1_snaps,
             qsa_pre_itails, qsa_raw_snaps,
-            verify_streams: dev.new_buffer(Q4MTP_MAX_VERIFY * Q4MD_WIDTH * 4u64)?,
-            verify_final: dev.new_buffer(Q4MTP_MAX_VERIFY * Q4MD_HIDDEN * 4u64)?,
-            verify_logits: dev.new_buffer(Q4MTP_MAX_VERIFY * Q4MD_VOCAB * 4u64)?,
-            verify_tokens: dev.new_buffer(Q4MTP_MAX_VERIFY * 4u64)?,
-            verify_ids: dev.new_buffer(Q4MTP_MAX_VERIFY * 4u64)?,
-            last_hidden: dev.new_buffer(Q4MD_WIDTH * 4u64)?,
+            verify_streams: q4mtp_alloc(dev, mut pending, Q4MTP_MAX_VERIFY * Q4MD_WIDTH * 4u64)?,
+            verify_final: q4mtp_alloc(dev, mut pending, Q4MTP_MAX_VERIFY * Q4MD_HIDDEN * 4u64)?,
+            verify_logits: q4mtp_alloc(dev, mut pending, Q4MTP_MAX_VERIFY * Q4MD_VOCAB * 4u64)?,
+            verify_tokens: q4mtp_alloc(dev, mut pending, Q4MTP_MAX_VERIFY * 4u64)?,
+            verify_ids: q4mtp_alloc(dev, mut pending, Q4MTP_MAX_VERIFY * 4u64)?,
+            last_hidden: q4mtp_alloc(dev, mut pending, Q4MD_WIDTH * 4u64)?,
             has_hidden: false,
             depth,
             evict: (std.sys.Env.var("TB_QWEN4_MTP_EVICT") ?? "") != "0",
@@ -1014,10 +1043,7 @@ pub fn Q4Mtp.close(move mt: Q4Mtp) needs { metal.MetalSys } {
     mt.blocks.close()
     mt.vcache.close()
     mt.kcache.close()
-    match move mt.compact {
-        .Some(c) => q4mtp_close_compact(move c),
-        .None => {}
-    }
+    q4mtp_close_optional(move mt.compact)
     for e in mt.experts { q4mtp_close_expert(move e) }
     mt.weights.close()
     mt.marker.close()
@@ -1028,6 +1054,12 @@ pub fn Q4Mtp.close(move mt: Q4Mtp) needs { metal.MetalSys } {
     mt.lm_tmp_in.close()
     mt.lm_batch.close()
     mt.proj.close()
+    mt.copy_pipe.close()
+    mt.argmax_pipe.close()
+    mt.q4_logits_pipe.close()
+    mt.mix_pipe.close()
+    mt.norm_hid_pipe.close()
+    mt.norm_emb_pipe.close()
 }
 
 pub fn Q4Mtp.reset(mut mt: Q4Mtp) {

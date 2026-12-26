@@ -146,7 +146,9 @@ def text(row: JSON, path: str) -> str:
     return row["message"].get("content") or row["message"].get("thinking", "")
 
 
-def accounting(rows: list[JSON], path: str, limit: int) -> tuple[int, int, str]:
+def accounting(
+    rows: list[JSON], path: str, limit: int, *, tool: bool = False
+) -> tuple[int, int, str]:
     if path == OLLAMA:
         end = rows[-1]
         require(end["done"] is True, "missing Ollama terminator")
@@ -165,7 +167,13 @@ def accounting(rows: list[JSON], path: str, limit: int) -> tuple[int, int, str]:
         out = end["usage"]["output_tokens"]
         stop = end.get("delta", end)["stop_reason"]
     require(type(inp) is int and inp > 0 and type(out) is int and 0 < out <= limit, "invalid usage")
-    require(stop in ("stop", "length", "end_turn", "max_tokens"), "invalid finish reason")
+    if tool:
+        require(
+            stop == {CHAT: "tool_calls", MESSAGES: "tool_use", OLLAMA: "stop"}[path],
+            "invalid tool finish reason",
+        )
+    else:
+        require(stop in ("stop", "length", "end_turn", "max_tokens"), "invalid finish reason")
     return inp, out, stop
 
 
@@ -297,6 +305,84 @@ class Run:
             "wall_ms": elapsed,
         }
 
+    def fixture_tool_turn(self, path: str, stream: bool) -> str | None:
+        """Replay a native tool response, including IDs and typed arguments, over HTTP."""
+        schema = {"type": "object", "properties": {"city": {"type": "string"}}}
+        tool = {"type": "function", "function": {"name": "weather", "parameters": schema}}
+        body = chat("tools", tools=[tool], stream=stream)
+        if path == MESSAGES:
+            body.update(max_tokens=32, tools=[{"name": "weather", "input_schema": schema}])
+        if path == CHAT:
+            body["tool_choice"] = "required"
+            if stream:
+                body["stream_options"] = {"include_usage": True}
+
+        def exchange() -> list[JSON]:
+            if not stream:
+                return [self.probe(path, body)]
+            with closing(self.submit(path, body)) as c, c.getresponse() as r:
+                require(r.status == 200, "tool request failed")
+                return list(events(r, path, self.secret.encode()))
+
+        rows = exchange()
+        require(accounting(rows, path, 32, tool=True)[:2] == (5, 2), "tool counts")
+        result = "23 °C"
+        if path == MESSAGES:
+            if stream:
+                (block,) = [
+                    row["content_block"] for row in rows if row["type"] == "content_block_start"
+                ]
+                chunks = [
+                    row["delta"]["partial_json"]
+                    for row in rows
+                    if row["type"] == "content_block_delta"
+                ]
+                block["input"] = json.loads("".join(chunks))
+            else:
+                (block,) = rows[0]["content"]
+            cid = block["id"]
+            require(
+                block["type"] == "tool_use" and cid.startswith("toolu_"),
+                "Anthropic tool ID",
+            )
+            name, args = block["name"], block["input"]
+            assistant = {"role": "assistant", "content": [block]}
+            reply = {
+                "role": "user",
+                "content": [{"type": "tool_result", "tool_use_id": cid, "content": result}],
+            }
+        else:
+            if path == CHAT:
+                messages = [
+                    c["delta" if stream else "message"] for row in rows for c in row["choices"]
+                ]
+            else:
+                messages = [row["message"] for row in rows]
+            (call,) = [t for msg in messages for t in msg.get("tool_calls", [])]
+            cid = call.get("id")
+            name, args = call["function"]["name"], call["function"]["arguments"]
+            reply = {"role": "tool", "content": result}
+            if path == CHAT:
+                require(cid.startswith("call_"), "OpenAI tool ID")
+                if stream:
+                    require(call.pop("index") == 0, "OpenAI tool index")
+                args = json.loads(args)
+                reply["tool_call_id"] = cid
+                body.pop("tool_choice")
+            else:
+                require(cid is None, "Ollama should not require an ID")
+                reply["tool_name"] = name
+            assistant = {"role": "assistant", "content": "", "tool_calls": [call]}
+        require(name == "weather" and args == {"city": "Zürich 🍀"}, "tool payload")
+        body["messages"].extend([assistant, reply])
+        answer = exchange()
+        require(accounting(answer, path, 32)[:2] == (5, 2), "reply counts")
+        require(
+            "".join(text(row, path) for row in answer) == "Très doux 🍀",
+            "bad tool reply",
+        )
+        return cid
+
     def fixture_roundtrips(self) -> None:
         def owner(**extra: Any) -> str:
             result = self.probe(CHAT, chat("cache", prompt_cache_key="shared", **extra))
@@ -307,27 +393,13 @@ class Run:
             a == owner(user="A") and len({a, owner(user="B"), owner(user="anon"), owner()}) == 4,
             "cache owner mismatch",
         )
-        tool = {"type": "function", "function": {"name": "weather"}}
-        body = chat("tools", tools=[tool], tool_choice="required", stream=True)
-        with closing(self.submit(CHAT, body)) as c, c.getresponse() as r:
-            require(r.status == 200, "tool request failed")
-            choices = [e["choices"][0] for e in events(r, CHAT, self.secret.encode())]
-        require(choices[-1]["finish_reason"] == "tool_calls", "missing tool finish")
-        (call,) = [t for choice in choices for t in choice["delta"].get("tool_calls", [])]
-        require(
-            call.pop("index") == 0
-            and call["function"]["name"] == "weather"
-            and json.loads(call["function"]["arguments"]) == {"city": "Zürich"},
-            "bad tool call",
-        )
-        body["messages"].extend(
-            [
-                {"role": "assistant", "content": "", "tool_calls": [call]},
-                {"role": "tool", "tool_call_id": call["id"], "content": "23 °C"},
-            ]
-        )
-        answer = self.probe(CHAT, {"messages": body["messages"], "tools": [tool]})
-        require(text(answer, CHAT) == "Très doux 🍀", "bad tool reply")
+        ids = set()
+        for path in ROUTES:
+            for stream in (False, True):
+                cid = self.fixture_tool_turn(path, stream)
+                if cid is not None:
+                    require(cid not in ids, "tool call ID reused across generations")
+                    ids.add(cid)
         parts = [
             {"type": "text", "text": "Été "},
             {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}},
@@ -345,7 +417,12 @@ class Run:
             "schema recovery",
         )
         self.record(
-            "fixture", cache_owners=4, tool_roundtrip=True, image_order=True, schema_recovery=True
+            "fixture",
+            cache_owners=4,
+            tool_roundtrip=True,
+            tool_turns=6,
+            image_order=True,
+            schema_recovery=True,
         )
 
     def blocked(self, label: str) -> HTTPConnection:

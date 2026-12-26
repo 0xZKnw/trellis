@@ -17,7 +17,7 @@ def send(**event) -> None:
     data = (json.dumps(event, ensure_ascii=False) + "\n").encode()
     # Split the UTF-8 scalar across two writes to the actual child pipe.
     i = data.find(b"\xf0")
-    if i != -1 and event["type"] == "delta":
+    if i != -1 and (event["type"] == "delta" or event.get("tool_calls")):
         sys.stdout.buffer.write(data[: i + 2])
         sys.stdout.buffer.flush()
         time.sleep(0.002)
@@ -71,15 +71,21 @@ def main() -> None:
             answer = ""
             extra["tool_calls"] = [
                 {
-                    "id": "call_1",
+                    "id": "call_0",
                     "type": "function",
-                    "function": {"name": "weather", "arguments": '{"city":"Zürich"}'},
+                    "function": {
+                        "name": "weather",
+                        "arguments": '{"city":"Zürich 🍀"}',
+                    },
                 }
             ]
         elif last["role"] == "tool":
-            assert last["tool_call_id"] == "call_1" and prompt == "23 °C"
             call = body["messages"][-2]["tool_calls"][0]
-            assert call["function"]["arguments"] == {"city": "Zürich"}
+            assert prompt == "23 °C" and call["function"]["arguments"] == {"city": "Zürich 🍀"}
+            if call["id"].startswith("call_ollama_"):
+                assert last["name"] == "weather"
+            else:
+                assert last["tool_call_id"] == call["id"] != "call_0"
             answer = "Très doux 🍀"
         elif "response_format" in body:
             answer = '{"ok":true}' if prompt == "valid" else '{"ok":'

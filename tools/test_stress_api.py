@@ -44,6 +44,25 @@ class StressAPI(unittest.TestCase):
             with self.assertRaises(ValueError):
                 api.accounting([invalid], api.CHAT, 3)
 
+    def test_tool_finish_reasons_are_specific_to_the_protocol(self):
+        openai = {
+            "usage": {"prompt_tokens": 2, "completion_tokens": 3, "total_tokens": 5},
+            "choices": [{"finish_reason": "tool_calls"}],
+        }
+        anthropic = {
+            "type": "message_delta",
+            "usage": {"input_tokens": 2, "output_tokens": 3},
+            "delta": {"stop_reason": "tool_use"},
+        }
+        for path, row in ((api.CHAT, openai), (api.MESSAGES, anthropic)):
+            self.assertEqual(api.accounting([row], path, 3, tool=True)[:2], (2, 3))
+            with self.assertRaises(ValueError):
+                api.accounting([row], path, 3)
+        with self.assertRaises(ValueError):
+            api.accounting(
+                [{**anthropic, "delta": {"stop_reason": "tool_calls"}}], api.MESSAGES, 3, tool=True
+            )
+
     def parse(self, body: bytes, route: str = api.CHAT):
         mime = b"application/x-ndjson" if route == api.OLLAMA else b"text/event-stream"
         wire = b"HTTP/1.1 200 OK\r\nContent-Type: " + mime + b"\r\n\r\n" + body

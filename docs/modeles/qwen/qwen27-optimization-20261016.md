@@ -48,7 +48,7 @@ Le moteur final utilise
 Le libellé embarqué `7ce611c1c0db-dirty` ne suffit donc pas à les distinguer.
 [Sources/patch du prototype](../../measurements/qwen27-20261016/measured-sources.json),
 [identité finale](../../measurements/qwen27-20261016/final-source-identity.json),
-[patch final testé](../../measurements/qwen27-20261016/final-runtime.patch).
+[patch final testé](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/docs/measurements/qwen27-20261016/final-runtime.patch).
 
 ## T0 : coût du verifier, avant choix de la politique
 

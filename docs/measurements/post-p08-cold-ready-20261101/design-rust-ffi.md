@@ -10,13 +10,13 @@ sont ni une cohorte prête ni un gain promis.
 
 `forward_rows_prepared` soumet déjà le Hot, attend les routes, réserve les slots,
 puis construit les jobs uniques par slot. `fill_many`
-([ssd_moe.rs:295](../../../native/src/ssd_moe.rs#L295)) prépare les 12 segments
+([ssd_moe.rs:295](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/native/src/ssd_moe.rs#L295)) prépare les 12 segments
 de chaque expert, passe dans `Array::read_records`
-([array.rs:805](../../../native/src/array.rs#L805)), puis dans
-`mlxl3_arrays_preadv` ([mlx_bridge.cpp:289](../../../native/ffi/mlx_bridge.cpp#L289)).
+([array.rs:805](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/native/src/array.rs#L805)), puis dans
+`mlxl3_arrays_preadv` ([mlx_bridge.cpp:289](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/native/ffi/mlx_bridge.cpp#L289)).
 Les validations Rust/C++ bornent sources et destinations ; le C++ refuse aussi
 les chevauchements entre **tous** les records du lot. `read_disk_record`
-([disk_reader.h:60](../../../native/ffi/disk_reader.h#L60)) gère EINTR et lectures
+([disk_reader.h:60](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/native/ffi/disk_reader.h#L60)) gère EINTR et lectures
 partielles jusqu’aux 12 segments, et échoue sur erreur/troncature. Il modifie ses
 iovecs : un même record préparé ne doit pas être exécuté deux fois.
 
@@ -25,7 +25,7 @@ job échoue, puis propage la première erreur dans l’ordre des jobs. Ce retour
 synchrone protège actuellement la durée de vie des pointeurs et fichiers.
 
 **Le cache demande n’a pas d’état Ready distinct.** `ExpertCache::reserve`
-([flash_support.rs:907](../../../native/src/flash_support.rs#L907)) inscrit déjà
+([flash_support.rs:907](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/native/src/flash_support.rs#L907)) inscrit déjà
 `keys[slot]=id`. `pending` concerne les prélectures, pas ces demandes.
 `ExpertFill` invalide les keys si sa transaction échoue ; `commit` marque
 seulement la réussite globale. Il n’attend ni CPU ni GPU. Le commentaire de la
@@ -77,7 +77,7 @@ leurs réservations `pending`, ainsi que les fenêtres uniques terminées à par
 ## 3. Minimum API asynchrone
 
 Les primitives `Array::prepare_read` / `PreparedRead::run(token)` existent
-([array.rs:525](../../../native/src/array.rs#L525)). Elles démontrent le modèle
+([array.rs:525](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/native/src/array.rs#L525)). Elles démontrent le modèle
 de durée de vie : File cloné et owners MLX conservés côté inférence, worker OS
 uniquement. Cependant, `ReaderPool` publie des prélectures et ne garde que quatre
 pending : le réutiliser tel quel pour un lot demande serait incorrect. Créer

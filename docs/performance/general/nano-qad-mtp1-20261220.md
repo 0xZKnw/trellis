@@ -123,7 +123,7 @@ W‑TinyLFU retrouve mieux les experts qui reviennent tard. Sur ces deux fonctio
 | Effacement + fenêtre de 36 | 14 998 | 5 391 | 7 280 |
 | Idem avec égalités admises | 14 957 | **5 296** | 7 310 |
 
-Chaque ligne modifie le réglage initial sauf combinaison explicite. L’effacement laisse les experts et l’ordre des files en place. Il réduit les défauts sur les trois textes ; à lui seul, il laisse encore LRU devant sur le code. Les compteurs du moteur adaptatif F suivent une autre règle : tous les huit pas, la capacité dépend du nombre d’experts réutilisés ; tous les seize pas, les fréquences sont divisées par deux ([`pipeline.rs`](../../../native/src/nemochonk/pipeline.rs#L118-L150)).
+Chaque ligne modifie le réglage initial sauf combinaison explicite. L’effacement laisse les experts et l’ordre des files en place. Il réduit les défauts sur les trois textes ; à lui seul, il laisse encore LRU devant sur le code. Les compteurs du moteur adaptatif F suivent une autre règle : tous les huit pas, la capacité dépend du nombre d’experts réutilisés ; tous les seize pas, les fréquences sont divisées par deux ([`pipeline.rs`](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/native/src/nemochonk/pipeline.rs#L118-L150)).
 
 ## Maya et Strata
 
@@ -147,7 +147,7 @@ Chez Maya, c’est le chemin **GLM Metal** qui [amorce un cache à partir d’un
 Les 28 couches ont la même taille de paire. Les essais 68i à 68i3 simulent donc le partage des places entre couches sous une règle LRU. Un expert reste identifié par **sa couche et son numéro**. Un défaut correspond à une paire qu’il faudrait charger. Les textes, le routage et les refus restent figés.
 
 1. **Profil initial.** L’essai 68i classe les experts par nombre d’usages confirmés sur les deux autres textes. Dans le cache global, remplir 2 016 places évite 236, 382 et 381 défauts au prompt respectivement et ne change aucun total de décodage. Pour ces requêtes isolées, cette initialisation ajoute donc des lectures. Un serveur qui conserve son cache entre requêtes pourrait amortir ce coût différemment.
-2. **Ordre des admissions.** Avec deux positions traitées immédiatement par couche, on compte 14 338 / 5 289 / 6 997 défauts à 2 016 places. Or [`Pair::commit`](../../../native/src/nemochonk/window.rs#L120-L131) attend la décision de la cible. Les essais suivants respectent l’ordre des événements : première position engagée et seconde préparée dans chaque couche, puis toutes les secondes engagées ou abandonnées. Les références en attente sont conservées même si leur emplacement est réutilisé.
+2. **Ordre des admissions.** Avec deux positions traitées immédiatement par couche, on compte 14 338 / 5 289 / 6 997 défauts à 2 016 places. Or [`Pair::commit`](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/native/src/nemochonk/window.rs#L120-L131) attend la décision de la cible. Les essais suivants respectent l’ordre des événements : première position engagée et seconde préparée dans chaque couche, puis toutes les secondes engagées ou abandonnées. Les références en attente sont conservées même si leur emplacement est réutilisé.
 3. **Budget.** Les pics comptent les paires distinctes dans le cache et en attente, y compris au prompt. Les vérifications de 68i3 comparent l’union des références au décompte incrémental à chaque engagement. Le tableau donne les défauts de décodage, puis les pics de paires dans le même ordre.
 
 | Organisation LRU | Récit | `lower_bound` | `merge_intervals` | Pics de paires |
@@ -162,7 +162,7 @@ Les 28 couches ont la même taille de paire. Les essais 68i à 68i3 simulent don
 
 À 2 000 places, la moyenne par couche varie de 31,4 à 160,5 sur le récit. Cette souplesse réduit les défauts de **11,13 %, 1,77 % et 6,45 %** par rapport aux 72 places fixes, avec des pics légèrement inférieurs. Retirer au cache les 280 places du pire cas théorique (28 × 10) inverse le résultat sur les trois traces.
 
-**Limite d’intégration.** Pour 117, 102 et 158 demandes, un expert présent lors de la préparation a été évincé avant l’engagement. Le [contrat actuel](../../../native/src/nemochonk/grouped.rs#L892-L905) exige une liste de manquants inchangée. Un cache partagé devrait conserver ces références jusqu’à la décision et gérer les lectures en vol. Le rejeu ignore les allocations temporaires, les contraintes de synchronisation GPU, le trafic SSD et les décompressions. Il ne valide ni une limite de RAM générale ni un débit. L’écart sur `lower_bound` représente seulement 95 paires en 34 tours, même avec 100 % d’accords.
+**Limite d’intégration.** Pour 117, 102 et 158 demandes, un expert présent lors de la préparation a été évincé avant l’engagement. Le [contrat actuel](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/native/src/nemochonk/grouped.rs#L892-L905) exige une liste de manquants inchangée. Un cache partagé devrait conserver ces références jusqu’à la décision et gérer les lectures en vol. Le rejeu ignore les allocations temporaires, les contraintes de synchronisation GPU, le trafic SSD et les décompressions. Il ne valide ni une limite de RAM générale ni un débit. L’écart sur `lower_bound` représente seulement 95 paires en 34 tours, même avec 100 % d’accords.
 
 ## Vérification du moteur sans sonde
 

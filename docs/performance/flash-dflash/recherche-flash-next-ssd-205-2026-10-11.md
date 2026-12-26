@@ -23,11 +23,11 @@ La [configuration épinglée](measurements/flash-next-ssd-205/hf-205-config.json
 
 | Entrée actuelle | Travail nécessaire |
 | --- | --- |
-| [Dispatch natif](../../../native/src/main.rs), ligne 1360 | Ajouter un modèle `qwen4_exp`, ses caches, snapshots et états de session |
-| [Lecteur checkpoint](../../../native/src/checkpoint.rs), ligne 180 | Charger les deux sidecars nommés ci-dessus, avec validation spécifique de leurs formats |
-| [Exl3SwitchGlu](../../../native/src/moe.rs), ligne 620 | Remplacer le chargement de tous les experts par des banques de slots réutilisables |
-| [expert_mapped](../../../native/src/linear.rs), ligne 889 et [shader mappé](../../../native/shaders/_qmv_mapped_tile_kernel.metal) | Garder le calcul EXL3 et adapter les strides pour des experts stockés par slot |
-| [Bridge Desktop](../../../apps/MLXL3Studio/Sources/MLXL3Studio/MLXL3Bridge.swift), hub et catalogue | Télécharger la révision et ses sidecars, reconnaître le modèle, exposer chargement/streaming/annulation et libérer les ressources au changement de modèle |
+| [Dispatch natif](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/native/src/main.rs), ligne 1360 | Ajouter un modèle `qwen4_exp`, ses caches, snapshots et états de session |
+| [Lecteur checkpoint](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/native/src/checkpoint.rs), ligne 180 | Charger les deux sidecars nommés ci-dessus, avec validation spécifique de leurs formats |
+| [Exl3SwitchGlu](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/native/src/moe.rs), ligne 620 | Remplacer le chargement de tous les experts par des banques de slots réutilisables |
+| [expert_mapped](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/native/src/linear.rs), ligne 889 et [shader mappé](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/native/shaders/_qmv_mapped_tile_kernel.metal) | Garder le calcul EXL3 et adapter les strides pour des experts stockés par slot |
+| [Bridge Desktop](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/apps/MLXL3Studio/Sources/MLXL3Studio/MLXL3Bridge.swift), hub et catalogue | Télécharger la révision et ses sidecars, reconnaître le modèle, exposer chargement/streaming/annulation et libérer les ressources au changement de modèle |
 
 Le routeur générique accepte déjà 512 experts. Le fast path de préremplissage segmenté dans `moe.rs` et son `route_plan` sont limités à 256 : prévoir un parcours exact pour les cohortes plus larges. Conserver les dix experts du vrai routeur ; une prédiction de préchargement n'autorise pas à éliminer une route.
 
@@ -39,7 +39,7 @@ Un expert compact oQ3 du projet SSD faisait 2 150 400 octets. La réduction de r
 
 Le moteur actuel concatène les experts dans une banque `[tiles_K, experts × tiles_N, mots]`. Un expert y occupe des segments disjoints. Passer à une disposition `[slot, tiles_K, tiles_N, mots]`, avec offsets/alignements validés, permet de remplir directement ses treillis et échelles par `preadv` dans des buffers MLX persistants. Les marqueurs validés peuvent être lus séparément ou absorbés dans des destinations auxiliaires. Conserver le décodage MUL1, Hadamard, arrondis et réductions du shader actuel ; adapter l'adressage et le masquage des slots inutilisés. Éviter allocations, concaténations ou copies de banques entières à chaque miss.
 
-Réutiliser la gestion des lectures courtes/EINTR du [bridge C++](../../../native/ffi/mlx_bridge.cpp), les réservations de cohorte, leases, vieillissement LFU et fences du [storage SSD](</Users/justin/Documents/localqwen3.8flash/qwen_ssd/storage.py>) et de [StreamingGLU](</Users/justin/Documents/localqwen3.8flash/qwen_ssd/engine.py>). Un slot ne peut être remplacé avant la fin de ses consommateurs GPU. Les lectures, erreurs, annulations et arrêts doivent être bornés et rejoindre tous les workers.
+Réutiliser la gestion des lectures courtes/EINTR du [bridge C++](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/native/ffi/mlx_bridge.cpp), les réservations de cohorte, leases, vieillissement LFU et fences du [storage SSD](</Users/justin/Documents/localqwen3.8flash/qwen_ssd/storage.py>) et de [StreamingGLU](</Users/justin/Documents/localqwen3.8flash/qwen_ssd/engine.py>). Un slot ne peut être remplacé avant la fin de ses consommateurs GPU. Les lectures, erreurs, annulations et arrêts doivent être bornés et rejoindre tous les workers.
 
 Le [relais SSD](</Users/justin/Documents/localqwen3.8flash/benchmarks/relay.py>) fournit le protocole à porter dans la FFI native : routes GPU disponibles → réservation/publication des slots → calcul des hits pendant les lectures des misses → signal de remplissage → calcul des misses. Ses événements Metal et son service persistant évitent les synchronisations CPU entre chaque opération. Son parcours optimisé actuel vise **T2, MTP1**, avec jusqu'à 20 routes ; les autres formes conservent un fallback exact. Les kernels affines oQ3 ne décodent pas les treillis EXL3.
 

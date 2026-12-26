@@ -28,16 +28,16 @@ peut être déduite de cette fenêtre.
 
 ## 1. Vérifier les constantes réellement reconstruites dans GDN
 
-**Appel concret.** `Gdn::load`, [qwen4.rs:211](../../../native/src/qwen4.rs#L211),
+**Appel concret.** `Gdn::load`, [qwen4.rs:211](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/native/src/qwen4.rs#L211),
 stocke `half_weight(...).transpose([0,2,1])`. `half_weight`,
-[lfm2.rs:119](../../../native/src/lfm2.rs#L119), force F16 puis évalue le poids.
-Donc `Gdn::convolve`, [qwen4.rs:304](../../../native/src/qwen4.rs#L304),
+[lfm2.rs:119](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/native/src/lfm2.rs#L119), force F16 puis évalue le poids.
+Donc `Gdn::convolve`, [qwen4.rs:304](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/native/src/qwen4.rs#L304),
 reconstruit bien une transpose puis **F16→F32** du même coefficient avant
 chaque produit. Le chemin mono et la boucle de vérification multi-ligne
 appellent ce même helper. Le scalaire epsilon F16 est aussi recréé dans la
 closure de normalisation Q/K. `Array::astype` passe réellement à `mx::astype`
-([array.rs:1101](../../../native/src/array.rs#L1101),
-[mlx_bridge.cpp:512](../../../native/ffi/mlx_bridge.cpp#L512)).
+([array.rs:1101](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/native/src/array.rs#L1101),
+[mlx_bridge.cpp:512](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/native/ffi/mlx_bridge.cpp#L512)).
 
 **Ce qui est établi, et ce qui manque.** Ce cast ne peut pas être une identité
 de dtype ni une simple réinterprétation des mêmes octets. La transpose peut
@@ -65,10 +65,10 @@ fusion conv/récurrence PERF109/Rapid, ni l’épilogue sigmoid T17.
 
 **Frontière concrète.** Dans `SsdMoe::forward_rows_prepared`, le premier Hot est
 soumis avant les routes ; ensuite `fill_many(&jobs)` attend **tout** le lot
-([ssd_moe.rs:986](../../../native/src/ssd_moe.rs#L986)) avant construction du
-calcul Cold ([ssd_moe.rs:1017](../../../native/src/ssd_moe.rs#L1017)). Le C++
+([ssd_moe.rs:986](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/native/src/ssd_moe.rs#L986)) avant construction du
+calcul Cold ([ssd_moe.rs:1017](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/native/src/ssd_moe.rs#L1017)). Le C++
 reçoit tous les records et attend `read_disk_records`
-([mlx_bridge.cpp:327](../../../native/ffi/mlx_bridge.cpp#L327)).
+([mlx_bridge.cpp:327](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/native/ffi/mlx_bridge.cpp#L327)).
 
 Différence falsifiable par rapport à T18a : exécuter le calcul d’un sous-groupe
 Cold déjà complètement lu pendant les autres lectures ; T18a change seulement
@@ -97,12 +97,12 @@ Hot/Cold actuel ne prouve pas automatiquement ce nouvel ordonnancement.
 ## 3. Amortir la préparation des records, sans supprimer les gardes I/O
 
 **Chaîne locale.** `fill_many` recrée sources/destinations/vues
-([ssd_moe.rs:301](../../../native/src/ssd_moe.rs#L301)).
+([ssd_moe.rs:301](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/native/src/ssd_moe.rs#L301)).
 `Array::read_records` refait les bornes de tous les segments, `File::metadata`
 par source puis six vecteurs FFI
-([array.rs:805](../../../native/src/array.rs#L805)). Le C++ reconstruit
+([array.rs:805](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/native/src/array.rs#L805)). Le C++ reconstruit
 pointeurs/capacités, valide/évalue les banques, puis un vecteur de destinations
-par record ([mlx_bridge.cpp:300](../../../native/ffi/mlx_bridge.cpp#L300)).
+par record ([mlx_bridge.cpp:300](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/native/ffi/mlx_bridge.cpp#L300)).
 
 Des capacités réutilisées et des descriptions immuables par couche pourraient
 réduire allocations/marshalling, sans changer les lectures. Mais **aucun coût

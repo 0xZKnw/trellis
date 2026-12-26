@@ -9,7 +9,7 @@ Aucun code surveillé, build, test ou GPU modifié/lancé par cet audit.
 ## Le CLI emprunte les mêmes chemins qualifiés
 
 `NativeChatModel::from_checkpoint` choisit Flash pour `qwen4_exp`
-([main.rs:1406](../../../native/src/main.rs#L1406)). Son `forward` appelle
+([main.rs:1406](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/native/src/main.rs#L1406)). Son `forward` appelle
 `FlashNext::forward` → `forward_inner` → `Layer::forward_lookahead` →
 `Layer::prepare` → `Gdn::forward` ou `Qsa::forward`. Les stages et compteurs de
 tests sont sous cfg(test), sans rétention ajoutée au CLI release.
@@ -19,17 +19,17 @@ matérialisé après le vrai `half_weight` F16, sans supprimer cet arrondi ;
 None n’appelle pas la préparation. `convolve` emprunte désormais le coefficient
 Some directement (R2), sans clone de wrapper, ou reconstruit exactement la
 transpose/cast stock en None
-([qwen4.rs:326](../../../native/src/qwen4.rs#L326)). Ce helper est aussi celui
+([qwen4.rs:326](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/native/src/qwen4.rs#L326)). Ce helper est aussi celui
 de chaque ligne de vérification. Aucun test-only hook n’active l’optimisation.
 L’epsilon, les stores F16, la somme, SiLU, norme et états restent stock.
 
 **F02.** `Projection::load_logical` choisit EXL3 quand le trellis est présent
-([lfm2.rs:180](../../../native/src/lfm2.rs#L180)).
+([lfm2.rs:180](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/native/src/lfm2.rs#L180)).
 `Exl3Linear::from_checkpoint` capture DENSE_EPILOGUE et, pour Flash, active
 l’accumulation de référence/SG4 avant le forward. Aucun autre chemin ne remet
 le flag à false. Les deux callsites mono/batch essaient l’épilogue juste après
 les partiels, avant somme et Hadamard stock
-([linear.rs:574](../../../native/src/linear.rs#L574)).
+([linear.rs:574](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/native/src/linear.rs#L574)).
 
 Le domaine reste K4/Mul1, 6144→2560, SG4, split2, B1/B2, F16/F32, sans biais ;
 `apply` vérifie partiels F32 `[2,2560]` ou `[2,2,2560]` et SV F16 `[2560]`.

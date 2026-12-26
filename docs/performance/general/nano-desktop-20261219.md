@@ -8,7 +8,7 @@ Les huit tours utilisaient **Henk0o 2,045 bpw**. Le [résultat CLI à 20,55 tok/
 
 ## Sauvegarde et affichage
 
-L’envoi enregistre toujours le message utilisateur et le marqueur d’interruption avant de démarrer la réponse. Quand seuls des fragments ont suivi, [`autosave`](../../../apps/MLXL3Rune/src/main.rs) écrit un [fichier temporaire de reprise](../../../apps/MLXL3Rune/src/store/stream.rs) à côté de l’historique. Il contient le message en cours, ses étapes, le contexte et l’empreinte SHA-256 de la sauvegarde complète. Au démarrage, la reprise vérifie cette empreinte, les identifiants, le rôle et les préfixes des textes. Elle conserve le statut interrompu sans renvoyer de requête.
+L’envoi enregistre toujours le message utilisateur et le marqueur d’interruption avant de démarrer la réponse. Quand seuls des fragments ont suivi, [`autosave`](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/apps/MLXL3Rune/src/main.rs) écrit un [fichier temporaire de reprise](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/apps/MLXL3Rune/src/store/stream.rs) à côté de l’historique. Il contient le message en cours, ses étapes, le contexte et l’empreinte SHA-256 de la sauvegarde complète. Au démarrage, la reprise vérifie cette empreinte, les identifiants, le rôle et les préfixes des textes. Elle conserve le statut interrompu sans renvoyer de requête.
 
 Une édition de brouillon, une autre modification de l’espace de travail, la fin de la réponse, la mise en veille et la fermeture suivent le chemin complet. Le même chemin prend le relais en cas de doute sur le fichier de départ, d’échec de la sauvegarde partielle ou de dépassement de 8 Mio. Un ancien Desktop ne lit pas le fichier de reprise. Après un incident, rouvrir d’abord la version qui l’a créé.
 
@@ -55,7 +55,7 @@ L’accueil Graphite pouvait afficher son fond animé sur une couche Metal indé
 
 Sur l’écran Retina du M5, le coût observé augmente avec la surface transparente. Les trois tailles testées ont donné 18,83 tok/s à 1 640 × 1 200 pixels, 16,80 à 2 360 × 1 560 et 15,34 à 3 024 × 1 726. **À 2 360 × 1 560**, le même exécutable avec la seule option de transparence désactivée donne 20,00 puis 20,22 tok/s. Cette exploration sur batterie a servi à choisir le correctif. Le dernier témoin transparent (16,62) a été lancé après branchement sur secteur.
 
-La [fenêtre principale](../../../apps/MLXL3Rune/src/home_layer.rs) est désormais opaque par défaut. Graphite utilise le compositeur Rune déjà disponible pour dessiner sa texture. Le thème, la taille et la cadence de publication du texte sont conservés. Pour reproduire le fonctionnement précédent, lancer le processus avec `MLXL3_RUNE_NATIVE_HOME=1`. Cette option de diagnostic s’applique à toute la durée de vie de la fenêtre. L’effet sur la consommation de l’accueil Graphite seul reste à mesurer.
+La [fenêtre principale](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/apps/MLXL3Rune/src/home_layer.rs) est désormais opaque par défaut. Graphite utilise le compositeur Rune déjà disponible pour dessiner sa texture. Le thème, la taille et la cadence de publication du texte sont conservés. Pour reproduire le fonctionnement précédent, lancer le processus avec `MLXL3_RUNE_NATIVE_HOME=1`. Cette option de diagnostic s’applique à toute la durée de vie de la fenêtre. L’effet sur la consommation de l’accueil Graphite seul reste à mesurer.
 
 ### Contrôles sur secteur
 

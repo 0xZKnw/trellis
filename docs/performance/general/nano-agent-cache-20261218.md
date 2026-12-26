@@ -6,7 +6,7 @@
 
 ## Lecture de la capture
 
-Les 61,4 % correspondent à 67 968 tokens repris sur 110 716 entrées **cumulées**. Les 44 361 tokens de contexte décrivent seulement le dernier appel avec sa sortie. Le moteur a traité 42 748 entrées et produit 2 822 tokens en tout. [Rune calcule le débit](../../../apps/MLXL3Rune/src/pi.rs#L624) en excluant le premier token de chaque appel. À 16,59 tok/s, un intervalle prend 60,28 ms. L’objectif de 20 tok/s demande 50 ms.
+Les 61,4 % correspondent à 67 968 tokens repris sur 110 716 entrées **cumulées**. Les 44 361 tokens de contexte décrivent seulement le dernier appel avec sa sortie. Le moteur a traité 42 748 entrées et produit 2 822 tokens en tout. [Rune calcule le débit](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/apps/MLXL3Rune/src/pi.rs#L624) en excluant le premier token de chaque appel. À 16,59 tok/s, un intervalle prend 60,28 ms. L’objectif de 20 tok/s demande 50 ms.
 
 Si le contexte part à froid et croît uniquement par ajout, même en réutilisant toutes les sorties, il reste au moins 44 361 − 2 822 = 41 539 entrées inédites à traiter. Dans cette hypothèse, il reste au plus 1 209 entrées à économiser, soit 1,09 point de cache. C’est une estimation conditionnelle : les compteurs seuls ne permettent pas de reconstituer les préfixes exacts. La lecture de fichiers apporte de nouvelles données qui doivent entrer dans le calcul.
 
@@ -14,9 +14,9 @@ Si le contexte part à froid et croît uniquement par ajout, même en réutilisa
 
 **Mise à jour du 19 décembre — Desktop Rune, essai 59.** La description qui suit concerne l’ancienne boucle de sauvegarde. Les résultats en fenêtre et les limites du correctif sont consignés dans [Nano en fenêtre et en chat direct](nano-desktop-20261219.md).
 
-Le test Agent de l’essai 55c lance pi, le serveur local et le moteur. Il lit les événements et appelle `State::apply` et `pi_tick` dans une boucle sans fenêtre. Il ne rend pas les messages et n’exécute pas la boucle [`poll`](../../../apps/MLXL3Rune/src/main.rs#L2367) de Desktop. Dans la fenêtre, chaque fragment affiché marque l’historique comme modifié. À partir d’une seconde après la première modification, `poll` appelle `save_now` sur le fil de l’interface.
+Le test Agent de l’essai 55c lance pi, le serveur local et le moteur. Il lit les événements et appelle `State::apply` et `pi_tick` dans une boucle sans fenêtre. Il ne rend pas les messages et n’exécute pas la boucle [`poll`](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/apps/MLXL3Rune/src/main.rs#L2367) de Desktop. Dans la fenêtre, chaque fragment affiché marque l’historique comme modifié. À partir d’une seconde après la première modification, `poll` appelle `save_now` sur le fil de l’interface.
 
-[`store::save`](../../../apps/MLXL3Rune/src/store.rs#L319) valide l’espace de travail, sérialise l’ensemble, calcule l’empreinte et remplace le fichier si son contenu a changé. La sauvegarde comprend une synchronisation du fichier temporaire avant son renommage. Pour un historique de 19,6 Mo, une écriture complète par seconde de flux continu représenterait environ 1,18 Go de données logiques par minute. La fréquence effective dépend de l’arrivée des fragments et des réveils de la fenêtre. La quantité réellement écrite sur le SSD n’est pas connue. Le moteur tourne dans un processus distinct : une pause du fil de l’interface ne se traduit pas automatiquement par la même durée de pause du décodage.
+[`store::save`](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/apps/MLXL3Rune/src/store.rs#L319) valide l’espace de travail, sérialise l’ensemble, calcule l’empreinte et remplace le fichier si son contenu a changé. La sauvegarde comprend une synchronisation du fichier temporaire avant son renommage. Pour un historique de 19,6 Mo, une écriture complète par seconde de flux continu représenterait environ 1,18 Go de données logiques par minute. La fréquence effective dépend de l’arrivée des fragments et des réveils de la fenêtre. La quantité réellement écrite sur le SSD n’est pas connue. Le moteur tourne dans un processus distinct : une pause du fil de l’interface ne se traduit pas automatiquement par la même durée de pause du décodage.
 
 ## Deux changements indépendants
 
@@ -29,7 +29,7 @@ MLX 0.32.2, Nano 95B A7B Preview EXL3 MCG 2,045 bits, révision Henk0o `9ae5d759
 
 ### Agent avec lecture et modification d’un fichier jetable
 
-Un passage du [test d’intégration de Rune](../../../apps/MLXL3Rune/src/pi_tests.rs#L666) avec pi de Desktop 3.0.4, température zéro. Le dernier tour désactive la réflexion. Le contrôle historique est la configuration concurrente de l’essai 54. Les textes, réflexions et résultats attendus des outils concordent. Les durées de deux sessions séparées ne suffisent pas à attribuer un gain au profil.
+Un passage du [test d’intégration de Rune](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/apps/MLXL3Rune/src/pi_tests.rs#L666) avec pi de Desktop 3.0.4, température zéro. Le dernier tour désactive la réflexion. Le contrôle historique est la configuration concurrente de l’essai 54. Les textes, réflexions et résultats attendus des outils concordent. Les durées de deux sessions séparées ne suffisent pas à attribuer un gain au profil.
 
 | Tour | Entrées cumulées du tour | Reprises contrôle → W | Sorties | W, tok/s |
 |---|---:|---:|---:|---:|

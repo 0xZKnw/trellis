@@ -8,19 +8,19 @@ uniquement ; aucun nouveau test, build, GPU ou changement de source surveillée.
 
 ## Adaptation réelle
 
-- `Gdn::load` ([qwen4.rs:212](../../../native/src/qwen4.rs#L212)) part toujours
+- `Gdn::load` ([qwen4.rs:212](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/native/src/qwen4.rs#L212)) part toujours
   de `half_weight`, donc du coefficient **arrondi F16**, puis de sa vue
   `[10240,4,1]`. `prepare_conv` applique exactement la transpose `[2,1,0]`,
   le cast F32 et `eval` une fois. Aucun raccourci depuis le checkpoint F32.
   Le flag strict est lu à load, pas à chaque forward ; défaut OFF.
-- `convolve` ([qwen4.rs:326](../../../native/src/qwen4.rs#L326)) prend le
+- `convolve` ([qwen4.rs:326](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/native/src/qwen4.rs#L326)) prend le
   coefficient préparé en Some, ou reconstruit la chaîne stock en None.
   Produit, réduction, store F16, SiLU, Q/K, epsilon F16 et récurrence restent
   stock. Mono et toutes lignes de `forward_rows` passent par ce même helper.
   Aucun readback, synchronization globale, stream ou accès SSD ajouté au
   forward. L’évaluation supplémentaire appartient au chargement ON.
 - Some fait un `Array::try_clone`, qui appelle
-  [mlx_bridge.cpp:184](../../../native/ffi/mlx_bridge.cpp#L184) :
+  [mlx_bridge.cpp:184](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/native/ffi/mlx_bridge.cpp#L184) :
   `new mx::array(arr(p))`. C’est un wrapper hôte et une référence supplémentaire,
   **pas une copie des données GPU**. Son coût est inconnu. Un emprunt en Some
   pourrait l’éviter, avec temporaire seulement en None ; ce serait un changement

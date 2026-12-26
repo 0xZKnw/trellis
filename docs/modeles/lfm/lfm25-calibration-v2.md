@@ -77,7 +77,7 @@ Ses [options](https://github.com/turboderp-org/exllamav3/blob/16a49792a3c93d8432
 incluent un corpus mixte de512000tokens, des états recalculés couche par couche,
 des échelles de sortie guidées par la sensibilité et HQ. Il exécute des kernels
 CUDA officiels ; nos kernels Metal restent utilisés uniquement sur Apple.
-Le module de lancement est [`quantize_lfm25_modal.py`](../../../scripts/quantize_lfm25_modal.py).
+Le module de lancement est [`quantize_lfm25_modal.py`](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/scripts/quantize_lfm25_modal.py).
 Les poids du candidat restent sur un Volume Modal privé jusqu'au gate qualité.
 
 Le lancement utilise le clientModal1.5.5 (`pip install -e '.[dev]'`), unH10080Go,

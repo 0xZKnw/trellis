@@ -68,8 +68,8 @@ Le bridge valide budgets1/2/3/17, refus et annulations/reprises en186,09s, sans 
 [limites de preuve](../../measurements/flash-next-ssd-impl/opt-25-gdn-prepare/proof-inspection.json).
 
 Baseline H :20/7a9a2120. Candidat25 : moteurbae34c75, tests9e11868f,
-source23292112 plus [patch](../../measurements/flash-next-ssd-impl/opt-25-gdn-prepare/source.patch)
-et [shader](../../measurements/flash-next-ssd-impl/opt-25-gdn-prepare/source.metal).
+source23292112 plus [patch](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/docs/measurements/flash-next-ssd-impl/opt-25-gdn-prepare/source.patch)
+et [shader](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/docs/measurements/flash-next-ssd-impl/opt-25-gdn-prepare/source.metal).
 [Identités complètes](../../measurements/flash-next-ssd-impl/opt-25-gdn-prepare/identity.json).
 
 Protocole de débit préenregistré : batterie avant/après chaque bras, mêmes

@@ -2,11 +2,11 @@
 
 Deux expériences locales répondent à deux questions différentes. Le filtre documentaire réduit le travail de Qwen4 et améliore les réponses sur les cas étudiés. Le modèle PHOTON expérimental permet de tester une hiérarchie apprise et d'observer ses erreurs de reconstruction. Aucun état de ce modèle ne passe dans Qwen4.
 
-[Commandes et exemple de génération](../../../../benchmarks/README.md) · [Étude initiale](../README.md) · [Journal](../../../research/2026-12-13/qwen4-photon-et-selection.md)
+[Commandes et exemple de génération](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/benchmarks/README.md) · [Étude initiale](../README.md) · [Journal](../../../research/2026-12-13/qwen4-photon-et-selection.md)
 
 ## Qwen4 EXL3, réponses exactes et vitesse
 
-Le [sélecteur](../../../../benchmarks/prompt_selection.py) indexe les mots rares, accepte les identifiants courts mixtes, suit deux liens au maximum et protège certaines corrections adjacentes et les en-têtes de tableaux. Le gabarit court rappelle de respecter le format demandé. Le texte de la question reste intact. Le modèle répond sans post-traitement autre que la suppression des espaces extérieurs.
+Le [sélecteur](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/benchmarks/prompt_selection.py) indexe les mots rares, accepte les identifiants courts mixtes, suit deux liens au maximum et protège certaines corrections adjacentes et les en-têtes de tableaux. Le gabarit court rappelle de respecter le format demandé. Le texte de la question reste intact. Le modèle répond sans post-traitement autre que la suppression des espaces extérieurs.
 
 | Questions | Complet historique | Ancien filtre | Nouveau filtre |
 |---|---:|---:|---:|
@@ -30,7 +30,7 @@ Ces différences de moins de 1 % ne démontrent pas un gain de vitesse. L'emprei
 
 ## PHOTON, modèle conditionnel appris sur quatre symboles
 
-Le [prototype MLX](../../../../benchmarks/photon_mlx.py) met en œuvre les opérations des équations 3 à 13 du [papier de Fujitsu](https://arxiv.org/html/2512.20687v2). Deux projections apprises concatènent quatre positions chacune, puis un Transformer causal par niveau contextualise les blocs. On passe de 16 symboles à 4 vecteurs, puis à 1 vecteur global. Chaque convertisseur produit quatre vecteurs de conditionnement. Les décodeurs locaux décalés ne voient que les positions antérieures. Les prédictions au sein d'un bloc de quatre symboles restent autorégressives.
+Le [prototype MLX](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/benchmarks/photon_mlx.py) met en œuvre les opérations des équations 3 à 13 du [papier de Fujitsu](https://arxiv.org/html/2512.20687v2). Deux projections apprises concatènent quatre positions chacune, puis un Transformer causal par niveau contextualise les blocs. On passe de 16 symboles à 4 vecteurs, puis à 1 vecteur global. Chaque convertisseur produit quatre vecteurs de conditionnement. Les décodeurs locaux décalés ne voient que les positions antérieures. Les prédictions au sein d'un bloc de quatre symboles restent autorégressives.
 
 HierGen recalcule la hiérarchie depuis le texte généré. RecGen réutilise le niveau intermédiaire reconstruit, applique la projection supérieure et met à jour son seul cache KV global. Un vecteur de frontière de taille fixe est aussi conservé. Réduire le nombre de positions par seize ne signifie pas que la RAM du processus est divisée par seize. Aucun débit ou gain mémoire de ce prototype n'est revendiqué.
 
@@ -42,7 +42,7 @@ HierGen recalcule la hiérarchie depuis le texte généré. RecGen réutilise le
 | [L2](photon-l2/result.json) | Embeddings gelés, cibles du terme cosinus déconnectées du gradient, coefficient 0,1. Sur les 128 clés de validation, RecGen réussit 125 blocs sur 128 au premier passage, puis 0 et 0. |
 | [L3](photon-l3/result.json) | Supervision de trois blocs successifs avec deux mises à jour récursives et maintien de deux prédictions par réencodage. Sur la même validation, RecGen réussit 128, 127 et 127 blocs. HierGen réussit les trois séries de 128. |
 
-L2 utilise 96 000 clés distinctes, 1 500 lots de 64 exemples avec AdamW à 0,0005. L3 repart des poids L2 et réutilise les mille premiers lots avec AdamW à 0,00015. L'effet des mises à jour supplémentaires et celui du nouvel objectif ne sont pas isolés. Le [checkpoint L3](photon-l3/model.safetensors) a été rechargé pour évaluation.
+L2 utilise 96 000 clés distinctes, 1 500 lots de 64 exemples avec AdamW à 0,0005. L3 repart des poids L2 et réutilise les mille premiers lots avec AdamW à 0,00015. L'effet des mises à jour supplémentaires et celui du nouvel objectif ne sont pas isolés. Le [checkpoint L3](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/docs/measurements/prompt-selection-20261213/revision/photon-l3/model.safetensors) a été rechargé pour évaluation.
 
 ### Dérive sur des clés inédites
 

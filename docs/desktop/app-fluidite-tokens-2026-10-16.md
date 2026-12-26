@@ -4,7 +4,7 @@ Audit du 16 octobre 2026 sur les sources Desktop de `1ac910d0a40efcad049c6e5a8cf
 
 ## Ce qui fonctionne déjà
 
-Le [bridge Swift](../../apps/MLXL3Studio/Sources/MLXL3Studio/MLXL3Bridge.swift) regroupe les fragments sur sa queue IO pendant 50 ms et les vide avant un événement non delta. [ChatMessage.append](../../apps/MLXL3Studio/Sources/MLXL3Studio/Domain.swift) publie le changement du seul message ; les tokens ne republient déjà pas le modèle global de l'app. La préparation Markdown utilise un acteur, une tâche active et un seul snapshot en attente. Le transcript et les chunks sont paresseux et les parties figées sont équatables.
+Le [bridge Swift](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/apps/MLXL3Studio/Sources/MLXL3Studio/MLXL3Bridge.swift) regroupe les fragments sur sa queue IO pendant 50 ms et les vide avant un événement non delta. [ChatMessage.append](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/apps/MLXL3Studio/Sources/MLXL3Studio/Domain.swift) publie le changement du seul message ; les tokens ne republient déjà pas le modèle global de l'app. La préparation Markdown utilise un acteur, une tâche active et un seul snapshot en attente. Le transcript et les chunks sont paresseux et les parties figées sont équatables.
 
 Ces acquis sont documentés dans UI-113 et AUDIT-05 du [journal](../../opti.md), ainsi que dans la [validation Desktop 1.1.3](desktop-v1.1.3-validation.md). Leurs gains historiques ne constituent pas une mesure du candidat proposé ici. Le fondu actuel existe déjà : 15 % d'opacité initiale, puis 120 ms, sur une estimation des 64 derniers caractères au maximum.
 

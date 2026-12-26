@@ -1,6 +1,6 @@
 # Préremplissage expérimental de Qwen4 EXL3
 
-Expérience antérieure à [LFM](../../lfm-photon/README.md). Aucun transfert de ses poids. Code local sur 7e4cbf879baec926b95f556956c433491c157bcd modifié, Mac M5, Qwen4 35B A3B EXL3 v2 12 Go, pas de réutilisation de cache, sortie gloutonne. [Utilisation du bridge](../../../../../benchmarks/README.md#experimental-mixed-resolution-qwen4-prefill). Application installée inchangée.
+Expérience antérieure à [LFM](../../lfm-photon/README.md). Aucun transfert de ses poids. Code local sur 7e4cbf879baec926b95f556956c433491c157bcd modifié, Mac M5, Qwen4 35B A3B EXL3 v2 12 Go, pas de réutilisation de cache, sortie gloutonne. [Utilisation du bridge](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/benchmarks/README.md#experimental-mixed-resolution-qwen4-prefill). Application installée inchangée.
 
 | Variante | LongBench v2, extrait de 39 questions | Bonnes réponses du témoin encore correctes | Médiane au premier texte | Médiane des rapports appariés |
 |---|---:|---:|---:|---:|

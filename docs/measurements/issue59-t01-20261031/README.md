@@ -36,7 +36,7 @@ Ces chiffres ne décomposent pas les12,142ms historiques de CPU pendant GPU idle
 
 Deux audits avant décision n'ont trouvé aucun défaut bloquant :
 [adaptation et portée](audit-before-decision.md), [données](host-inspection.md).
-Le profilage et ses tests sont archivés dans [instrumented-source/](instrumented-source/)
+Le profilage et ses tests sont archivés dans [instrumented-source/](https://github.com/0xZKnw/trellis/tree/bc0dff5bab2745eb86b1b15cdc264600f15041ba/docs/measurements/issue59-t01-20261031/instrumented-source)
 avec le binaire20a0006f… ; instrumentation retirée sélectivement,5 sources
 restaurées et2 modules nouveaux retirés, sans toucher aux modifications
 antérieures. [Reçu de retrait](retirement-result.json), [contrôles et limites

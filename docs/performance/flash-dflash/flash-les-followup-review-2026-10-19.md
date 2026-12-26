@@ -21,12 +21,12 @@ après cette entrée. Aucun prototype ni benchmark 42 n'a été lancé.
 | P2 | `note_late` compte un expert encore en vol sans le rendre disponible. La demande réserve alors un autre slot et peut relire le même expert. La publication spéculative ultérieure est rejetée comme doublon. | Le repli reste exact et évite d'attendre toute une cohorte, mais peut doubler une lecture. Il faut mesurer les échéances individuelles, sans transformer le repli en attente spéculative bloquante. |
 | P2 | Les quatre workers spéculatifs n'ont chacun qu'un job pending. Ils sont indépendants des quatre lecteurs de demande. | Une profondeur 8/10 n'admet pas huit jobs globaux. Jusqu'à quatre lectures spéculatives et quatre lectures de demande peuvent se concurrencer ; aucune priorité explicite de la demande n'est implémentée. Augmenter seulement la file peut aggraver cette concurrence. |
 
-Sources : [routage et boucle MTP](../../../native/src/ssd_moe.rs#L272),
-[admission et protection](../../../native/src/ssd_moe.rs#L550),
-[slots et évictions](../../../native/src/flash_support.rs#L251),
-[pool et lectures tardives](../../../native/src/ssd_prefetch.rs#L104),
-[projection dense](../../../native/src/lfm2.rs#L201),
-[tête et vérification MTP](../../../native/src/qwen4.rs#L1191).
+Sources : [routage et boucle MTP](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/native/src/ssd_moe.rs#L272),
+[admission et protection](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/native/src/ssd_moe.rs#L550),
+[slots et évictions](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/native/src/flash_support.rs#L251),
+[pool et lectures tardives](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/native/src/ssd_prefetch.rs#L104),
+[projection dense](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/native/src/lfm2.rs#L201),
+[tête et vérification MTP](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/native/src/qwen4.rs#L1191).
 
 Le volume logique d'une sortie de conversion de gate `[512,2560]` en FP32 est
 5 Mio. Les 48 routes réelles représentent donc 240 Mio de sorties de conversion
@@ -62,9 +62,9 @@ du texte lorsque la prélecture se trompe valide le repli, pas l'utilité du sig
 - Le préfill calcule des sorties qui peuvent être inutilisées. Cela concerne le
   temps avant le premier token ; aucun gain de débit de décodage n'en est déduit.
 
-Sources : [descripteurs](../../../native/src/checkpoint.rs#L96),
-[préparation des lectures](../../../native/src/array.rs#L698),
-[cache de factory](../../../native/ffi/mlx_bridge.cpp#L594), et historiques dans
+Sources : [descripteurs](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/native/src/checkpoint.rs#L96),
+[préparation des lectures](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/native/src/array.rs#L698),
+[cache de factory](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/native/ffi/mlx_bridge.cpp#L594), et historiques dans
 `opti.md` : PERF-06/33, FLASHSSD-15/26/29/35 et audit 40.
 
 ## Mesures 41 à distinguer de cette revue

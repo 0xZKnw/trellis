@@ -1,6 +1,6 @@
 # Sélection de passages avant le préremplissage
 
-Le prototype local s'utilise avec [la commande `ask`](../../../benchmarks/README.md#experimental-document-selection-for-qwen4). Il convient surtout aux recherches d'identifiants dans des documents structurés. Il peut perdre des informations et changer le format de la réponse. Il reste expérimental et ne s'applique à aucune conversation par défaut.
+Le prototype local s'utilise avec [la commande `ask`](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/benchmarks/README.md#experimental-document-selection-for-qwen4). Il convient surtout aux recherches d'identifiants dans des documents structurés. Il peut perdre des informations et changer le format de la réponse. Il reste expérimental et ne s'applique à aucune conversation par défaut.
 
 Le [papier PHOTON](https://arxiv.org/abs/2512.20687) décrit un modèle hiérarchique entraîné. Ici, on fait de la [sélection extractive](https://arxiv.org/abs/2407.08892) avant la tokenisation. Le modèle lit moins de texte. On ne modifie ni les poids EXL3, ni les calculs, ni le cache KV, et l'on ne suppose aucune égalité des logits entre entrées différentes.
 
@@ -58,7 +58,7 @@ La préparation client avec sélection prend 1,09 ms en médiane. Le pic d'empre
 | Décodage médian (s) | 0,118 | 0,108 |
 | Durée client médiane (s) | 9,478 | 0,630 |
 
-Pour ce contrôle, le pilote a appelé `connect` une fois et `Client.ask` sur le cas `readme` de `questions()` dans [le banc](../../../benchmarks/eval_prompt_selection.py). Chauffe AB, puis BAAB et ABBA, avec `full=True` pour A, `False` pour B, budget 24 et délai 120 s. Préparation B médiane 1,48 ms incluse. Les pics mémoire d'un même processus sont cumulatifs. Le chiffre de 721 Mo du registre ne s'applique donc pas à ce scénario.
+Pour ce contrôle, le pilote a appelé `connect` une fois et `Client.ask` sur le cas `readme` de `questions()` dans [le banc](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/benchmarks/eval_prompt_selection.py). Chauffe AB, puis BAAB et ABBA, avec `full=True` pour A, `False` pour B, budget 24 et délai 120 s. Préparation B médiane 1,48 ms incluse. Les pics mémoire d'un même processus sont cumulatifs. Le chiffre de 721 Mo du registre ne s'applique donc pas à ce scénario.
 
 ## Conditions et portée
 

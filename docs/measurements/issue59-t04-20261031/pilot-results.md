@@ -112,8 +112,8 @@ sélectif préenregistré a donc été appliqué.
 le nouveau module test T04 supprimé après copie vérifiée ; **190/190empreintes
 du périmètre pré-T04 identiques**, sans réinitialisation des autres locales.
 T17/T05 sont préservés dans leur état antérieur. Les **9sources exactes du
-candidat** sont [archivées](candidate-source/), avec
-[patch complet](candidate-complete-local.patch),
+candidat** sont [archivées](https://github.com/0xZKnw/trellis/tree/bc0dff5bab2745eb86b1b15cdc264600f15041ba/docs/measurements/issue59-t04-20261031/candidate-source), avec
+[patch complet](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/docs/measurements/issue59-t04-20261031/candidate-complete-local.patch),
 [identité source](candidate-source-identity.json), binaires81bc/220 et toutes
 les preuves conservées. Les sauvegardes de restauration reconstituées
 après édition restent explicitement identifiées et correspondent aux hashes

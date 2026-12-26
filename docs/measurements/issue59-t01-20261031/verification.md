@@ -4,7 +4,7 @@
 
 ## Identité et périmètre
 
-Bibliothèque de tests Apple figée : `build/issue59-t01-20261031/libtest-r1/prototype-engine`, SHA256 **`20a0006f54e00bbae2e937b9c86f73fcc24dfe8262d36b7c5d1179984cae8e0c`**,11036592 octets. MLX0.32.2, Rust1.98.1, arbre `7978fceac30d991a8c06d72114fc932b2443f555` avec modifications locales préservées. [Identité](instrumented-identity-r1.json) :500 empreintes source/dépendances ; [inspection indépendante](host-inspection.json) :0 manquante/0 écart. Sources instrumentées sauvegardées dans [instrumented-source](instrumented-source/), distinctes du futur code conservé.
+Bibliothèque de tests Apple figée : `build/issue59-t01-20261031/libtest-r1/prototype-engine`, SHA256 **`20a0006f54e00bbae2e937b9c86f73fcc24dfe8262d36b7c5d1179984cae8e0c`**,11036592 octets. MLX0.32.2, Rust1.98.1, arbre `7978fceac30d991a8c06d72114fc932b2443f555` avec modifications locales préservées. [Identité](instrumented-identity-r1.json) :500 empreintes source/dépendances ; [inspection indépendante](host-inspection.json) :0 manquante/0 écart. Sources instrumentées sauvegardées dans [instrumented-source](https://github.com/0xZKnw/trellis/tree/bc0dff5bab2745eb86b1b15cdc264600f15041ba/docs/measurements/issue59-t01-20261031/instrumented-source), distinctes du futur code conservé.
 
 Le collecteur réel `Stats::checked_record` possède sept compteurs nanosecondes et un compteur d’appels. Un overflow garde tous les compteurs précédents et rend `valid=false` de façon persistante. Les modes/cible sont locaux au thread ; Off n’enregistre rien, Coarse conserve uniquement le total, Fine conserve les six phases et leur total. L’instrumentation Rust est limitée aux tests ; le diagnostic C++ reste désactivé par défaut.
 

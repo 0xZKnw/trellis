@@ -204,7 +204,7 @@ Secteur et conditions d'admission sont consignés dans les reçus.
 ## Budget déjà observable et frontières réelles
 
 Les compteurs existants de `Session::advance` dans
-[`flash_draft_runtime.rs`](../../../native/src/flash_draft_runtime.rs) encadrent
+[`flash_draft_runtime.rs`](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/native/src/flash_draft_runtime.rs) encadrent
 successivement proposition, vérification et commit/cache. Ce sont des durées
 murales côté hôte, **pas du temps CPU actif ni du temps GPU mesuré**.
 Normalisation : sommes des durées divisées par les tokens de decode émis.
@@ -245,7 +245,7 @@ La mesure isolée de MTP5 reste dans son rapport incomplet, hors de cet agrégat
    Risques : déplacer une attente sans réduire le chemin critique, conserver
    des buffers trop longtemps, ajouter un fence ou dégrader les fallbacks.
 2. **Vérifier les heads inutiles du prefill MTP**.
-   `prefill_flash_mtp` dans [`main.rs`](../../../native/src/main.rs) appelle
+   `prefill_flash_mtp` dans [`main.rs`](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/native/src/main.rs) appelle
    `target.forward` pour chaque token, alors que le prefill AR et DFlash peuvent
    éviter les logits intermédiaires. L'essai historique HEADONLY laissait MTP
    inchangé. Le mécanisme est identifié dans le code ; coût GPU propre et gain

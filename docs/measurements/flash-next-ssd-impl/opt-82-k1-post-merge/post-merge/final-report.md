@@ -17,7 +17,7 @@ K1 remplaçait uniquement les deux sites H128 masqués et l’activation SwiGLU 
 Il conservait le routage, le lancement Hot avant readback CPU, les slots protégés, les lectures SSD et les réductions.
 Les branches Cold écrivaient +0 sans lire leurs données ; les chemins non masqués/autres formats gardaient MLX.
 Les helpers CPU limitaient les formes, capacités, répétitions et offsets. Aucun nouveau flag produit.
-Revue de transposition : [cross-review.md](cross-review.md), patch complet : [source.patch](source.patch).
+Revue de transposition : [cross-review.md](cross-review.md), patch complet : [source.patch](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/docs/measurements/flash-next-ssd-impl/opt-82-k1-post-merge/post-merge/source.patch).
 
 ## Identité et protocole
 

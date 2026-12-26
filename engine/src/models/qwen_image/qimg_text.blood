@@ -1,0 +1,852 @@
+/// Native Metal Qwen3-VL text encoder for Qwen-Image-2.1 (MLX 4-bit affine,
+/// group_size=64, 36 layers, hidden=4096, intermediate=12288, Q=32x128, KV=8x128,
+/// rope_theta=5_000_000, rms_norm_eps=1e-6).
+///
+/// Streams layers 0..35 through reusable GPU buffers (peak VRAM ~180 MiB) and
+/// reads only the needed `embed_tokens` rows from disk. Drops the exact
+/// `SYSTEM_PREFIX` tokens (`<|im_start|>system\nComprehend and analyze the provided prompt.<|im_end|>\n`)
+/// and releases every Metal allocation before returning `[T_text, 4096]` FP32 embeddings.
+namespace lfm3
+
+pub const QIMG_TE_HIDDEN: u64 = 4096u64
+pub const QIMG_TE_INTER: u64 = 12288u64
+pub const QIMG_TE_HQ: u64 = 32u64
+pub const QIMG_TE_HKV: u64 = 8u64
+pub const QIMG_TE_HD: u64 = 128u64
+pub const QIMG_TE_Q_DIM: u64 = 4096u64
+pub const QIMG_TE_KV_DIM: u64 = 1024u64
+pub const QIMG_TE_LAYERS: u64 = 36u64
+pub const QIMG_TE_VOCAB: u64 = 151936u64
+pub const QIMG_TE_ROPE_THETA: f32 = 5_000_000.0f32
+pub const QIMG_TE_EPS: f32 = 0.000001f32
+
+const QIMG_AUX_REL: str = ".cache/huggingface/hub/models--mlx-community--Qwen-Image-2.1-mflux-q4/snapshots/746a58556820933a2df5c75887a2570f1ad200c0"
+const QIMG_SYS_PROMPT: str = "Comprehend and analyze the provided prompt."
+const QIMG_TOK_IM_START: u32 = 151_644u32
+const QIMG_TOK_IM_END: u32 = 151_645u32
+
+const QIMG_TE_MSL: str = r#"
+#include <metal_stdlib>
+#include <metal_simdgroup_matrix>
+using namespace metal;
+
+static inline float qte_bf16(ushort bits) {
+    return as_type<float>(uint(bits) << 16u);
+}
+
+// Dequantize T gathered MLX 4-bit affine embed rows into FP32 [T, 4096].
+kernel void qte_dequant_rows(
+    device const uint *w [[buffer(0)]],
+    device const ushort *sc [[buffer(1)]],
+    device const ushort *bi [[buffer(2)]],
+    device float *out [[buffer(3)]],
+    constant uint2 &cfg [[buffer(4)]], // [T, dim]
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint col = gid.x;
+    uint row = gid.y;
+    uint T = cfg.x;
+    uint dim = cfg.y;
+    if (row >= T || col >= dim) return;
+    uint words_per_row = dim >> 3u;
+    uint groups_per_row = dim >> 6u;
+    uint word = w[ulong(row) * words_per_row + (col >> 3u)];
+    uint q = (word >> ((col & 7u) * 4u)) & 0xFu;
+    float s = qte_bf16(sc[ulong(row) * groups_per_row + (col >> 6u)]);
+    float b = qte_bf16(bi[ulong(row) * groups_per_row + (col >> 6u)]);
+    out[ulong(row) * dim + col] = float(q) * s + b;
+}
+
+// Qwen3VLRMSNorm: FP32 variance, rsqrt, multiply BF16 weight.
+// Grid: (rows, 1, 1), threadgroup: (64, 1, 1). Works for hidden=4096 and per-head dim=128.
+kernel void qte_rmsnorm(
+    device const float *x [[buffer(0)]],
+    device const ushort *w [[buffer(1)]],
+    device float *y [[buffer(2)]],
+    constant uint2 &cfg [[buffer(3)]], // [dim, eps_bits]
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]]
+) {
+    uint dim = cfg.x;
+    float eps = as_type<float>(cfg.y);
+    device const float *xr = x + ulong(tgid) * dim;
+    device float *yr = y + ulong(tgid) * dim;
+    threadgroup float red[64];
+    float acc = 0.0f;
+    for (uint i = tid; i < dim; i += 64u) {
+        float v = xr[i];
+        acc += v * v;
+    }
+    red[tid] = acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint s = 32u; s > 0u; s >>= 1u) {
+        if (tid < s) red[tid] += red[tid + s];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    float inv = rsqrt(red[0] / float(dim) + eps);
+    for (uint i = tid; i < dim; i += 64u) {
+        yr[i] = xr[i] * inv * qte_bf16(w[i]);
+    }
+}
+
+// Bounds-checked 32x32 tiled GEMM: Y[M, N] = X[M, K] * dequant(W[N, K])^T.
+// W is MLX 4-bit affine, group_size=64, LSB-first 8 nibbles per uint32.
+// cfg = [M, K, N, mode] (mode 0 = overwrite, mode 1 = residual add into Y).
+kernel void qte_q4_gemm(
+    device const float *x [[buffer(0)]],
+    device const uint *w [[buffer(1)]],
+    device const ushort *sc [[buffer(2)]],
+    device const ushort *bi [[buffer(3)]],
+    device float *y [[buffer(4)]],
+    constant uint4 &cfg [[buffer(5)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint2 g [[threadgroup_position_in_grid]]
+) {
+    uint M = cfg.x, K = cfg.y, N = cfg.z, mode = cfg.w;
+    uint m0 = g.y * 32u, n0 = g.x * 32u;
+    uint sgm = (sg >> 1u) * 16u;
+    uint sgn = (sg & 1u) * 16u;
+    uint wpr = K >> 3u;
+    uint gpr = K >> 6u;
+
+    threadgroup float As[32][16];
+    threadgroup float Bs[32][16];
+    threadgroup float Cs[32][32];
+
+    simdgroup_float8x8 acc00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    for (uint k0 = 0u; k0 < K; k0 += 16u) {
+        for (uint idx = tid; idx < 512u; idx += 128u) {
+            uint r = idx >> 4u;
+            uint c = idx & 15u;
+            uint gk = k0 + c;
+            uint gr = m0 + r;
+            uint gn = n0 + r;
+            As[r][c] = (gr < M && gk < K) ? x[ulong(gr) * K + gk] : 0.0f;
+            if (gn < N && gk < K) {
+                uint word = w[ulong(gn) * wpr + (gk >> 3u)];
+                uint q = (word >> ((gk & 7u) * 4u)) & 0xFu;
+                uint grp = gk >> 6u;
+                float s = qte_bf16(sc[ulong(gn) * gpr + grp]);
+                float b = qte_bf16(bi[ulong(gn) * gpr + grp]);
+                Bs[r][c] = float(q) * s + b;
+            } else {
+                Bs[r][c] = 0.0f;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        simdgroup_float8x8 a0, a1, b0, b1;
+        simdgroup_load(a0, &As[sgm][0], 16);
+        simdgroup_load(a1, &As[sgm + 8u][0], 16);
+        simdgroup_load(b0, &Bs[sgn][0], 16, ulong2(0, 0), true);
+        simdgroup_load(b1, &Bs[sgn + 8u][0], 16, ulong2(0, 0), true);
+        simdgroup_multiply_accumulate(acc00, a0, b0, acc00);
+        simdgroup_multiply_accumulate(acc01, a0, b1, acc01);
+        simdgroup_multiply_accumulate(acc10, a1, b0, acc10);
+        simdgroup_multiply_accumulate(acc11, a1, b1, acc11);
+
+        simdgroup_load(a0, &As[sgm][8], 16);
+        simdgroup_load(a1, &As[sgm + 8u][8], 16);
+        simdgroup_load(b0, &Bs[sgn][8], 16, ulong2(0, 0), true);
+        simdgroup_load(b1, &Bs[sgn + 8u][8], 16, ulong2(0, 0), true);
+        simdgroup_multiply_accumulate(acc00, a0, b0, acc00);
+        simdgroup_multiply_accumulate(acc01, a0, b1, acc01);
+        simdgroup_multiply_accumulate(acc10, a1, b0, acc10);
+        simdgroup_multiply_accumulate(acc11, a1, b1, acc11);
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    simdgroup_store(acc00, &Cs[sgm][sgn], 32);
+    simdgroup_store(acc01, &Cs[sgm][sgn + 8u], 32);
+    simdgroup_store(acc10, &Cs[sgm + 8u][sgn], 32);
+    simdgroup_store(acc11, &Cs[sgm + 8u][sgn + 8u], 32);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint idx = tid; idx < 1024u; idx += 128u) {
+        uint r = idx >> 5u;
+        uint c = idx & 31u;
+        uint gr = m0 + r;
+        uint gc = n0 + c;
+        if (gr >= M || gc >= N) continue;
+        ulong dst = ulong(gr) * N + gc;
+        if (mode == 1u) y[dst] += Cs[r][c];
+        else y[dst] = Cs[r][c];
+    }
+}
+
+// Qwen3-VL rotate_half RoPE with scalar position ids 0..T-1.
+// Grid: (head_dim/2, heads, T).
+kernel void qte_rope(
+    device float *x [[buffer(0)]],
+    constant uint4 &cfg [[buffer(1)]], // [T, heads, hd, theta_bits]
+    uint3 gid [[thread_position_in_grid]]
+) {
+    uint j = gid.x;
+    uint h = gid.y;
+    uint t = gid.z;
+    uint T = cfg.x, heads = cfg.y, hd = cfg.z;
+    float theta = as_type<float>(cfg.w);
+    uint half_hd = hd >> 1u;
+    if (t >= T || h >= heads || j >= half_hd) return;
+    float inv_freq = 1.0f / pow(theta, float(2u * j) / float(hd));
+    float ang = float(t) * inv_freq;
+    float cs = cos(ang);
+    float sn = sin(ang);
+    ulong base = (ulong(t) * heads + h) * hd;
+    float x1 = x[base + j];
+    float x2 = x[base + j + half_hd];
+    x[base + j] = x1 * cs - x2 * sn;
+    x[base + j + half_hd] = x1 * sn + x2 * cs;
+}
+
+// Causal GQA attention (32Q / 8KV, hd=128) with online softmax in FP32.
+// Grid: (Hq, T, 1), threadgroup: (128, 1, 1).
+kernel void qte_causal_attn(
+    device const float *q [[buffer(0)]],
+    device const float *k [[buffer(1)]],
+    device const float *v [[buffer(2)]],
+    device float *out [[buffer(3)]],
+    constant uint4 &cfg [[buffer(4)]], // [T, Hq, Hkv, hd]
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 tid2 [[thread_position_in_threadgroup]]
+) {
+    uint tid = tid2.x;
+    uint h = tgid.x;
+    uint row = tgid.y;
+    uint hq = cfg.y, hkv = cfg.z, hd = cfg.w;
+    uint kvh = h / (hq / hkv);
+    float scale = rsqrt(float(hd));
+    float qv = q[(ulong(row) * hq + h) * hd + tid];
+    threadgroup float red[128];
+    float m = -INFINITY;
+    float l = 0.0f;
+    float acc = 0.0f;
+    for (uint t = 0u; t <= row; ++t) {
+        ulong kb = (ulong(t) * hkv + kvh) * hd;
+        red[tid] = qv * k[kb + tid];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint s = 64u; s > 0u; s >>= 1u) {
+            if (tid < s) red[tid] += red[tid + s];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        float score = red[0] * scale;
+        float mn = max(m, score);
+        float alpha = (l == 0.0f) ? 0.0f : exp(m - mn);
+        float p = exp(score - mn);
+        l = l * alpha + p;
+        acc = acc * alpha + p * v[kb + tid];
+        m = mn;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    out[(ulong(row) * hq + h) * hd + tid] = (l > 0.0f) ? (acc / l) : 0.0f;
+}
+
+kernel void qte_silu_mul(
+    device const float *gate [[buffer(0)]],
+    device const float *up [[buffer(1)]],
+    device float *out [[buffer(2)]],
+    constant uint &total [[buffer(3)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= total) return;
+    float g = gate[gid];
+    out[gid] = (g / (1.0f + exp(-g))) * up[gid];
+}
+"#
+
+priv fn qimg_dir_exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat(path)?
+        if st.kind == std.sys.FileKind.Dir { return true }
+        if st.kind == std.sys.FileKind.Symlink {
+            let _ = std.sys.Fs.list(path)?
+            return true
+        }
+        false
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn qimg_file_exists(path: str) -> bool needs { std.sys.Fs } {
+    let fd = try { std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlock)? } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    let ok = try {
+        let st = std.sys.Fs.stat_fd(fd)?
+        st.kind == std.sys.FileKind.File
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    std.sys.close_quiet(move fd)
+    ok
+}
+
+priv fn qimg_validate_te_shards(te_dir: str) -> str needs { std.sys.Fs } {
+    let idx_path = std.path.join(te_dir, "model.safetensors.index.json")
+    if !qimg_file_exists(idx_path) {
+        return "text_encoder/model.safetensors.index.json"
+    }
+    let raw = try { qte_read_file_follow(idx_path, 16u64 * 1024u64 * 1024u64)? } catch {
+        CliError { .. } => return "text_encoder/model.safetensors.index.json",
+    }
+    let text = try { std.text.from_utf8_slice(raw.view_of())? } catch {
+        std.Malformed { .. } => return "text_encoder/model.safetensors.index.json",
+    }
+    let doc = try { std.json.decode_value_bytes(text, 16)? } catch {
+        std.json.Bad { .. } => return "text_encoder/model.safetensors.index.json",
+    }
+    if doc.get_view("weight_map") is .Some(wm) {
+        match wm.to_owned() {
+            .Object { keys: _, values } => {
+                let seen: Vec<str> = []
+                for i in 0..values.len() {
+                    if values[i].as_str() is .Some(shard) {
+                        if shard.is_empty() || shard.contains("..") || shard.contains("/") || shard.contains("\\") {
+                            return "text_encoder/$shard"
+                        }
+                        let dup = false
+                        for s in seen { if s == shard { dup = true; break } }
+                        if dup { continue }
+                        seen.push(shard.clone())
+                        if !qimg_file_exists(std.path.join(te_dir, shard)) {
+                            return "text_encoder/$shard"
+                        }
+                    }
+                }
+            }
+            _ => return "text_encoder/model.safetensors.index.json",
+        }
+    }
+    ""
+}
+
+/// Returns empty string if `dir` holds complete Qwen-Image-2.1 auxiliary files,
+/// else names the missing or broken component.
+pub fn qimg_aux_missing(dir: str) -> str needs { std.sys.Fs } {
+    if dir.is_empty() || !qimg_dir_exists(dir) {
+        return "folder"
+    }
+    let tok_path = std.path.join(std.path.join(dir, "processor"), "tokenizer.json")
+    if !qimg_file_exists(tok_path) {
+        return "processor/tokenizer.json"
+    }
+    let te_miss = qimg_validate_te_shards(std.path.join(dir, "text_encoder"))
+    if !te_miss.is_empty() {
+        return te_miss
+    }
+    let vae_file = std.path.join(std.path.join(dir, "vae"), "0.safetensors")
+    if !qimg_file_exists(vae_file) {
+        return "vae/0.safetensors"
+    }
+    ""
+}
+
+priv fn qimg_probe_hf_aux_repo(hub_root: str) -> str needs { std.sys.Fs } {
+    if hub_root.is_empty() || !qimg_dir_exists(hub_root) { return "" }
+    let repo_dir = std.path.join(hub_root, "models--mlx-community--Qwen-Image-2.1-mflux-q4")
+    if !qimg_dir_exists(repo_dir) { return "" }
+    let snaps = std.path.join(repo_dir, "snapshots")
+    if !qimg_dir_exists(snaps) { return "" }
+    // Prefer the pinned refs/main SHA if present and complete.
+    let ref_main = std.path.join(std.path.join(repo_dir, "refs"), "main")
+    if qimg_file_exists(ref_main) {
+        let sha_opt: Option<str> = try {
+            let raw = qte_read_file_follow(ref_main, 256u64)?
+            .Some(std.text.from_utf8_slice(raw.view_of())?.trim().clone())
+        } catch {
+            CliError { .. } => .None,
+            std.Malformed { .. } => .None,
+        }
+        if sha_opt is .Some(sha) && !sha.is_empty() && !sha.contains("/") && !sha.contains("..") {
+            let cand = std.path.join(snaps, sha)
+            if qimg_aux_missing(cand).is_empty() { return cand }
+        }
+    }
+    let entries = try { std.sys.Fs.list(snaps)? } catch { std.sys.IoError { .. } => return "" }
+    for e in entries {
+        if e.kind is .Dir && !e.name.starts_with(".") {
+            let cand = std.path.join(snaps, e.name)
+            if qimg_aux_missing(cand).is_empty() { return cand }
+        }
+    }
+    ""
+}
+
+/// Resolve the auxiliary Qwen-Image-2.1 directory containing `processor/`,
+/// `text_encoder/` (index + all referenced shards), and `vae/`.
+/// Priority: explicit `--aux`, `TRELLIS_BLOOD_IMAGE_AUX`, app-managed dir,
+/// `HF_HUB_CACHE`, `HF_HOME/hub`, `$HOME/.cache/huggingface/hub`, fixed fallback.
+pub fn qimg_resolve_aux(override_dir: str) -> str needs { std.sys.Fs, std.sys.Env } fails { CliError } {
+    if !override_dir.is_empty() {
+        let miss = qimg_aux_missing(override_dir)
+        if !miss.is_empty() {
+            fail CliError { message: "qimg: auxiliary folder (--aux) is missing $miss: $override_dir" }
+        }
+        return override_dir.clone()
+    }
+    let env_dir = std.sys.Env.var("TRELLIS_BLOOD_IMAGE_AUX") ?? ""
+    if !env_dir.is_empty() {
+        let miss = qimg_aux_missing(env_dir)
+        if !miss.is_empty() {
+            fail CliError { message: "qimg: TRELLIS_BLOOD_IMAGE_AUX is missing $miss: $env_dir" }
+        }
+        return env_dir
+    }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if !home.is_empty() {
+        let managed = std.path.join(home, "Library/Application Support/io.mlxl3.desktop/ImageModels/Qwen-Image-2.1-mflux-q4")
+        if qimg_aux_missing(managed).is_empty() { return managed }
+    }
+    let hf_hub = std.sys.Env.var("HF_HUB_CACHE") ?? ""
+    let found = qimg_probe_hf_aux_repo(hf_hub)
+    if !found.is_empty() { return found }
+    let hf_home = std.sys.Env.var("HF_HOME") ?? ""
+    if !hf_home.is_empty() {
+        let found2 = qimg_probe_hf_aux_repo(std.path.join(hf_home, "hub"))
+        if !found2.is_empty() { return found2 }
+    }
+    if !home.is_empty() {
+        let found3 = qimg_probe_hf_aux_repo(std.path.join(home, ".cache/huggingface/hub"))
+        if !found3.is_empty() { return found3 }
+        let fallback = std.path.join(home, QIMG_AUX_REL)
+        if qimg_aux_missing(fallback).is_empty() { return fallback }
+        let miss = qimg_aux_missing(fallback)
+        fail CliError { message: "qimg: missing auxiliary Qwen-Image-2.1 files ($miss). Set --aux DIR, TRELLIS_BLOOD_IMAGE_AUX, or cache mlx-community/Qwen-Image-2.1-mflux-q4 in HF_HUB_CACHE/HF_HOME." }
+    }
+    fail CliError { message: "qimg: missing auxiliary Qwen-Image-2.1 folder (set --aux DIR, TRELLIS_BLOOD_IMAGE_AUX, or HF_HUB_CACHE)" }
+}
+
+priv fn qte_read_file_follow(path: str, max_bytes: u64) -> Vec<u8> needs { std.sys.Fs } fails { CliError } {
+    let fd = try { std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlock)? } catch {
+        std.sys.IoError { .. } => fail CliError { message: "qimg: cannot open $path" },
+    }
+    defer std.sys.close_quiet(move fd)
+    let st = try { std.sys.Fs.stat_fd(fd)? } catch {
+        std.sys.IoError { .. } => fail CliError { message: "qimg: cannot stat $path" },
+    }
+    if st.kind != std.sys.FileKind.File || st.len > max_bytes {
+        fail CliError { message: "qimg: invalid or oversized file $path" }
+    }
+    try { std.sys.Fs.read_exact_at(fd, 0u64, st.len)? } catch {
+        std.sys.IoError { .. } => fail CliError { message: "qimg: cannot read $path" },
+    }
+}
+
+priv fn qte_load_tokenizer(path: str) -> Q4Text needs { std.sys.Fs } fails { CliError } {
+    let raw = qte_read_file_follow(path, 64u64 * 1024u64 * 1024u64)?
+    let text = try { std.text.from_utf8_slice(raw.view_of())? } catch {
+        std.Malformed { .. } => fail CliError { message: "qimg: tokenizer.json is not valid UTF-8" },
+    }
+    let doc = try { std.json.decode_value_bytes(text, 32)? } catch {
+        std.json.Bad { .. } => fail CliError { message: "qimg: invalid JSON in tokenizer.json" },
+    }
+    let out = std.json.object()
+    let q4_pre_json = r#"{"type":"Sequence","pretokenizers":[{"type":"Split","pattern":{"Regex":"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"},"behavior":"Isolated","invert":false},{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false}]}"#
+    let q4_pre = try { std.json.decode_value_bytes(q4_pre_json, 16)? } catch {
+        std.json.Bad { .. } => fail CliError { message: "qimg: internal pre_tokenizer JSON error" },
+    }
+    match doc {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let k = keys[i].clone()
+                if k == "truncation" || k == "padding" || k == "post_processor" || k == "normalizer" {
+                    out.push(k, std.json.Value.Null)
+                } else if k == "pre_tokenizer" {
+                    out.push(k, q4_pre.clone())
+                } else if k == "decoder" {
+                    let dec = std.json.object()
+                    dec.push("type", std.json.Value.Str { value: "ByteLevel" })
+                    dec.push("add_prefix_space", std.json.Value.Bool { value: false })
+                    dec.push("trim_offsets", std.json.Value.Bool { value: false })
+                    dec.push("use_regex", std.json.Value.Bool { value: false })
+                    out.push(k, dec.finish())
+                } else {
+                    out.push(k, values[i].clone())
+                }
+            }
+        }
+        _ => fail CliError { message: "qimg: tokenizer.json must be an object" },
+    }
+    let cleaned = std.json.encode<std.json.Value>(out.finish())
+    try { q4t_parse_inner(std.bytes.of_str(cleaned).view_of(), false)? } catch {
+        metal.Error { message } => fail CliError { message: "qimg: tokenizer parse failed: $message" },
+        std.json.Bad { .. } => fail CliError { message: "qimg: tokenizer JSON rejected" },
+    }
+}
+
+priv fn qte_push_encoded(tok: Q4Text, text: str, mut ids: Vec<u32>) fails { CliError } {
+    let piece = try { tok.raw(text)? } catch {
+        metal.Error { message } => fail CliError { message: "qimg: tokenize failed: $message" },
+    }
+    for id in piece { ids.push(id) }
+}
+
+/// Tokenize using Qwen21PromptEncoder's exact template and return `(ids, drop_idx)`.
+pub fn qimg_te_tokenize(aux_dir: str, prompt: str) -> (Vec<u32>, u64) needs { std.sys.Fs } fails { CliError } {
+    let tok = qte_load_tokenizer(std.path.join(std.path.join(aux_dir, "processor"), "tokenizer.json"))?
+    let ids = Vec.new<u32>()
+    // SYSTEM_PREFIX: "<|im_start|>system\nComprehend and analyze the provided prompt.<|im_end|>\n"
+    ids.push(QIMG_TOK_IM_START)
+    qte_push_encoded(tok, "system\n$QIMG_SYS_PROMPT", mut ids)?
+    ids.push(QIMG_TOK_IM_END)
+    qte_push_encoded(tok, "\n", mut ids)?
+    let drop_idx = ids.len()
+    let body = if prompt.trim().is_empty() { " ".clone() } else { prompt.clone() }
+    ids.push(QIMG_TOK_IM_START)
+    qte_push_encoded(tok, "user\n$body", mut ids)?
+    ids.push(QIMG_TOK_IM_END)
+    qte_push_encoded(tok, "\n", mut ids)?
+    ids.push(QIMG_TOK_IM_START)
+    qte_push_encoded(tok, "assistant\n", mut ids)?
+    (ids, drop_idx)
+}
+
+priv fn qte_pipe(dev: metal.Device, lib: metal.Library, name: str) -> metal.Pipeline needs { metal.MetalSys } fails { CliError } {
+    let f = try { lib.new_function(name)? } catch {
+        metal.Error { message } => fail CliError { message: "qimg_te: missing kernel $name: $message" },
+    }
+    defer f.close()
+    try { dev.new_pipeline(f)? } catch {
+        metal.Error { message } => fail CliError { message: "qimg_te: pipeline $name failed: $message" },
+    }
+}
+
+priv fn qte_read_into(buf: metal.Buffer, shards: NanoShards, name: str, expect_bytes: u64) needs { metal.MetalSys } fails { CliError } {
+    let (fd, off, n) = try { shards.payload_info(name)? } catch {
+        metal.Error { message } => fail CliError { message: "qimg_te: missing tensor $name: $message" },
+    }
+    if n != expect_bytes {
+        fail CliError { message: "qimg_te: tensor $name byte size $n != expected $expect_bytes" }
+    }
+    try { buf.read_file_at(0u64, fd, off, n)? } catch {
+        metal.Error { message } => fail CliError { message: "qimg_te: failed reading $name: $message" },
+    }
+}
+
+priv fn qte_rmsnorm(
+    pipe: metal.Pipeline, enc: metal.Encoder, x: metal.Buffer, w: metal.Buffer, y: metal.Buffer,
+    rows: u64, dim: u64,
+) needs { metal.MetalSys } fails { metal.Error } {
+    let cfg: [u32; 2] = [dim.to_u32(), QIMG_TE_EPS.to_bits()]
+    enc.set_pipeline(pipe)?
+    enc.set_buffer(0, x, 0)?
+    enc.set_buffer(1, w, 0)?
+    enc.set_buffer(2, y, 0)?
+    enc.set_u32s(3u64, cfg)?
+    enc.dispatch(rows, 1u64, 1u64, 64u64, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+}
+
+priv fn qte_gemm(
+    pipe: metal.Pipeline, enc: metal.Encoder,
+    x: metal.Buffer, w: metal.Buffer, sc: metal.Buffer, bi: metal.Buffer, y: metal.Buffer,
+    m: u64, k: u64, n: u64, mode: u32,
+) needs { metal.MetalSys } fails { metal.Error } {
+    let cfg: [u32; 4] = [m.to_u32(), k.to_u32(), n.to_u32(), mode]
+    enc.set_pipeline(pipe)?
+    enc.set_buffer(0, x, 0)?
+    enc.set_buffer(1, w, 0)?
+    enc.set_buffer(2, sc, 0)?
+    enc.set_buffer(3, bi, 0)?
+    enc.set_buffer(4, y, 0)?
+    enc.set_u32s(5u64, cfg)?
+    enc.dispatch((n + 31u64) / 32u64, (m + 31u64) / 32u64, 1u64, 128u64, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+}
+
+/// Encode `prompt` via Qwen3-VL 4-bit affine text encoder on Metal.
+/// Returns `(text_len, embeds_f32)` of size `text_len * 4096` (after dropping `SYSTEM_PREFIX`).
+pub fn qimg_text_encode(
+    aux_dir: str,
+    prompt: str,
+    dev: metal.Device,
+    queue: metal.Queue,
+) -> (u64, Vec<f32>) needs { std.sys.Fs, metal.MetalSys } fails { CliError } {
+    let (ids, drop_idx) = qimg_te_tokenize(aux_dir, prompt)?
+    let seq_len = ids.len()
+    if seq_len <= drop_idx {
+        fail CliError { message: "qimg_te: empty prompt after system prefix" }
+    }
+    if seq_len > 2048u64 {
+        fail CliError { message: "qimg_te: prompt exceeds 2048 tokens ($seq_len)" }
+    }
+
+    let te_dir = std.path.join(aux_dir, "text_encoder")
+    let shards = try { NanoShards.open(te_dir)? } catch {
+        metal.Error { message } => fail CliError { message: "qimg_te: open shards failed: $message" },
+    }
+    defer shards.close()
+
+    let opts = metal.CompileOptions.new()
+    defer opts.close()
+    opts.set_fast_math(false)
+    let lib = try { dev.new_library_with_options(QIMG_TE_MSL, opts)? } catch {
+        metal.Error { message } => fail CliError { message: "qimg_te: MSL compile failed: $message" },
+    }
+    defer lib.close()
+    let p_deq = qte_pipe(dev, lib, "qte_dequant_rows")?; defer p_deq.close()
+    let p_rms = qte_pipe(dev, lib, "qte_rmsnorm")?; defer p_rms.close()
+    let p_gemm = qte_pipe(dev, lib, "qte_q4_gemm")?; defer p_gemm.close()
+    let p_rope = qte_pipe(dev, lib, "qte_rope")?; defer p_rope.close()
+    let p_attn = qte_pipe(dev, lib, "qte_causal_attn")?; defer p_attn.close()
+    let p_silu = qte_pipe(dev, lib, "qte_silu_mul")?; defer p_silu.close()
+
+    // Gather only the prompt rows of embed_tokens directly from disk.
+    let (ew_fd, ew_off, ew_n) = try { shards.payload_info("embed_tokens.weight")? } catch {
+        metal.Error { message } => fail CliError { message: "qimg_te: missing embed_tokens.weight: $message" },
+    }
+    let (es_fd, es_off, es_n) = try { shards.payload_info("embed_tokens.scales")? } catch {
+        metal.Error { message } => fail CliError { message: "qimg_te: missing embed_tokens.scales: $message" },
+    }
+    let (eb_fd, eb_off, eb_n) = try { shards.payload_info("embed_tokens.biases")? } catch {
+        metal.Error { message } => fail CliError { message: "qimg_te: missing embed_tokens.biases: $message" },
+    }
+    let w_row_bytes: u64 = 512u64 * 4u64
+    let g_row_bytes: u64 = 64u64 * 2u64
+    if ew_n != QIMG_TE_VOCAB * w_row_bytes || es_n != QIMG_TE_VOCAB * g_row_bytes || eb_n != QIMG_TE_VOCAB * g_row_bytes {
+        fail CliError { message: "qimg_te: unexpected embed_tokens shape" }
+    }
+
+    let b_ew = try { dev.new_buffer(seq_len * w_row_bytes)? } catch { metal.Error { message } => fail CliError { message } }
+    defer b_ew.close()
+    let b_es = try { dev.new_buffer(seq_len * g_row_bytes)? } catch { metal.Error { message } => fail CliError { message } }
+    defer b_es.close()
+    let b_eb = try { dev.new_buffer(seq_len * g_row_bytes)? } catch { metal.Error { message } => fail CliError { message } }
+    defer b_eb.close()
+    for t in 0..seq_len {
+        let tid = ids[t].to_u64()
+        if tid >= QIMG_TE_VOCAB {
+            fail CliError { message: "qimg_te: token id $tid out of vocab range" }
+        }
+        try {
+            b_ew.read_file_at(t * w_row_bytes, ew_fd, ew_off + tid * w_row_bytes, w_row_bytes)?
+            b_es.read_file_at(t * g_row_bytes, es_fd, es_off + tid * g_row_bytes, g_row_bytes)?
+            b_eb.read_file_at(t * g_row_bytes, eb_fd, eb_off + tid * g_row_bytes, g_row_bytes)?
+        } catch {
+            metal.Error { message } => fail CliError { message: "qimg_te: embed read failed: $message" },
+        }
+    }
+
+    // Reusable activation buffers.
+    let hidden_bytes = seq_len * QIMG_TE_HIDDEN * 4u64
+    let kv_bytes = seq_len * QIMG_TE_KV_DIM * 4u64
+    let inter_bytes = seq_len * QIMG_TE_INTER * 4u64
+    let b_x = try { dev.new_buffer(hidden_bytes)? } catch { metal.Error { message } => fail CliError { message } }
+    defer b_x.close()
+    let b_norm = try { dev.new_buffer(hidden_bytes)? } catch { metal.Error { message } => fail CliError { message } }
+    defer b_norm.close()
+    let b_q = try { dev.new_buffer(hidden_bytes)? } catch { metal.Error { message } => fail CliError { message } }
+    defer b_q.close()
+    let b_k = try { dev.new_buffer(kv_bytes)? } catch { metal.Error { message } => fail CliError { message } }
+    defer b_k.close()
+    let b_v = try { dev.new_buffer(kv_bytes)? } catch { metal.Error { message } => fail CliError { message } }
+    defer b_v.close()
+    let b_attn = try { dev.new_buffer(hidden_bytes)? } catch { metal.Error { message } => fail CliError { message } }
+    defer b_attn.close()
+    let b_gate = try { dev.new_buffer(inter_bytes)? } catch { metal.Error { message } => fail CliError { message } }
+    defer b_gate.close()
+    let b_up = try { dev.new_buffer(inter_bytes)? } catch { metal.Error { message } => fail CliError { message } }
+    defer b_up.close()
+
+    // Reusable weight streaming slots (max matrix: 12288 x 4096 Q4 = 24 MiB + 3 MiB scales/biases).
+    let max_w: u64 = 12288u64 * 512u64 * 4u64
+    let max_g: u64 = 12288u64 * 64u64 * 2u64
+    let b_w = try { dev.new_buffer(max_w)? } catch { metal.Error { message } => fail CliError { message } }
+    defer b_w.close()
+    let b_sc = try { dev.new_buffer(max_g)? } catch { metal.Error { message } => fail CliError { message } }
+    defer b_sc.close()
+    let b_bi = try { dev.new_buffer(max_g)? } catch { metal.Error { message } => fail CliError { message } }
+    defer b_bi.close()
+    let b_ln = try { dev.new_buffer(QIMG_TE_HIDDEN * 2u64)? } catch { metal.Error { message } => fail CliError { message } }
+    defer b_ln.close()
+    let b_qnw = try { dev.new_buffer(QIMG_TE_HD * 2u64)? } catch { metal.Error { message } => fail CliError { message } }
+    defer b_qnw.close()
+    let b_knw = try { dev.new_buffer(QIMG_TE_HD * 2u64)? } catch { metal.Error { message } => fail CliError { message } }
+    defer b_knw.close()
+
+    // Dequantize embeddings.
+    try {
+        let cb = queue.new_command_buffer()?
+        let enc = cb.compute_encoder()?
+        let cfg: [u32; 2] = [seq_len.to_u32(), QIMG_TE_HIDDEN.to_u32()]
+        enc.set_pipeline(p_deq)?
+        enc.set_buffer(0, b_ew, 0)?
+        enc.set_buffer(1, b_es, 0)?
+        enc.set_buffer(2, b_eb, 0)?
+        enc.set_buffer(3, b_x, 0)?
+        enc.set_u32s(4u64, cfg)?
+        enc.dispatch((QIMG_TE_HIDDEN + 15u64) / 16u64, (seq_len + 15u64) / 16u64, 1u64, 16u64, 16u64, 1u64)?
+        enc.end()?
+        cb.commit()?
+        cb.wait()?
+        enc.close(); cb.close()
+    } catch {
+        metal.Error { message } => fail CliError { message: "qimg_te: embed dispatch failed: $message" },
+    }
+
+    // Stream 36 decoder layers.
+    let q_wb = 4096u64 * 512u64 * 4u64; let q_gb = 4096u64 * 64u64 * 2u64
+    let kv_wb = 1024u64 * 512u64 * 4u64; let kv_gb = 1024u64 * 64u64 * 2u64
+    let gu_wb = 12288u64 * 512u64 * 4u64; let gu_gb = 12288u64 * 64u64 * 2u64
+    let dn_wb = 4096u64 * 1536u64 * 4u64; let dn_gb = 4096u64 * 192u64 * 2u64
+    for layer in 0..QIMG_TE_LAYERS {
+        let lp = "layers.$layer"
+        // input_layernorm
+        qte_read_into(b_ln, shards, "$lp.input_layernorm.weight", QIMG_TE_HIDDEN * 2u64)?
+        try {
+            let cb = queue.new_command_buffer()?
+            let enc = cb.compute_encoder()?
+            qte_rmsnorm(p_rms, enc, b_x, b_ln, b_norm, seq_len, QIMG_TE_HIDDEN)?
+            enc.end()?; cb.commit()?; cb.wait()?
+            enc.close(); cb.close()
+        } catch { metal.Error { message } => fail CliError { message } }
+
+        // q_proj
+        qte_read_into(b_w, shards, "$lp.self_attn.q_proj.weight", q_wb)?
+        qte_read_into(b_sc, shards, "$lp.self_attn.q_proj.scales", q_gb)?
+        qte_read_into(b_bi, shards, "$lp.self_attn.q_proj.biases", q_gb)?
+        try {
+            let cb = queue.new_command_buffer()?
+            let enc = cb.compute_encoder()?
+            qte_gemm(p_gemm, enc, b_norm, b_w, b_sc, b_bi, b_q, seq_len, QIMG_TE_HIDDEN, QIMG_TE_Q_DIM, 0u32)?
+            enc.end()?; cb.commit()?; cb.wait()?
+            enc.close(); cb.close()
+        } catch { metal.Error { message } => fail CliError { message } }
+
+        // k_proj
+        qte_read_into(b_w, shards, "$lp.self_attn.k_proj.weight", kv_wb)?
+        qte_read_into(b_sc, shards, "$lp.self_attn.k_proj.scales", kv_gb)?
+        qte_read_into(b_bi, shards, "$lp.self_attn.k_proj.biases", kv_gb)?
+        try {
+            let cb = queue.new_command_buffer()?
+            let enc = cb.compute_encoder()?
+            qte_gemm(p_gemm, enc, b_norm, b_w, b_sc, b_bi, b_k, seq_len, QIMG_TE_HIDDEN, QIMG_TE_KV_DIM, 0u32)?
+            enc.end()?; cb.commit()?; cb.wait()?
+            enc.close(); cb.close()
+        } catch { metal.Error { message } => fail CliError { message } }
+
+        // v_proj + q_norm/k_norm + RoPE + causal GQA
+        qte_read_into(b_w, shards, "$lp.self_attn.v_proj.weight", kv_wb)?
+        qte_read_into(b_sc, shards, "$lp.self_attn.v_proj.scales", kv_gb)?
+        qte_read_into(b_bi, shards, "$lp.self_attn.v_proj.biases", kv_gb)?
+        qte_read_into(b_qnw, shards, "$lp.self_attn.q_norm.weight", QIMG_TE_HD * 2u64)?
+        qte_read_into(b_knw, shards, "$lp.self_attn.k_norm.weight", QIMG_TE_HD * 2u64)?
+        try {
+            let cb = queue.new_command_buffer()?
+            let enc = cb.compute_encoder()?
+            qte_gemm(p_gemm, enc, b_norm, b_w, b_sc, b_bi, b_v, seq_len, QIMG_TE_HIDDEN, QIMG_TE_KV_DIM, 0u32)?
+            qte_rmsnorm(p_rms, enc, b_q, b_qnw, b_q, seq_len * QIMG_TE_HQ, QIMG_TE_HD)?
+            qte_rmsnorm(p_rms, enc, b_k, b_knw, b_k, seq_len * QIMG_TE_HKV, QIMG_TE_HD)?
+            let q_rcfg: [u32; 4] = [seq_len.to_u32(), QIMG_TE_HQ.to_u32(), QIMG_TE_HD.to_u32(), QIMG_TE_ROPE_THETA.to_bits()]
+            enc.set_pipeline(p_rope)?
+            enc.set_buffer(0, b_q, 0)?
+            enc.set_u32s(1u64, q_rcfg)?
+            enc.dispatch(64u64, QIMG_TE_HQ, seq_len, 64u64, 1u64, 1u64)?
+            let k_rcfg: [u32; 4] = [seq_len.to_u32(), QIMG_TE_HKV.to_u32(), QIMG_TE_HD.to_u32(), QIMG_TE_ROPE_THETA.to_bits()]
+            enc.set_buffer(0, b_k, 0)?
+            enc.set_u32s(1u64, k_rcfg)?
+            enc.dispatch(64u64, QIMG_TE_HKV, seq_len, 64u64, 1u64, 1u64)?
+            enc.memory_barrier(.Buffers)?
+            let acfg: [u32; 4] = [seq_len.to_u32(), QIMG_TE_HQ.to_u32(), QIMG_TE_HKV.to_u32(), QIMG_TE_HD.to_u32()]
+            enc.set_pipeline(p_attn)?
+            enc.set_buffer(0, b_q, 0)?
+            enc.set_buffer(1, b_k, 0)?
+            enc.set_buffer(2, b_v, 0)?
+            enc.set_buffer(3, b_attn, 0)?
+            enc.set_u32s(4u64, acfg)?
+            enc.dispatch(QIMG_TE_HQ, seq_len, 1u64, QIMG_TE_HD, 1u64, 1u64)?
+            enc.memory_barrier(.Buffers)?
+            enc.end()?; cb.commit()?; cb.wait()?
+            enc.close(); cb.close()
+        } catch { metal.Error { message } => fail CliError { message } }
+
+        // o_proj + residual into b_x, then post_attention_layernorm
+        qte_read_into(b_w, shards, "$lp.self_attn.o_proj.weight", q_wb)?
+        qte_read_into(b_sc, shards, "$lp.self_attn.o_proj.scales", q_gb)?
+        qte_read_into(b_bi, shards, "$lp.self_attn.o_proj.biases", q_gb)?
+        qte_read_into(b_ln, shards, "$lp.post_attention_layernorm.weight", QIMG_TE_HIDDEN * 2u64)?
+        try {
+            let cb = queue.new_command_buffer()?
+            let enc = cb.compute_encoder()?
+            qte_gemm(p_gemm, enc, b_attn, b_w, b_sc, b_bi, b_x, seq_len, QIMG_TE_Q_DIM, QIMG_TE_HIDDEN, 1u32)?
+            qte_rmsnorm(p_rms, enc, b_x, b_ln, b_norm, seq_len, QIMG_TE_HIDDEN)?
+            enc.end()?; cb.commit()?; cb.wait()?
+            enc.close(); cb.close()
+        } catch { metal.Error { message } => fail CliError { message } }
+
+        // gate_proj
+        qte_read_into(b_w, shards, "$lp.mlp.gate_proj.weight", gu_wb)?
+        qte_read_into(b_sc, shards, "$lp.mlp.gate_proj.scales", gu_gb)?
+        qte_read_into(b_bi, shards, "$lp.mlp.gate_proj.biases", gu_gb)?
+        try {
+            let cb = queue.new_command_buffer()?
+            let enc = cb.compute_encoder()?
+            qte_gemm(p_gemm, enc, b_norm, b_w, b_sc, b_bi, b_gate, seq_len, QIMG_TE_HIDDEN, QIMG_TE_INTER, 0u32)?
+            enc.end()?; cb.commit()?; cb.wait()?
+            enc.close(); cb.close()
+        } catch { metal.Error { message } => fail CliError { message } }
+
+        // up_proj + silu_mul
+        qte_read_into(b_w, shards, "$lp.mlp.up_proj.weight", gu_wb)?
+        qte_read_into(b_sc, shards, "$lp.mlp.up_proj.scales", gu_gb)?
+        qte_read_into(b_bi, shards, "$lp.mlp.up_proj.biases", gu_gb)?
+        try {
+            let cb = queue.new_command_buffer()?
+            let enc = cb.compute_encoder()?
+            qte_gemm(p_gemm, enc, b_norm, b_w, b_sc, b_bi, b_up, seq_len, QIMG_TE_HIDDEN, QIMG_TE_INTER, 0u32)?
+            let total: [u32; 1] = [(seq_len * QIMG_TE_INTER).to_u32()]
+            enc.set_pipeline(p_silu)?
+            enc.set_buffer(0, b_gate, 0)?
+            enc.set_buffer(1, b_up, 0)?
+            enc.set_buffer(2, b_gate, 0)?
+            enc.set_u32s(3u64, total)?
+            enc.dispatch((seq_len * QIMG_TE_INTER + 255u64) / 256u64, 1u64, 1u64, 256u64, 1u64, 1u64)?
+            enc.memory_barrier(.Buffers)?
+            enc.end()?; cb.commit()?; cb.wait()?
+            enc.close(); cb.close()
+        } catch { metal.Error { message } => fail CliError { message } }
+
+        // down_proj + residual into b_x
+        qte_read_into(b_w, shards, "$lp.mlp.down_proj.weight", dn_wb)?
+        qte_read_into(b_sc, shards, "$lp.mlp.down_proj.scales", dn_gb)?
+        qte_read_into(b_bi, shards, "$lp.mlp.down_proj.biases", dn_gb)?
+        try {
+            let cb = queue.new_command_buffer()?
+            let enc = cb.compute_encoder()?
+            qte_gemm(p_gemm, enc, b_gate, b_w, b_sc, b_bi, b_x, seq_len, QIMG_TE_INTER, QIMG_TE_HIDDEN, 1u32)?
+            enc.end()?; cb.commit()?; cb.wait()?
+            enc.close(); cb.close()
+        } catch { metal.Error { message } => fail CliError { message } }
+    }
+
+    // Final RMSNorm (`text_mode=True`).
+    qte_read_into(b_ln, shards, "norm.weight", QIMG_TE_HIDDEN * 2u64)?
+    try {
+        let cb = queue.new_command_buffer()?
+        let enc = cb.compute_encoder()?
+        qte_rmsnorm(p_rms, enc, b_x, b_ln, b_norm, seq_len, QIMG_TE_HIDDEN)?
+        enc.end()?; cb.commit()?; cb.wait()?
+        enc.close(); cb.close()
+    } catch { metal.Error { message } => fail CliError { message } }
+
+    let out_len = seq_len - drop_idx
+    let out_elems = out_len * QIMG_TE_HIDDEN
+    let out = Vec.filled<f32>(out_elems, 0.0f32)
+    let dst = out.slice_mut(0u64, out_elems)
+    try { b_norm.read_f32(drop_idx * QIMG_TE_HIDDEN, mut dst)? } catch {
+        metal.Error { message } => fail CliError { message: "qimg_te: readback failed: $message" },
+    }
+    for i in 0..out.len() {
+        if !out[i].is_finite() {
+            fail CliError { message: "qimg_te: non-finite text embedding at index $i" }
+        }
+    }
+    (out_len, out)
+}

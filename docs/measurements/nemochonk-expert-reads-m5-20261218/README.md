@@ -128,7 +128,7 @@ passed. The four short greedy comparisons with the original sequential
 path stayed within the previous 0.02 relative L2 limit (maximum 0.019420).
 Kani 0.68.0 verified both CPU harnesses with 107 checks and nine coverage
 goals. These include the bounds on the grouped host buffers and per-block
-slices. CBMC 6.11.0 verified the [span guard](bounds.cpp) against the six
+slices. CBMC 6.11.0 verified the [span guard](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/docs/measurements/nemochonk-expert-reads-m5-20261218/bounds.cpp) against the six
 individual reads and their contiguous combinations. The default solver
 was interrupted after a minute. CaDiCaL completed all 81 checks. These
 checks do not prove the FFI, I/O, synchronization or GPU computations.

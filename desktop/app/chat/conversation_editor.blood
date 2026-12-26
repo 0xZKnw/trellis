@@ -1,0 +1,390 @@
+// Composer editing core: selection + caret in `ConvEditor`, edits applied through
+// the native Blood `ui.doc.Document` / `ui.edit_key` / `ui.edit_step` core, and
+// clipboard through `std.sys.Process` (pbcopy/pbpaste). The draft text stays in
+// `App.draft`; `ConvEditor` only holds the selection, the last seen draft and an
+// undo/redo stack of text snapshots.
+//
+// Integration required in the app (two lines outside conversation*.blood):
+//   state.blood, in `struct App`:  editor: ConvEditor = ConvEditor {}
+//   main.blood, in `update`:
+//       .Key { ev } => { conv_editor_key(mut s, move ev) }
+// `conv_editor_key` needs `std.sys.Process` (covered by `std.sys.Host` in main).
+
+namespace trellis
+
+const CONV_HISTORY_MAX: u64 = 64u64
+
+priv struct ConvSnap {
+    text: str
+    anchor: u64
+    caret: u64
+}
+
+struct ConvPoint {
+    x: f32,
+    y: f32,
+    clicks: u32,
+    extend: bool,
+}
+
+enum ConvClipboard {
+    System
+    Local { text: str }
+}
+
+/// Persistent composer selection/caret and undo history stored on `App`.
+pub struct ConvEditor {
+    pub anchor: u64 = 0u64
+    pub caret: u64 = 0u64
+    pub preedit: str = ""
+    pub preedit_caret: u64 = 0u64
+    dragging: bool = false
+    point: Option<ConvPoint> = .None
+    clipboard: ConvClipboard = .System
+    priv synced: bool = false
+    priv seen: str = ""
+    priv undo: Vec<ConvSnap> = []
+    priv redo: Vec<ConvSnap> = []
+}
+
+/// Active IME composition for `text`: `(preedit, caret)`, with `caret` snapped
+/// to a grapheme boundary inside the provisional text. Empty when no
+/// composition is active or when the committed draft changed since it began.
+pub fn conv_editor_preedit(e: ConvEditor, text: str) -> (str, u64) {
+    if e.preedit.is_empty() || !e.synced || e.seen != text { return ("", 0u64) }
+    let bytes = std.bytes.of_str(e.preedit)
+    let caret = ui.edit_snap(bytes, 0u64, e.preedit.len, e.preedit_caret)
+    (e.preedit.clone(), caret)
+}
+
+priv fn conv_editor_clear_preedit(mut e: ConvEditor) {
+    e.preedit = ""
+    e.preedit_caret = 0u64
+}
+
+priv fn conv_editor_set_preedit(mut e: ConvEditor, text: str, caret: u64) {
+    if text.is_empty() {
+        conv_editor_clear_preedit(mut e)
+        return
+    }
+    let bytes = std.bytes.of_str(text)
+    e.preedit = text.clone()
+    e.preedit_caret = ui.edit_snap(bytes, 0u64, text.len, caret)
+}
+
+/// Effective `(anchor, caret)` for `text`, clamped to grapheme boundaries.
+/// An unsynced editor or one whose draft changed outside the editor places the
+/// caret at the end of the draft.
+pub fn conv_editor_selection(e: ConvEditor, text: str) -> (u64, u64) {
+    let n = text.len
+    if !e.synced || e.seen != text { return (n, n) }
+    let a = if e.anchor > n { n } else { e.anchor }
+    let c = if e.caret > n { n } else { e.caret }
+    (ui.doc.boundary(text, a, .Before), ui.doc.boundary(text, c, .Before))
+}
+
+priv fn conv_editor_sync(mut e: ConvEditor, text: str) {
+    if !e.synced || e.seen != text {
+        e.synced = true
+        e.seen = text.clone()
+        e.anchor = text.len
+        e.caret = text.len
+        e.undo.clear()
+        e.redo.clear()
+        e.dragging = false
+        e.point = .None
+        conv_editor_clear_preedit(mut e)
+    }
+    let n = text.len
+    if e.anchor > n { e.anchor = n }
+    if e.caret > n { e.caret = n }
+}
+
+/// Result of an edit that changes the draft (undo snapshot pushed, mirror sync).
+priv fn conv_editor_set(mut s: App, mut e: ConvEditor, next: str, anchor: u64, caret: u64) {
+    conv_editor_clear_preedit(mut e)
+    if next == s.draft {
+        e.anchor = anchor
+        e.caret = caret
+        return
+    }
+    conv_push_snap(mut e.undo, s.draft, e.anchor, e.caret)
+    e.redo.clear()
+    s.draft = next.clone()
+    conv_sync_drafts(mut s, next)
+    e.seen = next.clone()
+    e.synced = true
+    e.anchor = anchor
+    e.caret = caret
+}
+
+priv fn conv_editor_restore(mut s: App, mut e: ConvEditor, next: str, anchor: u64, caret: u64) {
+    conv_editor_clear_preedit(mut e)
+    s.draft = next.clone()
+    conv_sync_drafts(mut s, next)
+    e.seen = next.clone()
+    e.synced = true
+    e.anchor = anchor
+    e.caret = caret
+}
+
+priv fn conv_sync_drafts(mut s: App, text: str) {
+    if has_task(s) {
+        s.tasks[s.active.to_u64()].draft = text.clone()
+    } else {
+        s.home_draft = text.clone()
+    }
+    s.dirty = true
+}
+
+priv fn conv_push_snap(mut stack: Vec<ConvSnap>, text: str, anchor: u64, caret: u64) {
+    stack.push(ConvSnap { text: text.clone(), anchor, caret })
+    if stack.len() > CONV_HISTORY_MAX {
+        let _ = try { stack.remove(0u64)? } catch { std.NotFound { .. } => ConvSnap { text: "", anchor: 0u64, caret: 0u64 } }
+    }
+}
+
+/// macOS clipboard write with `pbcopy`. Returns false when the process failed,
+/// so Cut can refuse to delete the selection.
+fn conv_clipboard_write(mut clipboard: ConvClipboard, text: str) -> bool needs { std.sys.Process } {
+    if clipboard is .Local { .. } {
+        clipboard = .Local { text: text.clone() }
+        return true
+    }
+    let cmd = std.sys.command("/usr/bin/pbcopy")
+    cmd.stdout = std.sys.Stream.Null
+    cmd.stderr = std.sys.Stream.Null
+    cmd.timeout_ns = 500_000_000u64
+    let child = try { std.sys.spawn_stdin(cmd)? } catch { std.sys.IoError { .. } => return false }
+    let raw = std.bytes.of_str(text)
+    let wrote = try { child.write_all(raw.view_of())?; true } catch { std.sys.IoError { .. } => false }
+    child.close_stdin()
+    let closed = try {
+        let out = child.close()?
+        match out.status { .Code { code } => code == 0u8, _ => false }
+    } catch { std.sys.IoError { .. } => false }
+    wrote && closed
+}
+
+/// macOS clipboard read with `pbpaste`; `.None` when the helper failed.
+fn conv_clipboard_read(clipboard: ConvClipboard) -> Option<str> needs { std.sys.Process } {
+    if clipboard is .Local { text } { return .Some(text.clone()) }
+    let cmd = std.sys.command("/usr/bin/pbpaste")
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.Null
+    cmd.timeout_ns = 500_000_000u64
+    let out = try { std.sys.Process.run(cmd)?.stdout } catch {
+        std.sys.IoError { .. } => return .None
+        std.sys.Nonzero { .. } => return .None
+    }
+    .Some(out)
+}
+
+/// One caret step: native `ui.edit_step` for grapheme/word units, line edges
+/// implemented over the multiline draft for `Cmd/Home/End` (`.Line`).
+fn conv_editor_step(text: str, from: u64, right: bool, unit: ui.CaretUnit) -> u64 {
+    if unit is .Line {
+        let b: [u8] = text
+        let n = b.len
+        let f = if from > n { n } else { from }
+        if right {
+            let i = f
+            while i < n && b[i] != 10u8 { i += 1u64 }
+            return i
+        }
+        if f == 0u64 { return 0u64 }
+        let i = f
+        while i > 0u64 && b[i - 1u64] != 10u8 { i -= 1u64 }
+        return i
+    }
+    ui.edit_step(text, 0u64, text.len, from, right, unit)
+}
+
+/// Applies one replacement through the native committed-document core
+/// (`ui.doc.Document.apply`), which snaps to grapheme clusters and rejects
+/// no-op edits. Returns the new complete draft, or `.None` when unchanged.
+priv fn conv_doc_replace(text: str, lo: u64, hi: u64, ins: str) -> Option<str> {
+    let doc = ui.doc.Document.new(text.clone(), ui.doc.HistoryLimit {})
+    let applied = doc.apply(0u64, ui.doc.Edit.Replace {
+        selection: ui.doc.Selection { anchor: lo, caret: hi }
+        text: ins.clone()
+    })
+    let .Some(_) = applied else { return .None }
+    .Some(doc.to_str())
+}
+
+priv fn conv_editor_insert(mut s: App, mut e: ConvEditor, draft: str, ins: str) {
+    if s.readonly || ins.is_empty() { return }
+    let lo0 = if e.anchor < e.caret { e.anchor } else { e.caret }
+    let hi0 = if e.anchor > e.caret { e.anchor } else { e.caret }
+    let replaced = hi0 - lo0
+    let limit = draft_limit_bytes(s)
+    if draft.len - replaced + ins.len > limit {
+        let kib = limit / 1024u64
+        s.error = tr(s, "Brouillon limité à ${kib} Kio.", "Draft limit: ${kib} KiB.")
+        return
+    }
+    let next = conv_doc_replace(draft, lo0, hi0, ins)
+    let .Some(n) = next else { return }
+    let pos = ui.doc.boundary(n, lo0 + ins.len, .After)
+    conv_editor_set(mut s, mut e, n, pos, pos)
+}
+
+priv fn conv_editor_delete(mut s: App, mut e: ConvEditor, draft: str, unit: ui.CaretUnit, right: bool) {
+    if s.readonly { return }
+    let lo = if e.anchor < e.caret { e.anchor } else { e.caret }
+    let hi = if e.anchor > e.caret { e.anchor } else { e.caret }
+    if lo < hi {
+        let next = conv_doc_replace(draft, lo, hi, "")
+        let .Some(n) = next else { return }
+        let pos = ui.doc.boundary(n, lo, .Before)
+        conv_editor_set(mut s, mut e, n, pos, pos)
+        return
+    }
+    if right {
+        let end = conv_editor_step(draft, e.caret, true, unit)
+        if end <= e.caret { return }
+        let next = conv_doc_replace(draft, e.caret, end, "")
+        let .Some(n) = next else { return }
+        let pos = ui.doc.boundary(n, e.caret, .Before)
+        conv_editor_set(mut s, mut e, n, pos, pos)
+    } else {
+        let start = conv_editor_step(draft, e.caret, false, unit)
+        if start >= e.caret { return }
+        let next = conv_doc_replace(draft, start, e.caret, "")
+        let .Some(n) = next else { return }
+        let pos = ui.doc.boundary(n, start, .Before)
+        conv_editor_set(mut s, mut e, n, pos, pos)
+    }
+}
+
+priv fn conv_editor_undo(mut s: App, mut e: ConvEditor, draft: str) {
+    if s.readonly { return }
+    let snap = try { e.undo.pop()? } catch { std.NotFound { .. } => return }
+    conv_push_snap(mut e.redo, draft, e.anchor, e.caret)
+    conv_editor_restore(mut s, mut e, snap.text, snap.anchor, snap.caret)
+}
+
+priv fn conv_editor_redo(mut s: App, mut e: ConvEditor, draft: str) {
+    if s.readonly { return }
+    let snap = try { e.redo.pop()? } catch { std.NotFound { .. } => return }
+    conv_push_snap(mut e.undo, draft, e.anchor, e.caret)
+    conv_editor_restore(mut s, mut e, snap.text, snap.anchor, snap.caret)
+}
+
+priv fn conv_editor_apply(mut s: App, mut e: ConvEditor, move ev: ui.InputEvent) needs { std.sys.Process } {
+    let draft = s.draft.clone()
+    conv_editor_sync(mut e, draft)
+    let mods = ev.mods
+    let x = ev.x
+    let y = ev.y
+    match move ev.kind {
+        .Down { button: .Left, clicks } => {
+            if !s.readonly && e.preedit.is_empty() {
+                e.dragging = true
+                e.point = .Some(ConvPoint { x, y, clicks, extend: mods.shift })
+            }
+        }
+        .Move => {
+            if e.dragging && !s.readonly { e.point = .Some(ConvPoint { x, y, clicks: 1u32, extend: true }) }
+        }
+        .Up { .. } | .Cancel => { e.dragging = false; e.point = .None }
+        .Composing { text, caret } => {
+            if s.readonly || text.is_empty() {
+                conv_editor_clear_preedit(mut e)
+            } else {
+                conv_editor_set_preedit(mut e, text, caret)
+            }
+        }
+        .Text { text } => {
+            conv_editor_clear_preedit(mut e)
+            conv_editor_insert(mut s, mut e, draft, text)
+        }
+        .Blur => { e.dragging = false; e.point = .None; conv_editor_clear_preedit(mut e) }
+        .Key { key, repeat: _ } => {
+            conv_editor_clear_preedit(mut e)
+            if key is .Enter {
+                if mods.shift || mods.cmd || mods.ctrl {
+                    conv_editor_insert(mut s, mut e, draft, "\n")
+                }
+                return
+            }
+            match ui.edit_key(key, mods) {
+                .SelectAll => {
+                    e.anchor = 0u64
+                    e.caret = draft.len
+                }
+                .Copy => {
+                    let lo = if e.anchor < e.caret { e.anchor } else { e.caret }
+                    let hi = if e.anchor > e.caret { e.anchor } else { e.caret }
+                    if lo < hi {
+                        let part = draft[lo..hi].clone()
+                        if !conv_clipboard_write(mut e.clipboard, part) {
+                            s.error = tr(s, "Copie impossible.", "Could not copy.")
+                        }
+                    }
+                }
+                .Cut => {
+                    if s.readonly { return }
+                    let lo = if e.anchor < e.caret { e.anchor } else { e.caret }
+                    let hi = if e.anchor > e.caret { e.anchor } else { e.caret }
+                    if lo < hi {
+                        let part = draft[lo..hi].clone()
+                        if conv_clipboard_write(mut e.clipboard, part) {
+                            let next = conv_doc_replace(draft, lo, hi, "")
+                            let .Some(n) = next else { return }
+                            let pos = ui.doc.boundary(n, lo, .Before)
+                            conv_editor_set(mut s, mut e, n, pos, pos)
+                        } else {
+                            s.error = tr(s, "Copie impossible.", "Could not copy.")
+                        }
+                    }
+                }
+                .Paste => {
+                    if s.readonly { return }
+                    let clip = conv_clipboard_read(e.clipboard)
+                    if clip is .Some(c) {
+                        if !c.is_empty() {
+                            conv_editor_insert(mut s, mut e, draft, c)
+                        }
+                    }
+                }
+                .Move { unit, right, extend } => {
+                    let pos = conv_editor_step(draft, e.caret, right, unit)
+                    if extend {
+                        e.caret = pos
+                    } else {
+                        e.anchor = pos
+                        e.caret = pos
+                    }
+                }
+                .Delete { unit, right } => {
+                    conv_editor_delete(mut s, mut e, draft, unit, right)
+                }
+                .Undo => conv_editor_undo(mut s, mut e, draft),
+                .Redo => conv_editor_redo(mut s, mut e, draft),
+                .Pass => {
+                    if !mods.cmd && !mods.ctrl && !mods.opt {
+                        if key is .Space {
+                            conv_editor_insert(mut s, mut e, draft, " ")
+                        } else if key is .Char { ch } {
+                            conv_editor_insert(mut s, mut e, draft, std.text.from_scalar(ch))
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Public handler to call from `main.blood`'s `.Key { ev }` arm:
+///   `.Key { ev } => { conv_editor_key(mut s, move ev) }`
+pub fn conv_editor_key(mut s: App, move ev: ui.InputEvent) needs { std.sys.Process } {
+    s.composer_blurred = ev.kind is .Blur
+    s.composer_blink.wake()
+    if ev.kind is .Focus { return }
+    let ed = std.mem.replace(mut s.editor, ConvEditor {})
+    conv_editor_apply(mut s, mut ed, move ev)
+    s.editor = move ed
+}

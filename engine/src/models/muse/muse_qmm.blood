@@ -1,0 +1,145 @@
+namespace lfm3
+
+// EXL3 Mul1 for both the target and the assistant. One set of pipelines
+// serves all supported dimensions and integer or fractional rates.
+struct MuseQmm {
+    input: metal.Pipeline,
+    output: metal.Pipeline,
+    products: Vec<metal.Pipeline>,
+    draft: bool,
+}
+
+struct MuseQmmPlan {
+    padded: u64,
+    bm: u64,
+    groups: u64,
+    product: u64,
+}
+
+fn muse_qmm_split_shape(m: exl3.Matrix) -> bool {
+    if m.rows == 6656u64 {
+        return m.cols == 4096u64 || m.cols == 256u64 || m.cols == 19968u64 ||
+            m.cols == 202112u64 || m.cols == 1024u64
+    }
+    m.cols == 6656u64 && (m.rows == 4096u64 || m.rows == 19968u64 || m.rows == 33280u64)
+}
+
+fn muse_qmm_plan(m: exl3.Matrix, count: u64, split: bool) -> MuseQmmPlan {
+    if count <= 16u64 {
+        return MuseQmmPlan { padded: 16u64, bm: 16u64, groups: if split { 8u64 } else { 1u64 },
+            product: if split { 1u64 } else { 0u64 } }
+    }
+    // Same tile selection as Trellis dense_qmm_block_rows. Ragged batches
+    // and the padded vocabulary projection always use 32-row blocks.
+    let large = count >= 128u64 && count % 64u64 == 0u64 && m.rows >= 4096u64 && m.cols < 65536u64
+    let bm = if large { 64u64 } else { 32u64 }
+    let blocks = (count + bm - 1u64) / bm
+    let groups = 1u64
+    let product = if large { 5u64 } else { 2u64 }
+    while groups < blocks && groups < 8u64 {
+        groups *= 2u64
+        product += 1u64
+    }
+    MuseQmmPlan { padded: blocks * bm, bm, groups, product }
+}
+
+fn muse_qmm_padded_rows(m: exl3.Matrix, count: u64) -> u64 {
+    if count == 0u64 || count > 256u64 { return 0u64 }
+    muse_qmm_plan(m, count, false).padded
+}
+
+fn muse_qmm_validate(
+    m: exl3.Matrix, count: u64, packed: u64, suh: u64, svh: u64,
+    x: u64, y: u64, tmp_in: u64, tmp_out: u64,
+) fails { metal.Error } {
+    let pad = muse_qmm_padded_rows(m, count)
+    if pad == 0u64 || m.book != 2u32 || m.rows == 0u64 || m.cols == 0u64 ||
+        m.rows % 128u64 != 0u64 || m.cols % 128u64 != 0u64 ||
+        m.rows > 33280u64 || m.cols > 202112u64 || m.rows > 4294967295u64 / m.cols ||
+        m.rate2 < 2u64 || m.rate2 > 12u64 || (m.rate2 > 7u64 && m.rate2 % 2u64 != 0u64) {
+        fail metal.Error { message: "Invalid Muse TensorOps EXL3 shape, batch or rate" }
+    }
+    if packed < m.packed_bytes() || suh < m.rows * 2u64 || svh < m.cols * 2u64 ||
+        x < count * m.rows * 4u64 || y < count * m.cols * 4u64 ||
+        tmp_in < pad * m.rows * 2u64 || tmp_out < pad * m.cols * 2u64 {
+        fail metal.Error { message: "Muse TensorOps EXL3 buffer too small" }
+    }
+}
+
+fn MuseQmm.compile(dev: metal.Device) -> MuseQmm needs { metal.MetalSys } fails { metal.Error } {
+    let options = metal.CompileOptions.new()
+    defer options.close()
+    options.set_language_version(.V4_0)?
+    options.set_fast_math(false)
+    let lib = dev.new_library_with_options(MUSE_QMM_MSL, options)?
+    defer lib.close()
+    let input = q4_ops_pipeline(dev, lib, "muse_qmm_in", 32u64)?
+    errdefer input.close()
+    let output = q4_ops_pipeline(dev, lib, "muse_qmm_out", 32u64)?
+    errdefer output.close()
+    let products = Vec.with_capacity<metal.Pipeline>(8u64)
+    errdefer { for p in move products { p.close() } }
+    for (name, threads) in [
+        ("muse_qmm_small", 32u64), ("muse_qmm_split8", 256u64),
+        ("muse_qmm_32x1", 32u64), ("muse_qmm_32x2", 64u64), ("muse_qmm_32x4", 128u64),
+        ("muse_qmm_32x8", 256u64), ("muse_qmm_64x2", 64u64), ("muse_qmm_64x4", 128u64),
+    ] {
+        products.push(q4_ops_pipeline(dev, lib, name, threads)?)
+    }
+    MuseQmm { input, output, products, draft: false }
+}
+
+fn MuseQmm.new(dev: metal.Device) -> Option<MuseQmm> needs { metal.MetalSys } {
+    try { .Some(MuseQmm.compile(dev)?) } catch { metal.Error { .. } => .None }
+}
+
+fn MuseQmm.close(move q: MuseQmm) needs { metal.MetalSys } {
+    q.input.close()
+    q.output.close()
+    for p in move q.products { p.close() }
+}
+
+// Input/output are F32. Only the two scratch buffers use padded F16 rows.
+// A final buffer barrier, as for exl3.Kernels, belongs to the calling encoder.
+fn MuseQmm.project_batch(q: MuseQmm, enc: metal.Encoder, m: exl3.Matrix,
+    packed: metal.Buffer, suh: metal.Buffer, svh: metal.Buffer, x: metal.Buffer, y: metal.Buffer,
+    tmp_in: metal.Buffer, tmp_out: metal.Buffer, count: u64)
+    needs { metal.MetalSys } fails { metal.Error } {
+    q.project_batch_ordered(enc, m, packed, suh, svh, x, y, tmp_in, tmp_out, count, false)?
+}
+
+// ordered=true uses the single-SIMD accumulation for small M. Only the eight
+// target and assistant shapes use split-K in the default path.
+fn MuseQmm.project_batch_ordered(q: MuseQmm, enc: metal.Encoder, m: exl3.Matrix,
+    packed: metal.Buffer, suh: metal.Buffer, svh: metal.Buffer, x: metal.Buffer, y: metal.Buffer,
+    tmp_in: metal.Buffer, tmp_out: metal.Buffer, count: u64, ordered: bool)
+    needs { metal.MetalSys } fails { metal.Error } {
+    q.project_impl(enc, m, packed, suh, svh, x, y, tmp_in, tmp_out, count, !ordered && muse_qmm_split_shape(m))?
+}
+
+fn MuseQmm.project_impl(q: MuseQmm, enc: metal.Encoder, m: exl3.Matrix,
+    packed: metal.Buffer, suh: metal.Buffer, svh: metal.Buffer, x: metal.Buffer, y: metal.Buffer,
+    tmp_in: metal.Buffer, tmp_out: metal.Buffer, count: u64, split: bool)
+    needs { metal.MetalSys } fails { metal.Error } {
+    muse_qmm_validate(m, count, packed.length(), suh.length(), svh.length(),
+        x.length(), y.length(), tmp_in.length(), tmp_out.length())?
+    let plan = muse_qmm_plan(m, count, split)
+    enc.set_pipeline(q.input)?
+    enc.set_buffer(0, x, 0)?; enc.set_buffer(1, suh, 0)?; enc.set_buffer(2, tmp_in, 0)?
+    enc.set_u32s(3, [m.rows.to_u32(), count.to_u32()])?
+    enc.dispatch(m.rows / 128u64, plan.padded, 1, 32, 1, 1)?
+    enc.memory_barrier(.Buffers)?
+
+    let batches = if count <= 16u64 { 1u64 } else { (plan.padded / plan.bm + plan.groups - 1u64) / plan.groups }
+    enc.set_pipeline(q.products[plan.product])?
+    enc.set_buffer(0, tmp_in, 0)?; enc.set_buffer(1, packed, 0)?; enc.set_buffer(2, tmp_out, 0)?
+    enc.set_u32s(3, [m.rows.to_u32(), m.cols.to_u32(), m.rate2.to_u32(), plan.padded.to_u32()])?
+    enc.dispatch(m.cols / 32u64, batches, 1, plan.groups * 32u64, 1, 1)?
+    enc.memory_barrier(.Buffers)?
+
+    enc.set_pipeline(q.output)?
+    enc.set_buffer(0, tmp_out, 0)?; enc.set_buffer(1, svh, 0)?; enc.set_buffer(2, y, 0)?
+    let down = q.draft && m.rows == 19968u64 && m.cols == 6656u64
+    enc.set_u32s(3, [m.cols.to_u32(), if down { 1u32 } else { 0u32 }])?
+    enc.dispatch(m.cols / 128u64, count, 1, 32, 1, 1)?
+}

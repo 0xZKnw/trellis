@@ -1,0 +1,692 @@
+/// Isolated CPU tests for pure CLI, authentication, bridge JSONL, validation and turn rules.
+namespace trellis_server
+
+priv fn cfg_default() -> Config { Config {} }
+
+priv fn default_model() -> str { "local/trellis" }
+
+priv fn cli_error(args: [str]) -> str {
+    try {
+        let _ = parse_cli(args)?
+        "accepted"
+    } catch {
+        e => e.message.clone()
+    }
+}
+
+priv fn validation_error(req: llm_api.ChatRequest, model_id: str, cfg: Config) -> llm_api.Error {
+    try {
+        validate_for_bridge(req, model_id, cfg)?
+        llm_api.Error.internal("accepted")
+    } catch {
+        e => e
+    }
+}
+
+priv fn json_field_str(value: std.json.Value, key: str) -> str {
+    if value.get_view(key) is .Some(field) && field.as_str() is .Some(text) { return text.clone() }
+    ""
+}
+
+priv fn json_field_u64(value: std.json.Value, key: str) -> u64 {
+    if value.get_view(key) is .Some(field) && field.as_u64() is .Some(number) { return number }
+    0u64
+}
+
+priv fn json_obj(value: std.json.Value, key: str) -> std.json.Value {
+    if value.get_view(key) is .Some(field) { return field.to_owned() }
+    std.json.Value.Null
+}
+
+priv fn json_at(value: std.json.Value, index: u64) -> std.json.Value {
+    if value.at_view(index) is .Some(item) { return item.to_owned() }
+    std.json.Value.Null
+}
+
+priv fn json_value_str(value: std.json.Value) -> str {
+    if value.as_str() is .Some(text) { return text.clone() }
+    ""
+}
+
+priv fn json_value_f64(value: std.json.Value) -> f64 {
+    if value.as_f64() is .Some(number) { return number }
+    0.0
+}
+
+priv fn generate_line(req: llm_api.ChatRequest, request_id: str, cfg: Config) -> str fails { llm_api.Error } {
+    generate_line_seed(req, request_id, cfg, .None, bridge_prompt(req, .OpenAi)?)
+}
+
+priv fn decode(line: str) -> std.json.Value fails { std.json.Bad } {
+    std.json.decode_value_bytes(std.bytes.of_str(line), 32)?
+}
+
+test "CLI parses required engine/model with bounded optional port and context" {
+    assert READY_LINE == "{\"type\":\"ready\"}"
+    assert http.LOOPBACK == 2_130_706_433u32
+    let args: [str] = ["--engine", "/opt/lfm3_blood", "--model", "/models/LFM3-1.7B", "--port", "9999", "--context-length", "4096"]
+    let cli = parse_cli(args)?
+    assert cli.engine == "/opt/lfm3_blood"
+    assert cli.model == "/models/LFM3-1.7B"
+    assert cli.port == 9999u16
+    assert cli.context_length == 4096u64
+
+    let defaults = parse_cli(["--engine", "e", "--model", "m"])?
+    assert defaults.port == 8787u16
+    assert defaults.context_length == 2048u64
+    assert !defaults.mtp && defaults.mtp_depth == 0u64
+
+    let with_mtp = parse_cli(["--engine", "e", "--model", "m", "--mtp", "--mtp-depth", "2"])?
+    assert with_mtp.mtp && with_mtp.mtp_depth == 2u64
+    let margs = bridge_args_with_mtp("/models/Qwen4-35B", 8192u64, true, 2u64)
+    assert margs.len() == 7u64 && margs[4] == "--mtp" && margs[5] == "--mtp-depth" && margs[6] == "2"
+    assert cli_error(["--engine", "e", "--model", "m", "--mtp-depth", "4"]) == "--mtp-depth must be in 1..=3"
+    assert cli_error(["--engine", "e", "--model", "m", "--mtp", "--mtp"]) == "--mtp was supplied more than once"
+}
+
+test "CLI rejects missing, duplicate, unknown and out-of-range arguments" {
+    assert cli_error(["--model", "m"]) == "missing required option: --engine"
+    assert cli_error(["--engine", "e"]) == "missing required option: --model"
+    assert cli_error(["--engine", "e", "--model", "m", "--port", "0"]) == "--port must be in 1..=65535"
+    assert cli_error(["--engine", "e", "--model", "m", "--port", "65536"]) == "--port must be in 1..=65535"
+    assert cli_error(["--engine", "e", "--model", "m", "--context-length", "1048577"]) == "--context-length must be in 0..=1048576"
+    assert cli_error(["--engine", "e", "--model", "m", "--engine", "x"]) == "--engine was supplied more than once"
+    assert cli_error(["--engine", "e", "--model", "m", "--token", "secret"]) == "unknown option: --token"
+    assert cli_error(["--engine", "e", "--model", "m", "extra"]) == "unexpected positional argument: extra"
+    assert cli_error(["--engine", "e", "--model", "m", "--port", "abc"]) == "--port expects a non-negative integer"
+    assert cli_error(["--engine", "e", "--model", "m", "--port"]) == "--port requires a value"
+}
+
+test "model id is the model directory basename and bridge argv matches the real CLI" {
+    assert model_id_from_path("/models/LFM3-1.7B-EXL3-5bpw") == "LFM3-1.7B-EXL3-5bpw"
+    assert model_id_from_path("/models/LFM3-1.7B/") == "LFM3-1.7B"
+    assert model_id_from_path("") == ""
+    let args = bridge_args("/models/LFM3-1.7B", 4096u64)
+    assert args.len() == 4u64
+    assert args[0] == "bridge"
+    assert args[1] == "/models/LFM3-1.7B"
+    assert args[2] == "--context-length"
+    assert args[3] == "4096"
+}
+
+test "token policy and bearer parsing reject missing, malformed and wrong credentials" {
+    assert token_acceptable("s3cret-token")
+    assert !token_acceptable("")
+    assert !token_acceptable("has space")
+    assert !token_acceptable("line\nbreak")
+    assert !token_acceptable("\u{7f}")
+    let long = "a"
+    for _ in 0..512 { long.push("b") }
+    assert !token_acceptable(long)
+    assert constant_time_eq("abc", "abc")
+    assert !constant_time_eq("abc", "abd")
+    assert !constant_time_eq("abc", "abcd")
+    assert authorization_ok("Bearer s3cret-token", "s3cret-token")
+    assert authorization_ok("bearer s3cret-token", "s3cret-token")
+    assert !authorization_ok("Bearer wrong", "s3cret-token")
+    assert !authorization_ok("Basic s3cret-token", "s3cret-token")
+    assert !authorization_ok("Bearer  s3cret-token", "s3cret-token")
+    assert !authorization_ok("Bearer s3cret-token extra", "s3cret-token")
+    assert !authorization_ok("Bearer", "s3cret-token")
+    assert !authorization_ok("", "s3cret-token")
+}
+
+test "generate line uses the bridge generate schema, defaults and JSON escaping" {
+    let cfg = Config {}
+    let req = llm_api.parse_request_text(
+        r#"{"model":"local/trellis","messages":[{"role":"system","content":"rules"},{"role":"user","content":"line\n\"quoted\" café"}],"temperature":0.25,"top_p":0.9,"presence_penalty":0.5,"seed":42,"stop":["END","</s>"]}"#,
+    )?
+    let line = generate_line(req, "trellis-7", cfg)?
+    let doc = decode(line)?
+    assert json_field_str(doc, "type") == "generate"
+    assert json_field_str(doc, "request_id") == "trellis-7"
+    assert json_field_u64(doc, "max_tokens") == 327680u64
+    assert json_field_u64(doc, "seed") == 42u64
+    let messages = json_obj(doc, "messages")
+    assert messages.len() == 2u64
+    let first = json_at(messages, 0u64)
+    let second = json_at(messages, 1u64)
+    assert json_field_str(first, "role") == "system"
+    assert json_field_str(first, "content") == "rules"
+    assert json_field_str(second, "role") == "user"
+    assert json_field_str(second, "content") == "line\n\"quoted\" café"
+    let stops = json_obj(doc, "stop")
+    assert stops.len() == 2u64
+    assert json_value_str(json_at(stops, 0u64)) == "END"
+    assert json_value_str(json_at(stops, 1u64)) == "</s>"
+    assert json_value_f64(json_obj(doc, "temperature")) == 0.25
+    assert json_value_f64(json_obj(doc, "top_p")) == 0.9
+    assert json_value_f64(json_obj(doc, "presence_penalty")) == 0.5
+}
+
+test "generate line honours an explicit token budget and omits unavailable fields" {
+    let cfg = Config { default_max_tokens: 128u64 }
+    let req = llm_api.parse_request_text(
+        r#"{"model":"local/trellis","messages":[{"role":"user","content":"hi"}],"max_completion_tokens":17}"#,
+    )?
+    let doc = decode(generate_line(req, "r", cfg)?)?
+    assert json_field_u64(doc, "max_tokens") == 17u64
+    assert doc.get_view("seed") is .None
+    assert doc.get_view("tools") is Option.None
+}
+
+test "bridge compatibility rejects model, n, frequency penalty and bad role layouts" {
+    let cfg = Config {}
+    let model = default_model()
+    let base = r#"{"model":"local/trellis","messages":[{"role":"user","content":"hi"}]"#
+
+    let wrong_model = llm_api.parse_request_text(r#"{"model":"local/other","messages":[{"role":"user","content":"hi"}]}"#)?
+    let e1 = validation_error(wrong_model, model, cfg)
+    assert e1.status == 404u16 && e1.code == "model_not_found"
+
+    let n2_ok = llm_api.parse_request_text(r#"{"model":"local/trellis","messages":[{"role":"user","content":"hi"}],"n":2}"#)?
+    validate_for_bridge(n2_ok, model, cfg)?
+    let n2_stream = llm_api.parse_request_text(r#"{"model":"local/trellis","messages":[{"role":"user","content":"hi"}],"n":2,"stream":true}"#)?
+    let e2 = validation_error(n2_stream, model, cfg)
+    assert e2.status == 400u16 && e2.code == "unsupported_feature" && (e2.param ?? "") == "n"
+    let lb_ok = llm_api.parse_request_text(r#"{"model":"local/trellis","messages":[{"role":"user","content":"hi"}],"logit_bias":{"42":-5.0}}"#)?
+    validate_for_bridge(lb_ok, model, cfg)?
+    let lb_line = generate_line(lb_ok, "r-lb", cfg)?
+    assert lb_line.contains("\"logit_bias\":{\"42\":-5.0}")
+
+    let freq_ok = llm_api.parse_request_text(r#"{"model":"local/trellis","messages":[{"role":"user","content":"hi"}],"frequency_penalty":0.5}"#)?
+    validate_for_bridge(freq_ok, model, cfg)?
+    let freq_line = generate_line(freq_ok, "r-freq", cfg)?
+    assert freq_line.contains("\"frequency_penalty\":0.5")
+
+    let freq_bad_err = try {
+        let _ = llm_api.parse_request_text(r#"{"model":"local/trellis","messages":[{"role":"user","content":"hi"}],"frequency_penalty":2.5}"#)?
+        false
+    } catch { llm_api.Error { status, code, .. } => status == 400u16 && code == "invalid_value" }
+    assert freq_bad_err
+
+    let re = llm_api.parse_request_text(r#"{"model":"local/trellis","messages":[{"role":"user","content":"hi"}],"reasoning_effort":"high","preserve_thinking":false}"#)?
+    let re_line = generate_line(re, "r-think", cfg)?
+    assert re_line.contains("\"reasoning_effort\":\"high\"") && re_line.contains("\"preserve_thinking\":false")
+    let (r1, v1) = split_thinking("Let me think.</think>\n\n42", true)
+    assert r1 == .Some("Let me think.") && v1 == "42"
+    let (r2, v2) = split_thinking("[THINK]hmm[/THINK]Paris", false)
+    assert r2 == .Some("hmm") && v2 == "Paris"
+    let (r3, v3) = split_thinking("<think>abc</think> def", false)
+    assert r3 == .Some("abc") && v3 == "def"
+    let (r4, v4) = split_thinking("plain answer", false)
+    assert r4 is .None && v4 == "plain answer"
+    assert capabilities_body("m", r#"{"reasoning_effort_supported":true}"#, 16u64).contains("\"reasoning_effort\":true")
+    assert capabilities_body("m", r#"{"reasoning_effort_supported":false}"#, 16u64).contains("\"reasoning_effort\":false")
+    assert capabilities_body("m", r#"{"tool_calls_supported":true}"#, 16u64).contains("\"tool_calls\":true")
+
+    let neg_seed = llm_api.parse_request_text(r#"{"model":"local/trellis","messages":[{"role":"user","content":"hi"}],"seed":-1}"#)?
+    validate_for_bridge(neg_seed, model, cfg)?
+
+    let developer = llm_api.parse_request_text(r#"{"model":"local/trellis","messages":[{"role":"developer","content":"hi"},{"role":"user","content":"hi"}]}"#)?
+    let e5 = validation_error(developer, model, cfg)
+    assert e5.status == 400u16 && (e5.param ?? "") == "messages[0].role"
+
+    let late_system = llm_api.parse_request_text(r#"{"model":"local/trellis","messages":[{"role":"user","content":"hi"},{"role":"system","content":"x"},{"role":"user","content":"hi"}]}"#)?
+    let e6 = validation_error(late_system, model, cfg)
+    assert e6.status == 400u16 && (e6.param ?? "") == "messages[1].role"
+
+    let final_assistant = llm_api.parse_request_text(r#"{"model":"local/trellis","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"x"}]}"#)?
+    let e7 = validation_error(final_assistant, model, cfg)
+    assert e7.status == 400u16 && (e7.param ?? "") == "messages"
+
+    let too_many = llm_api.parse_request_text(r#"{"model":"local/trellis","messages":[{"role":"user","content":"hi"}],"max_tokens":4097}"#)?
+    let e8 = validation_error(too_many, model, Config { max_tokens_cap: 4096u64 })
+    assert e8.status == 400u16 && e8.code == "invalid_value" && (e8.param ?? "") == "max_tokens"
+
+    let good = llm_api.parse_request_text(r#"{"model":"local/trellis","messages":[{"role":"system","content":"s"},{"role":"user","content":"hi"},{"role":"assistant","content":"yo"},{"role":"user","content":"again"}],"max_tokens":4096}"#)?
+    validate_for_bridge(good, model, cfg)?
+    let _ = base
+}
+
+test "llm_api limits enforce exact body bound and token cap before engine dispatch" {
+    let cfg = Config { max_body_bytes: 64u64, max_tokens_cap: 8u64 }
+    let limits = cfg.llm_limits()
+    let body = r#"{"model":"local/trellis","messages":[{"role":"user","content":"hi"}]}"#
+    assert body.len > 64u64
+    let too_large = try {
+        let _ = llm_api.parse_request_with_limits(std.bytes.of_str(body), limits)?
+        llm_api.Error.internal("accepted")
+    } catch { e => e }
+    assert too_large.status == 413u16 && too_large.code == "request_too_large"
+
+    let token_cfg = Config { max_tokens_cap: 8u64 }
+    let token_limits = token_cfg.llm_limits()
+    let over_tokens = try {
+        let _ = llm_api.parse_request_with_limits(std.bytes.of_str(r#"{"model":"local/trellis","messages":[{"role":"user","content":"hi"}],"max_tokens":9}"#), token_limits)?
+        llm_api.Error.internal("accepted")
+    } catch { e => e }
+    assert over_tokens.status == 400u16 && over_tokens.code == "invalid_value" && (over_tokens.param ?? "") == "max_tokens"
+}
+
+priv fn event_error(line: str) -> str {
+    try {
+        let _ = parse_event(line)?
+        "accepted"
+    } catch {
+        e => e.message.clone()
+    }
+}
+
+test "parse_event accepts real bridge events and rejects malformed protocol data" {
+    match parse_event(r#"{"type":"loading","model":"m"}"#)? {
+        BridgeEvent.Loading => {}
+        _ => assert false
+    }
+    match parse_event(r#"{"type":"ready","bridge_protocol":1,"model":"m"}"#)? {
+        BridgeEvent.Ready { bridge_protocol } => assert bridge_protocol == 1u64,
+        _ => assert false,
+    }
+    match parse_event(r#"{"type":"context_usage","request_id":"r1","used_tokens":3,"context_limit":2048}"#)? {
+        BridgeEvent.ContextUsage { request_id, used_tokens, context_limit } => {
+            assert request_id == "r1" && used_tokens == 3u64 && context_limit == 2048u64
+        },
+        _ => assert false,
+    }
+    match parse_event(r#"{"type":"delta","request_id":"r1","phase":"answer","text":"Hi"}"#)? {
+        BridgeEvent.Delta { request_id, phase, text } => assert request_id == "r1" && phase == "answer" && text == "Hi",
+        _ => assert false,
+    }
+    match parse_event(r#"{"type":"complete","request_id":"r1","stop_reason":"stop","assistant_context":"Hi","stats":{"prompt_tokens":5,"generated_tokens":2,"cached_prompt_tokens":0,"ttft_seconds":0.1}}"#)? {
+        BridgeEvent.Complete { request_id, usage, stop_reason, assistant_context } => {
+            assert request_id == "r1" && usage.prompt_tokens == 5u64 && usage.completion_tokens == 2u64
+            assert stop_reason == "stop" && assistant_context == "Hi"
+        },
+        _ => assert false,
+    }
+    match parse_event(r#"{"type":"error","message":"bad"}"#)? {
+        BridgeEvent.Error { request_id, message } => {
+            assert request_id is Option.None && message == "bad"
+        },
+        _ => assert false,
+    }
+    match parse_event(r#"{"type":"error","request_id":"r1","message":"bad"}"#)? {
+        BridgeEvent.Error { request_id, message } => {
+            assert (request_id ?? "") == "r1" && message == "bad"
+        },
+        _ => assert false,
+    }
+    match parse_event(r#"{"type":"cancelled","request_id":"r1"}"#)? {
+        BridgeEvent.Cancelled { request_id } => assert request_id == "r1",
+        _ => assert false,
+    }
+
+    assert event_error("not json") == "event is not valid JSON"
+    assert event_error(r#"{"type":"ready","bridge_protocol":2}"#) == "unsupported bridge_protocol 2"
+    assert event_error(r#"{"type":"delta","request_id":"","phase":"answer","text":"x"}"#) == "request_id is empty or exceeds 512 bytes"
+    assert event_error(r#"{"type":"delta","request_id":"r","phase":"answer"}"#) == "missing string field 'text'"
+    assert event_error(r#"{"type":"delta","request_id":"r","phase":"answer","text":7}"#) == "field 'text' must be a string"
+    assert event_error(r#"{"type":"context_usage","request_id":"r","used_tokens":9,"context_limit":8}"#) == "context_usage values are inconsistent"
+    assert event_error(r#"{"type":"complete","request_id":"r","stop_reason":"stop","assistant_context":"x"}"#) == "complete is missing stats"
+    assert event_error(r#"{"type":"complete","request_id":"r","stop_reason":"stop","assistant_context":"x","stats":{"prompt_tokens":1}}"#) == "missing integer field 'generated_tokens'"
+    assert event_error(r#"{"type":"complete","request_id":"r","stop_reason":"stop","stats":{"prompt_tokens":1,"generated_tokens":1}}"#) == "missing string field 'assistant_context'"
+    assert event_error(r#"{"type":"unknown"}"#) == "unsupported bridge event type 'unknown'"
+}
+
+priv fn complete_event(rid: str, prompt: u64, generated: u64, reason: str, answer: str) -> BridgeEvent {
+    BridgeEvent.Complete {
+        request_id: rid.clone(),
+        usage: llm_api.Usage.new(prompt, generated),
+        stop_reason: reason.clone(),
+        assistant_context: answer.clone(),
+        times: EvalTimes {},
+        stop_sequence: Option.None,
+        tool_calls_json: Option.None,
+        visible_content: Option.None,
+    }
+}
+
+test "turn state accumulates deltas, validates completion and exposes usage and finish reasons" {
+    let turn = Turn.new("r1", "chatcmpl-1", "local/trellis", 1_700_000_000u64, true)
+    match Turn.apply(mut turn, BridgeEvent.ContextUsage { request_id: "r1", used_tokens: 3u64, context_limit: 2048u64 }) {
+        TurnStep.Continue { text } => assert text is Option.None,
+        _ => assert false,
+    }
+    match Turn.apply(mut turn, BridgeEvent.Delta { request_id: "r1", phase: "answer", text: "Hel" }) {
+        TurnStep.Continue { text } => assert (text ?? "") == "Hel",
+        _ => assert false,
+    }
+    match Turn.apply(mut turn, BridgeEvent.Delta { request_id: "r1", phase: "answer", text: "lo" }) {
+        TurnStep.Continue { text } => assert (text ?? "") == "lo",
+        _ => assert false,
+    }
+    assert turn.text == "Hello" && !turn.done
+    match Turn.apply(mut turn, complete_event("r1", 7u64, 2u64, "stop", "Hello")) {
+        TurnStep.Complete => {}
+        _ => assert false,
+    }
+    assert turn.done
+    let finish = turn.finish_reason ?? llm_api.FinishReason.Length
+    assert finish is llm_api.FinishReason.Stop
+    let usage = turn.usage
+    assert usage.prompt_tokens == 7u64 && usage.completion_tokens == 2u64 && usage.total_tokens == 9u64
+    let completion = Turn.completion(turn)
+    let doc = decode(completion.json())?
+    assert json_field_str(doc, "object") == "chat.completion"
+    assert json_field_str(doc, "id") == "chatcmpl-1"
+    assert json_field_str(doc, "model") == "local/trellis"
+    let choices = json_obj(doc, "choices")
+    let choice = json_at(choices, 0u64)
+    assert json_field_str(choice, "finish_reason") == "stop"
+    let message = json_obj(choice, "message")
+    assert json_field_str(message, "role") == "assistant"
+    assert json_field_str(message, "content") == "Hello"
+    let usage_json = json_obj(doc, "usage")
+    assert json_field_u64(usage_json, "prompt_tokens") == 7u64
+    assert json_field_u64(usage_json, "completion_tokens") == 2u64
+    assert json_field_u64(usage_json, "total_tokens") == 9u64
+}
+
+test "turn rejects mismatched ids, reasoning phase, text drift, unknown stop reason and late events" {
+    let turn = Turn.new("r1", "chatcmpl-1", "local/trellis", 1u64, false)
+    match Turn.apply(mut turn, BridgeEvent.Delta { request_id: "other", phase: "answer", text: "x" }) {
+        TurnStep.ProtocolError { error } => assert error.code == "engine_protocol_error",
+        _ => assert false,
+    }
+    match Turn.apply(mut turn, BridgeEvent.Delta { request_id: "r1", phase: "reasoning", text: "x" }) {
+        TurnStep.ProtocolError { error } => assert error.code == "engine_protocol_error",
+        _ => assert false,
+    }
+    match Turn.apply(mut turn, complete_event("r1", 1u64, 1u64, "stop", "drift")) {
+        TurnStep.ProtocolError { error } => assert error.code == "engine_protocol_error",
+        _ => assert false,
+    }
+    match Turn.apply(mut turn, complete_event("r1", 1u64, 1u64, "weird", "")) {
+        TurnStep.ProtocolError { error } => assert error.code == "engine_protocol_error",
+        _ => assert false,
+    }
+    match Turn.apply(mut turn, complete_event("r1", 4u64, 3u64, "length", "")) {
+        TurnStep.Complete => {}
+        _ => assert false,
+    }
+    let finish = turn.finish_reason ?? llm_api.FinishReason.Stop
+    assert finish is llm_api.FinishReason.Length
+    match Turn.apply(mut turn, BridgeEvent.Delta { request_id: "r1", phase: "answer", text: "late" }) {
+        TurnStep.ProtocolError { error } => assert error.code == "engine_protocol_error",
+        _ => assert false,
+    }
+}
+
+test "turn reports bridge errors as stable engine errors and never leaks raw ids as success" {
+    let turn = Turn.new("r1", "chatcmpl-1", "local/trellis", 1u64, false)
+    match Turn.apply(mut turn, BridgeEvent.Error { request_id: Option.Some("r1"), message: "generation failed" }) {
+        TurnStep.EngineError { error } => {
+            assert error.status == 502u16 && error.code == "engine_error"
+            assert error.message.contains("generation failed")
+            assert error.kind == "server_error"
+        },
+        _ => assert false,
+    }
+    match Turn.apply(mut turn, BridgeEvent.Error { request_id: Option.Some("other"), message: "boom" }) {
+        TurnStep.ProtocolError { error } => assert error.code == "engine_protocol_error",
+        _ => assert false,
+    }
+    match Turn.apply(mut turn, BridgeEvent.Error { request_id: Option.None, message: "boom" }) {
+        TurnStep.EngineError { error } => assert error.code == "engine_error",
+        _ => assert false,
+    }
+    match Turn.apply(mut turn, BridgeEvent.Cancelled { request_id: "r1" }) {
+        TurnStep.EngineError { error } => assert error.code == "engine_error" && error.message.contains("cancelled"),
+        _ => assert false,
+    }
+}
+
+test "SSE error tails contain the JSON envelope followed by one DONE terminator" {
+    let err = llm_api.Error.internal("broken")
+    let tail = sse_error_tail(err)
+    let expected = sse_json_data(err.json())
+    expected.push(llm_api.done_sse())
+    assert tail == expected
+    assert tail.starts_with("data: {\"error\":")
+    assert tail.ends_with("data: [DONE]\n\n")
+    let done_at = tail.find("data: [DONE]")?
+    let repeated = try {
+        let _ = tail.find_from("data: [DONE]", done_at + 1u64)?
+        true
+    } catch {
+        std.NotFound { .. } => false,
+    }
+    assert !repeated
+}
+
+test "bridge line limit counts the newline even when reads split the terminator" {
+    let rx = std.bytes.Bytes.new()
+    rx.push_str("é\r\nnext\n")
+    assert take_line(mut rx, 4u64) is .Line(text) && text == "é"
+    assert take_line(mut rx, 4u64) is .TooLong
+    let partial = std.bytes.Bytes.new()
+    partial.push_str("abc")
+    assert take_line(mut partial, 4u64) is .NeedMore
+    partial.push_str("d")
+    assert take_line(mut partial, 4u64) is .TooLong
+}
+
+test "parallel_tool_calls and http_cache_owner isolate sessions and forward safely" {
+    let cfg = Config {}
+    let req_a = llm_api.parse_request_with_limits(
+        std.bytes.of_str(r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"user":"alice","prompt_cache_key":"s1","parallel_tool_calls":false,"tools":[{"type":"function","function":{"name":"ping"}}]}"#),
+        cfg.llm_limits(),
+    )?
+    assert req_a.parallel_tool_calls == .Some(false)
+    let line_a = generate_line(req_a, "trellis-1", cfg)?
+    assert line_a.contains("\"parallel_tool_calls\":false")
+    assert line_a.contains("\"reuse_prompt_cache\":true")
+    let oa = http_cache_owner(req_a)
+    let req_b = llm_api.parse_request_with_limits(
+        std.bytes.of_str(r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"user":"bob","prompt_cache_key":"s1"}"#),
+        cfg.llm_limits(),
+    )?
+    let req_c = llm_api.parse_request_with_limits(
+        std.bytes.of_str(r#"{"model":"m2","messages":[{"role":"user","content":"hi"}],"user":"alice","prompt_cache_key":"s1"}"#),
+        cfg.llm_limits(),
+    )?
+    assert oa.starts_with("http:")
+    assert oa != http_cache_owner(req_b)
+    assert oa != http_cache_owner(req_c)
+
+    let bad_ptc = try {
+        let _ = llm_api.parse_request_with_limits(
+            std.bytes.of_str(r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"parallel_tool_calls":"nope"}"#),
+            cfg.llm_limits(),
+        )?
+        false
+    } catch { llm_api.Error { .. } => true }
+    assert bad_ptc
+}
+
+test "anthropic adapter handles output_config, tool_use/tool_result, images, thinking and tool_choice" {
+    let cfg = Config {}
+    let body = r#"{"model":"claude","max_tokens":64,"thinking":{"type":"adaptive","display":"summarized"},"output_config":{"effort":"medium","format":{"type":"json_schema","schema":{"type":"object","properties":{"ok":{"type":"boolean"}}}}},"tools":[{"name":"ls","input_schema":{"type":"object"}}],"tool_choice":{"type":"tool","name":"ls","disable_parallel_tool_use":true},"messages":[{"role":"user","content":[{"type":"text","text":"look"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"AAAA"}}]},{"role":"assistant","content":[{"type":"thinking","thinking":"hmm"},{"type":"tool_use","id":"tu_1","name":"ls","input":{"path":"."}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu_1","content":"a.txt"}]}]}"#
+    let chat = anthropic_to_chat(std.bytes.of_str(body), "local", cfg.llm_limits())?
+    assert chat.contains("\"response_format\":{\"type\":\"json_schema\"")
+    assert chat.contains("\"tool_choice\":{\"type\":\"function\",\"function\":{\"name\":\"ls\"}}")
+    assert chat.contains("\"parallel_tool_calls\":false")
+    assert chat.contains("\"role\":\"tool\",\"tool_call_id\":\"tu_1\"")
+    assert chat.contains("\"tool_calls\":[")
+    assert chat.contains("data:image/png;base64,AAAA")
+
+    let parsed = llm_api.parse_for_model(std.bytes.of_str(chat), cfg.llm_limits(), .Some("local"))?
+    assert parsed.parallel_tool_calls == .Some(false)
+    assert parsed.response_format_json is .Some(_)
+
+    let eff_body = r#"{"model":"claude","output_config":{"effort":"max"},"messages":[{"role":"user","content":"hi"}]}"#
+    let eff_chat = anthropic_to_chat(std.bytes.of_str(eff_body), "local", cfg.llm_limits())?
+    assert eff_chat.contains("\"reasoning_effort\":\"high\"")
+
+    let bad_oc = try {
+        let _ = anthropic_to_chat(std.bytes.of_str(r#"{"model":"claude","output_config":{"bogus":1},"messages":[{"role":"user","content":"hi"}]}"#), "local", cfg.llm_limits())?
+        false
+    } catch { llm_api.Error { .. } => true }
+    assert bad_oc
+}
+
+test "streaming tool_calls emitters and Ollama show capabilities" {
+    let tc = r#"[{"id":"call_0","type":"function","function":{"name":"ping","arguments":"{\"x\":1}"}}]"#
+    let oai = openai_tool_calls_delta_sse("chatcmpl-1", 1u64, "m", tc)
+    assert oai.contains("\"tool_calls\":[{\"index\":0,\"id\":\"call_0\"")
+    let anth = stream_finish_tools(WireFormat.Anthropic, "msg_1", 1u64, "m", llm_api.Usage.new(5u64, 3u64), false, llm_api.FinishReason.ToolCalls, .None, .Some(tc.clone()), EvalTimes {}, MessageBlocks {}, 10u64)
+    assert anth.contains("\"type\":\"tool_use\",\"id\":\"toolu_0\"")
+    assert anth.contains("\"type\":\"input_json_delta\"")
+    assert anth.contains("\"stop_reason\":\"tool_use\"")
+    let oll = stream_finish_tools(WireFormat.OllamaChat, "id", 1u64, "m", llm_api.Usage.new(5u64, 3u64), false, llm_api.FinishReason.ToolCalls, .None, .Some(tc.clone()), EvalTimes {}, MessageBlocks {}, 10u64)
+    assert oll.contains("\"tool_calls\":[")
+    let show = show_body("m", r#"{"context_limit":4096,"tool_calls_supported":true,"images_supported":true,"reasoning_effort_supported":true}"#)
+    assert show.contains("\"completion\",\"tools\",\"vision\",\"thinking\"")
+}
+
+test "CLI host defaults to loopback and accepts explicit literal IPv4 and IPv6" {
+    let defaults = parse_cli(["--engine", "e", "--model", "m"])?
+    assert defaults.host.text() == "127.0.0.1"
+    assert host_addr("localhost")? == defaults.host
+    for host in ["::1", "[::1]", "192.0.2.1", "0.0.0.0", "127.0.0.2"] {
+        let cli = parse_cli(["--engine", "e", "--model", "m", "--host", host.clone()])?
+        assert cli.host == host_addr(host)?
+    }
+    for host in ["", "http://localhost", "localhost:123", "255.0.0.256", "[127.0.0.1]", "example.com"] {
+        assert cli_error(["--engine", "e", "--model", "m", "--host", host.clone()]) != "accepted"
+    }
+}
+
+test "all two-cut partitions of thinking markers preserve exactly both channels" {
+    for s in ["<think>abc</think> xyz", "[THINK]abc[/THINK]\nxyz", "abc</think>xyz"] {
+        let expect = s.starts_with("abc")
+        for i in 0u64..(s.len() + 1u64) {
+            for j in i..(s.len() + 1u64) {
+                let f = ThinkingFilter {}
+                let (r, a) = f.feed(s[0u64..i].clone(), expect, false)
+                assert f.pending.len() <= 7u64
+                let (r1, a1) = f.feed(s[i..j].clone(), expect, false)
+                assert f.pending.len() <= 7u64
+                let (r2, a2) = f.feed(s[j..].clone(), expect, false)
+                let (r3, a3) = f.feed("", expect, true)
+                r.push(r1); r.push(r2); r.push(r3)
+                a.push(a1); a.push(a2); a.push(a3)
+                assert r == "abc" && a == "xyz" && f.pending.is_empty()
+            }
+        }
+    }
+    assert split_thinking("<th", false).1 == "<th"
+    assert split_thinking("[THINK]été[/TH", false).0 == .Some("été[/TH")
+}
+
+test "structured output validates schema constraints for every pair of small integers" {
+    let schema = decode(r#"{"type":"array","uniqueItems":true,"minItems":2,"maxItems":2,"items":{"type":"integer","minimum":-1,"exclusiveMaximum":3,"not":{"const":0}}}"#)?
+    for i in 0u64..8u64 {
+        for j in 0u64..8u64 {
+            let a = i.to_i64() - 3i64
+            let b = j.to_i64() - 3i64
+            let expected = a >= -1i64 && b >= -1i64 && a < 3i64 && b < 3i64 && a != 0i64 && b != 0i64 && a != b
+            assert valid_output(schema, "[$a,$b]") == expected
+        }
+    }
+    assert !valid_output(schema, "[1.5,2]")
+    assert !valid_output(schema, "[1,2] trailing")
+    let obj = decode(r#"{"type":"object","required":["name"],"properties":{"name":{"type":"string","maxLength":1}},"additionalProperties":false}"#)?
+    assert valid_output(obj, r#"{"name":"é"}"#)
+    assert !valid_output(obj, r#"{"name":"éà"}"#)
+    assert !valid_output(obj, r#"{"name":"é","extra":0}"#)
+}
+
+test "chat_template_kwargs preserve_thinking and interleaved multilingual vision survive the bridge" {
+    let cfg = Config {}
+    let raw = r#"{"model":"m","chat_template_kwargs":{"preserve_thinking":true},"messages":[{"role":"assistant","content":"ok","reasoning_content":"history","function_call":null},{"role":"user","content":[{"type":"text","text":"été"},{"type":"image_url","image_url":{"url":"data:image/png;base64,ABCD"}},{"type":"text","text":"太陽"}]}]}"#
+    let req = llm_api.parse_request_with_limits(std.bytes.of_str(raw), cfg.llm_limits())?
+    let line = generate_line(req, "rid", cfg)?
+    let doc = decode(line)?
+    assert line.contains("\"preserve_thinking\":true")
+    let messages = json_obj(doc, "messages")
+    assert json_field_str(json_at(messages, 0u64), "reasoning_content") == "history"
+    let parts = json_obj(json_at(messages, 1u64), "content")
+    assert json_field_str(json_at(parts, 0u64), "text") == "été"
+    assert json_field_str(json_at(parts, 1u64), "type") == "image_url"
+    assert json_field_str(json_at(parts, 2u64), "text") == "太陽"
+    for kw in ["false", "{\"preserve_thinking\":null}", "{\"extra\":1}"] {
+        let bad = raw.replace("{\"preserve_thinking\":true}", kw)
+        let rejected = try { let _ = llm_api.parse_request_with_limits(std.bytes.of_str(bad), cfg.llm_limits())?; false }
+            catch { llm_api.Error { .. } => true }
+        assert rejected
+    }
+}
+
+test "serve defaults, CLI key isolation and speculative decoding arguments" {
+    let compat = parse_cli(["serve", "--engine", "e", "--model", "m"])?
+    assert compat.port == 8000u16 && compat.context_length == 0u64 && server_key_ok(compat, "")
+    let direct = parse_cli(["--engine", "e", "--model", "m"])?
+    assert !server_key_ok(direct, "")
+    let literal = parse_cli(["serve", "--engine", "e", "--model", "m", "--api-key", "example", "--host", "0.0.0.0", "--mtp-head", "m"])?
+    assert literal.api_key == .Some("example") && !server_key_ok(literal, "")
+    let m = child_arguments(literal)
+    assert m.len() == 7u64 && m[4] == "--mtp" && m[6] == "1"
+    for host in ["0.0.0.0", "::", "192.0.2.1", "::ffff:127.0.0.1"] {
+        let c = parse_cli(["serve", "--engine", "e", "--model", "m", "--host", host.clone()])?
+        assert !server_key_ok(c, "") && server_key_ok(c, "good")
+    }
+    for host in ["127.0.0.1", "127.1.2.3", "::1", "[::1]", "localhost"] {
+        let c = parse_cli(["serve", "--engine", "e", "--model", "m", "--host", host.clone()])?
+        assert server_key_ok(c, "") && !server_key_ok(c, "invalid key")
+    }
+    assert cli_error(["serve", "--engine", "e", "--model", "m", "--api-key-stdin", "--api-key", "secret"]) == "--api-key and --api-key-stdin conflict"
+    assert cli_error(["serve", "--engine", "e", "--model", "m", "--mtp-head", "m", "--dflash-draft", "d"]) != "accepted"
+    assert cli_error(["serve", "--engine", "e", "--model", "m", "--dflash-mode", "4"]) != "accepted"
+    let draft = parse_cli(["serve", "--engine", "e", "--model", "m", "--dflash-draft", "/tmp/model draft", "--dflash-mode", "3"])?
+    let d = child_arguments(draft)
+    assert d.len() == 8u64 && d[4] == "--dflash2" && d[5] == "/tmp/model draft" && d[6] == "--draft-width" && d[7] == "3"
+    let wide = parse_cli(["serve", "--engine", "e", "--model", "m", "--dflash-draft", "/tmp/model draft", "--draft-width", "15"])?
+    assert child_arguments(wide)[7] == "15"
+}
+
+test "Qwen4 cache settings reach the child without the HTTP key or test variables" {
+    provide { std.sys.Env.Test } {
+        assert child_environment().is_empty()
+        std.sys.Env.Test.set("HOME", "/profile")
+        std.sys.Env.Test.set("TRELLIS_BLOOD_DFLASH2", "/draft")
+        std.sys.Env.Test.set("MLXL3_MODELS_DIR", "/profile/My Models")
+        std.sys.Env.Test.set("MLXL3_QWEN4_MTP_COMPACT", "1")
+        std.sys.Env.Test.set("TB_QWEN4_MTP_COMPACT", "0")
+        std.sys.Env.Test.set("TB_QWEN_RAM_BUDGET_MIB", "10240")
+        for name in ["TRELLIS_BLOOD_SERVER_TOKEN", "HF_TOKEN", "TRELLIS_TEST_FLAG",
+                     "TB_QWEN4_MTP_COMPACT_TEST", "MLXL3_MODELS_DIR_TOKEN"] {
+            std.sys.Env.Test.set(name, "private")
+        }
+        let env = child_environment()
+        assert env.len() == 6 && env[5] == "TB_QWEN_RAM_BUDGET_MIB=10240"
+        assert env[0] == "HOME=/profile" && env[1] == "TRELLIS_BLOOD_DFLASH2=/draft"
+        assert env[2] == "MLXL3_MODELS_DIR=/profile/My Models"
+        assert env[3] == "MLXL3_QWEN4_MTP_COMPACT=1" && env[4] == "TB_QWEN4_MTP_COMPACT=0"
+    }
+}
+
+test "CLI key diagnostics and bridge arguments do not include secret material" {
+    let c = parse_cli(["serve", "--engine", "e", "--model", "m", "--api-key=private-input"])?
+    assert c.api_key == .Some("private-input")
+    for arg in child_arguments(c) { assert !arg.contains("private-input") }
+    for msg in [
+        cli_error(["--engine", "e", "--model", "m", "--api-key=private-input", "--api-key-stdin"]),
+        cli_error(["--engine", "e", "--model", "m", "--api-key=private-input bad"]),
+        cli_error(["--engine", "e", "--model", "m", "--api-key", "private-input bad"]),
+    ] {
+        assert msg != "accepted" && !msg.contains("private-input")
+    }
+}
+
+test "CLI Muse bridge keeps the 1M ceiling and DFlash width specific to the target" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/library/model")?
+        let config = "/library/model/config.json"
+        let args = ["serve", "--engine", "e", "--model", "/library/model", "--dflash-draft", "/draft"]
+        let long = ["--engine", "e", "--context-length", "1048576", "--model", "/library/model", "--dflash2", "/draft"]
+        for raw in ["{", r#"{"model_type":"lfm3"}"#, r#"{"model_type":"qwen4_moe"}"#, r#"{"model_type":"nemochonk"}"#] {
+            std.sys.write_text(config, raw)?
+            assert child_arguments(parse_server_cli(args)?)[7] == "1"
+            let error = try { let _ = parse_server_cli(long)?; "" } catch { e => e.message.clone() }
+            assert error == "--context-length must be in 0..=327680"
+        }
+        std.sys.write_text(config, r#"{"model_type":"muse_glimmer"}"#)?
+        let argv = child_arguments(parse_server_cli(long)?)
+        assert argv[3] == "1048576" && argv[4] == "--dflash2" && argv[5] == "/draft"
+        assert argv[6] == "--draft-width" && argv[7] == "15"
+        let cli = parse_server_cli(["--engine", "e", "--model", "/library/model", "--dflash-draft", "/draft", "--draft-width", "3"])?
+        assert child_arguments(cli)[7] == "3"
+        assert cli_error(["--engine", "e", "--model", "/library/model", "--draft-width", "16"]) != "accepted"
+    }
+}

@@ -1,0 +1,1241 @@
+/// Authenticated HTTP facade: authentication, CORS, limits, OpenAI/Anthropic/Ollama
+/// adapters and live streaming over the resident JSONL child engine.
+namespace trellis_server
+
+/// One SSE/ndjson frame destined for a particular live connection.
+pub struct StreamFrame {
+    pub conn_id: http.ConnId
+    pub bytes: str
+    pub close_after: bool
+}
+
+@derive(Copy)
+struct EmbedPending {
+    kind: u8
+    count: u64
+    dimensions: Option<u64>
+    base64: bool
+}
+
+/// One validated generation. Never retain the incoming HTTP buffer, credentials
+/// or borrowed headers. The reactor reuses slots, so always compare generations.
+struct Waiting {
+    conn: http.ConnId
+    request_id: str
+    completion_id: str
+    wire: WireFormat
+    stream: bool
+    include_usage: bool
+    max_tokens: u64 = std.u64.MAX
+    expect_think: bool
+    omit_thinking: bool = false
+    embed: Option<EmbedPending> = .None
+    schema: Option<std.json.Value> = .None
+    line: str
+    extra_lines: Vec<(str, str)>
+    expires_ms: u64
+    date: Vec<u8>
+    cors: str
+}
+
+// Blood enters live mode with default 200 SSE headers for an empty tx.
+// Send only the common HTTP version prefix now. The status, headers and body
+// stay undecided until admission (streams) or completion (one JSON response).
+const HTTP_PREFIX: str = "HTTP/1.1 "
+
+priv fn Api.rest<E: Engine + ?Discard>(mut a: Api<E>, id: http.ConnId, tx: std.bytes.Bytes, close: bool) {
+    let failure = "500 Internal Server Error\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+    let bytes = try {
+        let buf = std.bytes.Bytes.to_str(tx)?
+        if buf.starts_with(HTTP_PREFIX) { buf[HTTP_PREFIX.len()..].clone() } else { failure.clone() }
+    } catch { std.Malformed { .. } => failure }
+    a.frames.push(StreamFrame { conn_id: id, bytes, close_after: close })
+}
+
+priv fn Api.finish_json<E: Engine + ?Discard>(mut a: Api<E>, status: u16, body: str) {
+    if !a.conn_alive { return }
+    let tx = std.bytes.Bytes.new()
+    send_body_with_status(mut tx, status, body, a.active_date.view_of(), true, a.active_cors.clone(), false)
+    a.rest(a.conn_id, tx, true)
+}
+
+priv fn Api.refuse<E: Engine + ?Discard>(mut a: Api<E>, wait: Waiting, err: llm_api.Error) {
+    let tx = std.bytes.Bytes.new()
+    send_error(mut tx, wait.wire, err, wait.date.view_of(), true, wait.cors.clone(), false)
+    a.rest(wait.conn, tx, true)
+}
+
+priv fn Api.drop_client<E: Engine + ?Discard>(mut a: Api<E>, id: http.ConnId) {
+    for i in 0..a.waiting.len() {
+        if a.waiting[i].conn == id {
+            let _ = a.waiting.remove(i) ?? return
+            return
+        }
+    }
+    if a.has_inflight && a.conn_alive && a.conn_id == id {
+        a.conn_alive = false
+        a.cancel_requested = true
+    }
+    let i = a.frames.len()
+    while i > 0u64 {
+        i -= 1u64
+        if a.frames[i].conn_id == id { let _ = a.frames.remove(i) ?? return }
+    }
+}
+
+/// A client waiting on a different connection must not inherit another
+/// request's CORS header. All admission decisions use the FIFO's head.
+priv fn Api.admit<E: Engine + ?Discard>(mut a: Api<E>) {
+    while !a.waiting.is_empty() {
+        let late = perf_ms() >= a.waiting[0].expires_ms
+        if !late && !a.engine_failed && (a.has_inflight || a.cancel_requested) { return }
+        let wait = a.waiting.remove(0u64) ?? return
+        if a.engine_failed {
+            a.refuse(wait, engine_unavailable_error())
+        } else if late {
+            a.refuse(wait, busy_error())
+        } else {
+            a.started_ns = std.perf.now_ns()
+            if !a.engine.submit(wait.line) {
+                a.engine_failed = true
+                a.refuse(wait, engine_error("could not write the request to the local engine"))
+                continue
+            }
+            if wait.stream {
+                let tx = std.bytes.Bytes.new()
+                begin_stream_headers(mut tx, wait.wire, wait.date.view_of(), wait.cors.clone())
+                a.rest(wait.conn, tx, false)
+            }
+            a.setup_turn(move wait)
+        }
+    }
+}
+
+/// HTTP-facing handler state. One engine turn can be in flight at a time because
+/// the lfm3_blood bridge processes requests sequentially.
+pub struct Api<E: Engine> {
+    pub engine: E
+    priv token: str
+    priv model_id: str
+    priv waiting: Vec<Waiting>
+    priv active_date: Vec<u8>
+    priv active_cors: str
+    priv origin_ms: u64
+    priv tool_scope: u64
+    priv created: u64
+    priv cfg: Config
+    priv seq: u64
+    priv has_inflight: bool
+    priv deadline_ms: u64
+    priv started_ns: u64
+    priv turn_end_ms: u64
+    priv turn: Turn
+    priv embed: Option<EmbedPending> = .None
+    priv streaming: bool
+    priv conn_alive: bool
+    priv conn_id: http.ConnId
+    priv frames: Vec<StreamFrame>
+    priv engine_failed: bool
+    priv cancel_requested: bool
+    priv wire: WireFormat
+    priv cors_header: str
+    priv multi_extra: Vec<(str, str)>
+    priv multi_choices: Vec<llm_api.Choice>
+    priv multi_usage: llm_api.Usage
+}
+
+/// Model creation uses server start time. Completion timestamps advance
+/// with the same monotonic clock that controls turn admission.
+pub fn Api.new<E: Engine + ?Discard>(move engine: E, token: str, model_id: str, created: u64, cfg: Config) -> Api<E> {
+    let started = std.perf.now_ns()
+    Api {
+        engine,
+        token: token.clone(),
+        model_id: model_id.clone(),
+        waiting: Vec.new<Waiting>(),
+        active_date: Vec.new<u8>(),
+        active_cors: "",
+        origin_ms: started / 1_000_000u64,
+        // A new server restarts its request counter even if a client replays
+        // earlier tool calls from this same second. Keep engine swaps in scope.
+        tool_scope: std.rand.splitmix_word(created, started),
+        created,
+        cfg,
+        seq: 0u64,
+        has_inflight: false,
+        deadline_ms: 0u64,
+        started_ns: 0u64,
+        turn_end_ms: 0u64,
+        turn: Turn.new("", "", "", 0u64, false),
+        streaming: false,
+        conn_alive: false,
+        conn_id: http.ConnId { slot: 0u32, gen: 0u32 },
+        frames: Vec.new<StreamFrame>(),
+        engine_failed: false,
+        cancel_requested: false,
+        wire: WireFormat.OpenAi,
+        cors_header: "Vary: Origin\r\n",
+        multi_extra: [],
+        multi_choices: [],
+        multi_usage: llm_api.Usage.new(0u64, 0u64),
+    }
+}
+
+/// Whether the handler still needs pump turns (an active stream or a drained orphan).
+pub fn Api.active<E: Engine + ?Discard>(a: Api<E>) -> bool {
+    a.has_inflight || !a.waiting.is_empty()
+}
+
+/// Move out frames produced since the previous call.
+pub fn Api.take_frames<E: Engine + ?Discard>(mut a: Api<E>) -> Vec<StreamFrame> {
+    let out = move a.frames
+    a.frames = Vec.new<StreamFrame>()
+    out
+}
+
+/// True once after a stream client disconnected and SIGUSR1 should be sent.
+pub fn Api.take_cancel<E: Engine + ?Discard>(mut a: Api<E>) -> bool {
+    let flag = a.cancel_requested
+    a.cancel_requested = false
+    flag
+}
+
+/// The SSE push failed (overflow/stale/closed): stop writing frames for this
+/// connection but keep draining the bridge until the current turn completes.
+pub fn Api.stream_broken<E: Engine + ?Discard>(mut a: Api<E>, id: http.ConnId) {
+    a.drop_client(id)
+}
+
+/// Client disconnected: detach output, ask main to send SIGUSR1, drain safely.
+priv fn Api.stream_closed<E: Engine + ?Discard>(mut a: Api<E>, id: http.ConnId) {
+    a.drop_client(id)
+}
+
+priv fn event_deadline(now: u64, turn_end: u64, idle: u64) -> u64 {
+    let next = std.u64.saturating_add(now, idle)
+    if next < turn_end { next } else { turn_end }
+}
+
+priv fn perf_ms() -> u64 {
+    std.perf.now_ns() / 1_000_000u64
+}
+
+/// Credential and Origin fields are singletons. Only an absent field returns
+/// None. A malformed or repeated value must fail the regular validation even
+/// when the other credential is valid. Never search beyond the header block.
+priv fn singleton_header(rx: [u8], head: http.RequestHead, name: str) -> Option<str> {
+    let first = http.header(rx, head, name) ?? return .None
+    let end = head.headers.off.to_u64() + head.headers.len.to_u64()
+    let pos = first.off.to_u64() + first.len.to_u64()
+    if pos > end || end > rx.len { return .Some("") }
+    let next = std.bytes.find_byte(rx, pos, end, 10u8) + 1u64
+    if next < end {
+        let rest = std.bytes.Span { off: next.to_u32(), len: (end - next).to_u32() }
+        let duplicate = try {
+            let _ = http.header_in(rx, rest, name)?
+            true
+        } catch { std.NotFound { .. } => false }
+        if duplicate { return .Some("") }
+    }
+    .Some(http.text(rx, first.off.to_u64(), pos) ?? "")
+}
+
+priv fn header_value(rx: [u8], head: http.RequestHead, name: str) -> Option<str> {
+    let span = try {
+        http.header(rx, head, name)?
+    } catch {
+        std.NotFound { .. } => return Option.None,
+    }
+    let off = span.off.to_u64()
+    let end = off + span.len.to_u64()
+    if end > rx.len { return Option.None }
+    let value = try {
+        http.text(rx, off, end)?
+    } catch {
+        std.Malformed { .. } => return Option.Some(""),
+    }
+    Option.Some(value)
+}
+
+priv fn write_json_full(mut tx: std.bytes.Bytes, status: u16, body: str, date: [u8], close: bool, extra: str) {
+    let bytes = std.bytes.of_str(body)
+    let r: http.ResponseWriter = http.begin_response(mut tx, status, date)
+    http.push_header_lines(mut tx, r, extra)
+    http.push_header_lines(mut tx, r, "Content-Type: application/json\r\n")
+    if close { let _ = http.push_header(mut tx, r, "Connection", "close") }
+    let b: http.ResponseBody = http.begin_body_sized(mut tx, move r, bytes.len())
+    tx.push_bytes(bytes.view_of())
+    b.finish(mut tx)
+}
+
+priv fn write_empty_full(mut tx: std.bytes.Bytes, status: u16, date: [u8], close: bool, extra: str) {
+    let r: http.ResponseWriter = http.begin_response(mut tx, status, date)
+    http.push_header_lines(mut tx, r, extra)
+    if close { let _ = http.push_header(mut tx, r, "Connection", "close") }
+    http.finish_headers(mut tx, move r)
+}
+
+priv fn write_text_full(mut tx: std.bytes.Bytes, status: u16, body: str, date: [u8], close: bool, extra: str) {
+    let bytes = std.bytes.of_str(body)
+    let r: http.ResponseWriter = http.begin_response(mut tx, status, date)
+    http.push_header_lines(mut tx, r, extra)
+    http.push_header_lines(mut tx, r, "Content-Type: text/plain; charset=utf-8\r\n")
+    if close { let _ = http.push_header(mut tx, r, "Connection", "close") }
+    let b: http.ResponseBody = http.begin_body_sized(mut tx, move r, bytes.len())
+    tx.push_bytes(bytes.view_of())
+    b.finish(mut tx)
+}
+
+/// Append the bearer-challenge header on 401 and retry-after on 429.
+priv fn status_extra(status: u16, auth_challenge: bool) -> str {
+    let out = ""
+    if auth_challenge && status == 401u16 { out.push("WWW-Authenticate: Bearer\r\n") }
+    if status == 429u16 { out.push("Retry-After: 1\r\n") }
+    out
+}
+
+priv fn flavor_body(w: WireFormat, err: llm_api.Error) -> str {
+    match w {
+        WireFormat.OpenAi => err.json(),
+        WireFormat.Anthropic => anthropic_error_json(err.status, err.message),
+        WireFormat.OllamaChat | WireFormat.OllamaGenerate => ollama_error_json(err.message),
+    }
+}
+
+priv fn send_error(mut tx: std.bytes.Bytes, w: WireFormat, err: llm_api.Error, date: [u8], close: bool, cors: str, challenge: bool) {
+    let extra = cors.clone()
+    extra.push(status_extra(err.status, challenge))
+    write_json_full(mut tx, err.status, flavor_body(w, err), date, close, extra)
+}
+
+priv fn send_body_with_status(mut tx: std.bytes.Bytes, status: u16, body: str, date: [u8], close: bool, cors: str, challenge: bool) {
+    let extra = cors.clone()
+    extra.push(status_extra(status, challenge))
+    write_json_full(mut tx, status, body, date, close, extra)
+}
+
+priv fn Api.next_request_id<E: Engine + ?Discard>(mut a: Api<E>) -> str {
+    a.seq += 1u64
+    let n = a.seq
+    "trellis-$n"
+}
+
+priv fn Api.next_completion_id<E: Engine + ?Discard>(mut a: Api<E>, w: WireFormat) -> str {
+    let n = a.seq
+    if w == WireFormat.Anthropic {
+        "msg_$n"
+    } else {
+        "chatcmpl-$n"
+    }
+}
+
+priv fn Api.push_frame<E: Engine + ?Discard>(mut a: Api<E>, move bytes: str, close_after: bool) {
+    if a.streaming && a.conn_alive {
+        a.frames.push(StreamFrame { conn_id: a.conn_id, bytes, close_after })
+    }
+}
+
+priv fn Api.clear_inflight<E: Engine + ?Discard>(mut a: Api<E>) {
+    a.cancel_requested = false
+    a.has_inflight = false
+    a.streaming = false
+    a.conn_alive = false
+    a.multi_extra = []
+    a.multi_choices = []
+    a.multi_usage = llm_api.Usage.new(0u64, 0u64)
+}
+
+priv fn Api.finish_with_error_tail<E: Engine + ?Discard>(mut a: Api<E>, error: llm_api.Error) {
+    if !a.streaming {
+        a.finish_json(error.status, flavor_body(a.wire, error))
+        a.clear_inflight()
+        return
+    }
+    let tail = if a.wire is WireFormat.OpenAi {
+        sse_error_tail(error)
+    } else {
+        stream_error(a.wire, error.status, error.message)
+    }
+    a.push_frame(move tail, true)
+    a.clear_inflight()
+}
+
+priv fn Api.emit_delta<E: Engine + ?Discard>(mut a: Api<E>, reasoning: str, answer: str) {
+    let frame = stream_delta(a.wire, mut a.turn, reasoning, true)
+    frame.push(stream_delta(a.wire, mut a.turn, answer, false))
+    if !frame.is_empty() { a.push_frame(move frame, false) }
+}
+
+// Blood runs each choice as a separate bridge turn. Accumulate the
+// measured usage of all choices, including each turn's bounded cache hit.
+priv fn sum_usage(a: llm_api.Usage, b: llm_api.Usage) -> llm_api.Usage {
+    let total = llm_api.Usage.new(
+        std.u64.saturating_add(a.prompt_tokens, b.prompt_tokens),
+        std.u64.saturating_add(a.completion_tokens, b.completion_tokens),
+    )
+    total.cached_prompt_tokens = std.u64.saturating_add(a.cached_prompt_tokens, b.cached_prompt_tokens)
+    total
+}
+
+priv fn Api.finish_complete_stream<E: Engine + ?Discard>(mut a: Api<E>) {
+    // Validate each choice before either publishing it or starting the next one.
+    if a.conn_alive && a.turn.schema is .Some(schema) {
+        let complete = a.turn.completion()
+        let answer = complete.choices[0].content.clone()
+        if a.turn.tool_calls_json is .Some(_) || !valid_output(schema, answer) {
+            a.finish_with_error_tail(engine_error("Model did not return complete JSON conforming to response_format"))
+            return
+        }
+        if a.streaming {
+            a.emit_delta(complete.choices[0].reasoning_content.clone() ?? "", answer)
+        }
+    } else if a.streaming && a.conn_alive && a.turn.explicit_thinking.is_empty() {
+        let (rc, text) = a.turn.filter.feed("", a.turn.expect_think, true)
+        a.emit_delta(rc, text)
+    }
+    if !a.streaming && a.conn_alive && !a.multi_extra.is_empty() {
+        let single = Turn.completion(a.turn)
+        let c = single.choices[0].clone()
+        c.index = a.multi_choices.len()
+        a.multi_choices.push(c)
+        a.multi_usage = sum_usage(a.multi_usage, single.usage)
+        let next_pair = a.multi_extra.remove(0u64) ?? return
+        let next_rid = next_pair.0
+        let next_line = next_pair.1
+        if !a.engine.submit(next_line) {
+            a.engine_failed = true
+            a.finish_with_error_tail(engine_error("could not write the next choice request to the local engine"))
+            return
+        }
+        let cid = a.turn.completion_id.clone()
+        let created = a.turn.created
+        let model = a.turn.model.clone()
+        let expect_think = a.turn.expect_think
+        let max_tokens = a.turn.max_tokens
+        let schema = move a.turn.schema
+        a.turn = Turn.new(next_rid, cid, model, created, false)
+        a.turn.expect_think = expect_think
+        a.turn.max_tokens = max_tokens
+        a.turn.schema = move schema
+        a.deadline_ms = event_deadline(perf_ms(), a.turn_end_ms, a.cfg.event_timeout_ms)
+        return
+    }
+    if !a.streaming && a.conn_alive {
+        let comp = if !a.multi_choices.is_empty() {
+            let single = Turn.completion(a.turn)
+            let c = single.choices[0].clone()
+            c.index = a.multi_choices.len()
+            a.multi_choices.push(c)
+            let usage = sum_usage(a.multi_usage, single.usage)
+            llm_api.Completion.new(a.turn.completion_id.clone(), a.turn.created, a.turn.model.clone(), a.multi_choices.clone(), usage)
+        } else {
+            Turn.completion(a.turn)
+        }
+        let body = completion_body(a.wire, comp, a.turn.stop_sequence.clone(), a.turn.times, std.perf.now_ns() - a.started_ns)
+        a.finish_json(200u16, body)
+    } else if a.streaming && a.conn_alive {
+        let finish = llm_api.FinishReason.Stop
+        let chosen = a.turn.finish_reason ?? finish
+        if a.wire is WireFormat.OpenAi {
+            if a.turn.tool_calls_json is .Some(tcj) && tcj.len() > 0u64 {
+                let tc_frame = openai_tool_calls_delta_sse(
+                    a.turn.completion_id.clone(),
+                    a.turn.created,
+                    a.turn.model.clone(),
+                    tcj,
+                )
+                a.push_frame(move tc_frame, false)
+            }
+            let done_chunk = llm_api.chunk_sse(
+                a.turn.completion_id.clone(),
+                a.turn.created,
+                a.turn.model.clone(),
+                0u64,
+                Option.None,
+                Option.None,
+                Option.Some(chosen),
+            )
+            a.push_frame(move done_chunk, false)
+            if a.turn.include_usage {
+                let usage_chunk = llm_api.usage_chunk_sse(
+                    a.turn.completion_id.clone(),
+                    a.turn.created,
+                    a.turn.model.clone(),
+                    a.turn.usage,
+                )
+                a.push_frame(move usage_chunk, false)
+            }
+            a.push_frame(llm_api.done_sse(), true)
+        } else {
+            let tail = stream_finish_tools(
+                a.wire,
+                a.turn.completion_id.clone(),
+                a.turn.created,
+                a.turn.model.clone(),
+                a.turn.usage,
+                a.turn.include_usage,
+                chosen,
+                a.turn.stop_sequence.clone(),
+                a.turn.tool_calls_json.clone(),
+                a.turn.times,
+                a.turn.blocks,
+                std.perf.now_ns() - a.started_ns,
+            )
+            a.push_frame(move tail, true)
+        }
+    }
+    a.clear_inflight()
+}
+
+priv fn Api.fail_protocol<E: Engine + ?Discard>(mut a: Api<E>, message: str) {
+    let error = protocol_error(message)
+    a.engine_failed = true
+    a.finish_with_error_tail(error)
+}
+
+priv fn Api.fail_engine_lost<E: Engine + ?Discard>(mut a: Api<E>, message: str) {
+    let error = engine_error(message)
+    a.engine_failed = true
+    a.finish_with_error_tail(error)
+}
+
+priv fn Api.fail_timeout<E: Engine + ?Discard>(mut a: Api<E>) {
+    let error = engine_timeout_error()
+    a.engine_failed = true
+    a.finish_with_error_tail(error)
+}
+
+priv fn Api.handle_event_line<E: Engine + ?Discard>(mut a: Api<E>, line: str) {
+    let event = try {
+        parse_scoped_event(line, a.tool_scope)?
+    } catch {
+        ProtocolError { message } => {
+            a.fail_protocol(message)
+            return
+        },
+    }
+    let step = Turn.apply(mut a.turn, event)
+    match step {
+        TurnStep.Continue { text } => {
+            match text {
+                .Some(delta) => {
+                    if delta.len() > 0u64 && a.streaming && a.conn_alive && a.turn.schema is .None {
+                        if a.turn.last_thinking { a.emit_delta(delta, "") }
+                        else if !a.turn.explicit_thinking.is_empty() { a.emit_delta("", delta) }
+                        else {
+                            let (rc, text) = a.turn.filter.feed(delta, a.turn.expect_think, false)
+                            a.emit_delta(rc, text)
+                        }
+                    }
+                },
+                .None => {
+                    // Forward only the liveness signal, never bridge metadata.
+                    if event is BridgeEvent.Progress { keepalive: true, .. } {
+                        match a.wire {
+                            WireFormat.OpenAi => a.push_frame(": working\n\n", false),
+                            WireFormat.Anthropic => a.push_frame("event: ping\ndata: {\"type\":\"ping\"}\n\n", false),
+                            WireFormat.OllamaChat | WireFormat.OllamaGenerate => {},
+                        }
+                    }
+                }
+            }
+        },
+        TurnStep.Complete => a.finish_complete_stream(),
+        TurnStep.EngineError { error } => a.finish_with_error_tail(error),
+        TurnStep.ProtocolError { error } => {
+            a.engine_failed = true
+            a.finish_with_error_tail(error)
+        },
+    }
+}
+
+/// Advance the active streaming (or orphaned) turn by at most 64 bridge events.
+pub fn Api.pump<E: Engine + ?Discard>(mut a: Api<E>) {
+    a.admit()
+    if !a.has_inflight { return }
+    let now = perf_ms()
+    if a.deadline_ms > 0u64 && now >= a.deadline_ms {
+        if a.conn_alive {
+            a.fail_timeout()
+        } else {
+            a.engine_failed = true
+            a.clear_inflight()
+        }
+        return
+    }
+    let processed: u64 = 0u64
+    while a.has_inflight && processed < 64u64 {
+        match a.engine.next_event(0u64) {
+            EnginePoll.Event { line } => {
+                processed += 1u64
+                a.deadline_ms = event_deadline(perf_ms(), a.turn_end_ms, a.cfg.event_timeout_ms)
+                if a.embed is .Some(spec) { a.handle_embed_event(spec, line) }
+                else { a.handle_event_line(line) }
+            },
+            EnginePoll.Timeout => break,
+            EnginePoll.Eof => {
+                a.fail_engine_lost("the local engine exited before the turn completed")
+                break
+            },
+            EnginePoll.Failed => {
+                a.fail_engine_lost("the local engine pipe failed before the turn completed")
+                break
+            },
+        }
+    }
+    if a.has_inflight && a.deadline_ms > 0u64 && perf_ms() >= a.deadline_ms {
+        if a.conn_alive {
+            a.fail_timeout()
+        } else {
+            a.engine_failed = true
+            a.clear_inflight()
+        }
+    }
+}
+
+priv fn Api.setup_turn<E: Engine + ?Discard>(mut a: Api<E>, move wait: Waiting) {
+    let Waiting { conn, request_id, completion_id, wire, stream, include_usage, max_tokens, expect_think, omit_thinking, embed, schema, extra_lines, date, cors, .. } = move wait
+    let start = perf_ms()
+    let created = a.created + (start - a.origin_ms) / 1000u64
+    a.has_inflight = true
+    a.turn_end_ms = std.u64.saturating_add(start, a.cfg.turn_timeout_ms)
+    a.deadline_ms = event_deadline(start, a.turn_end_ms, a.cfg.event_timeout_ms)
+    a.turn = Turn.new(request_id, completion_id.clone(), a.model_id.clone(), created, include_usage)
+    a.turn.expect_think = expect_think
+    a.turn.max_tokens = max_tokens
+    a.turn.blocks.omit = omit_thinking
+    a.embed = embed
+    a.turn.schema = move schema
+    a.streaming = stream
+    a.conn_alive = true
+    a.conn_id = conn
+    a.wire = wire
+    a.active_date = move date
+    a.active_cors = move cors
+    a.multi_extra = move extra_lines
+    a.multi_choices = []
+    a.multi_usage = llm_api.Usage.new(0u64, 0u64)
+    if stream {
+        let first = stream_start(wire, completion_id, created, a.model_id.clone())
+        if first.len() > 0u64 { a.push_frame(move first, false) }
+    }
+}
+
+/// Embedding routes share the same authenticated FIFO as chat requests.
+priv fn is_embedding_path(path: str) -> bool {
+    path == "/v1/embeddings" || path == "/api/embed" || path == "/api/embeddings"
+}
+
+priv fn is_get_path(path: str) -> bool {
+    path == "/v1/capabilities" || path == "/v1/models" || path.starts_with("/v1/models/")
+        || path == "/api/version" || path == "/api/tags" || path == "/api/ps"
+}
+
+priv fn is_post_path(path: str) -> bool {
+    path == "/v1/chat/completions" || path == "/v1/messages" || path == "/api/show"
+        || path == "/api/chat" || path == "/api/generate" || is_embedding_path(path)
+}
+
+priv fn begin_stream_headers(mut tx: std.bytes.Bytes, wire: WireFormat, date: [u8], cors: str) {
+    let r: http.ResponseWriter = http.begin_response(mut tx, 200u16, date)
+    http.push_header_lines(mut tx, r, cors)
+    let ct = "Content-Type: "
+    ct.push(wire_content_type(wire))
+    ct.push("\r\n")
+    http.push_header_lines(mut tx, r, ct)
+    http.push_header_lines(mut tx, r, "Cache-Control: no-cache\r\nX-Accel-Buffering: no\r\nConnection: close\r\n")
+    http.finish_headers(mut tx, move r)
+}
+
+priv fn Api.handle_embeddings<E: Engine + ?Discard>(
+    mut a: Api<E>,
+    id: http.ConnId,
+    path: str,
+    req: http.WireRequest,
+    rx: [u8],
+    date: [u8],
+    close: bool,
+    mut tx: std.bytes.Bytes,
+    wire: WireFormat,
+) -> http.StreamAction {
+    let ready = a.engine.ready_info()
+    if !ready_bool(ready, "embeddings_supported") {
+        let err = api_error(400, "invalid_request_error", "unsupported_feature", "This model does not make embeddings; serve an embedding model (for example LFM2.5-Embedding) for this endpoint", Option.None)
+        send_error(mut tx, wire, err, date, close, a.cors_header.clone(), false)
+        return http.StreamAction.Respond
+    }
+    if a.active() && a.waiting.len() >= a.cfg.queue_depth {
+        let err = busy_error()
+        send_error(mut tx, wire, err, date, close, a.cors_header.clone(), false)
+        return http.StreamAction.Respond
+    }
+    if a.engine_failed {
+        let err = engine_unavailable_error()
+        send_error(mut tx, wire, err, date, close, a.cors_header.clone(), false)
+        return http.StreamAction.Respond
+    }
+    let off = req.body.off.to_u64()
+    let end = off + req.body.len.to_u64()
+    if off > rx.len || end > rx.len {
+        let err = api_error(400, "invalid_request_error", "invalid_request", "Request body is out of bounds", Option.None)
+        send_error(mut tx, wire, err, date, close, a.cors_header.clone(), false)
+        return http.StreamAction.Respond
+    }
+    let api_kind = if path == "/v1/embeddings" { EMBED_API_OPENAI }
+        else if path == "/api/embed" { EMBED_API_OLLAMA }
+        else { EMBED_API_OLLAMA_LEGACY }
+    let dims = ready_u64(ready, "embedding_dimensions")
+    let parsed = match parse_embedding_request(api_kind, rx[off..end], dims) {
+        .Ok(r) => r,
+        .Err(msg) => {
+            let err = api_error(400, "invalid_request_error", "invalid_request", msg, Option.None)
+            send_error(mut tx, wire, err, date, close, a.cors_header.clone(), false)
+            return http.StreamAction.Respond
+        }
+    }
+    a.seq += 1u64
+    let req_id = "emb-${a.seq}"
+    let line = build_embed_bridge_req(req_id, parsed.texts.view_of(), parsed.truncate)
+    let spec = EmbedPending { kind: api_kind, count: parsed.texts.len(), dimensions: dims, base64: parsed.base64 }
+    let wait = Waiting {
+        conn: id, request_id: req_id, completion_id: "", wire, stream: false, include_usage: false,
+        expect_think: false, embed: .Some(spec), line, extra_lines: [],
+        expires_ms: std.u64.saturating_add(perf_ms(), a.cfg.queue_timeout_ms),
+        date: std.slice.to_vec(date), cors: a.cors_header.clone(),
+    }
+    a.enqueue(move wait, date, close, mut tx)
+}
+
+/// Any malformed row invalidates the batch, including for JSON and legacy clients.
+priv fn embedding_shape_ok(data: std.json.Value, spec: EmbedPending) -> bool {
+    if !data.is_array() || data.len() != spec.count || spec.count == 0u64 { return false }
+    let width = spec.dimensions ?? 0u64
+    for i in 0..data.len() {
+        let .Some(row) = data.at_view(i) else { return false }
+        if !row.is_array() || row.len() == 0u64 { return false }
+        if width == 0u64 { width = row.len() }
+        if row.len() != width { return false }
+        for j in 0..width {
+            let .Some(v) = row.at_view(j) else { return false }
+            let .Some(number) = v.as_f64() else { return false }
+            if !number.to_f32().is_finite() { return false }
+        }
+    }
+    true
+}
+
+priv fn Api.handle_embed_event<E: Engine + ?Discard>(mut a: Api<E>, spec: EmbedPending, line: str) {
+    let doc = try { std.json.decode_value_bytes(std.bytes.of_str(line), 32)? } catch {
+        std.json.Bad { .. } => { a.fail_protocol("invalid embedding event"); return }
+    }
+    let rid = match doc.get_view("request_id") { .Some(rv) => rv.as_str() ?? "", .None => "" }
+    if rid != a.turn.request_id { a.fail_protocol("request_id mismatch in embedding event"); return }
+    let kind = match doc.get_view("type") { .Some(tv) => tv.as_str() ?? "", .None => "" }
+    if kind == "progress" { return }
+    if kind == "error" {
+        let msg = match doc.get_view("message") { .Some(mv) => mv.as_str() ?? "embedding error", .None => "embedding error" }
+        if doc.get_view("invalid_request") is .Some(v) && v.as_bool() == .Some(true) {
+            a.finish_with_error_tail(api_error(400u16, "invalid_request_error", "invalid_request", msg, .None))
+        } else {
+            a.finish_with_error_tail(engine_error(msg))
+        }
+        return
+    }
+    if kind == "cancelled" {
+        a.finish_with_error_tail(api_error(499u16, "invalid_request_error", "cancelled", "Embedding request cancelled", .None))
+        return
+    }
+    if kind != "embeddings" { a.fail_protocol("unexpected embedding event"); return }
+    let .Some(data) = doc.get_view("data") else { a.fail_protocol("missing embeddings data"); return }
+    if !embedding_shape_ok(data, spec) { a.fail_protocol("invalid embedding batch, dimensions or values"); return }
+    let .Some(pv) = doc.get_view("prompt_tokens") else { a.fail_protocol("missing prompt_tokens"); return }
+    let .Some(tokens) = pv.as_u64() else { a.fail_protocol("invalid prompt_tokens"); return }
+    match format_embed_response(spec.kind, a.model_id.clone(), data, tokens, spec.base64) {
+        .Ok(reply) => { a.finish_json(200u16, reply); a.clear_inflight() }
+        .Err(msg) => a.fail_protocol(msg),
+    }
+}
+
+priv fn Api.handle_chat<E: Engine + ?Discard>(
+    mut a: Api<E>,
+    id: http.ConnId,
+    req: http.WireRequest,
+    rx: [u8],
+    date: [u8],
+    close: bool,
+    mut tx: std.bytes.Bytes,
+    wire: WireFormat,
+) -> http.StreamAction {
+    if !ready_bool_default(a.engine.ready_info(), "chat_supported", true) {
+        let err = api_error(400, "invalid_request_error", "unsupported_feature", "This model makes embeddings only; use /v1/embeddings or /api/embed", Option.None)
+        send_error(mut tx, wire, err, date, close, a.cors_header.clone(), false)
+        return http.StreamAction.Respond
+    }
+    if a.active() && a.waiting.len() >= a.cfg.queue_depth {
+        let err = busy_error()
+        send_error(mut tx, wire, err, date, close, a.cors_header.clone(), false)
+        return http.StreamAction.Respond
+    }
+    if a.engine_failed {
+        let err = engine_unavailable_error()
+        send_error(mut tx, wire, err, date, close, a.cors_header.clone(), false)
+        return http.StreamAction.Respond
+    }
+    let off = req.body.off.to_u64()
+    let end = off + req.body.len.to_u64()
+    if off > rx.len || end > rx.len {
+        let err = api_error(400, "invalid_request_error", "invalid_request", "Request body is out of bounds", Option.None)
+        send_error(mut tx, wire, err, date, close, a.cors_header.clone(), false)
+        return http.StreamAction.Respond
+    }
+    let body = rx[off..end]
+    let limits = a.cfg.llm_limits()
+    let omit_thinking = false
+    let chat_body = if wire is WireFormat.OpenAi {
+        ""
+    } else if wire is WireFormat.Anthropic {
+        try {
+            anthropic_request(body, a.model_id.clone(), limits, mut omit_thinking)?
+        } catch {
+            err => {
+                send_error(mut tx, wire, err, date, close, a.cors_header.clone(), false)
+                return http.StreamAction.Respond
+            },
+        }
+    } else if wire is WireFormat.OllamaChat {
+        let tr = try {
+            ollama_chat_to_chat(body, a.model_id.clone(), limits)?
+        } catch {
+            err => {
+                send_error(mut tx, wire, err, date, close, a.cors_header.clone(), false)
+                return http.StreamAction.Respond
+            },
+        }
+        tr.body
+    } else {
+        let maybe = try {
+            ollama_generate_to_chat(body, a.model_id.clone(), limits)?
+        } catch {
+            err => {
+                send_error(mut tx, wire, err, date, close, a.cors_header.clone(), false)
+                return http.StreamAction.Respond
+            },
+        }
+        match maybe {
+            .None => {
+                let loaded = ollama_loaded_body(a.model_id.clone(), a.created)
+                send_body_with_status(mut tx, 200u16, loaded, date, close, a.cors_header.clone(), false)
+                return http.StreamAction.Respond
+            }
+            .Some(tr) => tr.body,
+        }
+    }
+    let parsed = if wire is WireFormat.OpenAi {
+        try {
+            llm_api.parse_for_model(body, limits, .Some(a.model_id.clone()))?
+        } catch {
+            err => {
+                send_error(mut tx, wire, err, date, close, a.cors_header.clone(), false)
+                return http.StreamAction.Respond
+            },
+        }
+    } else {
+        try {
+            llm_api.parse_for_model(std.bytes.of_str(chat_body), limits, .Some(a.model_id.clone()))?
+        } catch {
+            err => {
+                send_error(mut tx, wire, err, date, close, a.cors_header.clone(), false)
+                return http.StreamAction.Respond
+            },
+        }
+    }
+    let (schema, prompt) = try {
+        validate_for_bridge(parsed, a.model_id, a.cfg)?
+        let input = bridge_prompt(parsed, wire)?
+        let active = input.tools is .Some(_)
+        if active && !ready_bool_default(a.engine.ready_info(), "tool_calls_supported", true) {
+            fail unsupported("tools", "the current engine does not support tool calls")
+        }
+        (output_schema(parsed, active)?, input)
+    } catch {
+        err => {
+            send_error(mut tx, wire, err, date, close, a.cors_header.clone(), false)
+            return http.StreamAction.Respond
+        },
+    }
+    let has_imgs = false
+    for mi in 0..parsed.messages.len() {
+        if !parsed.messages[mi].image_urls.is_empty() { has_imgs = true; break }
+    }
+    if has_imgs && !ready_bool(a.engine.ready_info(), "images_supported") {
+        let err = api_error(400, "invalid_request_error", "unsupported_feature", "images are not supported by this text-only engine", .Some("messages"))
+        send_error(mut tx, wire, err, date, close, a.cors_header.clone(), false)
+        return http.StreamAction.Respond
+    }
+    let request_id = a.next_request_id()
+    let completion_id = a.next_completion_id(wire)
+    // The Blood bridge resets its RNG to zero when seed is absent. Draw a
+    // fresh per-request seed, including for single-choice and queued requests.
+    let base_seed = match parsed.seed {
+        .Some(v) => seed_bits(v),
+        .None => std.rand.splitmix_word(a.origin_ms ^ a.created, a.seq),
+    }
+    let line = generate_line_seed(parsed, request_id, a.cfg, .Some(base_seed), prompt)
+    let extra_lines: Vec<(str, str)> = []
+    if parsed.n > 1u64 {
+        for ci in 1..parsed.n {
+            let erid = a.next_request_id()
+            let eline = generate_line_seed(parsed, erid, a.cfg, .Some(base_seed.wrapping_add(ci)), prompt)
+            extra_lines.push((erid, eline))
+        }
+    }
+    // Only infer a preopened thinking block if the engine can use the request.
+    // Explicit reasoning phases and literal opening markers are still recognized.
+    let expect_think = request_expects_thinking(parsed.reasoning_effort, parsed.enable_thinking)
+        && ready_bool_default(a.engine.ready_info(), "reasoning_effort_supported", true)
+    let wait = Waiting {
+        conn: id, request_id, completion_id, wire, stream: parsed.stream, include_usage: parsed.include_usage,
+        max_tokens: parsed.token_limit(a.cfg.default_max_tokens),
+        expect_think, omit_thinking, schema, line, extra_lines, expires_ms: std.u64.saturating_add(perf_ms(), a.cfg.queue_timeout_ms),
+        date: std.slice.to_vec(date), cors: a.cors_header.clone(),
+    }
+    a.enqueue(move wait, date, close, mut tx)
+}
+
+priv fn Api.enqueue<E: Engine + ?Discard>(mut a: Api<E>, move wait: Waiting, date: [u8], close: bool, mut tx: std.bytes.Bytes) -> http.StreamAction {
+    let wire = wait.wire
+    let stream = wait.stream
+    let incremental = stream && wait.schema is .None
+    if wait.line.len + 1u64 > MAX_BRIDGE_LINE_BYTES {
+        let err = api_error(413, "invalid_request_error", "request_too_large", "The rendered request exceeds the engine line limit", Option.Some("messages"))
+        send_error(mut tx, wire, err, date, close, a.cors_header.clone(), false)
+        return http.StreamAction.Respond
+    }
+    if a.active() {
+        a.waiting.push(move wait)
+        tx.push_str(HTTP_PREFIX)
+    } else {
+        a.started_ns = std.perf.now_ns()
+        if !a.engine.submit(wait.line) {
+            a.engine_failed = true
+            let err = engine_error("could not write the request to the local engine")
+            send_error(mut tx, wire, err, date, close, a.cors_header.clone(), false)
+            return http.StreamAction.Respond
+        }
+        if stream { begin_stream_headers(mut tx, wire, date, a.cors_header.clone()) }
+        else { tx.push_str(HTTP_PREFIX) }
+        a.setup_turn(move wait)
+    }
+    http.StreamAction.StartSse {
+        config: http.SseConfig {
+            max_queue_bytes: if incremental { a.cfg.stream_queue_bytes } else { MAX_BRIDGE_LINE_BYTES + 65536u64 },
+            heartbeat_ms: 0u64,
+            write_timeout_ms: 10_000u64,
+        },
+    }
+}
+
+priv fn health_body<E: Engine + ?Discard>(a: Api<E>, path: str) -> (u16, str) {
+    let healthy = !a.engine_failed
+    let busy = a.active()
+    let ready = healthy && !busy
+    let status = if path == "/health" || ready { 200u16 } else { 503u16 }
+    let out = "{\"status\":\""
+    if path == "/health" { out.push("ok") } else if ready { out.push("ready") } else { out.push("unavailable") }
+    out.push("\",\"ready\":")
+    if ready { out.push("true") } else { out.push("false") }
+    out.push(",\"busy\":")
+    if busy { out.push("true") } else { out.push("false") }
+    out.push(",\"waiting\":")
+    std.text.push_u64(mut out, a.waiting.len())
+    out.push(",\"bridge_healthy\":")
+    if healthy { out.push("true") } else { out.push("false") }
+    out.push("}")
+    (status, out)
+}
+
+impl<E: Engine + ?Discard> http.StreamHandler for Api<E> {
+    fn check_head(mut h: Self, head: http.RequestHead, rx: [u8], date: [u8], mut tx: std.bytes.Bytes) -> bool {
+        true
+    }
+
+    fn handle(
+        mut h: Self,
+        id: http.ConnId,
+        req: http.WireRequest,
+        rx: [u8],
+        date: [u8],
+        close: bool,
+        mut tx: std.bytes.Bytes,
+    ) -> http.StreamAction {
+        let path = http.path(rx, req.head)
+        let method = req.head.method
+        let wire = wire_format_for_path(path)
+        let host = singleton_header(rx, req.head, "Host") ?? ""
+        if host.is_empty() || (h.token.is_empty() && !loopback_authority(host)) {
+            let err = api_error(403, "permission_error", "host_not_allowed", "Host is not allowed", .None)
+            send_error(mut tx, wire, err, date, close, "Vary: Origin\r\n", false)
+            return http.StreamAction.Respond
+        }
+        let origin_opt = singleton_header(rx, req.head, "Origin")
+        let cors = "Vary: Origin\r\n"
+        if origin_opt is .Some(origin) {
+            if !origin_allowed(origin) {
+                let err = api_error(403, "permission_error", "origin_not_allowed", "Origin is not allowed", Option.None)
+                send_error(mut tx, wire, err, date, close, "Vary: Origin\r\n", false)
+                return http.StreamAction.Respond
+            }
+            cors.push("Access-Control-Allow-Origin: ")
+            cors.push(origin.clone())
+            cors.push("\r\n")
+        }
+        h.cors_header = cors.clone()
+        if method == http.Method.Options {
+            if !route_known(path) {
+                let err = llm_api.Error.not_found()
+                send_error(mut tx, wire, err, date, close, cors.clone(), false)
+                return http.StreamAction.Respond
+            }
+            if header_value(rx, req.head, "Access-Control-Request-Method") is .Some(m) {
+                if m != "GET" && m != "POST" {
+                    let err = api_error(400, "invalid_request_error", "invalid_preflight", "Unsupported preflight request", Option.None)
+                    send_error(mut tx, wire, err, date, close, cors.clone(), false)
+                    return http.StreamAction.Respond
+                }
+            }
+            if header_value(rx, req.head, "Access-Control-Request-Headers") is .Some(headers) {
+                let allowed_headers: [str; 6] = [
+                    "authorization", "content-type", "x-api-key", "anthropic-version",
+                    "anthropic-beta", "anthropic-dangerous-direct-browser-access",
+                ]
+                let parts = headers.split(",")
+                for part in parts {
+                    let name = part.trim().clone()
+                    if name.len() == 0u64 { continue }
+                    let ok = false
+                    for i in 0..allowed_headers.len() {
+                        if allowed_headers[i].eq_ignore_ascii_case(name) { ok = true }
+                    }
+                    if !ok {
+                        let err = api_error(400, "invalid_request_error", "invalid_preflight", "Unsupported preflight request", Option.None)
+                        send_error(mut tx, wire, err, date, close, cors.clone(), false)
+                        return http.StreamAction.Respond
+                    }
+                }
+            }
+            let extra = cors.clone()
+            extra.push("Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n")
+            extra.push("Access-Control-Allow-Headers: authorization, content-type, x-api-key, anthropic-version, anthropic-beta, anthropic-dangerous-direct-browser-access\r\n")
+            write_empty_full(mut tx, 204u16, date, close, extra)
+            return http.StreamAction.Respond
+        }
+        let auth = singleton_header(rx, req.head, "Authorization")
+        let api_key = singleton_header(rx, req.head, "x-api-key")
+        if !h.token.is_empty() && !credentials_ok(auth, api_key, h.token) {
+            let err = auth_error()
+            send_error(mut tx, wire, err, date, close, cors.clone(), true)
+            return http.StreamAction.Respond
+        }
+        if (method == http.Method.Get || method == http.Method.Head) && path == "/" {
+            if method == http.Method.Head {
+                let r: http.ResponseWriter = http.begin_response(mut tx, 200u16, date)
+                http.push_header_lines(mut tx, r, cors.clone())
+                http.push_header_lines(mut tx, r, "Content-Type: text/plain; charset=utf-8\r\n")
+                if close { let _ = http.push_header(mut tx, r, "Connection", "close") }
+                http.finish_headers(mut tx, move r)
+            } else {
+                write_text_full(mut tx, 200u16, "MLXL3 is running", date, close, cors.clone())
+            }
+            return http.StreamAction.Respond
+        }
+        if method == http.Method.Get && (path == "/health" || path == "/ready") {
+            let (status, body) = health_body(h, path)
+            send_body_with_status(mut tx, status, body, date, close, cors.clone(), false)
+            return http.StreamAction.Respond
+        }
+        if is_get_path(path) && method != http.Method.Get {
+            let err = llm_api.Error.method_not_allowed()
+            send_error(mut tx, wire, err, date, close, cors.clone(), false)
+            return http.StreamAction.Respond
+        }
+        if is_post_path(path) && method != http.Method.Post {
+            let err = llm_api.Error.method_not_allowed()
+            send_error(mut tx, wire, err, date, close, cors.clone(), false)
+            return http.StreamAction.Respond
+        }
+        if method == http.Method.Get {
+            if path == "/v1/capabilities" {
+                let reply = capabilities_body(h.model_id.clone(), h.engine.ready_info(), h.cfg.queue_depth)
+                send_body_with_status(mut tx, 200u16, reply, date, close, cors.clone(), false)
+                return http.StreamAction.Respond
+            }
+            if path == "/v1/models" {
+                let models: Vec<llm_api.Model> = []
+                models.push(llm_api.Model.new(h.model_id.clone(), h.created, "trellis-blood"))
+                let reply = llm_api.models_json(models)
+                send_body_with_status(mut tx, 200u16, reply, date, close, cors.clone(), false)
+                return http.StreamAction.Respond
+            }
+            if path.starts_with("/v1/models/") {
+                let prefix_len: u64 = 11u64
+                let id = path[prefix_len..].clone()
+                if id == h.model_id {
+                    let model = llm_api.Model.new(h.model_id.clone(), h.created, "trellis-blood")
+                    send_body_with_status(mut tx, 200u16, model.json(), date, close, cors.clone(), false)
+                } else {
+                    let err = llm_api.Error.not_found()
+                    send_error(mut tx, wire, err, date, close, cors.clone(), false)
+                }
+                return http.StreamAction.Respond
+            }
+            if path == "/api/version" {
+                let reply = version_body(h.engine.ready_info())
+                send_body_with_status(mut tx, 200u16, reply, date, close, cors.clone(), false)
+                return http.StreamAction.Respond
+            }
+            if path == "/api/tags" {
+                let reply = list_body(h.model_id.clone(), true, false)
+                send_body_with_status(mut tx, 200u16, reply, date, close, cors.clone(), false)
+                return http.StreamAction.Respond
+            }
+            if path == "/api/ps" {
+                let reply = list_body(h.model_id.clone(), true, true)
+                send_body_with_status(mut tx, 200u16, reply, date, close, cors.clone(), false)
+                return http.StreamAction.Respond
+            }
+            let err = llm_api.Error.not_found()
+            send_error(mut tx, wire, err, date, close, cors.clone(), false)
+            return http.StreamAction.Respond
+        }
+        if method == http.Method.Post {
+            if is_embedding_path(path) {
+                return h.handle_embeddings(id, path, req, rx, date, close, mut tx, wire)
+            }
+            if path == "/api/show" {
+                let off = req.body.off.to_u64()
+                let end = off + req.body.len.to_u64()
+                if off > rx.len || end > rx.len {
+                    let err = api_error(400, "invalid_request_error", "invalid_request", "Request body is out of bounds", Option.None)
+                    send_error(mut tx, wire, err, date, close, cors.clone(), false)
+                    return http.StreamAction.Respond
+                }
+                let body = rx[off..end]
+                let valid = try {
+                    if body.len == 0 { false } else {
+                        let v = std.json.decode_value_bytes(body, 16)?
+                        v.is_object()
+                    }
+                } catch {
+                    std.json.Bad { .. } => false,
+                }
+                if !valid {
+                    let err = api_error(400, "invalid_request_error", "invalid_json", "Request body must be a JSON object", Option.None)
+                    send_error(mut tx, wire, err, date, close, cors.clone(), false)
+                    return http.StreamAction.Respond
+                }
+                let reply = show_body(h.model_id.clone(), h.engine.ready_info())
+                send_body_with_status(mut tx, 200u16, reply, date, close, cors.clone(), false)
+                return http.StreamAction.Respond
+            }
+            if path == "/v1/chat/completions" {
+                return h.handle_chat(id, req, rx, date, close, mut tx, WireFormat.OpenAi)
+            }
+            if path == "/v1/messages" {
+                return h.handle_chat(id, req, rx, date, close, mut tx, WireFormat.Anthropic)
+            }
+            if path == "/api/chat" {
+                return h.handle_chat(id, req, rx, date, close, mut tx, WireFormat.OllamaChat)
+            }
+            if path == "/api/generate" {
+                return h.handle_chat(id, req, rx, date, close, mut tx, WireFormat.OllamaGenerate)
+            }
+        }
+        let err = llm_api.Error.not_found()
+        send_error(mut tx, wire, err, date, close, cors.clone(), false)
+        http.StreamAction.Respond
+    }
+
+    fn on_stream_close(mut h: Self, id: http.ConnId, reason: http.StreamCloseReason) {
+        let _ = reason
+        h.stream_closed(id)
+    }
+
+    fn on_upgrade_detach(mut h: Self, move detached: http.DetachedConn) {
+        // This server never returns UpgradeDetach; consume defensively without touching sockets.
+        let (_id, _fd, _buffered) = http.DetachedConn.into_raw(move detached)
+    }
+}
+
+/// Whether the resident engine has failed and is awaiting restart.
+pub fn Api.is_failed<E: Engine + ?Discard>(a: Api<E>) -> bool {
+    a.engine_failed
+}
+
+/// Swap in a freshly spawned engine after failure, clearing failed/inflight state.
+pub fn Api.replace_engine<E: Engine + ?Discard>(move a: Api<E>, move next: E) -> (Api<E>, E) {
+    let Api {
+        engine: old,
+        token,
+        model_id,
+        waiting,
+        active_date,
+        active_cors,
+        origin_ms,
+        tool_scope,
+        created,
+        cfg,
+        seq,
+        has_inflight: _,
+        deadline_ms: _,
+        started_ns: _,
+        turn_end_ms: _,
+        turn,
+        streaming: _,
+        conn_alive: _,
+        conn_id,
+        frames,
+        engine_failed: _,
+        cancel_requested: _,
+        wire,
+        cors_header,
+        multi_extra,
+        multi_choices,
+        multi_usage: _,
+    } = move a
+    let out = Api {
+        engine: move next,
+        token,
+        model_id,
+        waiting,
+        active_date,
+        active_cors,
+        origin_ms,
+        tool_scope,
+        created,
+        cfg,
+        seq,
+        has_inflight: false,
+        deadline_ms: 0u64,
+        started_ns: 0u64,
+        turn_end_ms: 0u64,
+        turn,
+        streaming: false,
+        conn_alive: false,
+        conn_id,
+        frames,
+        engine_failed: false,
+        cancel_requested: false,
+        wire,
+        cors_header,
+        multi_extra,
+        multi_choices,
+        multi_usage: llm_api.Usage.new(0u64, 0u64),
+    }
+    (out, old)
+}
+
+/// Tear down the resident child process after the reactor and listener are closed.
+pub fn Api.shutdown(move a: Api<ChildEngine>) needs { std.sys.Process } {
+    let Api { engine, .. } = move a
+    engine.shutdown()
+}

@@ -1,0 +1,221 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  merge_group:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Superseded PR builds can stop. Each merge into main keeps its own result.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+    working-directory: trellis
+
+env:
+  PYTHONDONTWRITEBYTECODE: "1"
+  BLOOD_NO_VERDICT_CACHE: "1"
+
+jobs:
+  quality:
+    name: Workflows, shell and Python syntax
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: trellis
+          persist-credentials: false
+      - name: Validate GitHub Actions with actionlint 1.7.12
+        run: |
+          file="$RUNNER_TEMP/actionlint.tar.gz"
+          curl -fsSL --retry 3 --max-time 60 -o "$file" \
+            https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
+          echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  $file" | sha256sum -c -
+          tar -xzf "$file" -C "$RUNNER_TEMP" actionlint
+          "$RUNNER_TEMP/actionlint" .github/workflows/*.yml
+      - name: Check shell scripts and compile tracked Python
+        run: |
+          shellcheck tools/ci/*.sh tools/build/*.sh tools/proofs/*.sh desktop/packaging/*.sh
+          git ls-files -z '*.py' | xargs -0 python3 -m py_compile
+
+  host:
+    name: Desktop, server and native integrations
+    runs-on: macos-15
+    timeout-minutes: 18
+    steps:
+      - *checkout
+      - &python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13.9"
+      - &compiler
+        name: Verify the Blood compiler and workspace versions
+        run: bash tools/ci/install_blood.sh
+      - name: Verify the vendored API against its locked source
+        run: |
+          bash tools/build/checkout_blood.sh "$GITHUB_WORKSPACE" server
+          make -C server verify-vendor
+      - &packages
+        name: Resolve both workspaces and check frozen lockfiles
+        run: |
+          for project in desktop server; do
+            (cd "$project" && blood pkg fetch && blood load . && blood check --frozen)
+          done
+          git diff --exit-code -- desktop/package.lock server/package.lock
+      - name: Run server and desktop suites with memory guards
+        run: |
+          python3 -B tools/build/ci_suite.py server --guard
+          python3 -B tools/build/ci_suite.py desktop app/ --guard
+      - name: Exercise imports, transport, tool recovery and updates under ASan and UBSan
+        run: |
+          for mode in --asan --ubsan; do
+            python3 -B tools/build/ci_suite.py desktop app/updater app/store/adoption_tests.blood \
+              app/engine/protocol_tests.blood app/engine/transport_tests.blood \
+              app/agent/agent_read_failure_tests.blood app/agent/agent_window_tests.blood \
+              app/agent/agent_repair_tests.blood app/engine/agent_recovery_tests.blood \
+              app/engine/agent_continuation_tests.blood "$mode"
+          done
+      - name: Run packaging, fixture and benchmark tests
+        run: |
+          for suite in desktop/packaging tools/build tools/reference tools/metrics \
+              tools/inference tools/inference/bridge tools/inference/models; do
+            python3 -B tools/build/ci_suite.py python "$suite"
+          done
+      - name: Test capture and audio permissions with simulated devices
+        run: |
+          cd desktop
+          flags=(-std=c23 -Wall -Wextra -Werror -fobjc-arc "-fsanitize=address,undefined" -framework AppKit -framework WebKit)
+          clang "${flags[@]}" packaging/check_capture.m -o "$RUNNER_TEMP/check_capture"
+          "$RUNNER_TEMP/check_capture"
+          clang "${flags[@]}" -Wno-nullability-completeness -framework Carbon -framework PDFKit \
+            -framework UserNotifications -framework Vision -framework UniformTypeIdentifiers \
+            packaging/check_audio.m -o "$RUNNER_TEMP/check_audio"
+          nm -u "$RUNNER_TEMP/check_audio" > "$RUNNER_TEMP/audio-imports"
+          if grep -E 'SFSpeech|AVCaptureDevice|AVAudioEngine|AVMediaTypeAudio' "$RUNNER_TEMP/audio-imports"; then exit 1; fi
+          "$RUNNER_TEMP/check_audio"
+      - name: Test local downloads and AppKit, PDFKit and WebKit interactions
+        run: |
+          sh desktop/packaging/check_download.sh
+          LFM3_GPU_LOCK="$RUNNER_TEMP/trellis-gpu.lock" python3 -B desktop/packaging/check_native.py
+          git diff --exit-code
+
+  engine:
+    name: Engine, Metal host and fault injection
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - *checkout
+      - *python
+      - *compiler
+      - name: Fetch locked engine packages
+        run: bash tools/build/checkout_blood.sh "$GITHUB_WORKSPACE" engine
+      - name: Run engine tests in a fresh release workspace
+        run: python3 -B tools/build/ci_suite.py engine
+      - name: Exercise encoder lifetimes and build the diagnostic engine
+        run: |
+          clang -std=c17 -Wall -Wextra -Werror -Wno-error=deprecated-declarations -fobjc-arc \
+            -fsanitize=address,undefined -framework Foundation -framework Metal \
+            tools/build/check_metal_scope.m engine/patches/metal/shim/metal_shim.m -o "$RUNNER_TEMP/check_metal_scope"
+          "$RUNNER_TEMP/check_metal_scope"
+          python3 -B tools/inference/bench_metal.py build "$RUNNER_TEMP/diagnostic" --blood "$BLOOD"
+      - name: Check Qwen4 MTP ownership under allocation and read failures
+        run: python3 -B tools/proofs/qwen_mtp/verify_ownership.py
+
+  symbolic:
+    name: Python contracts and Z3 ranking
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - *checkout
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12.16"
+      - name: Test proof failures and incomplete reports
+        run: python3 -B tools/build/ci_suite.py python tools/proofs
+      - name: Install pinned CrossHair and Z3 wheels
+        run: |
+          python3 -m venv "$RUNNER_TEMP/symbolic"
+          "$RUNNER_TEMP/symbolic/bin/python" -m pip install --only-binary=:all: --require-hashes -r tools/ci/proof-python.txt
+          "$RUNNER_TEMP/symbolic/bin/python" -m pip check
+          echo "$RUNNER_TEMP/symbolic/bin" >> "$GITHUB_PATH"
+      - name: Require each symbolic contract and score-order property
+        run: |
+          export PYTHONPATH="$PWD/tools/build:$PWD/tools/proofs:$PWD/tools/inference"
+          python3 -B tools/proofs/check_results.py symbolic
+
+  proofs:
+    name: Bounded checks and CPU oracles
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - *checkout
+      - *python
+      - name: Verify CBMC 6.11.0 and MiniSat
+        run: bash tools/ci/install_cbmc.sh
+      - name: Check every registered harness and require its coverage witnesses
+        run: python3 -B tools/proofs/check_results.py bounded
+
+  bundle:
+    name: Signed app, DMG and end-to-end CLI
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - *checkout
+      - *python
+      - *compiler
+      - name: Fetch pinned packages and verify app resources
+        run: bash tools/build/checkout_blood.sh "$GITHUB_WORKSPACE" all
+      - *packages
+      - name: Build, sign and audit the application
+        run: |
+          python3 -m venv "$RUNNER_TEMP/font-tools"
+          "$RUNNER_TEMP/font-tools/bin/python" -m pip install --only-binary=:all: --require-hashes -r tools/ci/fonts-macos.txt
+          make -C desktop bundle audit PYTHON="$RUNNER_TEMP/font-tools/bin/python"
+          codesign --verify --deep --strict "desktop/dist/Trellis Blood.app"
+          echo "TRELLIS_BIN=$PWD/desktop/dist/Trellis Blood.app/Contents/MacOS" >> "$GITHUB_ENV"
+      - name: Mount a disposable DMG and compare the signed executables
+        run: |
+          SIGN_IDENTITY=- bash desktop/packaging/build_dmg.sh
+          bash tools/ci/check_dmg.sh
+      - name: Check both registries and native quantization
+        run: |
+          python3 -B tools/cli/test_parity_cli.py "$TRELLIS_BIN/lfm3_blood"
+          python3 -B tools/cli/test_parity_cli.py "$TRELLIS_BIN/trellis"
+          python3 -B tools/cli/test_quantize_cli.py "$TRELLIS_BIN/lfm3_blood" "$TRELLIS_BIN/trellis"
+      - name: Check HTTP streaming, caching, cancellation and shutdown
+        run: |
+          python3 -B tools/cli/test_serve.py "$TRELLIS_BIN/lfm3_blood" "$TRELLIS_BIN/trellis-server" "$TRELLIS_BIN/trellis"
+          python3 -B tools/inference/api/check_local_api.py
+          python3 -B tools/inference/stress_api.py --server "$TRELLIS_BIN/trellis-server" \
+            --cache-check --requests 36 --output "$RUNNER_TEMP/api.jsonl"
+      - name: Check application and engine updates, relaunch and rollback
+        run: |
+          python3 -B desktop/packaging/check_updater_launch.py "$TRELLIS_BIN/lfm3_blood"
+          git diff --exit-code
+
+  required:
+    name: Trellis CI
+    if: always()
+    needs: [quality, host, engine, proofs, symbolic, bundle]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    defaults:
+      run:
+        working-directory: .
+    steps:
+      - name: Require every job to have succeeded
+        env:
+          OUTCOMES: ${{ toJSON(needs) }}
+        run: |
+          jq -r 'to_entries[] | "- \(.key) — \(.value.result)"' <<< "$OUTCOMES" >> "$GITHUB_STEP_SUMMARY"
+          jq -e 'length > 0 and all(.[]; .result == "success")' <<< "$OUTCOMES"

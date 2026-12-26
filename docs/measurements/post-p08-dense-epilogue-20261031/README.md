@@ -26,7 +26,7 @@ compteur intergroupe, readback, eval ou synchronize ajouté. Le vieux
 `FUSE_OUTPUT` NT8/split1 n’est pas activé. Le scale stock vaut `0x3db504f3`.
 
 HEAD `7978fceac30d991a8c06d72114fc932b2443f555` modifié localement ; état
-préexistant préservé. [Sauvegardes](before/identity.json), [diff candidat](candidate.patch),
+préexistant préservé. [Sauvegardes](before/identity.json), [diff candidat](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/docs/measurements/post-p08-dense-epilogue-20261031/candidate.patch),
 [identité v1 et commandes](build-identity.json). Sources primaires MLX 0.32.2
 épinglées dans le dossier historique ; modèle
 `Qwen3.8-Flash-Next-exl3-205-65c89531`, Apple M5, macOS 27.2, MLX 0.32.2.
@@ -171,7 +171,7 @@ Les refus préflight de métadonnées/goldens restent archivés ; aucun PID mod�
 n’a démarré sur ces échecs. Le [préflight final](prepared/final-preflight.json)
 valide les 18 plans ; cette validation de plans n’est pas une mesure bridge.
 
-L’amendement S32 ajoute le [runner dédié](bounded-gpu-runner.py), sans changer
+L’amendement S32 ajoute le [runner dédié](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/docs/measurements/post-p08-dense-epilogue-20261031/bounded-gpu-runner.py), sans changer
 le superviseur partagé : **48 tests CPU passés**, limites inclusives 0/32 Mio,
 refus de 32 Mio+1, types/reset/Swapin, ancre altérée, baseline conservée entre
 commandes, dépassement enregistré avant rejet et snapshots finaux. Le vrai

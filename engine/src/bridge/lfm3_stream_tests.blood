@@ -1,0 +1,184 @@
+namespace lfm3
+
+priv fn lfm3_test_markers() -> Lfm3ThinkIds {
+    Lfm3ThinkIds { open: .Some(8u32), close: .Some(9u32) }
+}
+
+test "LFM3 channels require added ids regardless of the special flag" {
+    let model = r#"{"type":"BPE","vocab":{"A":0,"<think>":8,"</think>":9},"merges":[]}"#
+    for field in ["true", "false"] {
+        let json = "{\"version\":\"1.0\",\"model\":$model,\"added_tokens\":[{\"id\":8,\"content\":\"<think>\",\"special\":$field},{\"id\":9,\"content\":\"</think>\",\"special\":$field}]}"
+        let raw = std.bytes.of_str(json)
+        let (tok, ids) = lfm3_parse_tokenizer(raw.view_of())?
+        assert ids.supported() && ids.open == .Some(8u32) && ids.close == .Some(9u32)
+        assert tok.is_special(9u32) == (field == "true")
+        let feed = tokenizers.Decoder.new()
+        let ch = lfm3_channels(ids, render_prompt("A")?, false, false)?
+        let tokens = tok.encode("<think>A</think>A")?
+        let thought = ""
+        let answer = ""
+        for id in tokens {
+            let (hidden, text) = ch.fragment(.Some(id), feed.push(tok, id)?, false)
+            if hidden { thought.push(text) } else { answer.push(text) }
+        }
+        assert thought == "A" && answer == "A"
+    }
+    let plain = std.bytes.of_str("{\"version\":\"1.0\",\"model\":$model}")
+    let (tok, ids) = lfm3_parse_tokenizer(plain.view_of())?
+    assert tok.token_to_id("</think>") == .Some(9u32)
+    assert !ids.supported() && ids.open is .None && ids.close is .None
+    let blocked = try {
+        let _ = lfm3_channels(ids, "assistant\n<think>", false, false)?
+        false
+    } catch { CliError { .. } => true }
+    assert blocked
+}
+
+test "LFM3 channels render a real open block only for requested unconstrained reasoning" {
+    let messages = r#"[{"role":"user","content":"salut tu vas bien ?"}]"#
+    let closed = render_prompt("salut tu vas bien ?")?
+    let open = "<|startoftext|><|im_start|>user\nsalut tu vas bien ?<|im_end|>\n<|im_start|>assistant\n<think>"
+    for effort in ["minimal", "low", "medium", "high", "xhigh", "max"] {
+        let req = std.json.Value.parse("{\"messages\":$messages,\"reasoning_effort\":\"$effort\"}")?
+        assert render_request(req)? == open
+        for format in ["json_object", "json_schema"] {
+            let json = std.json.Value.parse("{\"messages\":$messages,\"reasoning_effort\":\"$effort\",\"response_format\":{\"type\":\"$format\"}}")?
+            assert render_request(json)? == closed
+        }
+    }
+    for value in ["null", "\"none\"", "\"off\"", "\"default\""] {
+        let req = std.json.Value.parse("{\"messages\":$messages,\"reasoning_effort\":$value}")?
+        assert render_request(req)? == closed
+    }
+    for value in ["false", "\"very\"", "1"] {
+        let req = std.json.Value.parse("{\"messages\":$messages,\"reasoning_effort\":$value}")?
+        let bad = try { let _ = render_request(req)?; false } catch { CliError { .. } => true }
+        assert bad
+    }
+    let raw = std.json.Value.parse(r#"{"rendered_prompt":"exact\n<think>\n","reasoning_effort":"none"}"#)?
+    assert render_request(raw)? == "exact\n<think>\n"
+    let req = std.json.Value.parse("{\"messages\":$messages,\"reasoning_effort\":\"high\",\"max_tokens\":512}")?
+    assert turn_options(req, 2048)?.limit == 512
+}
+
+test "LFM3 channels stop before counting or emitting a repeated close at any temperature" {
+    let response = "Salut ! Je vais bien, merci de demander. Comment puis-je t’aider aujourd’hui ?"
+    for temp in ["0", "0.8"] {
+        let opts = turn_options(std.json.Value.parse("{\"temperature\":$temp,\"top_k\":2,\"max_tokens\":32}")?, 64)?
+        let rng = TargetDraw.new(opts)
+        let ids = lfm3_test_markers()
+        let ch = lfm3_channels(ids, render_prompt("salut tu vas bien ?")?, false, false)?
+        let emitted = Vec.new<u32>()
+        let budget = make_budget(10, opts.limit, 64)?
+        let answer = ""
+        for expected in [17u32, 9u32, 17u32] {
+            let id = if opts.sampling_options.temperature > 0.0f32 {
+                sample_ranked_token([expected, 1u32], [100.0f32, -100.0f32], mut rng)?
+            } else { expected }
+            if !ch.accept(id, mut budget, mut emitted)? { break }
+            let (thinking, text) = ch.fragment(.Some(id), if id == 9 { "</think>" } else { response }, false)
+            assert !thinking
+            answer.push(text)
+        }
+        assert answer == response && ch.stopped && budget.count() == 1
+        assert bridge_token_hash(emitted.view_of()) == bridge_token_hash([17u32])
+    }
+}
+
+test "LFM3 channels preserve literal XML, ordinary tokens, tool arguments and constrained JSON" {
+    let ids = lfm3_test_markers()
+    let prompt = render_prompt("Explique </think>")?
+    let literal = lfm3_channels(ids, prompt, false, false)?
+    let normal = lfm3_channels(ids, render_prompt("bonjour")?, false, false)?
+    let json = lfm3_channels(ids, prompt, false, true)?
+    let tools = lfm3_channels(ids, prompt, true, false)?
+    assert !literal.stop_orphan && !tools.stop_orphan && !json.stop_orphan && normal.stop_orphan
+    assert literal.fragment(.Some(8u32), "<think>", false).1 == "<think>"
+    assert literal.fragment(.Some(9u32), "</think>", false).1 == "</think>"
+    assert json.fragment(.Some(8u32), "<think>", false).1 == "<think>"
+    let example = "Exemple XML </think> et <think>."
+    for i in 0..example.len() + 1 {
+        let a = normal.fragment(.Some(2u32), example[0..i], false)
+        let b = normal.fragment(.Some(3u32), example[i..], false)
+        assert !a.0 && !b.0 && "${a.1}${b.1}" == example
+    }
+    let xml = ToolStreamFilter.new(true, "lfm3")
+    let open = "<tool_call>\n<function=echo>\n<parameter=text>\n"
+    let end = "\n</parameter>\n</function>\n</tool_call>"
+    assert xml.feed(open).is_empty() && xml.suppressing
+    let arg = tools.fragment(.Some(8u32), "<think>", xml.suppressing)
+    assert !arg.0 && !tools.thinking && arg.1 == "<think>"
+    assert xml.feed(arg.1).is_empty() && xml.feed(end).is_empty()
+    let (calls, text) = parse_tool_calls_for_arch("lfm3", "$open${arg.1}$end")
+    assert calls.len() == 1 && calls[0].arguments_json.contains("<think>") && text.is_empty()
+    let continued = render_prompt("bonjour")?
+    continued.push("continued")
+    let cont = lfm3_channels(ids, continued, false, false)?
+    assert !cont.stop_orphan
+}
+
+test "LFM3 channels route implicit thinking and preserve an unfinished thought across the budget boundary" {
+    let ids = lfm3_test_markers()
+    let ch = lfm3_channels(ids, "assistant\n<think>\n", false, false)?
+    assert ch.thinking && !ch.stop_orphan
+    let partial = ch.fragment(.Some(3u32), "À vérifier", false)
+    assert partial.0 && partial.1 == "À vérifier"
+    let tail = ch.fragment(.None, "", false)
+    assert tail.0 && tail.1.is_empty() && !ch.answer_written
+    let ch2 = lfm3_channels(ids, "assistant\n<think>", true, false)?
+    let start = ch2.fragment(.Some(3u32), "Analyse", false)
+    assert start.0 && start.1 == "Analyse"
+    let close = ch2.fragment(.Some(9u32), "�</think>", false)
+    assert close.0 && close.1 == "�" && !ch2.thinking
+    assert ch2.fragment(.Some(3u32), "\r", false).1.is_empty()
+    let text = ch2.fragment(.Some(3u32), "\nRéponse", false)
+    assert !text.0 && text.1 == "Réponse" && ch2.answer_written
+    assert ch2.fragment(.Some(3u32), "\nSuite", false).1 == "\nSuite"
+    assert ch2.fragment(.Some(8u32), "<think>", false).1.is_empty()
+    assert ch2.fragment(.Some(3u32), "\r", false).1.is_empty()
+    let finish = ch2.fragment(.None, "", false)
+    assert finish.0 && finish.1 == "\r"
+}
+
+test "LFM3 channels exhaust stop decisions on answer state, prompt and control class" {
+    for active in [false, true] {
+        for thought in [false, true] {
+            for written in [false, true] {
+                for id in [8u32, 9u32, 10u32, CLI_EOS_ID] {
+                    let ch = Lfm3Channels { ids: lfm3_test_markers(), stop_orphan: active, thinking: thought, answer_written: written }
+                    let b = make_budget(1, 2, 3)?
+                    let tokens = Vec.new<u32>()
+                    let more = ch.accept(id, mut b, mut tokens)?
+                    let orphan = active && !thought && written && id == 9
+                    assert ch.stopped == orphan
+                    assert more == (!orphan && id != CLI_EOS_ID)
+                    assert tokens.len() == b.count() && b.count() == (if orphan { 0u64 } else { 1u64 })
+                }
+            }
+        }
+    }
+}
+
+test "LFM3 channels exhaust DFlash stops through width 15 with sampled and greedy targets" {
+    let settings = turn_options(std.json.Value.parse(r#"{"temperature":0.8,"top_k":8,"seed":42}"#)?, 64)?
+    let base = TargetDraw.new(settings)
+    for n in 1..MAX_DRAFT_WIDTH + 2 {
+        for cursor in 1..n + 1 {
+            for sampled in [false, true] {
+                let rng = base
+                let sequential = base
+                if sampled {
+                    for i in 0..n {
+                        let _ = target_uniform(mut rng)
+                        if i < cursor { let _ = target_uniform(mut sequential) }
+                    }
+                }
+                let counters = DraftCounters { blocks: 2, proposed: 5 + n - 1, accepted: 3 + n - 1 }
+                let reusable = lfm3_finish_pending(mut counters, true, cursor, n, sampled, base, mut rng)
+                assert reusable == (cursor == n)
+                assert counters.blocks == 2 && counters.proposed == 4 + n && counters.accepted == 2 + cursor
+                assert rng.random == sequential.random
+            }
+        }
+    }
+}

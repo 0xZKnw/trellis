@@ -1,0 +1,603 @@
+/// Muse-Glimmer 1.5 30B. FP16 KV (2048-token window on the 39 sliding
+/// layers, incremental growth on 13 global layers) with online softmax up to 1 Mi,
+/// cross-turn prefix reuse and batched prefill (MUSE_BATCH=64).
+namespace lfm3
+
+const MUSE_BATCH: u64 = 64
+const MUSE_SLIDING_WINDOW: u64 = 2048
+// The entire chunk is written before any query reads the prefix. Keep
+// window - 1 previous rows and the entire incoming chunk in separate slots.
+const MUSE_RING_ROWS: u64 = MUSE_SLIDING_WINDOW - 1 + MUSE_BATCH
+const MUSE_LIMIT: u64 = 1_048_576
+const MUSE_VOCAB: u64 = 202048
+const MUSE_ROOT: str = "model.language_model"
+
+priv const MUSE_MSL: str = """
+#include <metal_stdlib>
+using namespace metal;
+inline float bf(ushort u) { return as_type<float>(uint(u)<<16u); }
+
+// One threadgroup per vector. 0 = embedding, 1 = centered pre-norm,
+// 2 = centered post-norm + residual, 3 = ordinary final RMSNorm.
+kernel void muse_norm(device const float *x [[buffer(0)]], device const ushort *w [[buffer(1)]],
+                      device float *y [[buffer(2)]], constant uint &mode [[buffer(3)]],
+                      uint row [[threadgroup_position_in_grid]], uint i [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                      uint sg [[simdgroup_index_in_threadgroup]]) {
+    x+=row*6656u; y+=row*6656u;
+    if(mode==0) w+=row*6656u;
+    threadgroup float part[8];
+    float sum=0;
+    for(uint j=i;j<6656;j+=256) {
+        float a=mode==0?bf(w[j]):x[j];
+        sum+=a*a;
+    }
+    sum=simd_sum(sum);
+    if(!lane) part[sg]=sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float r=rsqrt(simd_sum(lane<8?part[lane]:0.f)/6656.f+(mode==2?1e-8f:1e-5f));
+    for(uint j=i;j<6656;j+=256) {
+        float a=mode==0?bf(w[j]):x[j];
+        float scale=mode==0?1.f:bf(w[j])+(mode==3?0.f:1.f);
+        y[j]=(mode==2?y[j]:0.f)+a*r*scale;
+    }
+}
+
+// One SIMD group per head; sliding layers use split-half RoPE and a 2048-token
+// window. The ring also holds the rest of the in-flight chunk.
+// Global layers (13 of 52) have no positional rotation. FP16 KV.
+kernel void muse_qk(device float *q [[buffer(0)]], device const float *k [[buffer(1)]],
+                    device const float *v [[buffer(2)]], device half *kv [[buffer(3)]],
+                    constant uint2 &p [[buffer(4)]], uint2 group [[threadgroup_position_in_grid]],
+                    uint i [[thread_index_in_simdgroup]]) {
+    uint h=group.x, row=group.y, pos=p.x+row;
+    q+=row*4096; k+=row*256; v+=row*256;
+    uint a=(h%32u)*128u+i;
+    device const float *src=h<32?q:k;
+    float4 z=float4(src[a],src[a+32],src[a+64],src[a+96]);
+    z*=rsqrt(simd_sum(dot(z,z))/128.f+1e-5f)*(h<32?3.87f:1.f);
+    if(p.y!=0) {
+        float2 ang=float(pos)*pow(float2(500000.f),-float2(i,i+32u)/64.f);
+        float2 c=cos(ang),s=sin(ang);
+        z=float4(z.xy*c-z.zw*s,z.zw*c+z.xy*s);
+    }
+    uint slot=p.y!=0?(pos%MUSE_RING_ROWS):pos;
+    uint off=slot*512u+a;
+    for(uint j=0;j<4;j++) {
+        if(h<32) q[a+32*j]=z[j];
+        else { kv[off+32*j]=half(z[j]); kv[off+256+32*j]=half(v[a+32*j]); }
+    }
+}
+
+// Causal GQA, 16 queries per KV head. FP16 KV with FP32 online softmax over
+// arbitrary prefix lengths (2048-token sliding window, full global capacity).
+kernel void muse_attention(device const float4 *q [[buffer(0)]], device const half4 *kv [[buffer(1)]],
+                           device const float4 *gate [[buffer(2)]], device float4 *y [[buffer(3)]],
+                           constant uint2 &p [[buffer(4)]], uint2 group [[threadgroup_position_in_grid]],
+                           uint i [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                           uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float part_m[8], part_l[8];
+    threadgroup float4 partial[256];
+    uint h=group.x, row=group.y, pos=p.x+row;
+    q+=row*1024; gate+=row*1024; y+=row*1024;
+    uint n=p.y?min(pos+1,2048u):(pos+1), start=pos+1-n;
+    uint head=h/16u*32u;
+    float4 query=q[h*32+lane];
+    float mx=-INFINITY;
+    float sum=0.f;
+    float4 acc=0.f;
+    const float inv_sqrt_d_log2 = 0.08838834764831845f * 1.4426950408889634f;
+    for(uint t=sg;t<n;t+=8) {
+        uint abs_t=start+t;
+        uint slot=p.y?(abs_t%MUSE_RING_ROWS):abs_t;
+        uint koff=slot*128u+head+lane;
+        float4 kk=float4(kv[koff]);
+        float s=simd_sum(dot(query,kk))*inv_sqrt_d_log2;
+        if(s>mx) {
+            float corr=(mx==-INFINITY)?0.f:exp2(mx-s);
+            acc*=corr;
+            sum=sum*corr+1.f;
+            mx=s;
+            acc+=float4(kv[koff+64u]);
+        } else {
+            float u=exp2(s-mx);
+            sum+=u;
+            acc+=u*float4(kv[koff+64u]);
+        }
+    }
+    if(!lane) { part_m[sg]=mx; part_l[sg]=sum; }
+    partial[i]=acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if(sg==0) {
+        float gm=-INFINITY;
+        for(uint j=0;j<8;j++) {
+            if(part_l[j]>0.f) gm=max(gm,part_m[j]);
+        }
+        float gl=0.f;
+        float4 gacc=0.f;
+        for(uint j=0;j<8;j++) {
+            if(part_l[j]>0.f) {
+                float w=exp2(part_m[j]-gm);
+                gl+=part_l[j]*w;
+                gacc+=partial[j*32+lane]*w;
+            }
+        }
+        uint o=h*32+lane;
+        y[o]=gacc/gl/(1.f+exp(-gate[o]));
+    }
+}
+kernel void muse_swiglu(device float *g [[buffer(0)]], device const float *u [[buffer(1)]],
+                        uint i [[thread_position_in_grid]]) {
+    g[i]=g[i]/(1.f+exp(-g[i]))*u[i];
+}
+kernel void muse_cap(device float *x [[buffer(0)]], uint i [[thread_position_in_grid]]) {
+    if(i<202048) x[i]=20.f*tanh(x[i]*(0.19611613513818404f/20.f));
+}
+"""
+
+struct MuseModel {
+    bank: MoeBank,
+    fractional: exl3.Kernels,
+    mpp: Option<exl3.Mul1Mpp>,
+    qmm: Option<MuseQmm>,
+    tensor: bool,
+    ordered: bool,
+    assist: Option<MuseAssist> = .None,
+    active_width: u64 = 0,
+    blocks: u64 = 0,
+    proposed: u64 = 0,
+    accepted: u64 = 0,
+    selector: sampling_metal.Greedy,
+    ranker: sampling_metal.TopK,
+    output: Output,
+    history: Vec<u32>,
+    norm: metal.Pipeline,
+    qk: metal.Pipeline,
+    attn: metal.Pipeline,
+    swiglu: metal.Pipeline,
+    cap: metal.Pipeline,
+    embed: NanoTensorLoc,
+    owner: str,
+    keep_prefix: bool,
+    limit: u64,
+    global_rows: u64,
+    pos: u64,
+}
+
+fn muse_linear(mut b: MoeBank, key: str, rows: u64, cols: u64) needs { std.sys.Fs, metal.MetalSys } fails { metal.Error } {
+    let shape = b.shards.shape("$key.trellis")?
+    if shape.len() != 3 || shape[2] % 8 != 0 { fail metal.Error { message: "Invalid Muse trellis: $key" } }
+    let rate = shape[2] / 8
+    if (key == "lm_head" && rate != 12) || (key != "lm_head" && rate != 5 && rate != 6 && rate != 7 && rate != 8 && rate != 10) {
+        fail metal.Error { message: "Unsupported Muse rate: $key" }
+    }
+    b.linear(key, rows, cols, rate)?
+}
+
+fn muse_kv_capacity(limit: u64, sliding: bool) -> u64 {
+    if !sliding { return muse_initial_capacity(limit) }
+    if limit > MUSE_RING_ROWS { MUSE_RING_ROWS } else { limit }
+}
+
+fn muse_library(dev: metal.Device) -> metal.Library needs { metal.MetalSys } fails { metal.Error } {
+    let opts = metal.CompileOptions.new()
+    defer opts.close()
+    opts.set_fast_math(false)
+    let source = std.text.concat("#define MUSE_RING_ROWS ${MUSE_RING_ROWS}u\n", MUSE_MSL)
+    dev.new_library_with_options(source, opts)?
+}
+
+fn MuseModel.load(dev: metal.Device, dir: str, limit: u64) -> MuseModel needs { std.sys.Fs, std.sys.Env, metal.MetalSys } fails { metal.Error } {
+    if limit == 0 || limit > MUSE_LIMIT { fail metal.Error { message: "Invalid Muse context" } }
+    moe_check(dir, "muse_glimmer")?
+    let lib = muse_library(dev)?
+    defer lib.close()
+    let norm = q4_ops_pipeline(dev, lib, "muse_norm", 256)?
+    errdefer norm.close()
+    let qk = q4_ops_pipeline(dev, lib, "muse_qk", 32)?
+    errdefer qk.close()
+    let attn = q4_ops_pipeline(dev, lib, "muse_attention", 256)?
+    errdefer attn.close()
+    let swiglu = q4_ops_pipeline(dev, lib, "muse_swiglu", 256)?
+    errdefer swiglu.close()
+    let cap = q4_ops_pipeline(dev, lib, "muse_cap", 256)?
+    errdefer cap.close()
+    let fractional = exl3.Kernels.new(dev)?
+    errdefer fractional.close()
+    let mpp = exl3.Mul1Mpp.new(dev)
+    errdefer { if move mpp is .Some(mp) { mp.close() } }
+    let selector = sampling_metal.Greedy.new(dev, MUSE_VOCAB)?
+    errdefer selector.close()
+    let ranker = sampling_metal.TopK.new(dev, MUSE_VOCAB)?
+    errdefer ranker.close()
+    let b = MoeBank.open(dev, dir)?
+    errdefer b.close()
+    let embed = b.shards.locate("$MUSE_ROOT.embed_tokens.weight", "BF16", [MUSE_VOCAB, 6656])?
+    b.alloc("embedding", 6656 * 2 * MUSE_BATCH)?
+    b.alloc("state", 6656 * 4 * MUSE_BATCH)?
+    b.alloc("norm", 6656 * 4 * MUSE_BATCH)?
+    b.alloc("out", 6656 * 4 * MUSE_BATCH)?
+    b.alloc("q", 4096 * 4 * MUSE_BATCH)?
+    b.alloc("k", 256 * 4 * MUSE_BATCH)?
+    b.alloc("v", 256 * 4 * MUSE_BATCH)?
+    b.alloc("gate", 4096 * 4 * MUSE_BATCH)?
+    b.alloc("attention", 4096 * 4 * MUSE_BATCH)?
+    b.alloc("mlp.gate", 19968 * 4 * MUSE_BATCH)?
+    b.alloc("mlp.up", 19968 * 4 * MUSE_BATCH)?
+    b.alloc("logits", 202112 * 4)?
+    b.alloc("wide_input", 19968 * 2 * MUSE_BATCH)?
+    b.alloc("wide_output", 19968 * 2 * MUSE_BATCH)?
+    for i in 0..52u64 {
+        let p = "$MUSE_ROOT.layers.$i"
+        let sliding = i % 4 != 3
+        let kv_cap = muse_kv_capacity(limit, sliding)
+        b.alloc("$p.kv", kv_cap * MUSE_ROW_BYTES)?
+        b.tensor("$p.input_layernorm.weight", "BF16", [6656])?
+        b.tensor("$p.post_attention_layernorm.weight", "BF16", [6656])?
+        b.tensor("$p.pre_feedforward_layernorm.weight", "BF16", [6656])?
+        b.tensor("$p.post_feedforward_layernorm.weight", "BF16", [6656])?
+        muse_linear(mut b, "$p.self_attn.q_proj", 6656, 4096)?
+        muse_linear(mut b, "$p.self_attn.k_proj", 6656, 256)?
+        muse_linear(mut b, "$p.self_attn.v_proj", 6656, 256)?
+        muse_linear(mut b, "$p.self_attn.gate_proj", 6656, 4096)?
+        muse_linear(mut b, "$p.self_attn.o_proj", 4096, 6656)?
+        muse_linear(mut b, "$p.mlp.gate_proj", 6656, 19968)?
+        muse_linear(mut b, "$p.mlp.up_proj", 6656, 19968)?
+        muse_linear(mut b, "$p.mlp.down_proj", 19968, 6656)?
+    }
+    b.tensor("$MUSE_ROOT.norm.weight", "BF16", [6656])?
+    muse_linear(mut b, "lm_head", 6656, 202112)?
+    let global_rows = muse_initial_capacity(limit)
+    let qmm = MuseQmm.new(dev)
+    let tensor = qmm is .Some(_) && std.sys.Env.var("TB_MUSE_QMM") != .Some("0")
+    let ordered = std.sys.Env.var("MLXL3_QMM_SMALL_SPLITK") == .Some("0")
+    MuseModel { bank: b, selector, ranker, history: Vec.with_capacity<u32>(global_rows), output: .Logits, fractional, mpp, qmm, tensor, ordered, norm, qk, attn, swiglu, cap, embed, owner: "", keep_prefix: false, limit, global_rows, pos: 0 }
+}
+
+fn MuseModel.close(move m: MuseModel) needs { std.sys.Fs, metal.MetalSys } {
+    if move m.assist is .Some(a) { a.close() }
+    m.norm.close()
+    m.qk.close()
+    m.attn.close()
+    m.swiglu.close()
+    m.cap.close()
+    m.selector.close()
+    m.ranker.close()
+    if move m.qmm is .Some(q) { q.close() }
+    match move m.mpp { .Some(mp) => mp.close(), .None => {} }
+    m.fractional.close()
+    m.bank.close()
+}
+
+fn MuseModel.reset(mut m: MuseModel) fails { metal.Error } {
+    m.pos = 0
+    m.history.clear()
+    m.owner = ""
+    m.keep_prefix = false
+    m.output = .Logits
+}
+
+fn MuseModel.prepare_owner(mut m: MuseModel, owner: str) {
+    if owner.len() > 0u64 && owner == m.owner && m.pos > 0u64 {
+        m.keep_prefix = true
+    } else {
+        m.pos = 0u64
+        m.history.clear()
+        m.owner = owner.clone()
+        m.keep_prefix = false
+    }
+    m.output = .Logits
+}
+
+/// Returns the number of leading prompt tokens reused from KV cache.
+/// Sliding layers share a 2048-slot ring buffer, so prefix rollback is safe
+/// when no wrap has occurred (pos <= 2048) or when strictly appending (common == pos).
+fn MuseModel.reuse_prefix(mut m: MuseModel, ids: [u32]) -> u64 {
+    if !m.keep_prefix || m.pos == 0u64 || ids.len() <= 1u64 {
+        m.pos = 0u64
+        m.history.clear()
+        m.keep_prefix = false
+        return 0u64
+    }
+    let max_common = if m.pos < ids.len() - 1u64 { m.pos } else { ids.len() - 1u64 }
+    let common = 0u64
+    while common < max_common && common < m.history.len() && m.history[common] == ids[common] {
+        common += 1u64
+    }
+    let safe = common > 0u64 && (m.pos <= MUSE_SLIDING_WINDOW || common == m.pos)
+    m.keep_prefix = false
+    if !safe {
+        m.pos = 0u64
+        m.history.clear()
+        return 0u64
+    }
+    if common < m.history.len() {
+        let kept = Vec.with_capacity<u32>(common)
+        for i in 0..common { kept.push(m.history[i]) }
+        m.history = kept
+    }
+    m.pos = common
+    common
+}
+
+fn MuseModel.linear(m: MuseModel, enc: metal.Encoder, key: str, x: str, y: str, count: u64) needs { metal.MetalSys } fails { metal.Error } {
+    let mat = m.bank.weights.matrix(key)?
+    let src = m.bank.get(x)?
+    let dst = m.bank.get(y)?
+    if count == 1 && mat.rate2 % 2 == 0 && mat.rows <= 12288 {
+        m.bank.project(enc, key, src, dst)?
+    } else if count > 1 && m.tensor && m.qmm is .Some(q) {
+        q.project_batch_ordered(enc, mat, m.bank.get("$key.trellis")?, m.bank.get("$key.suh")?, m.bank.get("$key.svh")?, src, dst, m.bank.get("wide_input")?, m.bank.get("wide_output")?, count, m.ordered)?
+    } else if count > 1 && mat.book == 2u32 && (mat.rate2 == 6u64 || mat.rate2 == 8u64 || mat.rate2 == 10u64) && m.mpp is .Some(mp) {
+        mp.project_batch(enc, mat, m.bank.get("$key.trellis")?, m.bank.get("$key.suh")?, m.bank.get("$key.svh")?, src, dst, m.bank.get("wide_input")?, m.bank.get("wide_output")?, count)?
+    } else {
+        m.fractional.project_batch(enc, mat, m.bank.get("$key.trellis")?, m.bank.get("$key.suh")?, m.bank.get("$key.svh")?, src, dst, m.bank.get("wide_input")?, m.bank.get("wide_output")?, count)?
+    }
+    enc.memory_barrier(.Buffers)?
+}
+
+fn MuseModel.normalize(m: MuseModel, e: metal.Encoder, w: str, mode: u32, count: u64) needs { metal.MetalSys } fails { metal.Error } {
+    e.set_pipeline(m.norm)?
+    let last = if mode == 3 { (count - 1) * 6656 * 4 } else { 0u64 }
+    e.set_buffer(0, m.bank.get(if mode == 1 || mode == 3 { "state" } else { "out" })?, last)?
+    e.set_buffer(1, m.bank.get(w)?, 0)?
+    e.set_buffer(2, m.bank.get(if mode == 1 || mode == 3 { "norm" } else { "state" })?, 0)?
+    e.set_u32s(3, [mode])?
+    e.dispatch(if mode == 3 { 1u64 } else { count }, 1, 1, 256, 1, 1)?
+    e.memory_barrier(.Buffers)?
+}
+
+fn MuseModel.block(m: MuseModel, e: metal.Encoder, i: u64, count: u64) needs { metal.MetalSys } fails { metal.Error } {
+    let p = "$MUSE_ROOT.layers.$i"
+    m.normalize(e, "$p.input_layernorm.weight", 1, count)?
+    m.linear(e, "$p.self_attn.q_proj", "norm", "q", count)?
+    m.linear(e, "$p.self_attn.k_proj", "norm", "k", count)?
+    m.linear(e, "$p.self_attn.v_proj", "norm", "v", count)?
+    m.linear(e, "$p.self_attn.gate_proj", "norm", "gate", count)?
+    let sliding = if i % 4 == 3 { 0u32 } else { 1u32 }
+    let kv = m.bank.get("$p.kv")?
+    e.set_pipeline(m.qk)?
+    e.set_buffer(0, m.bank.get("q")?, 0)?
+    e.set_buffer(1, m.bank.get("k")?, 0)?
+    e.set_buffer(2, m.bank.get("v")?, 0)?
+    e.set_buffer(3, kv, 0)?
+    e.set_u32s(4, [m.pos.to_u32(), sliding])?
+    e.dispatch(34, count, 1, 32, 1, 1)?
+    e.memory_barrier(.Buffers)?
+    e.set_pipeline(m.attn)?
+    e.set_buffer(0, m.bank.get("q")?, 0)?
+    e.set_buffer(1, kv, 0)?
+    e.set_buffer(2, m.bank.get("gate")?, 0)?
+    e.set_buffer(3, m.bank.get("attention")?, 0)?
+    e.set_u32s(4, [m.pos.to_u32(), sliding])?
+    e.dispatch(32, count, 1, 256, 1, 1)?
+    e.memory_barrier(.Buffers)?
+    m.linear(e, "$p.self_attn.o_proj", "attention", "out", count)?
+    m.normalize(e, "$p.post_attention_layernorm.weight", 2, count)?
+    m.normalize(e, "$p.pre_feedforward_layernorm.weight", 1, count)?
+    m.linear(e, "$p.mlp.gate_proj", "norm", "mlp.gate", count)?
+    m.linear(e, "$p.mlp.up_proj", "norm", "mlp.up", count)?
+    e.set_pipeline(m.swiglu)?
+    e.set_buffer(0, m.bank.get("mlp.gate")?, 0)?
+    e.set_buffer(1, m.bank.get("mlp.up")?, 0)?
+    e.dispatch(78 * count, 1, 1, 256, 1, 1)?
+    e.memory_barrier(.Buffers)?
+    m.linear(e, "$p.mlp.down_proj", "mlp.gate", "out", count)?
+    m.normalize(e, "$p.post_feedforward_layernorm.weight", 2, count)?
+    if m.active_width > 0 && i < 50 && i % 12 == 1 && m.assist is .Some(a) {
+        muse_capture_layer(a, e, m.bank.get("state")?, i, count)?
+    }
+}
+
+fn MuseModel.step(mut m: MuseModel, token: u32, want: bool) -> Vec<f32> needs { std.sys.Fs, std.os.Libc, metal.MetalSys } fails { metal.Error } {
+    m.chunk([token], want)?
+}
+
+fn muse_embeddings(mut bank: MoeBank, embed: NanoTensorLoc, ids: [u32])
+    needs { std.sys.Fs, std.os.Libc, metal.MetalSys } fails { metal.Error } {
+    // Read only the requested BF16 rows; the full table would cost 2.69 GB.
+    let row = std.bytes.Bytes.new()
+    let table = bank.get("embedding")?
+    for i in 0..ids.len() {
+        let token = ids[i].to_u64()
+        if token >= MUSE_VOCAB { fail metal.Error { message: "Muse token out of range" } }
+        let _ = bank.shards.read_span_into(embed.shard, embed.file_off + token * 13312, 13312, mut row)?
+        table.write(i * 13312, row.view_of())?
+    }
+}
+
+/// Each Q/K dispatch writes the whole chunk into the KV prefix first.
+/// The next dispatch masks future rows separately for each query position.
+fn MuseModel.chunk(mut m: MuseModel, ids: [u32], want: bool) -> Vec<f32> needs { std.sys.Fs, std.os.Libc, metal.MetalSys } fails { metal.Error } {
+    let count = ids.len()
+    if count == 0 || count > MUSE_BATCH || count > m.limit - m.pos { fail metal.Error { message: "Invalid Muse chunk" } }
+    m.reserve(m.pos + count)?
+    muse_embeddings(mut m.bank, m.embed, ids)?
+    let cb = m.bank.queue.new_command_buffer()?
+    defer cb.close()
+    let e = cb.compute_encoder()?
+    defer e.close()
+    m.normalize(e, "embedding", 0, count)?
+    for i in 0..52u64 { m.block(e, i, count)? }
+    if m.active_width > 0 && m.assist is .Some(a) {
+        a.draft.append(e, a.taps, m.pos, count)?
+    }
+    if want {
+        m.normalize(e, "$MUSE_ROOT.norm.weight", 3, count)?
+        m.linear(e, "lm_head", "norm", "logits", 1)?
+        e.set_pipeline(m.cap)?
+        e.set_buffer(0, m.bank.get("logits")?, 0)?
+        e.dispatch(790, 1, 1, 256, 1, 1)?
+        e.memory_barrier(.Buffers)?
+        if m.output == .Greedy {
+            m.selector.encode(e, m.bank.get("logits")?, MUSE_VOCAB)?
+        }
+        if m.output is .Ranked { k, repetition, presence } {
+            let recent: [u32; 20] = [0; 20]
+            let end = m.pos + count
+            let start = if end > 20 { end - 20 } else { 0u64 }
+            for i in start..end {
+                recent[i-start] = if i < m.pos { m.history[i] } else { ids[i-m.pos] }
+            }
+            m.ranker.encode(e, m.bank.get("logits")?, MUSE_VOCAB, k, recent[0..end-start], repetition, presence)?
+        }
+    }
+    e.end()?
+    cb.commit()?
+    cb.wait()?
+    m.pos += count
+    for id in ids { m.history.push(id) }
+    if !want || m.output != .Logits { return [] }
+    let out = std.Vec.filled<f32>(MUSE_VOCAB, 0.0f32)
+    let dst: [f32] = out.slice_mut(0, MUSE_VOCAB)
+    m.bank.get("logits")?.read_f32(0, mut dst)?
+    for i in 0..MUSE_VOCAB {
+        if !out[i].is_finite() { fail metal.Error { message: "Non-finite Muse logit at $i" } }
+    }
+    out
+}
+
+fn MuseModel.prefill(mut m: MuseModel, ids: [u32], want: bool) -> Vec<f32> needs { std.sys.Fs, std.os.Libc, metal.MetalSys } fails { metal.Error } {
+    if ids.is_empty() || ids.len() > m.limit - m.pos { fail metal.Error { message: "Invalid Muse prompt length" } }
+    let at = 0u64
+    while ids.len() - at > MUSE_BATCH {
+        let _ = m.chunk(ids[at..(at + MUSE_BATCH)], false)?
+        at += MUSE_BATCH
+    }
+    m.chunk(ids[at..], want)?
+}
+
+/// Prefill a prompt containing expanded `<|patch|>` tokens, injecting
+/// scaleless-RMSNormed vision rows directly into FP32 `state` after `muse_norm(mode=0)`.
+fn MuseModel.prefill_vision(
+    mut m: MuseModel,
+    ids: [u32],
+    vis_rows: [f32],
+    vis_pos: [u64],
+    inject_pipe: metal.Pipeline,
+    want: bool,
+) -> Vec<f32> needs { std.sys.Fs, std.os.Libc, metal.MetalSys } fails { metal.Error } {
+    if ids.is_empty() || ids.len() > m.limit { fail metal.Error { message: "Invalid Muse vision prompt length" } }
+    m.check_prompt(ids.len())?
+    m.pos = 0u64
+    m.history.clear()
+    m.owner = "".clone()
+    m.keep_prefix = false
+    let img_buf = m.bank.dev.new_buffer(if vis_rows.len() > 0u64 { vis_rows.len() * 4u64 } else { 4u64 })?
+    defer img_buf.close()
+    if vis_rows.len() > 0u64 {
+        img_buf.write_f32(0u64, vis_rows)?
+    }
+    let at = 0u64
+    while at < ids.len() {
+        let rem = ids.len() - at
+        let count = if rem > MUSE_BATCH { MUSE_BATCH } else { rem }
+        let is_last = at + count == ids.len()
+        m.reserve(at + count)?
+        let chunk_ids = ids[at..(at + count)]
+        let row = std.bytes.Bytes.new()
+        let table = m.bank.get("embedding")?
+        for i in 0..count {
+            let token = chunk_ids[i].to_u64()
+            if token >= MUSE_VOCAB { fail metal.Error { message: "Muse token out of range" } }
+            let _ = m.bank.shards.read_span_into(m.embed.shard, m.embed.file_off + token * 13312, 13312, mut row)?
+            table.write(i * 13312, row.view_of())?
+        }
+        let cb = m.bank.queue.new_command_buffer()?
+        let e = cb.compute_encoder()?
+        let inj_tmp: Option<(metal.Buffer, metal.Buffer)> = .None
+        let enc_err: Option<str> = try {
+            m.normalize(e, "embedding", 0, count)?
+            inj_tmp = mv_inject_chunk(m.bank.dev, e, inject_pipe, img_buf, m.bank.get("state")?, vis_pos, at, count)?
+            for i in 0..52u64 { m.block(e, i, count)? }
+            if want && is_last {
+                m.normalize(e, "$MUSE_ROOT.norm.weight", 3, count)?
+                m.linear(e, "lm_head", "norm", "logits", 1)?
+                e.set_pipeline(m.cap)?
+                e.set_buffer(0, m.bank.get("logits")?, 0)?
+                e.dispatch(790, 1, 1, 256, 1, 1)?
+                e.memory_barrier(.Buffers)?
+                if m.output == .Greedy {
+                    m.selector.encode(e, m.bank.get("logits")?, MUSE_VOCAB)?
+                }
+                if m.output is .Ranked { k, repetition, presence } {
+                    let recent: [u32; 20] = [0; 20]
+                    let end = m.pos + count
+                    let start = if end > 20 { end - 20 } else { 0u64 }
+                    for i in start..end {
+                        recent[i - start] = if i < m.pos { m.history[i] } else { chunk_ids[i - m.pos] }
+                    }
+                    m.ranker.encode(e, m.bank.get("logits")?, MUSE_VOCAB, k, recent[0..end - start], repetition, presence)?
+                }
+            }
+            .None
+        } catch {
+            metal.Error { message } => .Some(message),
+        }
+        e.end()?
+        e.close()
+        match enc_err {
+            .Some(message) => {
+                match move inj_tmp { .Some((a, b)) => { a.close(); b.close() }, .None => {} }
+                cb.close()
+                fail metal.Error { message }
+            }
+            .None => {}
+        }
+        cb.commit()?
+        cb.wait()?
+        cb.close()
+        match move inj_tmp { .Some((a, b)) => { a.close(); b.close() }, .None => {} }
+        m.pos += count
+        for id in chunk_ids { m.history.push(id) }
+        at += count
+    }
+    if !want || m.output != .Logits { return [] }
+    let out = std.Vec.filled<f32>(MUSE_VOCAB, 0.0f32)
+    let dst: [f32] = out.slice_mut(0, MUSE_VOCAB)
+    m.bank.get("logits")?.read_f32(0, mut dst)?
+    for i in 0..MUSE_VOCAB {
+        if !out[i].is_finite() { fail metal.Error { message: "Non-finite Muse logit at $i" } }
+    }
+    out
+}
+
+/// Muse returns a compact Metal result in greedy and bounded top-k modes.
+/// Raw logits remain available for diagnostics and full-distribution draws.
+fn NbModel.muse_output(mut m: NbModel, mode: Output) {
+    match move m {
+        .Muse(a) => {
+            let a = move a
+            a.output = mode
+            m = .Muse(a)
+        }
+        .Nano(a) => { m = .Nano(a) }
+        .Qwen(a) => { m = .Qwen(a) }
+    }
+}
+
+fn NbModel.muse_reuse(mut m: NbModel, ids: [u32]) -> u64 {
+    match move m {
+        .Muse(a) => {
+            let a = move a
+            let reused = a.reuse_prefix(ids)
+            m = .Muse(a)
+            reused
+        }
+        .Nano(a) => { m = .Nano(a); 0u64 }
+        .Qwen(a) => { m = .Qwen(a); 0u64 }
+    }
+}
+
+fn NbModel.muse_best(m: NbModel) -> u32 needs { metal.MetalSys } fails { metal.Error } {
+    let .Muse(a) = m else { fail metal.Error { message: "Expected Muse model" } }
+    a.selector.read()?
+}
+
+fn NbModel.muse_sample(m: NbModel, mut rng: TargetDraw) -> u32
+    needs { metal.MetalSys } fails { metal.Error, sampling.Error } {
+    let .Muse(a) = m else { fail metal.Error { message: "Expected Muse model" } }
+    if a.output == .Greedy { return a.selector.read()? }
+    let .Ranked { k, .. } = a.output else { fail metal.Error { message: "Expected ranked Muse result" } }
+    let result = a.ranker.read(k)?
+    sample_ranked_token(result.ids.view_of(), result.scores.view_of(), mut rng)?
+}

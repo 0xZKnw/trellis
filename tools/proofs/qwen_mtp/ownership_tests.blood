@@ -1,0 +1,135 @@
+namespace lfm3
+
+test "MTP ownership bank and marker rollback" {
+    provide { std.sys.Host, metal.MetalSys } {
+        let dev = metal.cpu_device()
+        let root = std.sys.Env.var("Q4_MOCK_ROOT") ?? ""
+        for fast in [true, false] {
+            metal.MetalSys.reset(0)
+            let good = if fast { MoeBank.open_fast(dev, root)? } else { MoeBank.open(dev, root)? }
+            let count = metal.MetalSys.attempts()
+            good.close()
+            assert metal.MetalSys.status() == 0
+            std.sys.Stdio.eprintln("bank fast=$fast, $count fallible operations")
+            for stop in 1..count + 1 {
+                metal.MetalSys.reset(stop)
+                let failed = try {
+                    let bank = if fast { MoeBank.open_fast(dev, root)? } else { MoeBank.open(dev, root)? }
+                    bank.close()
+                    false
+                } catch { metal.Error { .. } => true }
+                assert failed && metal.MetalSys.failure() != 0
+                let status = metal.MetalSys.status()
+                if status != 0 { std.sys.Stdio.eprintln("bank failure $stop: $status") }
+                assert status == 0
+            }
+        }
+    }
+}
+
+test "MTP ownership each checkpoint allocation and read" {
+    provide { std.sys.Host, std.os.Libc, metal.MetalSys } {
+        let dev = metal.cpu_device()
+        let root = std.sys.Env.var("Q4_MOCK_ROOT") ?? ""
+        let bank = MoeBank.open_fast(dev, root)?
+        defer bank.close()
+        let before = metal.MetalSys.status()
+        // A bad switch must not allocate a single head buffer or disclose its value.
+        for name in ["TB_QWEN4_MTP_COMPACT", "MLXL3_QWEN4_MTP_COMPACT"] {
+            let invalid = std.sys.EnvPatch.new().unset("TB_QWEN4_MTP_COMPACT").set(name, "private-value")?
+            provide { std.sys.Env.Overlay(move invalid), std.sys.Stdio.Capture } {
+                metal.MetalSys.reset(0)
+                assert Q4Mtp.try_load_opts(dev, root, mut bank, 8192, false, false, 3) is .None
+                assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+                assert Q4Mtp.try_load_opts(dev, root, mut bank, 8192, false, true, 3) is .None
+                assert metal.MetalSys.attempts() == 0 && metal.MetalSys.status() == before
+                assert std.sys.Stdio.Capture.stderr_text()? == "lfm3: Qwen4 MTP disabled: $name must be 0 or 1\n"
+                assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
+            }
+        }
+        // The discovery mock itself never polls. Cancel after its successful return.
+        provide { std.sys.Stdio.Capture } {
+            metal.MetalSys.reset(0)
+            let polls = 0u64
+            let loaded = q4mtp_load_opts(dev, root, mut bank, 8192, false, true, 3, 60_000_000_000) {
+                polls += 1
+                polls == 2
+            }
+            assert loaded is .None && polls == 2
+            assert metal.MetalSys.attempts() > 0 && metal.MetalSys.status() == before
+            assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+            assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
+        }
+        for long in [true, false] {
+            metal.MetalSys.reset(0)
+            provide { std.sys.Stdio.Capture } {
+                let .Some(good) = Q4Mtp.try_load_opts(dev, root, mut bank, 8192, long, true, 3) else { assert false; return }
+                assert good.compact_active() == (std.sys.Env.var("TB_QWEN4_MTP_COMPACT") != .Some("0"))
+                good.close()
+                assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+                assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
+            }
+            let count = metal.MetalSys.attempts()
+            std.sys.Stdio.eprintln("MTP long=$long, $count fallible operations")
+            assert metal.MetalSys.status() == before
+            let allocs = 0u64
+            let reads = 0u64
+            let compact = 0u64
+            for stop in 1..count + 1 {
+                metal.MetalSys.reset(stop)
+                let opt: Option<Q4Mtp> = .None
+                provide { std.sys.Stdio.Capture } {
+                    opt = Q4Mtp.try_load_opts(dev, root, mut bank, 8192, long, true, 3)
+                    assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
+                    if metal.MetalSys.failure() == 4 {
+                        assert std.sys.Stdio.Capture.stderr_text()? == "lfm3: compact Qwen4 MTP projection unavailable, using the full head\n"
+                    }
+                }
+                let reason = metal.MetalSys.failure()
+                assert reason != 0
+                if reason == 2 { allocs += 1 }
+                if reason == 3 { reads += 1 }
+                if reason == 4 { compact += 1 }
+                match move opt {
+                    .Some(head) => {
+                        assert reason == 4 && !head.compact_active()
+                        head.close()
+                    }
+                    .None => assert reason != 4,
+                }
+                let status = metal.MetalSys.status()
+                if status != before { std.sys.Stdio.eprintln("MTP $stop, $reason: $status") }
+                assert status == before
+            }
+            std.sys.Stdio.eprintln("alloc=$allocs, reads=$reads, compact=$compact")
+        }
+    }
+}
+
+test "MTP ownership expert rollback and retry" {
+    provide { std.sys.Host, std.os.Libc, metal.MetalSys } {
+        let dev = metal.cpu_device()
+        let root = std.sys.Env.var("Q4_MOCK_ROOT") ?? ""
+        let bank = MoeBank.open_fast(dev, root)?
+        defer bank.close()
+        let before = metal.MetalSys.status()
+        let .Some(head) = Q4Mtp.try_load_opts(dev, root, mut bank, 8192, true, true, 3) else { assert false; return }
+        let loaded = metal.MetalSys.status()
+        for stop in 1u64..19u64 {
+            metal.MetalSys.reset(stop)
+            let failed = try {
+                q4mtp_ensure_expert(mut head, mut bank.shards, dev, 0)?
+                false
+            } catch { metal.Error { .. } => true }
+            assert failed && !head.experts[0].loaded
+            assert metal.MetalSys.status() == loaded
+        }
+        metal.MetalSys.reset(0)
+        q4mtp_ensure_expert(mut head, mut bank.shards, dev, 0)?
+        assert head.experts[0].loaded && metal.MetalSys.attempts() == 18
+        q4mtp_ensure_expert(mut head, mut bank.shards, dev, 0)?
+        assert metal.MetalSys.attempts() == 18
+        head.close()
+        assert metal.MetalSys.status() == before
+    }
+}

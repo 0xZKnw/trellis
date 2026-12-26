@@ -8,7 +8,7 @@ Le candidat regroupe sur deux lignes les projections EXL3, les connexions HC, le
 
 Le kernel Metal existant permet déjà MB2. Le chemin Flash utilise sa partition de référence, quatre simdgroups et NT1, avec la réduction des splits effectuée séparément par ligne. La tête MTP `fc_hidden` conserve son chemin MB4. Aucun nouveau kernel, changement de précision, choix approximatif d'experts ou option de lancement n'est ajouté. Le prototype NT2 de l'essai 10 et l'ancien budget de 8 Gio ne sont pas réintroduits.
 
-Sources du prototype : commit de départ `2e83f157d986f8c673790c3dc2325254b08cab2f`, puis modifications locales de `linear.rs`, `qwen4.rs`, `ssd_moe.rs` et ajout du contrat QMV au job Kani ciblé. [Identités exactes](../../measurements/flash-next-ssd-impl/opt-15-t2/identity.json) et [diff préparé](../../measurements/flash-next-ssd-impl/opt-15-t2/selected.patch). Les tests ajoutés et le harnais réel GPU sont conservés dans le patch archivé. L'implémentation et ces ajouts ont été retirés des sources actives après 15B.
+Sources du prototype : commit de départ `2e83f157d986f8c673790c3dc2325254b08cab2f`, puis modifications locales de `linear.rs`, `qwen4.rs`, `ssd_moe.rs` et ajout du contrat QMV au job Kani ciblé. [Identités exactes](../../measurements/flash-next-ssd-impl/opt-15-t2/identity.json) et [diff préparé](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/docs/measurements/flash-next-ssd-impl/opt-15-t2/selected.patch). Les tests ajoutés et le harnais réel GPU sont conservés dans le patch archivé. L'implémentation et ces ajouts ont été retirés des sources actives après 15B.
 
 ## Vérification avant mesure
 
@@ -39,7 +39,7 @@ Les 24 processus et 48 réponses sont complets et exacts, sans nouvelle écritur
 | MTP / MAIN | 6,947 | 7,288 | +4,91 %, +4,79 %, +4,85 % |
 | MTP / HOLD | 6,821 | 7,161 | +5,35 %, +4,99 %, +5,81 % |
 
-La dernière paire HOLD monte ensemble à 7,246/7,667 tok/s. Le minimum candidat HOLD de 7,146 devient inférieur au maximum témoin de 7,246 : ratio 0,9862, sous le seuil préenregistré de 1,01. Malgré les six gains appariés ≥3 %, ce critère échoue. La cause du déplacement commun n'est pas établie. Aucun bras n'est exclu, aucun gain 15 n'est déclaré validé. Le [prototype complet avec ses tests](../../measurements/flash-next-ssd-impl/opt-15-t2/prototype-15.patch) est archivé ; le lecteur 14B reste le code publié à ce stade.
+La dernière paire HOLD monte ensemble à 7,246/7,667 tok/s. Le minimum candidat HOLD de 7,146 devient inférieur au maximum témoin de 7,246 : ratio 0,9862, sous le seuil préenregistré de 1,01. Malgré les six gains appariés ≥3 %, ce critère échoue. La cause du déplacement commun n'est pas établie. Aucun bras n'est exclu, aucun gain 15 n'est déclaré validé. Le [prototype complet avec ses tests](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/docs/measurements/flash-next-ssd-impl/opt-15-t2/prototype-15.patch) est archivé ; le lecteur 14B reste le code publié à ce stade.
 
 ## Confirmation 15B : protocole corrigé
 

@@ -1,0 +1,433 @@
+namespace trellis
+
+priv fn pending_example() -> App {
+    let s = App { draft: "une ligne\n\"💡\" et $", prefs: Prefs { model: "/local" } }
+    assert start_turn(mut s, false)
+    s
+}
+
+test "Desktop: une seule demande et toutes les options de sampling" {
+    let s = pending_example()
+    assert !start_turn(mut s, false)
+    assert s.tasks.len() == 1 && s.tasks[0].title == "une ligne"
+    let line = request_line(s, "")
+    assert line.split("\n").len() == 1
+    let obj = std.json.Value.parse(line)?
+    assert obj.get_view("messages") is .Some(ms) && ms.len() == 1 &&
+        ms.at_view(0) is .Some(m) && wire_text(m, "content") == "une ligne\n\"💡\" et $"
+    assert obj.get_view("top_k") is .Some(k) && k.as_u64() == .Some(80u64)
+    assert obj.get_view("dflash2") is .Some(d) && d.as_bool() == .Some(false)
+    s.prefs.draft_model = "/draft"
+    let tool = std.json.Value.parse(request_line(s, "raw\ninput"))?
+    assert wire_text(tool, "rendered_prompt") == "raw\ninput"
+    assert tool.get_view("messages") is .None
+    assert tool.get_view("dflash2") is .Some(enabled) && enabled.as_bool() == .Some(true)
+}
+
+test "Desktop: rejet de moteur incompatible, événement obsolète et fin divergente" {
+    let s = pending_example()
+    assert receive_line(mut s, "[]") == "invalid"
+    assert receive_line(mut s, "{") == "invalid"
+    assert receive_line(mut s, r#"{"type":"ready","bridge_protocol":1,"backend":"metal","mlx_enabled":true}"#) == "invalid"
+    assert !s.ready
+    assert receive_line(mut s, r#"{"type":"ready","bridge_protocol":1,"backend":"metal","mlx_enabled":false}"#) == "ready"
+    s.submitted = true
+    assert receive_line(mut s, r#"{"type":"delta","text":"old","request_id":"stale"}"#) == "stale"
+    assert receive_line(mut s, r#"{"type":"delta","text":"é","request_id":"turn-1"}"#) == "delta"
+    assert s.tasks[0].turns[1].content == "é"
+    assert receive_line(mut s, r#"{"type":"complete","request_id":"turn-1","stats":{"generated_tokens":2},"assistant_context":"e"}"#) == "invalid"
+    assert receive_line(mut s, r#"{"type":"complete","request_id":"turn-1","stats":{},"assistant_context":"é"}"#) == "invalid"
+    assert receive_line(mut s, r#"{"type":"complete","request_id":"turn-1","stats":{"generated_tokens":-1},"assistant_context":"é"}"#) == "invalid"
+    assert receive_line(mut s, r#"{"type":"complete","request_id":"turn-1","stats":{"decode_tps":45.51,"generated_tokens":2},"assistant_context":"é"}"#) == "complete"
+    assert s.tasks[0].turns[1].stats == "2 tokens · 45.5 tok/s"
+}
+
+test "Desktop: arrêt puis régénération sans dupliquer la question" {
+    let s = pending_example()
+    s.submitted = true
+    s.stopping = true
+    assert receive_line(mut s, r#"{"type":"delta","text":"late","request_id":"turn-1"}"#) == "delta"
+    assert s.tasks[0].turns[1].content.is_empty()
+    assert receive_line(mut s, r#"{"type":"cancelled","request_id":"turn-1"}"#) == "cancelled"
+    assert !s.busy && !s.stopping
+    assert start_turn(mut s, true)
+    assert s.request_id == "turn-2"
+    assert s.tasks[0].turns.len() == 2
+    assert receive_line(mut s, r#"{"type":"error","message":"old","request_id":"turn-1"}"#) == "stale"
+    assert s.busy && s.error.is_empty()
+}
+
+test "Desktop: une erreur de sauvegarde pendant le flux reste visible" {
+    let s = pending_example()
+    save_error(mut s, "Stockage : espace insuffisant.")
+    finish_turn(mut s, "")
+    assert s.readonly && !s.busy && s.error == "Stockage : espace insuffisant."
+    assert !start_turn(mut s, true)
+}
+
+test "Desktop: projets et brouillons, titres UTF-8 et sélection bornée" {
+    let s = App { draft: "accueil", tasks: [Task { draft: "autre", project: "/projet" }] }
+    select_task(mut s, 0)
+    assert s.draft == "autre" && s.project == "/projet"
+    s.draft = "modifié"
+    select_task(mut s, 1)
+    assert s.active == 0
+    select_task(mut s, -1)
+    assert s.home_draft == "accueil" && s.tasks[0].draft == "modifié"
+    for n in 69u64..75u64 {
+        let body = ""
+        for _ in 0..n { body.push("a") }
+        let title = short_title("${body}🌊")
+        assert title.ends_with("…") && title.len() <= 75
+    }
+}
+
+test "Desktop: Nano/Qwen4 — contexte demandé 8192, sans DFlash, Agent et prompt rendu autorisés" {
+    for family in [MODEL_FAMILY_NANO.clone(), MODEL_FAMILY_QWEN4.clone()] {
+        let s = App {
+            draft: "Bonjour"
+            propose_edits: true
+            prefs: Prefs { model: "/modele-limite", draft_model: "/draft", dflash: true, context: 8192u64 }
+            model_family: family.clone()
+        }
+        assert !draft_enabled(s)
+        assert effective_context(s) == 8192u64
+        assert bridge_load_timeout_ns(s) == BRIDGE_LIMITED_LOAD_TIMEOUT_NS
+        assert server_load_timeout_ns(s) == SERVER_LIMITED_LOAD_TIMEOUT_NS
+        assert start_turn(mut s, false)
+        assert s.busy && s.tasks.len() == 1u64
+        let line = request_line(s, "<tools>agent autorisé</tools>")
+        let obj = std.json.Value.parse(line)?
+        assert obj.get_view("rendered_prompt") is .Some(r) && r.as_str() == .Some("<tools>agent autorisé</tools>")
+        assert obj.get_view("messages") is .None
+        assert obj.get_view("dflash2") is .Some(d) && d.as_bool() == .Some(false)
+    }
+}
+
+test "Desktop: handle_complete accepte un appel d'outil pour Nano/Qwen4 (Agent)" {
+    let body = "<tool_call>\n<function=read>\n<parameter=path>\nnotes\n</parameter>\n</function>\n</tool_call>"
+    let s = App {
+        busy: true
+        active: 0
+        project: "/test"
+        model_family: MODEL_FAMILY_QWEN4.clone()
+        tasks: [Task { turns: [Turn { role: "assistant", content: body.clone() }] }]
+    }
+    handle_complete(mut s)
+    assert s.busy && s.pending_call == body && s.error.is_empty()
+    assert s.page == "agent"
+}
+
+test "Desktop: timeout de chargement étendu aux modèles à shards, contexte non plafonné" {
+    let lfm = App { prefs: Prefs { model: "/lfm" }, model_family: MODEL_FAMILY_LFM3.clone() }
+    assert model_supports_dflash(lfm) == true
+    assert !model_uses_sharded_weights(lfm)
+    assert effective_context(App { prefs: Prefs { context: 8192u64 }, model_family: MODEL_FAMILY_LFM3.clone() }) == 8192u64
+    assert bridge_load_timeout_ns(lfm) == BRIDGE_TURN_TIMEOUT_NS
+    assert server_load_timeout_ns(lfm) == SERVER_LOAD_TIMEOUT_NS
+    for family in [MODEL_FAMILY_NANO.clone(), MODEL_FAMILY_QWEN4.clone()] {
+        let text = App { prefs: Prefs { context: 8192u64 }, model_family: family.clone() }
+        assert !model_supports_dflash(text)
+        assert model_uses_sharded_weights(text)
+        assert effective_context(text) == 8192u64
+        assert bridge_load_timeout_ns(text) > BRIDGE_TURN_TIMEOUT_NS
+        assert server_load_timeout_ns(text) > SERVER_LOAD_TIMEOUT_NS
+    }
+}
+
+test "Desktop: ready négocie le contexte et context_usage suit le moteur" {
+    let s = App { prefs: Prefs { model: "/local", context: 8192u64, max_tokens: 2048u64 } }
+    // Avant tout ready : fallback sûr de l’ancien pont.
+    assert negotiated_context_limit(s) == 2048u64
+    assert context_prompt_budget(s) == 1536u64
+    assert draft_limit_bytes(s) == DRAFT_BYTES_MIN
+    let line = r#"{"type":"ready","bridge_protocol":1,"backend":"metal","mlx_enabled":false,"context_limit":32768,"model_context_limit":262144}"#
+    assert receive_line(mut s, line) == "ready"
+    assert s.ready && s.context_limit == 32768u64 && s.model_context_limit == 262144u64
+    assert negotiated_context_limit(s) == 32768u64 && context_ceiling(s) == 262144u64
+    assert agent_generation_reserve(s, 32768u64) == 2048u64
+    assert context_prompt_budget(s) == 30720u64
+    assert draft_limit_bytes(s) == DRAFT_BYTES_MIN
+    // Le moteur peut annoncer une capacité de modèle plus petite que la demande.
+    let narrow = App { prefs: Prefs { model: "/local", context: 8192u64 } }
+    let narrow_ready = r#"{"type":"ready","bridge_protocol":1,"backend":"metal","mlx_enabled":false,"context_limit":65536,"model_context_limit":8192}"#
+    assert receive_line(mut narrow, narrow_ready) == "ready"
+    assert narrow.context_limit == 8192u64 && narrow.model_context_limit == 8192u64
+    assert negotiated_context_limit(narrow) == 8192u64 && context_ceiling(narrow) == 8192u64
+    // Un ancien pont sans champ garde le fallback 2 048.
+    let old = App { prefs: Prefs { model: "/local", context: 8192u64 } }
+    assert receive_line(mut old, r#"{"type":"ready","bridge_protocol":1,"backend":"metal","mlx_enabled":false}"#) == "ready"
+    assert old.context_limit == 0u64 && negotiated_context_limit(old) == 2048u64
+    assert context_prompt_budget(old) == 1536u64
+    // Capacité seule : le contexte demandé est borné par la capacité annoncée.
+    let cap_only = App { prefs: Prefs { model: "/local", context: 8192u64 } }
+    assert receive_line(mut cap_only, r#"{"type":"ready","bridge_protocol":1,"backend":"metal","mlx_enabled":false,"model_context_limit":4096}"#) == "ready"
+    assert cap_only.context_limit == 4096u64 && negotiated_context_limit(cap_only) == 4096u64
+    // context_usage met à jour les jetons utilisés et la limite réelle.
+    let u = pending_example()
+    u.submitted = true
+    u.ready = true
+    u.context_limit = 32768u64
+    u.model_context_limit = 262144u64
+    let usage = r#"{"type":"context_usage","request_id":"turn-1","used_tokens":1234,"context_limit":32768}"#
+    assert receive_line(mut u, usage) == "context"
+    assert u.context_used == 1234u64 && u.context_limit == 32768u64
+}
+
+
+test "Desktop: Plan one-shot — consigne sans outils, puis tour Agent réajoute les outils" {
+    for family in [MODEL_FAMILY_LFM3.clone(), MODEL_FAMILY_NANO.clone(), MODEL_FAMILY_QWEN4.clone()] {
+        let s = App {
+            draft: "Prépare un plan"
+            plan_draft: true
+            project: "/test".clone()
+            prefs: Prefs { model: "/local", context: 32768u64 }
+            model_family: family.clone()
+            context_limit: 32768u64
+            model_context_limit: 262144u64
+        }
+        assert start_turn(mut s, false)
+        assert s.tasks.len() == 1u64 && s.tasks[0].turns[0].role == "user"
+        assert s.tasks[0].turns[0].plan && !s.plan_draft
+        let plan_prompt = agent_request_prompt(s, "")
+        assert plan_prompt.contains("propose a concise plan")
+        assert !plan_prompt.contains("<tools>") && !plan_prompt.contains("[AVAILABLE_TOOLS]")
+        assert !plan_prompt.contains("tool_call") && !plan_prompt.contains("# Tools")
+        assert plan_prompt.contains("Prépare un plan")
+        // A Plan turn never offers or executes tools.
+        let body = "<tool_call>\n<function=read>\n<parameter=path>a.txt\n</parameter>\n</function>\n</tool_call>"
+        s.tasks[0].turns[1].content = body.clone()
+        handle_complete(mut s)
+        assert !s.busy && s.pending_call.is_empty() && s.error.contains("Plan")
+        // Next message is a normal Agent turn again.
+        finish_turn(mut s, "")
+        s.draft = "Fais-le"
+        s.project = "/test".clone()
+        assert start_turn(mut s, false)
+        assert s.tasks[0].turns.len() == 4u64 && !s.tasks[0].turns[2].plan
+        let agent_prompt = agent_request_prompt(s, "")
+        assert agent_prompt.contains("<tools>") || agent_prompt.contains("[AVAILABLE_TOOLS]") || agent_prompt.contains("# Tools")
+    }
+}
+
+test "Desktop: arrêt d’un Plan marque le tour, l’édition conserve le plan et Reprendre prépare le brouillon" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        let s = App { draft: "Planifie", plan_draft: true, prefs: Prefs { model: "/local" } }
+        assert start_turn(mut s, false)
+        s.submitted = true
+        assert receive_line(mut s, r#"{"type":"cancelled","request_id":"turn-1"}"#) == "cancelled"
+        assert !s.busy && !s.submitted
+        assert s.tasks[0].turns[1].interrupted && s.tasks[0].turns[0].plan
+        let t = Transport {}
+        let cmds = ui.Cmds.new<Msg>()
+        // Retry on an interrupted Plan restores the one-shot Plan draft instead of resending.
+        update(mut s, mut t, .Retry, mut cmds)
+        assert s.plan_draft && s.draft.contains("Reprends le plan interrompu") && !s.busy
+        assert !s.tasks[0].turns[1].interrupted
+        // Editing an older user message conserves its Plan attribute in the draft flag.
+        let e = App { tasks: [Task { turns: [Turn { role: "user", content: "Question plan", plan: true }, Turn { role: "assistant", content: "ok" }] }], active: 0i64 }
+        update(mut e, mut t, .EditTurn { ix: 0u64 }, mut cmds)
+        assert e.draft == "Question plan" && e.plan_draft && e.page == "agent"
+        update(mut e, mut t, .Plan { enabled: false }, mut cmds)
+        assert !e.plan_draft
+        update(mut e, mut t, .Plan { enabled: true }, mut cmds)
+        assert e.plan_draft
+        // Sending consumes the flag onto the new user turn only.
+        let send = App { draft: "Nouveau plan", plan_draft: true, prefs: Prefs { model: "/local" } }
+        assert start_turn(mut send, false)
+        assert send.tasks[0].turns[0].plan && !send.plan_draft
+    }
+}
+
+test "Desktop: Nano Agent accepts the complete negotiated DSA capacity" {
+    let s = App { prefs: Prefs { model: "/local", context: 327680u64, max_tokens: 2048u64 } }
+    let line = r#"{"type":"ready","bridge_protocol":1,"backend":"metal","mlx_enabled":false,"context_limit":327680,"model_context_limit":327680}"#
+    assert receive_line(mut s, line) == "ready"
+    assert context_ceiling(s) == 327680u64 && negotiated_context_limit(s) == 327680u64
+    assert context_prompt_budget(s) == 325632u64
+}
+
+test "Project context isolates cache ownership and opts out explicitly for every bridge" {
+    let s = pending_example()
+    let owner = s.tasks[0].id.clone()
+    assert !owner.is_empty()
+    for family in [MODEL_FAMILY_NANO, MODEL_FAMILY_QWEN4, MODEL_FAMILY_MUSE, MODEL_FAMILY_LFM3] {
+        s.model_family = family.clone()
+        for flags in 0..16u64 {
+            s.prefs.memory_saver = (flags & 1u64) != 0u64
+            s.compacting = (flags & 2u64) != 0u64
+            s.tasks[0].id = if (flags & 4u64) != 0u64 { "".clone() } else { owner.clone() }
+            s.last_turn_images = []
+            if (flags & 8u64) != 0u64 { s.last_turn_images.push(AttachedImage { name: "test.png" }) }
+            let req = std.json.Value.parse(request_line(s, "raw"))?
+            let expected = flags == 0u64 || (flags == 8u64 && family == MODEL_FAMILY_QWEN4)
+            assert req.get_view("reuse_prompt_cache") is .Some(b) && b.as_bool() == .Some(expected)
+            if expected { assert wire_text(req, "conversation_id") == owner }
+            else { assert req.get_view("conversation_id") is .None }
+        }
+    }
+}
+
+test "Protocole : la progression Qwen et Nano ne compte jamais comme premier texte" {
+    let s = pending_example()
+    s.submitted = true
+    s.model_family = MODEL_FAMILY_QWEN4
+    assert request_line(s, "raw").contains("prefill_progress")
+    s.model_family = MODEL_FAMILY_NANO
+    assert request_line(s, "raw").contains("prefill_progress")
+    let evt = r#"{"type":"generation_status","phase":"prefill","request_id":"turn-1","completed":128,"total":260}"#
+    assert receive_line(mut s, evt) == "progress"
+    assert s.status.contains("128 / 260") && s.first_text_ns == 0u64 && s.tasks[0].turns[1].content.is_empty()
+    assert receive_line(mut s, r#"{"type":"generation_status","phase":"prefill","request_id":"turn-1","completed":261,"total":260}"#) == "invalid"
+    assert receive_line(mut s, r#"{"type":"generation_status","phase":"prefill","request_id":"old","completed":1,"total":2}"#) == "stale"
+    assert receive_line(mut s, r#"{"type":"delta","text":"ok","request_id":"turn-1"}"#) == "delta"
+    assert s.status.is_empty() && s.tasks[0].turns[1].content == "ok"
+}
+
+test "Desktop: vision et reasoning_effort câblés dans ready, request_line et agent" {
+    let s = App {
+        prefs: Prefs { model: "/qwen4", reasoning_effort: "high" },
+        model_family: MODEL_FAMILY_QWEN4,
+        project: "/work",
+        draft: "Décris cette image",
+    }
+    let ready = r#"{"type":"ready","bridge_protocol":1,"backend":"metal","mlx_enabled":false,"images_supported":true,"reasoning_effort_supported":true,"model_context_limit":262144,"context_limit":8192}"#
+    assert receive_line(mut s, ready) == "ready"
+    assert s.images_supported && s.reasoning_effort_supported
+    s.draft_images.push(AttachedImage { path: "/tmp/a.png", name: "a.png", data_url: "data:image/png;base64,AA==" })
+    assert start_turn(mut s, false)
+    assert s.draft_images.is_empty() && s.last_turn_images.len() == 1u64
+    let rendered = agent_render_qwen4(s, "", false, 0u64, false)
+    assert rendered.contains("Reasoning effort is set to high.")
+    assert rendered.contains("<|vision_start|><|image_pad|><|vision_end|>")
+    let obj = std.json.Value.parse(request_line(s, rendered))?
+    assert wire_text(obj, "reasoning_effort") == "high"
+    assert obj.get_view("images") is .Some(imgs) && imgs.len() == 1u64
+    let nm = App { prefs: Prefs { model: "/nano", reasoning_effort: "high" }, model_family: MODEL_FAMILY_NANO, draft: "x" }
+    nm.draft_images.push(AttachedImage { path: "/tmp/b.png", name: "b.png", data_url: "data:image/png;base64,BB==" })
+    assert start_turn(mut nm, false)
+    let nm_req = std.json.Value.parse(request_line(nm, ""))?
+    assert wire_text(nm_req, "reasoning_effort") == "high"
+    assert nm_req.get_view("reuse_prompt_cache") is .Some(b) && b.as_bool() == .Some(false)
+    let nm_rendered = agent_render_nano(nm, "", false, 0u64, false)
+    assert nm_rendered.contains("[IMG]")
+    let mu = App { prefs: Prefs { model: "/muse", reasoning_effort: "medium" }, model_family: MODEL_FAMILY_MUSE, draft: "y" }
+    mu.draft_images.push(AttachedImage { path: "/tmp/c.png", name: "c.png", data_url: "data:image/png;base64,CC==" })
+    assert start_turn(mut mu, false)
+    assert context_ceiling(mu) == 1_048_576u64
+    let mu_rendered = agent_render_muse(mu, "", false, 0u64, false)
+    assert mu_rendered.contains("Reasoning strength: 32.")
+    assert mu_rendered.contains("<|patch|>")
+    let mu_req = std.json.Value.parse(request_line(mu, ""))?
+    assert wire_text(mu_req, "reasoning_effort") == "medium"
+    assert mu_req.get_view("images") is .Some(mimgs) && mimgs.len() == 1u64
+    assert set_pref(mut mu.prefs, "reasoning_effort", "xhigh")
+    assert !set_pref(mut mu.prefs, "reasoning_effort", "turbo")
+    assert agent_strength_for_muse(mu.prefs.reasoning_effort) == 512u64
+}
+
+test "Muse rendered tools use the local loop and retain patch images" {
+    let s = pending_example()
+    s.model_family = MODEL_FAMILY_MUSE
+    s.project = "/work"
+    s.prefs.mcp = true
+    s.last_turn_images.push(AttachedImage { name: "test.png", data_url: "data:image/png;base64,QQ==" })
+    let prompt = "tools <|patch|> question"
+    let doc = std.json.Value.parse(request_line(s, prompt))?
+    assert doc.get_view("mcp_enabled") is .Some(m) && m.as_bool() == .Some(false)
+    assert wire_text(doc, "rendered_prompt") == prompt && doc.get_view("messages") is .None
+    assert doc.get_view("images") is .Some(list) && list.len() == 1
+}
+
+test "Desktop keeps both thinking phases out of answers and compaction" {
+    for compact in [false, true] {
+        let s = pending_example()
+        s.submitted = true
+        s.ready = true
+        s.compacting = compact
+        for line in [
+            r#"{"type":"delta","request_id":"turn-1","phase":"thinking","text":"Choix "}"#,
+            r#"{"type":"delta","request_id":"turn-1","phase":"reasoning","text":"privé"}"#,
+        ] {
+            assert receive_line(mut s, line) == "delta"
+            assert s.tasks[0].turns[1].content.is_empty() && s.compact_summary.is_empty()
+        }
+        assert receive_line(mut s, r#"{"type":"delta","request_id":"turn-1","phase":"answer","text":"OK"}"#) == "delta"
+        let turn = s.tasks[0].turns[1]
+        if compact {
+            assert s.compact_summary == "OK" && turn.content.is_empty() && turn.reasoning.is_empty()
+        } else {
+            assert turn.content == "OK" && turn.reasoning == "Choix privé"
+            assert receive_line(mut s, r#"{"type":"complete","request_id":"turn-1","stats":{"generated_tokens":3},"assistant_context":"OK"}"#) == "complete"
+            assert s.tasks[0].turns[1].content == "OK" && s.tasks[0].turns[1].reasoning == "Choix privé"
+        }
+    }
+}
+
+test "Plain vision marks each image once and replays earlier pictures in order on retry" {
+    for family in [MODEL_FAMILY_QWEN4, MODEL_FAMILY_MUSE, MODEL_FAMILY_NANO] {
+        let s = App { prefs: Prefs { model: "/local" }, model_family: family.clone(), ready: true, images_supported: true }
+        let a = "data:image/png;base64,QQ=="
+        let b = "data:image/jpeg;base64,Qg=="
+        let c = "data:image/webp;base64,Qw=="
+        s.draft_images.push(AttachedImage { name: "A", data_url: a.clone() })
+        s.draft_images.push(AttachedImage { name: "B", data_url: b.clone() })
+        assert start_turn(mut s, false)
+        let first = std.json.Value.parse(request_line(s, ""))?
+        assert first.get_view("messages") is .Some(ms) && ms.len() == 1 && ms.at_view(0) is .Some(m) &&
+            m.get_view("content") is .Some(parts) && parts.is_array() && parts.len() == 2 &&
+            parts.at_view(0) is .Some(pa) && wire_text(pa, "type") == "image" &&
+            parts.at_view(1) is .Some(pb) && wire_text(pb, "type") == "image"
+        s.tasks[0].turns[1].content = "Deux photos"
+        finish_turn(mut s, "")
+        s.draft = "Et cette photo ?"
+        s.draft_images.push(AttachedImage { name: "C", data_url: c.clone() })
+        for retry in [false, true] {
+            assert start_turn(mut s, retry)
+            let doc = std.json.Value.parse(request_line(s, ""))?
+            assert doc.get_view("images") is .Some(imgs) && imgs.len() == 3 &&
+                imgs.at_view(0) is .Some(x) && x.as_str() is .Some(xs) && xs == a &&
+                imgs.at_view(1) is .Some(y) && y.as_str() is .Some(ys) && ys == b &&
+                imgs.at_view(2) is .Some(z) && z.as_str() is .Some(zs) && zs == c
+            assert doc.get_view("messages") is .Some(ms) && ms.len() == 3 &&
+                ms.at_view(1) is .Some(m1) && wire_text(m1, "content") == "Deux photos" &&
+                ms.at_view(2) is .Some(m2) && m2.get_view("content") is .Some(parts) && parts.len() == 2 &&
+                parts.at_view(0) is .Some(p0) && wire_text(p0, "type") == "image" &&
+                parts.at_view(1) is .Some(p1) && wire_text(p1, "type") == "text" && wire_text(p1, "text") == "Et cette photo ?"
+            let raw = std.json.Value.parse(request_line(s, "rendered"))?
+            assert raw.get_view("messages") is .None && raw.get_view("images") is .Some(imgs) && imgs.len() == 1
+            s.tasks[0].turns[3].content = "Troisième"
+            finish_turn(mut s, "")
+        }
+        s.draft = "Compare les trois."
+        assert start_turn(mut s, false)
+        let follow = std.json.Value.parse(request_line(s, ""))?
+        assert follow.get_view("images") is .Some(imgs) && imgs.len() == 3
+        assert follow.get_view("reuse_prompt_cache") is .Some(v) && v.as_bool() == .Some(family == MODEL_FAMILY_QWEN4)
+        assert follow.get_view("messages") is .Some(ms) && ms.len() == 5 && ms.at_view(4) is .Some(m) &&
+            wire_text(m, "content") == "Compare les trois."
+    }
+}
+
+test "Plain vision keeps the draft intact when history exceeds the picture budget or the model cannot see" {
+    let photo = AttachedImage { name: "photo", data_url: "data:image/png;base64,QQ==" }
+    let s = App { prefs: Prefs { model: "/local" }, ready: true, draft: "vois-tu ceci ?", draft_images: [photo.clone()] }
+    assert !start_turn(mut s, false)
+    assert !s.error.is_empty() && s.tasks.is_empty() && s.draft_images.len() == 1
+    s.images_supported = true
+    for _ in 1..8u64 { s.draft_images.push(photo.clone()) }
+    assert start_turn(mut s, false)
+    s.tasks[0].turns[1].content = "huit"
+    finish_turn(mut s, "")
+    s.draft_images.push(photo.clone())
+    s.draft = "ceci aussi"
+    assert !start_turn(mut s, false)
+    assert !s.error.is_empty() && s.tasks[0].turns.len() == 2 && s.draft == "ceci aussi" && s.draft_images.len() == 1
+    s.draft_images = []
+    assert start_turn(mut s, false)
+    s.tasks[0].turns[3].content = "à garder"
+    finish_turn(mut s, "")
+    s.images_supported = false
+    assert !start_turn(mut s, true)
+    assert s.tasks[0].turns[3].content == "à garder"
+}

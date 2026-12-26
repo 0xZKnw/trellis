@@ -1,0 +1,364 @@
+namespace lfm3
+
+test "embed: unit normalization in f64 rejects invalid vectors" {
+    let u = emb_unit_f64([3.0f32, 4.0f32])?
+    assert u.len() == 2u64
+    let d0 = u[0] - 0.6
+    let d1 = u[1] - 0.8
+    assert d0 * d0 < 1e-12 && d1 * d1 < 1e-12
+
+    let empty_err = try { let _ = emb_unit_f64([])?; false } catch { metal.Error { .. } => true }
+    assert empty_err
+    let zero_err = try { let _ = emb_unit_f64([0.0f32, 0.0f32])?; false } catch { metal.Error { .. } => true }
+    assert zero_err
+    let nan_err = try { let _ = emb_unit_f64([1.0f32, (0.0f32 / 0.0f32)])?; false } catch { metal.Error { .. } => true }
+    assert nan_err
+}
+
+test "embed: detects Lfm2BidirectionalModel config.json" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("lfm3_embed_cfg")?
+        defer td.close_quiet()
+        let enc = td.join("enc")?
+        let chat = td.join("chat")?
+        std.sys.Fs.create_dir(enc.clone())?
+        std.sys.Fs.create_dir(chat.clone())?
+        std.sys.write_text(std.path.join(enc.clone(), "config.json"), r#"{"architectures":["Lfm2BidirectionalModel"],"hidden_size":1024}"#)?
+        std.sys.write_text(std.path.join(chat.clone(), "config.json"), r#"{"architectures":["Lfm3ForCausalLM"],"hidden_size":2048}"#)?
+        assert embed_is_dir(enc)
+        assert !embed_is_dir(chat)
+    }
+}
+
+test "embed: one SIMD group only for 64-wide heads on 32-lane hardware" {
+    for hd in 1u64..129u64 {
+        for width in [16u64, 32u64, 64u64] {
+            let threads = emb_attention_threads(hd, width)
+            if threads != hd {
+                assert hd == 64 && threads == 32 && width == 32
+            }
+        }
+    }
+    assert emb_attention_threads(64, 32) == 32
+}
+
+test "embed: SIMD GQA matches the generic BF16 output over disjoint sequences" {
+    provide { std.sys.Host, metal.MetalSys } {
+        if std.sys.Env.var("TB_EMBED_METAL") != .Some("1") { return }
+        try {
+            let dev = metal.Device.system_default()?
+            defer dev.close()
+            let lib = emb_library(dev, false)?
+            defer lib.close()
+            let pipe = emb_pipe(dev, lib, "emb_attn")?
+            defer pipe.close()
+            let threads = emb_attention_threads(64, pipe.thread_execution_width())
+            assert threads == 32
+            let queue = dev.new_queue()?
+            defer queue.close()
+
+            // Four query heads, two KV heads. A singleton, a small sequence
+            // and a long sequence guard the per-row lower and upper bounds.
+            let n = 1u64 + 31u64 + 295u64
+            let cfg: [u32; 4] = [n.to_u32(), 4, 2, 64]
+            let q_len = n * 4 * 64
+            let kv_len = n * 2 * 64
+            let q = dev.new_buffer(q_len * 4)?
+            defer q.close()
+            let k = dev.new_buffer(kv_len * 4)?
+            defer k.close()
+            let v = dev.new_buffer(kv_len * 4)?
+            defer v.close()
+            let lo = dev.new_buffer(n * 4)?
+            defer lo.close()
+            let hi = dev.new_buffer(n * 4)?
+            defer hi.close()
+            let out = dev.new_buffer(q_len * 2)?
+            defer out.close()
+            let data = Vec.with_capacity<f32>(q_len + kv_len * 2)
+            let x = 89u32
+            for _ in 0u64..(q_len + kv_len * 2) {
+                x = x.wrapping_mul(1664525u32).wrapping_add(1013904223u32)
+                data.push((x.to_f32() / 4_294_967_296.0f32 - 0.5f32) * 3.75f32)
+            }
+            q.write_f32(0, data.view_of()[0..q_len])?
+            k.write_f32(0, data.view_of()[q_len..(q_len + kv_len)])?
+            v.write_f32(0, data.view_of()[(q_len + kv_len)..(q_len + kv_len * 2)])?
+            let start = std.bytes.Bytes.with_capacity(n * 4)
+            let end = std.bytes.Bytes.with_capacity(n * 4)
+            for i in 0u64..n {
+                start.push_u32_le(if i == 0 { 0 } else if i < 32 { 1 } else { 32 })
+                end.push_u32_le(if i == 0 { 1 } else if i < 32 { 32 } else { n.to_u32() })
+            }
+            lo.write(0, start.view_of())?
+            hi.write(0, end.view_of())?
+            let expected = Vec.filled<u16>(q_len, 0)
+            for width in [64u64, threads] {
+                let result = Vec.filled<u16>(q_len, 0x7fc0)
+                out.write_u16(0, result.view_of())?
+                let cb = queue.new_command_buffer()?
+                defer cb.close()
+                let enc = cb.compute_encoder()?
+                defer enc.close()
+                enc.set_pipeline(pipe)?
+                enc.set_buffer(0, q, 0)?
+                enc.set_buffer(1, k, 0)?
+                enc.set_buffer(2, v, 0)?
+                enc.set_buffer(3, lo, 0)?
+                enc.set_buffer(4, hi, 0)?
+                enc.set_buffer(5, out, 0)?
+                enc.set_u32s(6, cfg)?
+                enc.dispatch(4, n, 1, width, 1, 1)?
+                enc.end()?
+                cb.commit()?
+                cb.wait()?
+                let dst = result.slice_mut(0, q_len)
+                out.read_u16(0, mut dst)?
+                for i in 0u64..q_len {
+                    assert result[i] != 0x7fc0
+                    if width == 64 { expected[i] = result[i] }
+                    else { assert expected[i] == result[i] }
+                }
+            }
+        } catch {
+            metal.Error { message } => {
+                std.sys.Stdio.eprintln("embedding attention error $message")
+                fail metal.Error { message }
+            }
+        }
+    }
+}
+
+priv fn emb_test_values(n: u64, modulus: u64) -> Vec<u16> {
+    let v = Vec.with_capacity<u16>(n)
+    for i in 0u64..n {
+        let f = (i % modulus).to_f32() - 3.0f32
+        v.push((f.to_bits() >> 16u32).to_u16())
+    }
+    v
+}
+
+priv fn emb_test_dispatch(queue: metal.Queue, pipe: metal.Pipeline, x: metal.Buffer, w: metal.Buffer, y: metal.Buffer,
+    m: u64, k: u64, n: u64, mode: u32, mut result: Vec<f32>) needs { metal.MetalSys } fails { metal.Error } {
+    let size = result.len()
+    let cb = queue.new_command_buffer()?
+    defer cb.close()
+    let enc = cb.compute_encoder()?
+    defer enc.close()
+    let cfg: [u32; 4] = [m.to_u32(), k.to_u32(), n.to_u32(), mode]
+    enc.set_pipeline(pipe)?
+    enc.set_buffer(0, x, 0)?
+    enc.set_buffer(1, w, 0)?
+    enc.set_buffer(2, y, 0)?
+    enc.set_u32s(3, cfg)?
+    enc.dispatch((n + 63) / 64, (m + 31) / 32, 1, 128, 1, 1)?
+    enc.end()?
+    cb.commit()?
+    cb.wait()?
+    let dst = result.slice_mut(0, size)
+    y.read_f32(0, mut dst)?
+}
+
+priv fn emb_test_gemm(dev: metal.Device, pipe: metal.Pipeline, m: u64, k: u64, n: u64)
+    needs { metal.MetalSys } fails { metal.Error } {
+    // Pad the physical allocation to expose a full-tile overrun via
+    // sentinels. The logical tensor still ends at exactly m, k and n.
+    let a_len = ((m + 31) / 32) * 32 * k + 32
+    let b_len = ((n + 63) / 64) * 64 * k + 32
+    let x = dev.new_buffer(a_len * 2)?
+    defer x.close()
+    let w = dev.new_buffer(b_len * 2)?
+    defer w.close()
+    let size = ((m + 31) / 32) * 32 * n + 64
+    let y = dev.new_buffer(size * 4)?
+    defer y.close()
+    let a = emb_test_values(a_len, 7)
+    let b = emb_test_values(b_len, 11)
+    x.write_u16(0, a.view_of())?
+    w.write_u16(0, b.view_of())?
+    let queue = dev.new_queue()?
+    defer queue.close()
+    for mode in [0u32, 1u32] {
+        let result = Vec.filled<f32>(size, -19.0f32)
+        y.write_f32(0, result.view_of())?
+        emb_test_dispatch(queue, pipe, x, w, y, m, k, n, mode, mut result)?
+        // Small integers are exact in BF16 and every partial sum fits FP32.
+        for r in 0u64..m {
+            for c in 0u64..n {
+                let expected = if mode == 0 { 0.0f32 } else { -19.0f32 }
+                for j in 0u64..k {
+                    let av = ((r * k + j) % 7).to_f32() - 3.0f32
+                    let bv = ((c * k + j) % 11).to_f32() - 3.0f32
+                    expected += av * bv
+                }
+                if result[r * n + c] != expected {
+                    fail metal.Error { message: "GEMM ${m}x${k}x${n} mode=$mode [$r,$c]: ${result[r * n + c]} != $expected" }
+                }
+            }
+        }
+        for i in (m * n)..size {
+            if result[i] != -19.0f32 {
+                fail metal.Error { message: "GEMM ${m}x${k}x${n} mode=$mode wrote sentinel ${i - m * n}" }
+            }
+        }
+    }
+}
+
+test "embed: MPP handles partial tiles, overwrite and residual accumulation" {
+    provide { std.sys.Host, metal.MetalSys } {
+        if std.sys.Env.var("TB_EMBED_METAL") != .Some("1") { return }
+        try {
+            let dev = metal.Device.system_default()?
+            defer dev.close()
+            let pipe = emb_mpp_pipeline(dev, false)?
+            defer pipe.close()
+            emb_test_gemm(dev, pipe, 15, 1024, 1024)?
+            emb_test_gemm(dev, pipe, 1, 32, 64)?
+            emb_test_gemm(dev, pipe, 32, 64, 64)?
+            emb_test_gemm(dev, pipe, 33, 99, 65)?
+            emb_test_gemm(dev, pipe, 15, 4608, 64)?
+        } catch {
+            metal.Error { message } => {
+                std.sys.Stdio.eprintln("embedding GEMM error $message")
+                fail metal.Error { message }
+            }
+        }
+    }
+}
+
+// Same first multiplication and K=32 accumulation order as the original
+// device-resident MPP destination. Only dispatch on fully padded matrices.
+priv const EMB_TEST_REFERENCE_MSL: str = r#"
+#include <metal_stdlib>
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+using namespace metal;
+using namespace mpp::tensor_ops;
+
+// Direct BF16 x BF16 -> FP32 Metal 4 MPP matmul2d (zero staging copy).
+// cfg = [M, K, N, mode], mode=0 overwrite, mode=1 residual add.
+kernel void emb_gemm_reference(
+    device const bfloat *x [[buffer(0)]],
+    device const bfloat *w [[buffer(1)]],
+    device float *y [[buffer(2)]],
+    constant uint4 &cfg [[buffer(3)]],
+    uint2 g [[threadgroup_position_in_grid]]
+) {
+    int M = int(cfg.x);
+    int K = int(cfg.y);
+    int N = int(cfg.z);
+    uint mode = cfg.w;
+    constexpr int TM = 32;
+    constexpr int TN = 64;
+    constexpr int TK = 32;
+    int m0 = int(g.y) * TM;
+    int n0 = int(g.x) * TN;
+    if (m0 >= M || n0 >= N) return;
+
+    tensor<device bfloat, dextents<int, 2>, tensor_inline> tA(
+        const_cast<device bfloat *>(x), dextents<int, 2>{K, M}, array<int, 2>{1, K});
+    tensor<device bfloat, dextents<int, 2>, tensor_inline> tB(
+        const_cast<device bfloat *>(w), dextents<int, 2>{K, N}, array<int, 2>{1, K});
+    tensor<device float, dextents<int, 2>, tensor_inline> tC(
+        y, dextents<int, 2>{N, M}, array<int, 2>{1, N});
+    auto c_slice = tC.slice<TN, TM>(n0, m0);
+
+    if (mode == 1u) {
+        constexpr auto desc_acc = matmul2d_descriptor(
+            TM, TN, TK, false, true, false,
+            matmul2d_descriptor::mode::multiply_accumulate);
+        matmul2d<desc_acc, execution_simdgroups<4>> op;
+        for (int k0 = 0; k0 < K; k0 += TK) {
+            auto a_slice = tA.slice<TK, TM>(k0, m0);
+            auto b_slice = tB.slice<TK, TN>(k0, n0);
+            op.run(a_slice, b_slice, c_slice);
+        }
+    } else {
+        constexpr auto desc_mul = matmul2d_descriptor(
+            TM, TN, TK, false, true, false,
+            matmul2d_descriptor::mode::multiply);
+        constexpr auto desc_acc = matmul2d_descriptor(
+            TM, TN, TK, false, true, false,
+            matmul2d_descriptor::mode::multiply_accumulate);
+        matmul2d<desc_mul, execution_simdgroups<4>> op0;
+        matmul2d<desc_acc, execution_simdgroups<4>> op1;
+        auto a0 = tA.slice<TK, TM>(0, m0);
+        auto b0 = tB.slice<TK, TN>(0, n0);
+        op0.run(a0, b0, c_slice);
+        for (int k0 = TK; k0 < K; k0 += TK) {
+            auto a_slice = tA.slice<TK, TM>(k0, m0);
+            auto b_slice = tB.slice<TK, TN>(k0, n0);
+            op1.run(a_slice, b_slice, c_slice);
+        }
+    }
+}
+"#
+
+priv fn emb_test_fraction(mut state: u32) -> f32 {
+    state = state.wrapping_mul(1664525u32).wrapping_add(1013904223u32)
+    (state.to_f32() / 4_294_967_296.0f32 - 0.5f32) * 1.8f32
+}
+
+priv fn emb_compare_gemm(dev: metal.Device, reference: metal.Pipeline, pipe: metal.Pipeline, k: u64)
+    needs { metal.MetalSys } fails { metal.Error } {
+    let m = 33u64
+    let n = 128u64
+    let rows = 64u64
+    let queue = dev.new_queue()?
+    defer queue.close()
+    let x = dev.new_buffer(rows * k * 2)?
+    defer x.close()
+    let w = dev.new_buffer(n * k * 2)?
+    defer w.close()
+    let y = dev.new_buffer(rows * n * 4)?
+    defer y.close()
+    let seed = 41u32
+    let input = Vec.with_capacity<u16>((rows + n) * k)
+    for _ in 0u64..((rows + n) * k) {
+        input.push((emb_test_fraction(mut seed).to_bits() >> 16u32).to_u16())
+    }
+    x.write_u16(0, input.view_of()[0..(rows * k)])?
+    w.write_u16(0, input.view_of()[(rows * k)..((rows + n) * k)])?
+    let initial = Vec.with_capacity<f32>(rows * n)
+    for _ in 0u64..(rows * n) { initial.push(emb_test_fraction(mut seed)) }
+    for mode in [0u32, 1u32] {
+        let expected = Vec.filled<f32>(rows * n, 0.0f32)
+        let result = Vec.filled<f32>(rows * n, 0.0f32)
+        y.write_f32(0, initial.view_of())?
+        emb_test_dispatch(queue, reference, x, w, y, rows, k, n, mode, mut expected)?
+        y.write_f32(0, initial.view_of())?
+        emb_test_dispatch(queue, pipe, x, w, y, m, k, n, mode, mut result)?
+        for i in 0u64..(rows * n) {
+            let want = if i < m * n { expected[i] } else { initial[i] }
+            if result[i].to_bits() != want.to_bits() {
+                fail metal.Error { message: "fractional GEMM K=$k mode=$mode row=${i / n} col=${i % n}: ${result[i].to_bits()} != ${want.to_bits()}" }
+            }
+        }
+    }
+}
+
+test "embed: fractional BF16 GEMM agrees bitwise with padded MPP reference" {
+    provide { std.sys.Host, metal.MetalSys } {
+        if std.sys.Env.var("TB_EMBED_METAL") != .Some("1") { return }
+        try {
+            let dev = metal.Device.system_default()?
+            defer dev.close()
+            let pipe = emb_mpp_pipeline(dev, false)?
+            defer pipe.close()
+            let opts = metal.CompileOptions.new()
+            defer opts.close()
+            opts.set_language_version(.V4_0)?
+            let lib = dev.new_library_with_options(EMB_TEST_REFERENCE_MSL, opts)?
+            defer lib.close()
+            let reference = emb_pipe(dev, lib, "emb_gemm_reference")?
+            defer reference.close()
+            emb_compare_gemm(dev, reference, pipe, 1024)?
+            emb_compare_gemm(dev, reference, pipe, 4608)?
+        } catch {
+            metal.Error { message } => {
+                std.sys.Stdio.eprintln("embedding GEMM comparison error $message")
+                fail metal.Error { message }
+            }
+        }
+    }
+}

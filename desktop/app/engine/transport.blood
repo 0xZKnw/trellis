@@ -1,0 +1,1113 @@
+/// Child-process transport for the `lfm3_blood bridge` JSONL protocol.
+///
+/// The engine is started directly (never through a shell) with piped stdin/stdout,
+/// its own process group, and non-blocking parent pipe ends. Requests are one
+/// newline-terminated line each; responses are newline-delimited lines read without
+/// blocking. Cancellation sends SIGUSR1 to the engine, which the bridge treats as a
+/// request to stop the current generation; transport_poll records the JSON
+/// `{"type":"ready"}` event automatically, so the driver needs no extra call after
+/// ready and cancel is a no-op before it. Closing requests EOF on stdin, drains
+/// pending output for a bounded grace period, then escalates: a server child first
+/// gets SIGTERM alone (so it can shut its own child down), then the process group
+/// gets SIGTERM, and SIGKILL on the group is the last resort only if still stuck.
+/// `TRELLIS_BLOOD_DFLASH2` and `TRELLIS_BLOOD_SERVER_TOKEN` are removed from the
+/// inherited environment; draft and token are re-added only explicitly by the
+/// matching open function (server token is never placed in argv or error text).
+///
+/// Effects: `std.sys.Process` (SIGPIPE disposition, SIGUSR1), `std.sys.ProcSys`
+/// (pipes, posix_spawn, waitpid, process-group signals), `std.sys.Clock` (bounded
+/// close waits) and `std.os.Libc` (fcntl, non-blocking read/write, close). The
+/// package needs `ffi: Ffi { symbols: [] }`. Per entry point:
+///   transport_open        needs { std.sys.Process, std.sys.ProcSys, std.os.Libc }
+///   transport_server_open needs { std.sys.Process, std.sys.ProcSys, std.os.Libc }
+///   transport_send        needs { std.sys.ProcSys, std.os.Libc }
+///   transport_poll        needs { std.sys.ProcSys, std.os.Libc }
+///   transport_cancel      needs { std.sys.Process }
+///   transport_close       needs { std.sys.ProcSys, std.os.Libc, std.sys.Clock }
+/// `std.sys.Host` supplies `std.sys.Process` and `std.sys.Clock` but not
+/// `std.sys.ProcSys` or `std.os.Libc`.
+namespace trellis
+
+priv const TRANSPORT_MAX_LINE_BYTES: u64 = 8_000_000u64
+priv const TRANSPORT_MAX_OUTBOX_BYTES: u64 = 8_000_000u64
+// A Rune draft may contain 8 MiB of pictures before base64 encoding.
+// Only an outgoing vision request can use the larger envelope.
+fn transport_request_limit(vision: bool) -> u64 {
+    if vision { 16_777_216u64 } else { TRANSPORT_MAX_OUTBOX_BYTES }
+}
+priv const TRANSPORT_READ_CHUNK: u64 = 16_384u64
+priv const TRANSPORT_READ_BUDGET: u64 = 262_144u64
+priv const TRANSPORT_READ_ROUNDS: u64 = 16u64
+priv const TRANSPORT_WRITE_BUDGET: u64 = 262_144u64
+priv const TRANSPORT_COMPACT_AT: u64 = 65_536u64
+priv const TRANSPORT_EOF_GRACE_NS: u64 = 2_000_000_000u64
+priv const TRANSPORT_TERM_GRACE_NS: u64 = 1_000_000_000u64
+priv const TRANSPORT_GROUP_GRACE_NS: u64 = 500_000_000u64
+priv const TRANSPORT_CLOSE_SLEEP_NS: u64 = 5_000_000u64
+priv const TRANSPORT_DRAIN_ROUNDS: u64 = 64u64
+
+/// One child bridge per `Transport` value. `Transport {}` is a closed transport.
+pub struct Transport {
+    priv pid: u32 = 0u32
+    priv in_fd: i32 = -1i32
+    priv out_fd: i32 = -1i32
+    priv in_pos: u64 = 0u64
+    // Bytes in [in_pos, scan_pos) have already been checked for LF.
+    priv scan_pos: u64 = 0u64
+    priv out_pos: u64 = 0u64
+    priv inbox: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv outbox: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv eof: bool = false
+    priv ready: bool = false
+    priv is_server: bool = false
+    priv backpressure: bool = false
+    /// Last error, readable by the UI. Empty after a successful open.
+    pub error: str = ""
+    /// True while the engine process is believed to be alive and usable.
+    pub running: bool = false
+}
+
+priv fn transport_io_message(code: i32) -> str {
+    "errno ${code}"
+}
+
+priv fn transport_set_error(mut t: Transport, message: str) {
+    t.error = message.clone()
+    t.backpressure = false
+}
+
+priv fn transport_set_error_if_empty(mut t: Transport, message: str) {
+    if t.error.len() == 0u64 || t.backpressure {
+        t.error = message.clone()
+    }
+    t.backpressure = false
+}
+
+priv fn transport_close_fd(fd: i32) needs { std.os.Libc } {
+    if fd >= 0i32 {
+        std.os.close_quiet(std.os.from_raw(fd))
+    }
+}
+
+priv fn transport_set_cloexec(fd: i32) -> bool needs { std.os.Libc } {
+    let rc: std.Result<i32, i32> = try {
+        .Ok(std.os.Libc.fcntl(fd, std.os.F_SETFD, std.os.FD_CLOEXEC)?)
+    } catch {
+        std.os.Errno { code } => .Err(code),
+    }
+    match rc {
+        .Ok(value) => value == 0i32,
+        .Err(_) => false,
+    }
+}
+
+priv fn transport_set_nonblocking(fd: i32) -> bool needs { std.os.Libc } {
+    let failed: bool = try {
+        std.os.fcntl_nonblocking(fd, true)?
+        false
+    } catch {
+        std.os.Errno { .. } => true,
+    }
+    !failed
+}
+
+priv fn transport_close_pipe_pair(pair: std.sys.PipePair) needs { std.os.Libc } {
+    transport_close_fd(pair.read)
+    transport_close_fd(pair.write)
+}
+
+/// Single spawn path for bridge and server children: fixed argv (no shell), piped
+/// non-blocking stdio and its own process group. Returns `(pid, stdin_write_fd,
+/// stdout_read_fd)` on success.
+priv fn transport_spawn(
+    program: str,
+    argv: Vec<str>,
+    envp: Vec<str>,
+) -> std.Result<(u32, i32, i32), str> needs { std.os.Libc, std.sys.ProcSys } {
+    let in_pipe: std.sys.PipePair = std.sys.PipePair { read: -1i32, write: -1i32 }
+    let out_pipe: std.sys.PipePair = std.sys.PipePair { read: -1i32, write: -1i32 }
+
+    let in_res: std.Result<(), i32> = try {
+        std.sys.ProcSys.pipe(mut in_pipe)?
+        .Ok(())
+    } catch {
+        std.os.Errno { code } => .Err(code),
+    }
+    if in_res is .Err(code) {
+        return .Err("cannot create engine stdin pipe (${transport_io_message(code)})")
+    }
+
+    let out_res: std.Result<(), i32> = try {
+        std.sys.ProcSys.pipe(mut out_pipe)?
+        .Ok(())
+    } catch {
+        std.os.Errno { code } => .Err(code),
+    }
+    if out_res is .Err(code) {
+        transport_close_pipe_pair(in_pipe)
+        return .Err("cannot create engine stdout pipe (${transport_io_message(code)})")
+    }
+
+    if !transport_set_cloexec(in_pipe.read) || !transport_set_cloexec(in_pipe.write)
+        || !transport_set_cloexec(out_pipe.read) || !transport_set_cloexec(out_pipe.write) {
+        transport_close_pipe_pair(in_pipe)
+        transport_close_pipe_pair(out_pipe)
+        return .Err("cannot mark engine pipes close-on-exec")
+    }
+
+    if !transport_set_nonblocking(in_pipe.write) || !transport_set_nonblocking(out_pipe.read) {
+        transport_close_pipe_pair(in_pipe)
+        transport_close_pipe_pair(out_pipe)
+        return .Err("cannot make engine pipes non-blocking")
+    }
+
+    let actions: std.sys.SpawnActions = std.sys.SpawnActions { words: [0u64; 12] }
+    let actions_init: i32 = std.sys.ProcSys.actions_init(mut actions)
+    if actions_init != 0i32 {
+        transport_close_pipe_pair(in_pipe)
+        transport_close_pipe_pair(out_pipe)
+        return .Err("cannot initialize spawn actions (${transport_io_message(actions_init)})")
+    }
+    defer {
+        let _ = std.sys.ProcSys.actions_destroy(mut actions)
+    }
+
+    let dup_in: i32 = std.sys.ProcSys.actions_dup(mut actions, in_pipe.read, 0i32)
+    if dup_in != 0i32 {
+        transport_close_pipe_pair(in_pipe)
+        transport_close_pipe_pair(out_pipe)
+        return .Err("cannot route engine stdin (${transport_io_message(dup_in)})")
+    }
+    let dup_out: i32 = std.sys.ProcSys.actions_dup(mut actions, out_pipe.write, 1i32)
+    if dup_out != 0i32 {
+        transport_close_pipe_pair(in_pipe)
+        transport_close_pipe_pair(out_pipe)
+        return .Err("cannot route engine stdout (${transport_io_message(dup_out)})")
+    }
+
+    let attrs: std.sys.SpawnAttrs = std.sys.SpawnAttrs { words: [0u64; 48] }
+    let attrs_init: i32 = std.sys.ProcSys.attrs_init(mut attrs)
+    if attrs_init != 0i32 {
+        transport_close_pipe_pair(in_pipe)
+        transport_close_pipe_pair(out_pipe)
+        return .Err("cannot initialize spawn attributes (${transport_io_message(attrs_init)})")
+    }
+    defer {
+        let _ = std.sys.ProcSys.attrs_destroy(mut attrs)
+    }
+    let flags_rc: i32 = std.sys.ProcSys.attrs_flags(mut attrs, std.sys.SPAWN_SETPGROUP)
+    if flags_rc != 0i32 {
+        transport_close_pipe_pair(in_pipe)
+        transport_close_pipe_pair(out_pipe)
+        return .Err("cannot set engine process group flags (${transport_io_message(flags_rc)})")
+    }
+    let group_rc: i32 = std.sys.ProcSys.attrs_pgroup(mut attrs, 0i32)
+    if group_rc != 0i32 {
+        transport_close_pipe_pair(in_pipe)
+        transport_close_pipe_pair(out_pipe)
+        return .Err("cannot set engine process group (${transport_io_message(group_rc)})")
+    }
+
+    let child_pid: std.sys.SpawnPid = std.sys.SpawnPid { value: 0i32 }
+    let spawn_res: std.Result<i32, i32> = try {
+        .Ok(std.sys.ProcSys.spawn_attrs(
+            mut child_pid,
+            program,
+            .Some(actions),
+            .Some(attrs),
+            argv,
+            envp,
+        )?)
+    } catch {
+        std.os.Errno { code } => .Err(code),
+    }
+    let spawn_rc: i32 = match spawn_res {
+        .Ok(value) => value,
+        .Err(code) => code,
+    }
+    if spawn_rc != 0i32 || child_pid.value <= 0i32 {
+        transport_close_pipe_pair(in_pipe)
+        transport_close_pipe_pair(out_pipe)
+        let code: i32 = if spawn_rc != 0i32 { spawn_rc } else { 1i32 }
+        return .Err("cannot start engine '${program}' (${transport_io_message(code)})")
+    }
+
+    let pid: u32 = child_pid.value.to_u32()
+    // The child has its copies now; close the child-side ends in the parent.
+    transport_close_fd(in_pipe.read)
+    transport_close_fd(out_pipe.write)
+    .Ok((pid, in_pipe.write, out_pipe.read))
+}
+
+/// Pass the system environment needed by the native children. Model paths
+/// and the server credential belong to this launch, never to the parent shell.
+priv fn transport_system_entry(entry: str) -> bool {
+    entry.starts_with("HOME=") || entry.starts_with("USER=") || entry.starts_with("PATH=")
+        || entry.starts_with("TMPDIR=") || entry.starts_with("LANG=") || entry.starts_with("LC_ALL=")
+}
+
+priv fn transport_environment(draft_env: str, token: str, with_token: bool) -> Vec<str> needs { std.sys.ProcSys } {
+    let inherited: Vec<str> = std.sys.inherited_env()
+    let envp: Vec<str> = []
+    for entry in move inherited {
+        if transport_system_entry(entry) { envp.push(entry) }
+    }
+    if draft_env.len() > 0u64 {
+        envp.push("TRELLIS_BLOOD_DFLASH2=${draft_env}")
+    }
+    if with_token {
+        envp.push("TRELLIS_BLOOD_SERVER_TOKEN=${token}")
+    }
+    envp
+}
+
+/// Only the text bridge and its server need the projection cache and memory settings.
+/// Resolve HOME through the same active profile, including environment overlays.
+priv fn transport_model_environment(mut envp: Vec<str>) needs { std.sys.Env } {
+    envp.retain(|entry| !entry.starts_with("HOME="))
+    for name in ["HOME", "MLXL3_MODELS_DIR", "MLXL3_QWEN4_MTP_COMPACT", "TB_QWEN4_MTP_COMPACT", "TB_QWEN_RAM_BUDGET_MIB"] {
+        if std.sys.Env.var(name) is .Some(value) { envp.push("$name=$value") }
+    }
+}
+
+priv fn transport_clear_inbox(mut t: Transport) {
+    t.inbox.clear()
+    t.in_pos = 0u64
+    t.scan_pos = 0u64
+}
+
+priv fn transport_prepare_open(mut t: Transport) {
+    t.error = ""
+    t.backpressure = false
+    transport_clear_inbox(mut t)
+    t.outbox.clear()
+    t.out_pos = 0u64
+    t.eof = false
+    t.ready = false
+}
+
+/// Shared launch bookkeeping for bridge and server modes.
+priv fn transport_begin(
+    mut t: Transport,
+    program: str,
+    argv: Vec<str>,
+    envp: Vec<str>,
+    server_mode: bool,
+) -> bool needs { std.sys.Process, std.sys.ProcSys, std.os.Libc } {
+    let launched: std.Result<(u32, i32, i32), str> = transport_spawn(program, argv, envp)
+    match launched {
+        .Ok(value) => {
+            let (pid, in_fd, out_fd) = value
+            t.pid = pid
+            t.in_fd = in_fd
+            t.out_fd = out_fd
+            t.running = true
+            t.ready = false
+            t.is_server = server_mode
+            t.error = ""
+            // Our writes to a vanished child must fail with EPIPE instead of killing us.
+            // Called after spawn so the child did not inherit the ignored disposition.
+            std.sys.Process.ignore_sigpipe()
+            true
+        }
+        .Err(message) => {
+            transport_set_error(mut t, message)
+            t.running = false
+            t.ready = false
+            t.is_server = false
+            false
+        },
+    }
+}
+
+/// Starts the engine bridge. Returns false and sets `t.error` when `engine` or `model`
+/// is empty, the transport is already active, or spawning/pipe setup fails.
+pub fn transport_open(
+    mut t: Transport,
+    engine: str,
+    model: str,
+    draft: str,
+    context: u64,
+) -> bool needs { std.sys.Process, std.sys.ProcSys, std.sys.Env, std.os.Libc } {
+    transport_open_draft(mut t, engine, model, draft, context, 0)
+}
+
+fn transport_open_draft(mut t: Transport, engine: str, model: str, draft: str, context: u64, width: u64)
+    -> bool needs { std.sys.Process, std.sys.ProcSys, std.sys.Env, std.os.Libc } {
+    if t.running || t.pid != 0u32 {
+        transport_set_error(mut t, "engine is already running")
+        return false
+    }
+    if engine.len() == 0u64 {
+        transport_set_error(mut t, "engine path is empty")
+        return false
+    }
+    if model.len() == 0u64 {
+        transport_set_error(mut t, "model path is empty")
+        return false
+    }
+    transport_prepare_open(mut t)
+    let argv: Vec<str> = [
+        engine.clone(),
+        "bridge",
+        model.clone(),
+        "--context-length",
+        "${context}",
+    ]
+    if draft.len() > 0u64 {
+        argv.push("--dflash2")
+        argv.push(draft.clone())
+        if width > 0u64 { argv.push("--draft-width"); argv.push("$width") }
+    }
+    // Bridge draft selection is argv-only; ambient variables are always stripped.
+    let envp: Vec<str> = transport_environment("", "", false)
+    transport_model_environment(mut envp)
+    transport_begin(mut t, engine, argv, envp, false)
+}
+
+/// Starts the exclusive native supervision server. The token is passed only through
+/// `TRELLIS_BLOOD_SERVER_TOKEN` in the child environment, never in argv or errors.
+/// Inherited `TRELLIS_BLOOD_SERVER_TOKEN` and `TRELLIS_BLOOD_DFLASH2` are removed;
+/// `TRELLIS_BLOOD_DFLASH2=draft` is added only when `draft` is non-empty.
+pub fn transport_server_open(
+    mut t: Transport,
+    server: str,
+    engine: str,
+    model: str,
+    draft: str,
+    context: u64,
+    port: u64,
+    token: str,
+) -> bool needs { std.sys.Process, std.sys.ProcSys, std.sys.Env, std.os.Libc } {
+    transport_server_open_options(mut t, server, engine, model, draft, context, port, token, [])
+}
+
+fn transport_server_open_options(
+    mut t: Transport,
+    server: str,
+    engine: str,
+    model: str,
+    draft: str,
+    context: u64,
+    port: u64,
+    token: str,
+    options: Vec<str>,
+) -> bool needs { std.sys.Process, std.sys.ProcSys, std.sys.Env, std.os.Libc } {
+    if t.running || t.pid != 0u32 {
+        transport_set_error(mut t, "engine is already running")
+        return false
+    }
+    if server.len() == 0u64 {
+        transport_set_error(mut t, "server path is empty")
+        return false
+    }
+    if engine.len() == 0u64 {
+        transport_set_error(mut t, "engine path is empty")
+        return false
+    }
+    if model.len() == 0u64 {
+        transport_set_error(mut t, "model path is empty")
+        return false
+    }
+    transport_prepare_open(mut t)
+    let argv: Vec<str> = [
+        server.clone(),
+        "--engine",
+        engine.clone(),
+        "--model",
+        model.clone(),
+        "--context-length",
+        "${context}",
+        "--port",
+        "${port}",
+    ]
+    for arg in options { argv.push(arg.clone()) }
+    let envp: Vec<str> = transport_environment(draft, token, true)
+    transport_model_environment(mut envp)
+    transport_begin(mut t, server, argv, envp, true)
+}
+
+/// Starts the one-shot SVG converter or the Qwen Image worker.
+/// Marks the transport ready immediately so SIGUSR1 cancellation can reach the child.
+pub fn transport_svg_open(
+    mut t: Transport,
+    engine: str,
+    argv: Vec<str>,
+) -> bool needs { std.sys.Process, std.sys.ProcSys, std.sys.Env, std.os.Libc } {
+    if t.running || t.pid != 0u32 {
+        transport_set_error(mut t, "engine is already running")
+        return false
+    }
+    if engine.len() == 0u64 || argv.len() < 2u64 {
+        transport_set_error(mut t, "svg engine arguments are incomplete")
+        return false
+    }
+    transport_prepare_open(mut t)
+    let envp: Vec<str> = transport_environment("", "", false)
+    if argv[1] == "image" {
+        // Qwen resolves its auxiliary checkpoint independently. Pass only paths, never Hub credentials.
+        let home = std.sys.Env.var("HOME") ?? ""
+        envp.retain(|entry| !entry.starts_with("HOME="))
+        if !home.is_empty() { envp.push("HOME=$home") }
+        let hub = image_default_hub_cache()
+        if !hub.is_empty() { envp.push("HF_HUB_CACHE=$hub") }
+        if std.sys.Env.var("TRELLIS_BLOOD_IMAGE_AUX") is .Some(aux) && !aux.is_empty() {
+            envp.push("TRELLIS_BLOOD_IMAGE_AUX=${storage_expand_home(aux, home)}")
+        }
+    }
+    let ok = transport_begin(mut t, engine, argv, envp, false)
+    if ok {
+        t.ready = true
+    }
+    ok
+}
+
+/// Starts the Decision bridge for one model path: `<engine> decide-bridge <model>`.
+/// The child speaks JSON lines on stdin/stdout like the chat bridge but with the
+/// decision protocol (`{"id":N,"request":...}` in, `ready`/`result`/`error` out).
+pub fn transport_decision_open(
+    mut t: Transport,
+    engine: str,
+    model: str,
+) -> bool needs { std.sys.Process, std.sys.ProcSys, std.os.Libc } {
+    if t.running || t.pid != 0u32 {
+        transport_set_error(mut t, "engine is already running")
+        return false
+    }
+    if engine.len() == 0u64 {
+        transport_set_error(mut t, "decision engine path is empty")
+        return false
+    }
+    if model.len() == 0u64 {
+        transport_set_error(mut t, "model path is empty")
+        return false
+    }
+    transport_prepare_open(mut t)
+    let argv: Vec<str> = [engine.clone(), "decide-bridge", model.clone()]
+    // No draft/token variables are passed to the decision bridge.
+    let envp: Vec<str> = transport_environment("", "", false)
+    transport_begin(mut t, engine, argv, envp, false)
+}
+
+/// Starts the Decision HTTP server: `<engine> decide-serve <model> --host H --port P --api-key-stdin`.
+/// The API key is written to stdin (no newline) then stdin is closed so the child reads
+/// the key and reaches EOF, as `read_server_key` expects. Never placed in argv or errors.
+pub fn transport_decision_server_open(
+    mut t: Transport,
+    engine: str,
+    model: str,
+    host: str,
+    port: u64,
+    api_key: str,
+) -> bool needs { std.sys.Process, std.sys.ProcSys, std.os.Libc } {
+    if t.running || t.pid != 0u32 {
+        transport_set_error(mut t, "engine is already running")
+        return false
+    }
+    if engine.len() == 0u64 {
+        transport_set_error(mut t, "decision engine path is empty")
+        return false
+    }
+    if model.len() == 0u64 {
+        transport_set_error(mut t, "model path is empty")
+        return false
+    }
+    if api_key.len() == 0u64 {
+        transport_set_error(mut t, "decision API key is empty")
+        return false
+    }
+    transport_prepare_open(mut t)
+    let argv: Vec<str> = [
+        engine.clone(),
+        "decide-serve",
+        model.clone(),
+        "--host",
+        host.clone(),
+        "--port",
+        "${port}",
+        "--api-key-stdin",
+    ]
+    let envp: Vec<str> = transport_environment("", "", false)
+    if !transport_begin(mut t, engine, argv, envp, true) {
+        return false
+    }
+    let seed = std.bytes.Bytes.new()
+    seed.push_str(api_key.clone())
+    let off: u64 = 0u64
+    let rounds: u64 = 0u64
+    while off < seed.len() && rounds < 100u64 {
+        rounds += 1u64
+        let chunk: [u8] = seed.view_range(off, seed.len())
+        let res: std.Result<i64, i32> = try {
+            .Ok(std.os.Libc.write(t.in_fd, chunk)?)
+        } catch {
+            std.os.Errno { code } => .Err(code),
+        }
+        match res {
+            .Ok(n) => {
+                if n <= 0i64 {
+                    break
+                }
+                off += n.to_u64()
+            }
+            .Err(code) => {
+                if code == std.os.EINTR { continue }
+                transport_set_error(mut t, "cannot seed decision API key (${transport_io_message(code)})")
+                break
+            },
+        }
+    }
+    transport_close_fd(t.in_fd)
+    t.in_fd = -1i32
+    if off < seed.len() {
+        return false
+    }
+    true
+}
+
+priv fn transport_signal_pid(pid: u32, sig: i32) needs { std.sys.ProcSys } {
+    if pid == 0u32 {
+        return
+    }
+    let _: std.Result<i32, i32> = try {
+        .Ok(std.sys.ProcSys.send_signal(pid.to_i32(), sig)?)
+    } catch {
+        std.os.Errno { .. } => .Err(0i32),
+    }
+}
+
+priv fn transport_signal_group(pid: u32, sig: i32) needs { std.sys.ProcSys } {
+    if pid == 0u32 {
+        return
+    }
+    let target: i32 = -(pid.to_i32())
+    let _: std.Result<i32, i32> = try {
+        .Ok(std.sys.ProcSys.send_signal(target, sig)?)
+    } catch {
+        std.os.Errno { .. } => .Err(0i32),
+    }
+}
+
+priv fn transport_close_io(mut t: Transport) needs { std.os.Libc } {
+    transport_close_fd(t.in_fd)
+    t.in_fd = -1i32
+    transport_close_fd(t.out_fd)
+    t.out_fd = -1i32
+}
+
+/// Non-blocking waitpid(WNOHANG): Some(exit) once reaped (or already gone), None while alive.
+priv fn transport_poll_exit(mut t: Transport) -> Option<std.sys.Exit> needs { std.os.Libc, std.sys.ProcSys } {
+    if t.pid == 0u32 {
+        return .None
+    }
+    let pid: i32 = t.pid.to_i32()
+    let status: std.sys.SpawnStatus = std.sys.SpawnStatus { value: 0i32 }
+    let res: std.Result<i32, i32> = try {
+        .Ok(std.sys.ProcSys.wait(pid, mut status, std.sys.WNOHANG)?)
+    } catch {
+        std.os.Errno { code } => .Err(code),
+    }
+    match res {
+        .Ok(rc) => {
+            if rc == pid {
+                t.pid = 0u32
+                return .Some(std.sys.wait_exit(status.value))
+            }
+            .None
+        }
+        .Err(code) => {
+            if code == std.os.ECHILD {
+                t.pid = 0u32
+                return .Some(std.sys.Exit.Unknown)
+            }
+            .None
+        },
+    }
+}
+
+/// Kills the engine's process group and reaps the direct child, waiting for SIGKILL to take effect.
+priv fn transport_reap_blocking(mut t: Transport) needs { std.os.Libc, std.sys.ProcSys } {
+    if t.pid == 0u32 {
+        return
+    }
+    let pid: i32 = t.pid.to_i32()
+    let status: std.sys.SpawnStatus = std.sys.SpawnStatus { value: 0i32 }
+    let rounds: u64 = 0u64
+    while rounds < 1_000_000u64 {
+        rounds += 1u64
+        let res: std.Result<i32, i32> = try {
+            .Ok(std.sys.ProcSys.wait(pid, mut status, 0i32)?)
+        } catch {
+            std.os.Errno { code } => .Err(code),
+        }
+        match res {
+            .Ok(rc) => {
+                if rc == pid || rc < 0i32 {
+                    break
+                }
+            }
+            .Err(code) => {
+                if code == std.os.EINTR {
+                    continue
+                }
+                break
+            },
+        }
+    }
+    t.pid = 0u32
+}
+
+/// Non-blocking discard of ready stdout bytes (bounded per call), used by close()
+/// and by fatal cleanup. Closes on EOF or a permanent error. Reports whether
+/// any bytes were consumed, including when a later read found an empty pipe.
+priv fn transport_drain_stdout(mut t: Transport) -> bool needs { std.os.Libc } {
+    let progress = false
+    if t.out_fd < 0i32 {
+        return progress
+    }
+    let buf: [u8; 16_384] = [0u8; 16_384]
+    let rounds: u64 = 0u64
+    while rounds < TRANSPORT_DRAIN_ROUNDS {
+        rounds += 1u64
+        let res: std.Result<i64, i32> = try {
+            .Ok(std.os.Libc.read(t.out_fd, mut buf)?)
+        } catch {
+            std.os.Errno { code } => .Err(code),
+        }
+        match res {
+            .Ok(n) => {
+                if n <= 0i64 {
+                    transport_close_fd(t.out_fd)
+                    t.out_fd = -1i32
+                    return progress
+                }
+                progress = true
+            }
+            .Err(code) => {
+                if code == std.os.EINTR {
+                    continue
+                }
+                if code == std.os.EAGAIN {
+                    return progress
+                }
+                transport_close_fd(t.out_fd)
+                t.out_fd = -1i32
+                return progress
+            },
+        }
+    }
+    progress
+}
+
+/// Waits up to `grace_ns` for the child to exit while draining stdout and sleeping
+/// between checks (no spin). Returns true once the child is reaped, which clears pid.
+priv fn transport_wait_exit(mut t: Transport, grace_ns: u64) -> bool needs { std.os.Libc, std.sys.ProcSys, std.sys.Clock } {
+    if t.pid == 0u32 {
+        return true
+    }
+    let deadline: u64 = std.sys.Clock.now() + grace_ns
+    loop {
+        let progress = transport_drain_stdout(mut t)
+        if transport_poll_exit(mut t) is .Some(_) {
+            return true
+        }
+        let now: u64 = std.sys.Clock.now()
+        if now >= deadline {
+            return false
+        }
+        let remaining: u64 = deadline - now
+        // A producer can block on a full pipe again between reads. Keep
+        // draining active output promptly while retaining the idle pause.
+        let interval = if progress { 1_000_000u64 } else { TRANSPORT_CLOSE_SLEEP_NS }
+        let step_ns = if remaining < interval { remaining } else { interval }
+        if step_ns > 0u64 {
+            std.sys.Clock.sleep(std.time.Duration { ns: step_ns.to_i64() })
+        }
+    }
+}
+
+/// Fatal protocol state: request EOF on stdin and stop normal operation, but leave
+/// stdout and the child alive so close() can drain pending messages and let the
+/// engine finish its current batch instead of killing it during GPU work.
+priv fn transport_abort(mut t: Transport, message: str) needs { std.os.Libc } {
+    transport_set_error(mut t, message)
+    t.running = false
+    t.ready = false
+    t.eof = true
+    transport_close_fd(t.in_fd)
+    t.in_fd = -1i32
+    transport_clear_inbox(mut t)
+    t.outbox.clear()
+    t.out_pos = 0u64
+}
+
+priv fn transport_exit_message(exit: std.sys.Exit) -> str {
+    match exit {
+        .Code { code } => "engine exited with status ${code}",
+        .Signal { number } => "engine terminated by signal ${number}",
+        .Unknown => "engine exited",
+    }
+}
+
+/// stdout reached EOF: stop reading and reap if already gone; a still-running
+/// engine is left for close() to wait/SIGTERM instead of being killed here.
+priv fn transport_handle_eof(mut t: Transport) needs { std.os.Libc, std.sys.ProcSys } {
+    t.eof = true
+    t.running = false
+    t.ready = false
+    transport_close_fd(t.in_fd)
+    t.in_fd = -1i32
+    transport_close_fd(t.out_fd)
+    t.out_fd = -1i32
+    t.outbox.clear()
+    t.out_pos = 0u64
+    let exit_opt: Option<std.sys.Exit> = transport_poll_exit(mut t)
+    let message: str = match exit_opt {
+        .Some(exit) => transport_exit_message(exit),
+        .None => "engine closed stdout before exiting",
+    }
+    transport_set_error_if_empty(mut t, message)
+}
+
+/// Tracks the bridge `ready` event so cancellation never signals a loading engine.
+priv fn transport_note_line(mut t: Transport, line: str) {
+    if t.ready {
+        return
+    }
+    if !line.contains("\"type\"") || !line.contains("ready") {
+        return
+    }
+    let decoded: std.Result<std.json.Value, bool> = try {
+        .Ok(std.json.decode<std.json.Value>(line)?)
+    } catch {
+        std.json.Bad { .. } => .Err(true),
+    }
+    match decoded {
+        .Ok(value) => {
+            if value.get_view("type") is .Some(field) {
+                if field.as_str() is .Some(kind) && kind == "ready" {
+                    t.ready = true
+                }
+            }
+        }
+        .Err(_) => {}
+    }
+}
+
+/// A large JSONL record spans many reads. Search only the appended bytes,
+/// keeping the complete prefix for UTF-8 validation and the line-size limit.
+priv fn transport_find_lf(mut t: Transport) -> u64 {
+    t.scan_pos = std.bytes.find_byte(t.inbox, t.scan_pos, t.inbox.len(), '\n')
+    t.scan_pos
+}
+
+/// Extracts one pending line without its LF (and optional trailing CR), or None.
+priv fn transport_take_line(mut t: Transport) -> Option<str> needs { std.os.Libc, std.sys.ProcSys } {
+    let end: u64 = t.inbox.len()
+    let start: u64 = t.in_pos
+    if start >= end {
+        transport_clear_inbox(mut t)
+        return .None
+    }
+    let nl = transport_find_lf(mut t)
+    if nl == end {
+        let pending: u64 = end - start
+        if pending > TRANSPORT_MAX_LINE_BYTES {
+            transport_abort(mut t, "engine line exceeds ${TRANSPORT_MAX_LINE_BYTES} bytes")
+            return .None
+        }
+        if t.eof {
+            transport_set_error(mut t, "engine closed stdout mid-line")
+            transport_clear_inbox(mut t)
+        }
+        return .None
+    }
+    let line_len: u64 = nl - start
+    if line_len > TRANSPORT_MAX_LINE_BYTES {
+        transport_abort(mut t, "engine line exceeds ${TRANSPORT_MAX_LINE_BYTES} bytes")
+        return .None
+    }
+    let raw: str = try {
+        t.inbox.to_str_range(start, nl)?
+    } catch {
+        std.Malformed { .. } => {
+            transport_abort(mut t, "engine emitted a line that is not valid UTF-8")
+            return .None
+        },
+    }
+    t.in_pos = nl + 1u64
+    if t.in_pos >= t.inbox.len() {
+        transport_clear_inbox(mut t)
+    } else if t.in_pos >= TRANSPORT_COMPACT_AT {
+        t.inbox.consume(t.in_pos)
+        t.in_pos = 0u64
+    }
+    t.scan_pos = t.in_pos
+    if raw.ends_with("\r") {
+        let cut: u64 = raw.len() - 1u64
+        .Some(raw[0u64..cut].clone())
+    } else {
+        .Some(raw)
+    }
+}
+
+/// Reads stdout until EAGAIN, a complete line is available, EOF, error, or a bounded budget.
+priv fn transport_read_available(mut t: Transport) needs { std.os.Libc, std.sys.ProcSys } {
+    let buf: [u8; 16_384] = [0u8; 16_384]
+    let total: u64 = 0u64
+    let rounds: u64 = 0u64
+    while rounds < TRANSPORT_READ_ROUNDS && total < TRANSPORT_READ_BUDGET {
+        rounds += 1u64
+        let res: std.Result<i64, i32> = try {
+            .Ok(std.os.Libc.read(t.out_fd, mut buf)?)
+        } catch {
+            std.os.Errno { code } => .Err(code),
+        }
+        match res {
+            .Ok(n) => {
+                if n == 0i64 {
+                    transport_handle_eof(mut t)
+                    return
+                }
+                if n < 0i64 {
+                    continue
+                }
+                let got: u64 = n.to_u64()
+                if got > buf.len() {
+                    transport_abort(mut t, "engine stdout read overflow")
+                    return
+                }
+                let part: [u8] = buf[0u64..got]
+                t.inbox.push_bytes(part)
+                total += got
+                let end: u64 = t.inbox.len()
+                let start: u64 = t.in_pos
+                let nl = transport_find_lf(mut t)
+                if nl < end {
+                    if nl - start > TRANSPORT_MAX_LINE_BYTES {
+                        transport_abort(mut t, "engine line exceeds ${TRANSPORT_MAX_LINE_BYTES} bytes")
+                    }
+                    return
+                }
+                if end - start > TRANSPORT_MAX_LINE_BYTES {
+                    transport_abort(mut t, "engine line exceeds ${TRANSPORT_MAX_LINE_BYTES} bytes")
+                    return
+                }
+            }
+            .Err(code) => {
+                if code == std.os.EINTR {
+                    continue
+                }
+                if code == std.os.EAGAIN {
+                    return
+                }
+                transport_abort(mut t, "engine stdout read failed (${transport_io_message(code)})")
+                return
+            },
+        }
+    }
+}
+
+/// Writes pending request bytes without blocking. Returns false only on a fatal stdin error.
+priv fn transport_flush(mut t: Transport) -> bool needs { std.os.Libc, std.sys.ProcSys } {
+    if t.in_fd < 0i32 {
+        return false
+    }
+    let budget: u64 = TRANSPORT_WRITE_BUDGET
+    let rounds: u64 = 0u64
+    while t.out_pos < t.outbox.len() && budget > 0u64 && rounds < 1_000u64 {
+        rounds += 1u64
+        let end: u64 = t.outbox.len()
+        let limit: u64 = t.out_pos + budget
+        let to: u64 = if end < limit { end } else { limit }
+        let chunk: [u8] = t.outbox.view_range(t.out_pos, to)
+        let res: std.Result<i64, i32> = try {
+            .Ok(std.os.Libc.write(t.in_fd, chunk)?)
+        } catch {
+            std.os.Errno { code } => .Err(code),
+        }
+        match res {
+            .Ok(n) => {
+                if n <= 0i64 {
+                    break
+                }
+                let moved: u64 = n.to_u64()
+                t.out_pos += moved
+                if moved >= budget {
+                    budget = 0u64
+                } else {
+                    budget -= moved
+                }
+                if t.out_pos >= t.outbox.len() {
+                    t.outbox.clear()
+                    t.out_pos = 0u64
+                    if t.backpressure {
+                        t.error = ""
+                        t.backpressure = false
+                    }
+                    break
+                }
+            }
+            .Err(code) => {
+                if code == std.os.EINTR {
+                    continue
+                }
+                if code == std.os.EAGAIN {
+                    return true
+                }
+                // The engine closed stdin or died: keep draining stdout until EOF.
+                transport_set_error_if_empty(mut t, "engine stdin write failed (${transport_io_message(code)})")
+                transport_close_fd(t.in_fd)
+                t.in_fd = -1i32
+                t.outbox.clear()
+                t.out_pos = 0u64
+                return false
+            },
+        }
+    }
+    true
+}
+
+/// Queues one request line (LF is appended) and attempts a bounded non-blocking flush.
+/// Returns false when the line was rejected (not running, embedded LF/NUL, line too
+/// large, or outbound queue full) or when writing failed. When the pipe is merely full,
+/// the line stays queued and this returns true; poll/send flush it later.
+pub fn transport_send(mut t: Transport, line: str) -> bool needs { std.os.Libc, std.sys.ProcSys } {
+    transport_send_request(mut t, line, false)
+}
+
+fn transport_send_request(mut t: Transport, line: str, vision: bool) -> bool needs { std.os.Libc, std.sys.ProcSys } {
+    if !t.running || t.in_fd < 0i32 {
+        if t.error.len() == 0u64 {
+            transport_set_error(mut t, "engine is not running")
+        }
+        return false
+    }
+    if line.contains("\n") || line.contains("\0") {
+        transport_set_error(mut t, "request line must not contain LF or NUL")
+        return false
+    }
+    let limit = transport_request_limit(vision)
+    if line.len() >= limit {
+        transport_set_error(mut t, "request line exceeds ${limit} bytes")
+        return false
+    }
+    let add: u64 = line.len() + 1u64
+    let pending: u64 = t.outbox.len() - t.out_pos
+    // A previous vision request can still be queued when a small control
+    // message arrives. Compare before subtracting from the smaller limit.
+    if pending > limit || add > limit - pending {
+        t.error = "engine stdin is backpressured"
+        t.backpressure = true
+        return false
+    }
+    if t.out_pos == t.outbox.len() {
+        t.outbox.clear()
+        t.out_pos = 0u64
+    } else if t.out_pos >= TRANSPORT_COMPACT_AT {
+        t.outbox.consume(t.out_pos)
+        t.out_pos = 0u64
+    }
+    t.outbox.push_str(line)
+    t.outbox.push_byte('\n')
+    t.error = ""
+    t.backpressure = false
+    transport_flush(mut t)
+}
+
+/// Drains up to one full response line, without its terminating LF. Returns None when
+/// no complete line is available yet, including while waiting on the engine.
+pub fn transport_poll(mut t: Transport) -> Option<str> needs { std.os.Libc, std.sys.ProcSys } {
+    if transport_take_line(mut t) is .Some(line) {
+        transport_note_line(mut t, line)
+        return .Some(line)
+    }
+    if t.running {
+        let _ = transport_flush(mut t)
+        if t.running {
+            transport_read_available(mut t)
+        }
+    }
+    if transport_take_line(mut t) is .Some(line) {
+        transport_note_line(mut t, line)
+        return .Some(line)
+    }
+    if !t.running {
+        // Fatal cleanup is passive between polls: discard pending output and reap
+        // when the engine finishes, without blocking or killing during GPU work.
+        if t.out_fd >= 0i32 {
+            let _ = transport_drain_stdout(mut t)
+        }
+        if t.pid != 0u32 {
+            let _ = transport_poll_exit(mut t)
+        }
+    }
+    .None
+}
+
+/// Asks the engine to stop the current generation by sending SIGUSR1 to the child.
+/// transport_poll records JSON `{"type":"ready"}` automatically, so the driver needs
+/// no extra call after ready; until then (or when not running) this is a no-op.
+pub fn transport_cancel(mut t: Transport) needs { std.sys.Process } {
+    if !t.running || !t.ready || t.pid == 0u32 {
+        return
+    }
+    let failed: Option<i32> = try {
+        std.sys.Process.kill(t.pid.to_u64(), std.os.SIGUSR1)?
+        Option<i32>.None
+    } catch {
+        std.os.Errno { code } => .Some(code),
+    }
+    if failed is .Some(code) && code != std.os.ESRCH {
+        if t.error.len() == 0u64 {
+            t.error = "cannot send SIGUSR1 to engine (${transport_io_message(code)})"
+        }
+    }
+}
+
+/// Idempotent cleanup. Requests EOF on stdin, drains remaining messages during a
+/// bounded grace period (sleeping between checks, no spin). If still alive: a server
+/// child first receives SIGTERM alone so it can stop its own engine, then the process
+/// group receives SIGTERM, and SIGKILL on the group plus a blocking reap is the last
+/// resort only. No error is overwritten.
+pub fn transport_close(mut t: Transport) needs { std.os.Libc, std.sys.ProcSys, std.sys.Clock } {
+    // EOF on stdin: the child exits once its current batch/request completes.
+    transport_close_fd(t.in_fd)
+    t.in_fd = -1i32
+    t.running = false
+    t.outbox.clear()
+    t.out_pos = 0u64
+    if t.pid != 0u32 {
+        // HTTP listens to sockets, not stdin. Once its signal handler is ready,
+        // ask it to close immediately instead of blocking the window for 2 s.
+        let eof_grace = if t.is_server && t.ready { 0u64 } else { TRANSPORT_EOF_GRACE_NS }
+        if !transport_wait_exit(mut t, eof_grace) {
+            if t.is_server {
+                // Let the supervisor handle SIGTERM and shut down its engine child.
+                transport_signal_pid(t.pid, std.os.SIGTERM)
+                if !transport_wait_exit(mut t, TRANSPORT_TERM_GRACE_NS) {
+                    transport_signal_group(t.pid, std.os.SIGTERM)
+                    if !transport_wait_exit(mut t, TRANSPORT_GROUP_GRACE_NS) {
+                        transport_signal_group(t.pid, std.sys.SIGKILL)
+                        transport_reap_blocking(mut t)
+                    }
+                }
+            } else {
+                transport_signal_group(t.pid, std.os.SIGTERM)
+                if !transport_wait_exit(mut t, TRANSPORT_TERM_GRACE_NS) {
+                    transport_signal_group(t.pid, std.sys.SIGKILL)
+                    transport_reap_blocking(mut t)
+                }
+            }
+        }
+    }
+    transport_close_io(mut t)
+    t.running = false
+    t.ready = false
+    t.is_server = false
+    t.eof = false
+    t.backpressure = false
+    transport_clear_inbox(mut t)
+    t.outbox.clear()
+    t.out_pos = 0u64
+}

@@ -3,6 +3,8 @@
 Le journal se trouve dans **[docs/research/](docs/research/README.md)**.
 Les sommaires mensuels regroupent les recherches par date et par sujet.
 
+- [Campagne Blood sur M5](docs/research/2026-12-26/nightshift/)
+- [Muse Glimmer, TensorOps et DFlash2](docs/research/2026-12-26/muse-blood.md)
 - [Retrouver un essai](docs/research/README.md#retrouver-un-essai)
 - [Procédure de qualification](docs/research/2026-11-01/procedure-de-qualification.md)
 - [Modèle de fiche](docs/research/modele.md)

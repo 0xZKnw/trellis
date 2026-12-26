@@ -31,7 +31,7 @@ Sur la validation, la somme des délais jusqu'au premier texte passe de 566,95 s
 
 ## Sélection testée
 
-Dans le client Python local `--structured`, [le sélecteur](../../../../../benchmarks/context_passages.py) conserve les quatre meilleurs passages disponibles. Il cherche aussi un passage pour chaque proposition avec des mots qui la distinguent des autres. Il garde jusqu'à 416 caractères supplémentaires de chaque côté des passages, fusionne les chevauchements et les restitue dans l'ordre du texte. Il n'utilise ni la réponse de référence ni les catégories du jeu. Les passages restent des citations de la source.
+Dans le client Python local `--structured`, [le sélecteur](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/benchmarks/context_passages.py) conserve les quatre meilleurs passages disponibles. Il cherche aussi un passage pour chaque proposition avec des mots qui la distinguent des autres. Il garde jusqu'à 416 caractères supplémentaires de chaque côté des passages, fusionne les chevauchements et les restitue dans l'ordre du texte. Il n'utilise ni la réponse de référence ni les catégories du jeu. Les passages restent des citations de la source.
 
 Cette extension concerne les sources de 12 000 à 100 000 caractères avec 2 à 8 options reconnues. Les autres entrées gardent le comportement précédent, y compris les très grands documents. Les 16 prompts de recherche structurée [Z2](../full-comparison/README.md) ont gardé leur empreinte. Il n'y a pas eu de nouvelle inférence sur ces 16 cas. Le prototype surnommé « Photon » sélectionne du texte en amont de Qwen4. Il ne modifie ni les poids, ni le cache KV, ni l'application installée.
 

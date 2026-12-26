@@ -106,7 +106,7 @@ retrouve Desktop1.4.0/build23 et moteur1.4.1 ; latest reste v1.4.0. Les preuves
 sont publication-proof.json et updater-selection.json.
 
 Les commandes/options, conditions, rapports et logs sont dans
-[les preuves de livraison](../measurements/engine-v1.4.1/) et
+[les preuves de livraison](https://github.com/0xZKnw/trellis/tree/bc0dff5bab2745eb86b1b15cdc264600f15041ba/docs/measurements/engine-v1.4.1) et
 [la revue indépendante](../measurements/pr25-review/), avec résumé dans opti.md.
 
 Les arguments complets des20commandes, variables, bornes Kani et résultats sont

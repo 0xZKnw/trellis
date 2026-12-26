@@ -1,0 +1,1569 @@
+/// MPP/TensorOps prototype for batched EXL3 Mul1 projection (Qwen4/Cyber
+/// prefill, batch 1..64). Self-contained QMV core: packed Mul1 trellis tiles
+/// are decoded into half [BK=16, BN=32] threadgroup tiles with the exact
+/// 0x6400+sum / fma(0x1eee, 0xc931) codebook lookup, then multiplied by the
+/// FP16 prologue matrix with tensor_ops::matmul2d (half x half -> float).
+///
+/// The block-128 FWHT prologue and epilogue are NOT duplicated here: the host
+/// method dispatches the existing exl3.Kernels project_in_batch_pipe and
+/// project_out_batch_pipe pipelines, so those two stages stay bit-identical
+/// to Kernels.project_batch / Mpp.project_batch. Only the QMV reduction order
+/// changes (split-K partial sums plus TensorOps internal accumulation).
+namespace exl3
+
+const MUL1_MPP_MSL: str = """
+#include <metal_stdlib>
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+using namespace metal;
+using namespace mpp;
+
+struct Mul1MppShape {
+    uint rows;
+    uint cols;
+    uint batch;
+};
+
+// EXL3 Mul1 procedural codebook lookup, bit-identical to lookup(ushort, 2):
+//   uint v = uint(s) * 0x83dcd12d;
+//   sums = (v & 0x00ff00ff) + ((v >> 8) & 0x00ff00ff);
+//   h = as_type<half>(0x6400 + (sums & 65535) + (sums >> 16));
+//   return fma(h, as_type<half>(0x1eee), as_type<half>(0xc931));
+// 0x6400+sum is always a normal half in [1024, 2044] (sum in [0, 1020]),
+// exactly representing the integer 1024+sum without int->half conversion.
+inline half mul1_mpp_lookup(ushort s) {
+    uint v = uint(s) * 0x83dcd12du;
+    uint sums = (v & 0x00ff00ffu) + ((v >> 8u) & 0x00ff00ffu);
+    ushort hbits = ushort(0x6400u + (sums & 65535u) + (sums >> 16u));
+    half h = as_type<half>(hbits);
+    return fma(h, as_type<half>(ushort(0x1eee)), as_type<half>(ushort(0xc931)));
+}
+
+// One threadgroup owns one 32-column block (two 16-column EXL3 tiles).
+// R SIMD groups own R blocks of BM rows (effective rows = R*BM), S splits
+// divide the K=16 row tiles. All R*32 threads of a split decode its shared
+// double-buffered [BK=16, BN=32] half weight tile once per K step, then each
+// SIMD group runs matmul2d<M=BM, N=32, K=16> (half x half -> float) on its
+// own BM rows. The S partial float accumulators are reduced through
+// threadgroup memory by the last split.
+//
+// Batch buckets:
+//   batch  1..16: BM=16, R=1, S=8 (256 threads, 16 KiB shared)
+//   batch 17..32: BM=32, R=1, S=4 (128 threads, 12 KiB shared)
+//   batch 33..64: BM=32, R=2, S=4 (256 threads, 24 KiB shared, effective 64 rows)
+template<uint K, uint BM, uint R, uint S>
+inline void qmul1_mpp_body(device const uint* packed,
+                           device const half* x,
+                           device half* y,
+                           constant Mul1MppShape& m,
+                           threadgroup uint* shared,
+                           uint group,
+                           uint simd,
+                           uint lane) {
+    constexpr uint BN = 32;
+    constexpr uint BK = 16;
+    constexpr uint PACKED_U32 = 8u * K;
+    constexpr uint WINDOWS = 64u * (BN / 16u);
+    constexpr uint NTHREADS = R * 32u;
+    constexpr uint PER_THREAD = WINDOWS / NTHREADS;
+    static_assert(WINDOWS % NTHREADS == 0u, "Mul1 MPP window mapping must divide evenly");
+
+    const uint col_block = group;
+    const uint tiles_n = m.cols >> 4;
+    const uint col_tile0 = col_block * 2u;
+    const uint steps = (m.rows >> 4) / S;
+    const uint split = simd / R;
+    const uint r = simd % R;
+    const uint tid = r * 32u + lane;
+    const uint row_base = r * BM;
+
+    constexpr auto desc = tensor_ops::matmul2d_descriptor(
+        BM, BN, BK, false, false, false,
+        tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    tensor_ops::matmul2d<desc, execution_simdgroup> op;
+    using left_type = tensor<device half, dextents<int, 2>, tensor_inline>;
+    using right_type = tensor<threadgroup half, dextents<int, 2>, tensor_inline>;
+    auto acc = op.template get_destination_cooperative_tensor<left_type, right_type, float>();
+    for (ushort i = 0; i < acc.get_capacity(); ++i)
+        if (acc.is_valid_element(i)) acc[i] = 0.0f;
+
+    // Window/bit-position constants. w enumerates the 128 four-weight windows
+    // of the two 16-column tiles (64 windows per tile). The lane mapping is
+    // identical to Moe/QMV: w = 2*lane_w + grp, base symbol = lane_w*8+grp*4,
+    // and the four states end at symbols base+0..base+3.
+    uint word0[PER_THREAD], word1[PER_THREAD], shifts[PER_THREAD];
+    uint col_local[PER_THREAD], slots[PER_THREAD];
+    #pragma unroll
+    for (uint n = 0; n < PER_THREAD; ++n) {
+        uint w = tid + n * NTHREADS;
+        uint ct = (w >> 6) % (BN / 16u);
+        uint lane_w = (w >> 1) & 31u;
+        uint grp = w & 1u;
+        uint first = lane_w * 8u + grp * 4u;
+        int end = int(first + 4u) * int(K);
+        int last = (end - 1) >> 5;
+        word1[n] = uint(last);
+        word0[n] = uint((last + int(PACKED_U32) - 1) % int(PACKED_U32));
+        shifts[n] = uint((last + 1) * 32 - end);
+        col_local[n] = ct;
+        // State q=0..3 maps to rows 2r, 2r+1, 2r+8, 2r+9 of the K=16 tile;
+        // grp selects columns 0..7 or 8..15 inside the 16-column tile.
+        uint rr = lane_w & 3u;
+        uint c = lane_w >> 2u;
+        slots[n] = (2u * rr) * BN + ct * 16u + c + grp * 8u;
+    }
+
+    threadgroup half* tiles = reinterpret_cast<threadgroup half*>(shared);
+    for (uint step = 0; step < steps; ++step) {
+        uint k_tile = split + step * S;
+        threadgroup half* tile = tiles + split * (2u * BK * BN) + (step & 1u) * (BK * BN);
+        #pragma unroll
+        for (uint n = 0; n < PER_THREAD; ++n) {
+            uint base = (k_tile * tiles_n + col_tile0 + col_local[n]) * PACKED_U32;
+            device const uint* ww = packed + base;
+            uint p0 = ww[word0[n]];
+            uint p1 = ww[word1[n]];
+            ulong merged = (ulong(p0) << 32) | ulong(p1);
+            uint sh = shifts[n];
+            uint bits = uint(merged >> sh);
+            uint cw3 = bits & 0xffffu;
+            uint cw2 = (bits >> K) & 0xffffu;
+            uint cw1 = (bits >> (2u * K)) & 0xffffu;
+            uint cw0;
+            if (K <= 5u) {
+                cw0 = (bits >> (3u * K)) & 0xffffu;
+            } else {
+                // K=6: sh is 0/8/16/24, so merged >> (sh+18) spans at most
+                // bits 42..57 and stays inside the two-word 64-bit window.
+                cw0 = uint(merged >> (sh + 3u * K)) & 0xffffu;
+            }
+            uint slot = slots[n];
+            tile[slot] = mul1_mpp_lookup(ushort(cw0));
+            tile[slot + BN] = mul1_mpp_lookup(ushort(cw1));
+            tile[slot + 8u * BN] = mul1_mpp_lookup(ushort(cw2));
+            tile[slot + 9u * BN] = mul1_mpp_lookup(ushort(cw3));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        auto left = tensor(const_cast<device half*>(x) + row_base * m.rows + k_tile * BK,
+                           dextents<int, 2>{int(BK), int(BM)},
+                           array<int, 2>{1, int(m.rows)});
+        auto right = tensor(tile, dextents<int, 2>{int(BN), int(BK)},
+                            array<int, 2>{1, int(BN)});
+        op.run(left, right, acc);
+    }
+
+    if (S > 1u) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup float* partials = reinterpret_cast<threadgroup float*>(shared);
+        if (split + 1u < S) {
+            for (ushort i = 0; i < acc.get_capacity(); ++i) {
+                if (!acc.is_valid_element(i)) continue;
+                auto ij = acc.get_multidimensional_index(i);
+                uint idx = ((split * R + r) * BM + uint(ij[1])) * BN + uint(ij[0]);
+                partials[idx] = acc[i];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (split + 1u == S) {
+            for (ushort i = 0; i < acc.get_capacity(); ++i) {
+                if (!acc.is_valid_element(i)) continue;
+                auto ij = acc.get_multidimensional_index(i);
+                uint row = uint(ij[1]);
+                uint col = uint(ij[0]);
+                float sum = acc[i];
+                for (uint sp = 0; sp + 1u < S; ++sp) {
+                    uint idx = ((sp * R + r) * BM + row) * BN + col;
+                    sum += partials[idx];
+                }
+                uint out_row = row_base + row;
+                if (out_row < m.batch)
+                    y[out_row * m.cols + col_block * BN + col] = half(sum);
+            }
+        }
+        return;
+    }
+
+    for (ushort i = 0; i < acc.get_capacity(); ++i) {
+        if (!acc.is_valid_element(i)) continue;
+        auto ij = acc.get_multidimensional_index(i);
+        uint row = row_base + uint(ij[1]);
+        if (row < m.batch)
+            y[row * m.cols + col_block * BN + uint(ij[0])] = half(acc[i]);
+    }
+}
+
+#define QMUL1_MPP_KERNEL(NAME, K, BM, R, S, SW) kernel void NAME(device const uint* packed [[buffer(0)]], device const half* x [[buffer(1)]], device half* y [[buffer(2)]], constant Mul1MppShape& m [[buffer(3)]], uint group [[threadgroup_position_in_grid]], uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) { threadgroup uint shared[SW]; qmul1_mpp_body<K, BM, R, S>(packed, x, y, m, shared, group, simd, lane); }
+
+// Batch 1..16: M=16, R=1, S=8, 256 threads, 16 KiB threadgroup memory.
+// EXL3_MUL1_MPP_QWEN_K5 keeps only the K=5 (rate2 10) pipeline per bucket for
+// Qwen4/Cyber; the other K instantiations are preprocessed out of the source.
+#ifndef EXL3_MUL1_MPP_QWEN_K5
+QMUL1_MPP_KERNEL(qmul1_mpp_m16_k2, 2, 16, 1, 8, 4096)
+QMUL1_MPP_KERNEL(qmul1_mpp_m16_k3, 3, 16, 1, 8, 4096)
+QMUL1_MPP_KERNEL(qmul1_mpp_m16_k4, 4, 16, 1, 8, 4096)
+#endif
+QMUL1_MPP_KERNEL(qmul1_mpp_m16_k5, 5, 16, 1, 8, 4096)
+#ifndef EXL3_MUL1_MPP_QWEN_K5
+QMUL1_MPP_KERNEL(qmul1_mpp_m16_k6, 6, 16, 1, 8, 4096)
+#endif
+// Batch 17..32: M=32, R=1, S=4, 128 threads, 12 KiB threadgroup memory.
+#ifndef EXL3_MUL1_MPP_QWEN_K5
+QMUL1_MPP_KERNEL(qmul1_mpp_m32_k2, 2, 32, 1, 4, 3072)
+QMUL1_MPP_KERNEL(qmul1_mpp_m32_k3, 3, 32, 1, 4, 3072)
+QMUL1_MPP_KERNEL(qmul1_mpp_m32_k4, 4, 32, 1, 4, 3072)
+#endif
+QMUL1_MPP_KERNEL(qmul1_mpp_m32_k5, 5, 32, 1, 4, 3072)
+#ifndef EXL3_MUL1_MPP_QWEN_K5
+QMUL1_MPP_KERNEL(qmul1_mpp_m32_k6, 6, 32, 1, 4, 3072)
+#endif
+// Batch 33..64: two M=32 blocks sharing each decoded tile (64 effective rows),
+// S=4, 256 threads, 24 KiB threadgroup memory.
+#ifndef EXL3_MUL1_MPP_QWEN_K5
+QMUL1_MPP_KERNEL(qmul1_mpp_m64_k2, 2, 32, 2, 4, 6144)
+QMUL1_MPP_KERNEL(qmul1_mpp_m64_k3, 3, 32, 2, 4, 6144)
+QMUL1_MPP_KERNEL(qmul1_mpp_m64_k4, 4, 32, 2, 4, 6144)
+#endif
+QMUL1_MPP_KERNEL(qmul1_mpp_m64_k5, 5, 32, 2, 4, 6144)
+#ifndef EXL3_MUL1_MPP_QWEN_K5
+QMUL1_MPP_KERNEL(qmul1_mpp_m64_k6, 6, 32, 2, 4, 6144)
+#endif
+
+// Extended-batch buckets (mpp-m128 + mpp-m72 overlay): batches 65..128 on the
+// same TensorOps Mul1 core, with the half [BK=16, BN=32] weight tile decoded
+// once per K step and shared in threadgroup memory by R row blocks of BM rows.
+// The legacy body above is untouched (preprocessed out unless an EXT macro
+// is defined), so all v10 <=64 kernels emit identical LLVM IR.
+//
+//   m72 : BM=24, R=3, S=2 -> 192 threads (6 warps), shared 9 KiB:
+//         tiles S*2*512 half = 4 KiB; split partials (S-1)*72*32 float =
+//         9 KiB alias the shared region after the final step barrier.
+//         M=24=3*8 passes the SDK matmul2d static_asserts (M multiple of 8)
+//         and lowers to cooperative_tensor<float, extents<32,24>>.
+//   m96 : BM=32, R=3, S=2 -> 192 threads (6 warps), shared 12 KiB:
+//         tiles S*2*512 half = 4 KiB; split partials (S-1)*96*32 float =
+//         12 KiB alias the shared region after the final step barrier.
+//   m128: BM=32, R=4, S=2 -> 256 threads (8 warps), shared 16 KiB:
+//         tiles 4 KiB; split partials (S-1)*128*32 float = 16 KiB alias.
+//
+// The 128 four-weight windows per [16,32] tile are distributed round-robin
+// over the R*32 decode threads of each split (PER_THREAD = ceil(128/(R*32)):
+// 2 for R=3 (m72 and m96) with the second window active only on threads
+// 0..31; 1 for R=4 (m128)).
+// Every window is decoded exactly once per k_tile, with the same lookup and
+// state extraction as the legacy body. Each split's R SIMD groups run
+// matmul2d<M=32, N=32, K=16> on their own 32 input rows; accumulators are
+// float per warp; split 1 adds split 0's float partials and writes only
+// out_row < batch rows as FP16 tmp_out[batch, cols].
+#if defined(EXL3_MUL1_MPP_EXT_M72) || defined(EXL3_MUL1_MPP_EXT_M72S4) || defined(EXL3_MUL1_MPP_EXT_ALT80) || defined(EXL3_MUL1_MPP_EXT_ALT80B) || defined(EXL3_MUL1_MPP_EXT_M96) || defined(EXL3_MUL1_MPP_EXT_M128)
+template<uint K, uint BM, uint R, uint S>
+inline void qmul1_mpp_body_ext(device const uint* packed,
+                               device const half* x,
+                               device half* y,
+                               constant Mul1MppShape& m,
+                               threadgroup uint* shared,
+                               uint group,
+                               uint simd,
+                               uint lane) {
+    constexpr uint BN = 32;
+    constexpr uint BK = 16;
+    constexpr uint PACKED_U32 = 8u * K;
+    constexpr uint WINDOWS = 64u * (BN / 16u);
+    constexpr uint NTHREADS = R * 32u;
+    constexpr uint PER_THREAD = (WINDOWS + NTHREADS - 1u) / NTHREADS;
+    static_assert(NTHREADS <= WINDOWS || (BM == 16u && R == 5u), "extended Mul1 mapping needs at most one window per thread");
+    static_assert(S == 2u || S == 4u, "extended Mul1 buckets use split-K S=2 or S=4");
+
+    const uint col_block = group;
+    const uint tiles_n = m.cols >> 4;
+    const uint col_tile0 = col_block * 2u;
+    const uint steps = (m.rows >> 4) / S;
+    const uint split = simd / R;
+    const uint r = simd % R;
+    const uint tid = r * 32u + lane;
+    const uint row_base = r * BM;
+
+    constexpr auto desc = tensor_ops::matmul2d_descriptor(
+        BM, BN, BK, false, false, false,
+        tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    tensor_ops::matmul2d<desc, execution_simdgroup> op;
+    using left_type = tensor<device half, dextents<int, 2>, tensor_inline>;
+    using right_type = tensor<threadgroup half, dextents<int, 2>, tensor_inline>;
+    auto acc = op.template get_destination_cooperative_tensor<left_type, right_type, float>();
+    for (ushort i = 0; i < acc.get_capacity(); ++i)
+        if (acc.is_valid_element(i)) acc[i] = 0.0f;
+
+    uint word0[PER_THREAD], word1[PER_THREAD], shifts[PER_THREAD];
+    uint col_local[PER_THREAD], slots[PER_THREAD];
+    #pragma unroll
+    for (uint n = 0; n < PER_THREAD; ++n) {
+        uint w_raw = tid + n * NTHREADS;
+        uint w = (w_raw < WINDOWS) ? w_raw : 0u;
+        uint ct = (w >> 6) % (BN / 16u);
+        uint lane_w = (w >> 1) & 31u;
+        uint grp = w & 1u;
+        uint first = lane_w * 8u + grp * 4u;
+        int end = int(first + 4u) * int(K);
+        int last = (end - 1) >> 5;
+        word1[n] = uint(last);
+        word0[n] = uint((last + int(PACKED_U32) - 1) % int(PACKED_U32));
+        shifts[n] = uint((last + 1) * 32 - end);
+        col_local[n] = ct;
+        uint rr = lane_w & 3u;
+        uint c = lane_w >> 2u;
+        slots[n] = (2u * rr) * BN + ct * 16u + c + grp * 8u;
+    }
+
+    threadgroup half* tiles = reinterpret_cast<threadgroup half*>(shared);
+    for (uint step = 0; step < steps; ++step) {
+        uint k_tile = split + step * S;
+        threadgroup half* tile = tiles + split * (2u * BK * BN) + (step & 1u) * (BK * BN);
+        #pragma unroll
+        for (uint n = 0; n < PER_THREAD; ++n) {
+            uint w_raw = tid + n * NTHREADS;
+            if (w_raw >= WINDOWS) continue;
+            uint base = (k_tile * tiles_n + col_tile0 + col_local[n]) * PACKED_U32;
+            device const uint* ww = packed + base;
+            uint p0 = ww[word0[n]];
+            uint p1 = ww[word1[n]];
+            ulong merged = (ulong(p0) << 32) | ulong(p1);
+            uint sh = shifts[n];
+            uint bits = uint(merged >> sh);
+            uint cw3 = bits & 0xffffu;
+            uint cw2 = (bits >> K) & 0xffffu;
+            uint cw1 = (bits >> (2u * K)) & 0xffffu;
+            uint cw0;
+            if (K <= 5u) {
+                cw0 = (bits >> (3u * K)) & 0xffffu;
+            } else {
+                cw0 = uint(merged >> (sh + 3u * K)) & 0xffffu;
+            }
+            uint slot = slots[n];
+            tile[slot] = mul1_mpp_lookup(ushort(cw0));
+            tile[slot + BN] = mul1_mpp_lookup(ushort(cw1));
+            tile[slot + 8u * BN] = mul1_mpp_lookup(ushort(cw2));
+            tile[slot + 9u * BN] = mul1_mpp_lookup(ushort(cw3));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        auto left = tensor(const_cast<device half*>(x) + row_base * m.rows + k_tile * BK,
+                           dextents<int, 2>{int(BK), int(BM)},
+                           array<int, 2>{1, int(m.rows)});
+        auto right = tensor(tile, dextents<int, 2>{int(BN), int(BK)},
+                            array<int, 2>{1, int(BN)});
+        op.run(left, right, acc);
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup float* partials = reinterpret_cast<threadgroup float*>(shared);
+    if (S == 2u) {
+        if (split == 0u) {
+            for (ushort i = 0; i < acc.get_capacity(); ++i) {
+                if (!acc.is_valid_element(i)) continue;
+                auto ij = acc.get_multidimensional_index(i);
+                uint idx = (r * BM + uint(ij[1])) * BN + uint(ij[0]);
+                partials[idx] = acc[i];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (split == 1u) {
+            for (ushort i = 0; i < acc.get_capacity(); ++i) {
+                if (!acc.is_valid_element(i)) continue;
+                auto ij = acc.get_multidimensional_index(i);
+                uint row = uint(ij[1]);
+                uint col = uint(ij[0]);
+                float sum = acc[i] + partials[(r * BM + row) * BN + col];
+                uint out_row = row_base + row;
+                if (out_row < m.batch)
+                    y[out_row * m.cols + col_block * BN + col] = half(sum);
+            }
+        }
+        return;
+    }
+    if (split + 1u < S) {
+        for (ushort i = 0; i < acc.get_capacity(); ++i) {
+            if (!acc.is_valid_element(i)) continue;
+            auto ij = acc.get_multidimensional_index(i);
+            uint idx = ((split * R + r) * BM + uint(ij[1])) * BN + uint(ij[0]);
+            partials[idx] = acc[i];
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (split + 1u == S) {
+        for (ushort i = 0; i < acc.get_capacity(); ++i) {
+            if (!acc.is_valid_element(i)) continue;
+            auto ij = acc.get_multidimensional_index(i);
+            uint row = uint(ij[1]);
+            uint col = uint(ij[0]);
+            float sum = acc[i];
+            for (uint sp = 0u; sp + 1u < S; ++sp) {
+                sum = sum + partials[((sp * R + r) * BM + row) * BN + col];
+            }
+            uint out_row = row_base + row;
+            if (out_row < m.batch)
+                y[out_row * m.cols + col_block * BN + col] = half(sum);
+        }
+    }
+}
+
+#define QMUL1_MPP_EXT_KERNEL(NAME, K, BM, R, S, SW) kernel void NAME(device const uint* packed [[buffer(0)]], device const half* x [[buffer(1)]], device half* y [[buffer(2)]], constant Mul1MppShape& m [[buffer(3)]], uint group [[threadgroup_position_in_grid]], uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) { threadgroup uint shared[SW]; qmul1_mpp_body_ext<K, BM, R, S>(packed, x, y, m, shared, group, simd, lane); }
+
+#ifdef EXL3_MUL1_MPP_QWEN_K5
+#ifdef EXL3_MUL1_MPP_EXT_M72
+// Batch 65..72: M=24 x R=3 (72 rows), S=2, 192 threads, 9 KiB shared.
+QMUL1_MPP_EXT_KERNEL(qmul1_mpp_m72_k5, 5, 24, 3, 2, 2304)
+#endif
+#ifdef EXL3_MUL1_MPP_EXT_M72S4
+// Batch 65..72, S=4 variant: M=24 x R=3 (72 rows), 384 threads, 27 KiB shared.
+QMUL1_MPP_EXT_KERNEL(qmul1_mpp_m72s4_k5, 5, 24, 3, 4, 6912)
+#endif
+#ifdef EXL3_MUL1_MPP_EXT_ALT80
+// Batch 65..80 altA: M=40 x R=2 (80 rows), S=2, 128 threads, 10 KiB shared.
+QMUL1_MPP_EXT_KERNEL(qmul1_mpp_m80_k5, 5, 40, 2, 2, 2560)
+#endif
+#ifdef EXL3_MUL1_MPP_EXT_ALT80B
+// Batch 65..80 altB: M=16 x R=5 (80 rows), S=2, 320 threads, 10 KiB shared.
+QMUL1_MPP_EXT_KERNEL(qmul1_mpp_m80b_k5, 5, 16, 5, 2, 2560)
+#endif
+#ifdef EXL3_MUL1_MPP_EXT_M96
+// Batch 73..96: M=32 x R=3 (96 rows), S=2, 192 threads, 12 KiB shared.
+QMUL1_MPP_EXT_KERNEL(qmul1_mpp_m96_k5, 5, 32, 3, 2, 3072)
+#endif
+#ifdef EXL3_MUL1_MPP_EXT_M128
+// Batch 97..128: M=32 x R=4 (128 rows), S=2, 256 threads, 16 KiB shared.
+QMUL1_MPP_EXT_KERNEL(qmul1_mpp_m128_k5, 5, 32, 4, 2, 4096)
+#endif
+#else
+#ifdef EXL3_MUL1_MPP_EXT_M72
+QMUL1_MPP_EXT_KERNEL(qmul1_mpp_m72_k2, 2, 24, 3, 2, 2304)
+QMUL1_MPP_EXT_KERNEL(qmul1_mpp_m72_k3, 3, 24, 3, 2, 2304)
+QMUL1_MPP_EXT_KERNEL(qmul1_mpp_m72_k4, 4, 24, 3, 2, 2304)
+QMUL1_MPP_EXT_KERNEL(qmul1_mpp_m72_k5, 5, 24, 3, 2, 2304)
+QMUL1_MPP_EXT_KERNEL(qmul1_mpp_m72_k6, 6, 24, 3, 2, 2304)
+#endif
+#ifdef EXL3_MUL1_MPP_EXT_M72S4
+QMUL1_MPP_EXT_KERNEL(qmul1_mpp_m72s4_k2, 2, 24, 3, 4, 6912)
+QMUL1_MPP_EXT_KERNEL(qmul1_mpp_m72s4_k3, 3, 24, 3, 4, 6912)
+QMUL1_MPP_EXT_KERNEL(qmul1_mpp_m72s4_k4, 4, 24, 3, 4, 6912)
+QMUL1_MPP_EXT_KERNEL(qmul1_mpp_m72s4_k5, 5, 24, 3, 4, 6912)
+QMUL1_MPP_EXT_KERNEL(qmul1_mpp_m72s4_k6, 6, 24, 3, 4, 6912)
+#endif
+#ifdef EXL3_MUL1_MPP_EXT_ALT80
+QMUL1_MPP_EXT_KERNEL(qmul1_mpp_m80_k2, 2, 40, 2, 2, 2560)
+QMUL1_MPP_EXT_KERNEL(qmul1_mpp_m80_k3, 3, 40, 2, 2, 2560)
+QMUL1_MPP_EXT_KERNEL(qmul1_mpp_m80_k4, 4, 40, 2, 2, 2560)
+QMUL1_MPP_EXT_KERNEL(qmul1_mpp_m80_k5, 5, 40, 2, 2, 2560)
+QMUL1_MPP_EXT_KERNEL(qmul1_mpp_m80_k6, 6, 40, 2, 2, 2560)
+#endif
+#ifdef EXL3_MUL1_MPP_EXT_ALT80B
+QMUL1_MPP_EXT_KERNEL(qmul1_mpp_m80b_k2, 2, 16, 5, 2, 2560)
+QMUL1_MPP_EXT_KERNEL(qmul1_mpp_m80b_k3, 3, 16, 5, 2, 2560)
+QMUL1_MPP_EXT_KERNEL(qmul1_mpp_m80b_k4, 4, 16, 5, 2, 2560)
+QMUL1_MPP_EXT_KERNEL(qmul1_mpp_m80b_k5, 5, 16, 5, 2, 2560)
+QMUL1_MPP_EXT_KERNEL(qmul1_mpp_m80b_k6, 6, 16, 5, 2, 2560)
+#endif
+#ifdef EXL3_MUL1_MPP_EXT_M96
+QMUL1_MPP_EXT_KERNEL(qmul1_mpp_m96_k2, 2, 32, 3, 2, 3072)
+QMUL1_MPP_EXT_KERNEL(qmul1_mpp_m96_k3, 3, 32, 3, 2, 3072)
+QMUL1_MPP_EXT_KERNEL(qmul1_mpp_m96_k4, 4, 32, 3, 2, 3072)
+QMUL1_MPP_EXT_KERNEL(qmul1_mpp_m96_k5, 5, 32, 3, 2, 3072)
+QMUL1_MPP_EXT_KERNEL(qmul1_mpp_m96_k6, 6, 32, 3, 2, 3072)
+#endif
+#ifdef EXL3_MUL1_MPP_EXT_M128
+QMUL1_MPP_EXT_KERNEL(qmul1_mpp_m128_k2, 2, 32, 4, 2, 4096)
+QMUL1_MPP_EXT_KERNEL(qmul1_mpp_m128_k3, 3, 32, 4, 2, 4096)
+QMUL1_MPP_EXT_KERNEL(qmul1_mpp_m128_k4, 4, 32, 4, 2, 4096)
+QMUL1_MPP_EXT_KERNEL(qmul1_mpp_m128_k5, 5, 32, 4, 2, 4096)
+QMUL1_MPP_EXT_KERNEL(qmul1_mpp_m128_k6, 6, 32, 4, 2, 4096)
+#endif
+#endif
+#endif
+
+
+struct ProjectShape { uint width, blocks, batch; };
+inline float4 fwht128_warp(float4 v, uint lane) {
+    // stride 1: lane bit 0
+    {
+        float px = simd_shuffle_xor(v.x, ushort(1));
+        float py = simd_shuffle_xor(v.y, ushort(1));
+        float pz = simd_shuffle_xor(v.z, ushort(1));
+        float pw = simd_shuffle_xor(v.w, ushort(1));
+        if ((lane & 1u) == 0u) {
+            v.x = v.x + px; v.y = v.y + py; v.z = v.z + pz; v.w = v.w + pw;
+        } else {
+            v.x = px - v.x; v.y = py - v.y; v.z = pz - v.z; v.w = pw - v.w;
+        }
+    }
+    // stride 2: lane bit 1
+    {
+        float px = simd_shuffle_xor(v.x, ushort(2));
+        float py = simd_shuffle_xor(v.y, ushort(2));
+        float pz = simd_shuffle_xor(v.z, ushort(2));
+        float pw = simd_shuffle_xor(v.w, ushort(2));
+        if ((lane & 2u) == 0u) {
+            v.x = v.x + px; v.y = v.y + py; v.z = v.z + pz; v.w = v.w + pw;
+        } else {
+            v.x = px - v.x; v.y = py - v.y; v.z = pz - v.z; v.w = pw - v.w;
+        }
+    }
+    // stride 4: lane bit 2
+    {
+        float px = simd_shuffle_xor(v.x, ushort(4));
+        float py = simd_shuffle_xor(v.y, ushort(4));
+        float pz = simd_shuffle_xor(v.z, ushort(4));
+        float pw = simd_shuffle_xor(v.w, ushort(4));
+        if ((lane & 4u) == 0u) {
+            v.x = v.x + px; v.y = v.y + py; v.z = v.z + pz; v.w = v.w + pw;
+        } else {
+            v.x = px - v.x; v.y = py - v.y; v.z = pz - v.z; v.w = pw - v.w;
+        }
+    }
+    // stride 8: lane bit 3
+    {
+        float px = simd_shuffle_xor(v.x, ushort(8));
+        float py = simd_shuffle_xor(v.y, ushort(8));
+        float pz = simd_shuffle_xor(v.z, ushort(8));
+        float pw = simd_shuffle_xor(v.w, ushort(8));
+        if ((lane & 8u) == 0u) {
+            v.x = v.x + px; v.y = v.y + py; v.z = v.z + pz; v.w = v.w + pw;
+        } else {
+            v.x = px - v.x; v.y = py - v.y; v.z = pz - v.z; v.w = pw - v.w;
+        }
+    }
+    // FP16 boundary after the radix-16 part.
+    v.x = float(half(v.x));
+    v.y = float(half(v.y));
+    v.z = float(half(v.z));
+    v.w = float(half(v.w));
+    // stride 16: lane bit 4
+    {
+        float px = simd_shuffle_xor(v.x, ushort(16));
+        float py = simd_shuffle_xor(v.y, ushort(16));
+        float pz = simd_shuffle_xor(v.z, ushort(16));
+        float pw = simd_shuffle_xor(v.w, ushort(16));
+        if ((lane & 16u) == 0u) {
+            v.x = v.x + px; v.y = v.y + py; v.z = v.z + pz; v.w = v.w + pw;
+        } else {
+            v.x = px - v.x; v.y = py - v.y; v.z = pz - v.z; v.w = pw - v.w;
+        }
+    }
+    // stride 32: register pair (components 0/1 and 2/3)
+    {
+        float a = v.x, b = v.y;
+        v.x = a + b;
+        v.y = a - b;
+        a = v.z; b = v.w;
+        v.z = a + b;
+        v.w = a - b;
+    }
+    // stride 64: register pair (components 0/2 and 1/3)
+    {
+        float a = v.x, b = v.z;
+        v.x = a + b;
+        v.z = a - b;
+        a = v.y; b = v.w;
+        v.y = a + b;
+        v.w = a - b;
+    }
+    return v;
+}
+
+// Batched variants of the block-128 input/output projections. One SIMD group
+// processes one 128-element block; a 128-thread threadgroup handles four
+// blocks (warp = tid/32) with no threadgroup memory or barriers. Each row and
+// block uses the exact arithmetic of project_in/project_out, so batched output
+// is bitwise identical to separate single-row projections.
+kernel void project_in_batch(device const float* x [[buffer(0)]],
+                             device const half* suh [[buffer(1)]],
+                             device half* tmp [[buffer(2)]],
+                             constant ProjectShape& m [[buffer(3)]],
+                             uint tid [[thread_index_in_threadgroup]],
+                             uint gid [[threadgroup_position_in_grid]]) {
+    uint lane = tid & 31u;
+    uint warp = tid >> 5;
+    uint block_id = gid * 4u + warp;
+    uint total = m.batch * m.blocks;
+    if (block_id >= total) return;
+    uint row = block_id / m.blocks;
+    uint block = block_id - row * m.blocks;
+    uint local = block * 128u + lane;
+    uint col = row * m.width + local;
+    float4 v;
+    v.x = float(half(x[col]) * suh[local]);
+    v.y = float(half(x[col + 32u]) * suh[local + 32u]);
+    v.z = float(half(x[col + 64u]) * suh[local + 64u]);
+    v.w = float(half(x[col + 96u]) * suh[local + 96u]);
+    v = fwht128_warp(v, lane);
+    tmp[col] = half(float(half(v.x)) * 0.08838834764831845f);
+    tmp[col + 32u] = half(float(half(v.y)) * 0.08838834764831845f);
+    tmp[col + 64u] = half(float(half(v.z)) * 0.08838834764831845f);
+    tmp[col + 96u] = half(float(half(v.w)) * 0.08838834764831845f);
+}
+
+kernel void project_out_batch(device const half* tmp [[buffer(0)]],
+                              device const half* svh [[buffer(1)]],
+                              device float* y [[buffer(2)]],
+                              constant ProjectShape& m [[buffer(3)]],
+                              uint tid [[thread_index_in_threadgroup]],
+                              uint gid [[threadgroup_position_in_grid]]) {
+    uint lane = tid & 31u;
+    uint warp = tid >> 5;
+    uint block_id = gid * 4u + warp;
+    uint total = m.batch * m.blocks;
+    if (block_id >= total) return;
+    uint row = block_id / m.blocks;
+    uint block = block_id - row * m.blocks;
+    uint local = block * 128u + lane;
+    uint col = row * m.width + local;
+    float4 v;
+    v.x = float(tmp[col]);
+    v.y = float(tmp[col + 32u]);
+    v.z = float(tmp[col + 64u]);
+    v.w = float(tmp[col + 96u]);
+    v = fwht128_warp(v, lane);
+    half r0 = half(v.x);
+    half r1 = half(v.y);
+    half r2 = half(v.z);
+    half r3 = half(v.w);
+    y[col] = float(half(float(r0) * 0.08838834764831845f) * svh[local]);
+    y[col + 32u] = float(half(float(r1) * 0.08838834764831845f) * svh[local + 32u]);
+    y[col + 64u] = float(half(float(r2) * 0.08838834764831845f) * svh[local + 64u]);
+    y[col + 96u] = float(half(float(r3) * 0.08838834764831845f) * svh[local + 96u]);
+}
+"""
+
+/// Padded batch rows used by the MPP QMV core (16, 32 or 64). Zero means
+/// batch outside 1..64. tmp_in must hold pad * rows FP16 elements because
+/// matmul2d reads full M-row blocks; only rows < batch are written to tmp_out.
+pub fn mul1_mpp_pad(batch: u64) -> u64 {
+    if batch == 0u64 || batch > 64u64 {
+        0u64
+    } else if batch <= 16u64 {
+        16u64
+    } else if batch <= 32u64 {
+        32u64
+    } else {
+        64u64
+    }
+}
+
+/// Batch bucket: 0 = M16/R1S8 (1..16), 1 = M32/R1S4 (17..32),
+/// 2 = M64/R2S4 (33..64, two M=32 blocks). Returns None outside 1..64.
+pub fn mul1_mpp_variant(batch: u64) -> Option<u64> {
+    if batch == 0u64 || batch > 64u64 {
+        Option<u64>.None
+    } else if batch <= 16u64 {
+        Option<u64>.Some(0u64)
+    } else if batch <= 32u64 {
+        Option<u64>.Some(1u64)
+    } else {
+        Option<u64>.Some(2u64)
+    }
+}
+
+/// Threads per threadgroup for a variant (0 -> 256, 1 -> 128, 2 -> 256).
+pub fn mul1_mpp_threads(variant: u64) -> u64 {
+    if variant == 1u64 { 128u64 } else { 256u64 }
+}
+
+/// Pipeline index: variant*5 + (rate2-4)/2, K=2..6 -> 0..4.
+pub fn mul1_mpp_pipeline_index(batch: u64, rate2: u64) -> Option<u64> {
+    let variant = match mul1_mpp_variant(batch) {
+        .Some(v) => v,
+        .None => return Option<u64>.None,
+    }
+    if rate2 < 4u64 || rate2 > 12u64 || rate2 % 2u64 != 0u64 {
+        return Option<u64>.None
+    }
+    Option<u64>.Some(variant * 5u64 + (rate2 - 4u64) / 2u64)
+}
+
+/// Rate-mask bit for an EXL3 rate2 in {4,6,8,10,12}: (rate2-4)/2 -> 0..4
+/// (K=2..6). Returns None for any other rate.
+pub fn mul1_mpp_rate_bit(rate2: u64) -> Option<u64> {
+    if rate2 < 4u64 || rate2 > 12u64 || rate2 % 2u64 != 0u64 {
+        Option<u64>.None
+    } else {
+        Option<u64>.Some((rate2 - 4u64) / 2u64)
+    }
+}
+
+/// True when a rate mask (bit (rate2-4)/2) compiled rate2.
+pub fn mul1_mpp_mask_supports(mask: u64, rate2: u64) -> bool {
+    match mul1_mpp_rate_bit(rate2) {
+        .Some(bit) => ((mask >> bit) & 1u64) != 0u64,
+        .None => false,
+    }
+}
+
+/// Extended-batch Mul1 MPP contract (mpp-m128 + mpp-m72 overlay): batches
+/// 65..128 use one weight-decode pass over R row blocks of BM rows (m72:
+/// BM=24 R=3; m96: BM=32 R=3; m128: BM=32 R=4) with split-K S=2 and a
+/// 32-column tile (BN=32, BK=16). Legacy mul1_mpp_pad/variant/threads and the
+/// 1..64 pipeline index stay byte-for-byte restricted to 1..64.
+pub const MUL1_MPP_EXT_MIN_BATCH: u64 = 65u64
+pub const MUL1_MPP_EXT_MAX_BATCH: u64 = 128u64
+
+/// True when batch belongs to the extended (65..128) domain.
+pub fn mul1_mpp_ext_eligible(batch: u64) -> bool {
+    batch >= MUL1_MPP_EXT_MIN_BATCH && batch <= MUL1_MPP_EXT_MAX_BATCH
+}
+
+/// Natural extended padded M rows: 72 for 65..72 (m72 = BM24 x R3),
+/// 96 for 73..96 (m96 = BM32 x R3), 128 for 97..128 (m128 = BM32 x R4),
+/// else 0.
+pub fn mul1_mpp_ext_pad(batch: u64) -> u64 {
+    if batch >= 65u64 && batch <= 72u64 {
+        72u64
+    } else if batch >= 73u64 && batch <= 96u64 {
+        96u64
+    } else if batch >= 97u64 && batch <= 128u64 {
+        128u64
+    } else {
+        0u64
+    }
+}
+
+/// Padded M rows actually dispatched for an extended batch given which
+/// extended pipelines are loaded. Priority: m72 (65..72 only) -> m96
+/// (65..96) -> m128 (65..128), so a v11 instance picks 72/96/128 for
+/// 65..72 / 73..96 / 97..128, an m96+m128 instance keeps 96/128, and a
+/// v10-only instance returns 0 for every batch above 64.
+pub fn mul1_mpp_ext_bucket_pad(batch: u64, has_m72: bool, has_m96: bool, has_m128: bool) -> u64 {
+    if !mul1_mpp_ext_eligible(batch) {
+        0u64
+    } else if batch <= 72u64 && has_m72 {
+        72u64
+    } else if batch <= 96u64 && has_m96 {
+        96u64
+    } else if has_m128 {
+        128u64
+    } else {
+        0u64
+    }
+}
+
+/// Threads per threadgroup for an extended bucket pad (72/96 -> 192, 128 -> 256).
+pub fn mul1_mpp_ext_threads(pad: u64) -> u64 {
+    if pad == 72u64 || pad == 96u64 { 192u64 } else if pad == 128u64 { 256u64 } else { 0u64 }
+}
+
+/// A/B bucket preference for batches 65..128 via TB_QWEN_MUL1_EXT_BUCKET:
+/// default 0 keeps the native m72/m96/m128 plan; 80 selects altA M40xR2,
+/// 80b selects altB M16xR5, 96/128 force the larger legacy buckets and
+/// 72s4 selects the m72 S=4 variant.
+pub const MUL1_MPP_PREF_DEFAULT: u64 = 0u64
+pub const MUL1_MPP_PREF_M72S4: u64 = 73u64
+pub const MUL1_MPP_PREF_M80: u64 = 80u64
+pub const MUL1_MPP_PREF_M80B: u64 = 81u64
+pub const MUL1_MPP_PREF_M96: u64 = 96u64
+pub const MUL1_MPP_PREF_M128: u64 = 128u64
+
+pub fn mul1_mpp_ext_pref_parse(raw: Option<str>) -> u64 {
+    match raw {
+        .None => MUL1_MPP_PREF_DEFAULT,
+        .Some(text) => {
+            let s = text.trim()
+            if s == "80" || s == "m40r2" || s == "altA" || s == "alta" {
+                MUL1_MPP_PREF_M80
+            } else if s == "80b" || s == "m16r5" || s == "altB" || s == "altb" {
+                MUL1_MPP_PREF_M80B
+            } else if s == "96" {
+                MUL1_MPP_PREF_M96
+            } else if s == "128" {
+                MUL1_MPP_PREF_M128
+            } else if s == "72s4" || s == "72S4" {
+                MUL1_MPP_PREF_M72S4
+            } else {
+                MUL1_MPP_PREF_DEFAULT
+            }
+        }
+    }
+}
+
+/// Padded rows for an extended batch given loaded pipelines and an A/B
+/// preference. m80/m80b both pad to 80 rows and are distinguished by pref.
+pub fn mul1_mpp_ext_bucket_pad_pref(
+    batch: u64,
+    has_m72: bool,
+    has_m72s4: bool,
+    has_m80: bool,
+    has_m80b: bool,
+    has_m96: bool,
+    has_m128: bool,
+    pref: u64,
+) -> u64 {
+    if !mul1_mpp_ext_eligible(batch) {
+        return 0u64
+    }
+    if pref == MUL1_MPP_PREF_M80B && batch <= 80u64 && has_m80b {
+        return 80u64
+    }
+    if pref == MUL1_MPP_PREF_M80 && batch <= 80u64 && has_m80 {
+        return 80u64
+    }
+    if pref == MUL1_MPP_PREF_M96 && batch <= 96u64 && has_m96 {
+        return 96u64
+    }
+    if pref == MUL1_MPP_PREF_M128 && has_m128 {
+        return 128u64
+    }
+    if pref == MUL1_MPP_PREF_M72S4 && batch <= 72u64 && has_m72s4 {
+        return 72u64
+    }
+    if batch <= 72u64 && (has_m72 || has_m72s4) {
+        72u64
+    } else if batch <= 80u64 && (has_m80 || has_m80b) {
+        80u64
+    } else if batch <= 96u64 && has_m96 {
+        96u64
+    } else if has_m128 {
+        128u64
+    } else {
+        0u64
+    }
+}
+
+/// Threads per threadgroup for the pref-aware extended plan (0 if none).
+pub fn mul1_mpp_ext_bucket_threads_pref(
+    batch: u64,
+    has_m72: bool,
+    has_m72s4: bool,
+    has_m80: bool,
+    has_m80b: bool,
+    has_m96: bool,
+    has_m128: bool,
+    pref: u64,
+) -> u64 {
+    let pad = mul1_mpp_ext_bucket_pad_pref(
+        batch, has_m72, has_m72s4, has_m80, has_m80b, has_m96, has_m128, pref,
+    )
+    if pad == 72u64 {
+        if pref == MUL1_MPP_PREF_M72S4 && has_m72s4 { 384u64 } else { 192u64 }
+    } else if pad == 80u64 {
+        if pref == MUL1_MPP_PREF_M80B && has_m80b {
+            320u64
+        } else if pref == MUL1_MPP_PREF_M80 && has_m80 {
+            128u64
+        } else if has_m80 {
+            128u64
+        } else if has_m80b {
+            320u64
+        } else {
+            0u64
+        }
+    } else if pad == 96u64 {
+        192u64
+    } else if pad == 128u64 {
+        256u64
+    } else {
+        0u64
+    }
+}
+
+/// Padded M rows for any batch 1..128 with the loaded extended plans:
+/// legacy 16/32/64 for 1..64, then 72/96/128 (0 when unsupported).
+pub fn mul1_mpp_plan_pad_ext(batch: u64, has_m72: bool, has_m96: bool, has_m128: bool) -> u64 {
+    if batch >= 1u64 && batch <= 64u64 {
+        mul1_mpp_pad(batch)
+    } else {
+        mul1_mpp_ext_bucket_pad(batch, has_m72, has_m96, has_m128)
+    }
+}
+
+/// Threads per threadgroup for the selected bucket pad (0 if unknown).
+pub fn mul1_mpp_pad_threads(pad: u64) -> u64 {
+    if pad == 16u64 || pad == 64u64 || pad == 128u64 {
+        256u64
+    } else if pad == 32u64 {
+        128u64
+    } else if pad == 72u64 || pad == 96u64 {
+        192u64
+    } else {
+        0u64
+    }
+}
+
+/// Rate masks: full K=2..6 (bits 0..4) or Qwen4/Cyber dense/shared-expert
+/// K=5 (rate2 10, bit 3) only.
+pub const MUL1_MPP_RATE_MASK_ALL: u64 = 31u64
+pub const MUL1_MPP_RATE_MASK_QWEN: u64 = 8u64
+
+/// Host-testable validation for the full Mul1 MPP projection contract.
+/// tmp_in is padded to mul1_mpp_pad(batch) rows; tmp_out/y hold batch rows.
+pub fn mul1_mpp_validate(
+    m: Matrix,
+    batch: u64,
+    packed_len: u64,
+    suh_len: u64,
+    svh_len: u64,
+    x_len: u64,
+    y_len: u64,
+    tmp_in_len: u64,
+    tmp_out_len: u64,
+) fails { metal.Error } {
+    if m.rows == 0u64 || m.cols == 0u64 || m.rows % 128u64 != 0u64 || m.cols % 128u64 != 0u64 {
+        fail metal.Error { message: "EXL3 Mul1 MPP requires positive 128-aligned rows and cols" }
+    }
+    if m.book != 2u32 {
+        fail metal.Error { message: "EXL3 Mul1 MPP requires an EXL3 Mul1 matrix (book 2)" }
+    }
+    let rate2 = m.rate2
+    if rate2 != 4u64 && rate2 != 6u64 && rate2 != 8u64 && rate2 != 10u64 && rate2 != 12u64 {
+        fail metal.Error { message: "EXL3 Mul1 MPP supports K=2..6 (rate2 4, 6, 8, 10, 12)" }
+    }
+    if batch == 0u64 || batch > 64u64 {
+        fail metal.Error { message: "EXL3 Mul1 MPP batch must be 1..64" }
+    }
+    if batch > 4294967295u64 / m.rows || batch > 4294967295u64 / m.cols {
+        fail metal.Error { message: "EXL3 Mul1 MPP exceeds 32-bit element indexing" }
+    }
+    let pad = mul1_mpp_pad(batch)
+    if pad == 0u64 || pad > 4294967295u64 / m.rows {
+        fail metal.Error { message: "EXL3 Mul1 MPP padded scratch exceeds 32-bit indexing" }
+    }
+    if packed_len < m.packed_bytes()
+        || suh_len < m.rows * 2u64
+        || svh_len < m.cols * 2u64
+        || x_len < batch * m.rows * 4u64
+        || y_len < batch * m.cols * 4u64
+        || tmp_in_len < pad * m.rows * 2u64
+        || tmp_out_len < batch * m.cols * 2u64 {
+        fail metal.Error { message: "EXL3 Mul1 MPP project buffer too small" }
+    }
+}
+
+/// Extended-batch validation for batches 65..=bucket where bucket is 72, 96
+/// or 128. Same shape/book/rate/buffer contract as mul1_mpp_validate, with
+/// tmp_in padded to bucket rows and tmp_out holding batch rows FP16. Rows
+/// >= batch are read from tmp_in but never written to tmp_out/y.
+pub fn mul1_mpp_validate_ext(
+    m: Matrix,
+    batch: u64,
+    bucket: u64,
+    packed_len: u64,
+    suh_len: u64,
+    svh_len: u64,
+    x_len: u64,
+    y_len: u64,
+    tmp_in_len: u64,
+    tmp_out_len: u64,
+) fails { metal.Error } {
+    if m.rows == 0u64 || m.cols == 0u64 || m.rows % 128u64 != 0u64 || m.cols % 128u64 != 0u64 {
+        fail metal.Error { message: "EXL3 Mul1 MPP requires positive 128-aligned rows and cols" }
+    }
+    if m.book != 2u32 {
+        fail metal.Error { message: "EXL3 Mul1 MPP requires an EXL3 Mul1 matrix (book 2)" }
+    }
+    let rate2 = m.rate2
+    if rate2 != 4u64 && rate2 != 6u64 && rate2 != 8u64 && rate2 != 10u64 && rate2 != 12u64 {
+        fail metal.Error { message: "EXL3 Mul1 MPP supports K=2..6 (rate2 4, 6, 8, 10, 12)" }
+    }
+    if bucket != 72u64 && bucket != 80u64 && bucket != 96u64 && bucket != 128u64 {
+        fail metal.Error { message: "EXL3 Mul1 MPP extended bucket must be 72, 80, 96 or 128" }
+    }
+    if batch < MUL1_MPP_EXT_MIN_BATCH || batch > bucket {
+        fail metal.Error { message: "EXL3 Mul1 MPP extended batch must be 65..bucket" }
+    }
+    if batch > 4294967295u64 / m.rows || batch > 4294967295u64 / m.cols {
+        fail metal.Error { message: "EXL3 Mul1 MPP exceeds 32-bit element indexing" }
+    }
+    if bucket > 4294967295u64 / m.rows {
+        fail metal.Error { message: "EXL3 Mul1 MPP padded scratch exceeds 32-bit indexing" }
+    }
+    if packed_len < m.packed_bytes()
+        || suh_len < m.rows * 2u64
+        || svh_len < m.cols * 2u64
+        || x_len < batch * m.rows * 4u64
+        || y_len < batch * m.cols * 4u64
+        || tmp_in_len < bucket * m.rows * 2u64
+        || tmp_out_len < batch * m.cols * 2u64 {
+        fail metal.Error { message: "EXL3 Mul1 MPP project buffer too small" }
+    }
+}
+
+/// Optional MPP/TensorOps pipelines for batched EXL3 Mul1 projections.
+/// Like exl3.Mpp, creation returns None on non-M5 devices or when the Metal
+/// runtime cannot compile/load TensorOps. Kernels.new is still required for
+/// the reused project_in_batch / project_out_batch pipelines.
+pub struct Mul1Mpp {
+    pipes: Vec<metal.Pipeline>,
+    m72_pipe: metal.Pipeline,
+    m72s4_pipe: metal.Pipeline,
+    m80_pipe: metal.Pipeline,
+    m80b_pipe: metal.Pipeline,
+    m96_pipe: metal.Pipeline,
+    m128_pipe: metal.Pipeline,
+    has_m72: bool,
+    has_m72s4: bool,
+    has_m80: bool,
+    has_m80b: bool,
+    has_m96: bool,
+    has_m128: bool,
+    ext_pref: u64,
+    in_pipe: metal.Pipeline,
+    out_pipe: metal.Pipeline,
+    rate_mask: u64,
+}
+
+/// True when this instance compiled a QMV pipeline for rate2.
+pub fn Mul1Mpp.supports(mpp: Mul1Mpp, rate2: u64) -> bool {
+    mul1_mpp_mask_supports(mpp.rate_mask, rate2)
+}
+
+/// True when this instance loaded qmul1_mpp_m72_k5 (batches 65..72 dispatch
+/// the 72-row bucket when it is loaded; otherwise they use m96/m128 if loaded).
+pub fn Mul1Mpp.supports_m72(mpp: Mul1Mpp) -> bool {
+    mpp.has_m72
+}
+
+/// True when this instance loaded the m72 S=4 variant.
+pub fn Mul1Mpp.supports_m72s4(mpp: Mul1Mpp) -> bool {
+    mpp.has_m72s4
+}
+
+/// True when this instance loaded the altA M40xR2 80-row bucket.
+pub fn Mul1Mpp.supports_m80(mpp: Mul1Mpp) -> bool {
+    mpp.has_m80
+}
+
+/// True when this instance loaded the altB M16xR5 80-row bucket.
+pub fn Mul1Mpp.supports_m80b(mpp: Mul1Mpp) -> bool {
+    mpp.has_m80b
+}
+
+/// Selected extended bucket preference (0 native, 73/80/81/96/128).
+pub fn Mul1Mpp.ext_bucket_pref(mpp: Mul1Mpp) -> u64 {
+    mpp.ext_pref
+}
+
+/// True when this instance loaded qmul1_mpp_m96_k5 (batches 73..96, and
+/// 65..72 when m72 is absent, dispatch the 96-row bucket; otherwise m128).
+pub fn Mul1Mpp.supports_m96(mpp: Mul1Mpp) -> bool {
+    mpp.has_m96
+}
+
+/// True when this instance loaded qmul1_mpp_m128_k5 (batches 65..128 when
+/// m96 is absent, or 97..128 when both are loaded).
+pub fn Mul1Mpp.supports_m128(mpp: Mul1Mpp) -> bool {
+    mpp.has_m128
+}
+
+/// True when batch (65..128) can be dispatched by an extended pipeline of
+/// this instance.
+pub fn Mul1Mpp.supports_ext_batch(mpp: Mul1Mpp, batch: u64) -> bool {
+    mul1_mpp_ext_bucket_pad_pref(
+        batch, mpp.has_m72, mpp.has_m72s4, mpp.has_m80, mpp.has_m80b,
+        mpp.has_m96, mpp.has_m128, mpp.ext_pref,
+    ) != 0u64
+}
+
+priv fn mul1_mpp_fwht_pipeline(dev: metal.Device, lib: metal.Library, name: str) -> metal.Pipeline needs { metal.MetalSys } fails { metal.Error } {
+    let f = lib.new_function(name)?
+    defer f.close()
+    let p = dev.new_pipeline(f)?
+    if p.max_threads() < 128u64 || p.thread_execution_width() != 32u64 {
+        p.close()
+        fail metal.Error { message: "EXL3 Mul1 MPP FWHT pipeline requires 32-lane SIMD and 128 threads" }
+    }
+    p
+}
+
+pub fn Mul1Mpp.new(dev: metal.Device) -> Option<Mul1Mpp> needs { metal.MetalSys } {
+    let name = dev.name()
+    if !(name == "Apple M5" || name.starts_with("Apple M5 ")) {
+        return Option<Mul1Mpp>.None
+    }
+    let attempt: Option<Mul1Mpp> = try {
+        let opts = metal.CompileOptions.new()
+        defer opts.close()
+        opts.set_fast_math(false)
+        opts.set_language_version(metal.LanguageVersion.V4_0)?
+        let lib = dev.new_library_with_options(MUL1_MPP_MSL, opts)?
+        defer lib.close()
+        let pipes: Vec<metal.Pipeline> = Vec.with_capacity(15)
+        errdefer {
+            for p in move pipes { p.close() }
+        }
+        let names: [str; 15] = [
+            "qmul1_mpp_m16_k2", "qmul1_mpp_m16_k3", "qmul1_mpp_m16_k4", "qmul1_mpp_m16_k5", "qmul1_mpp_m16_k6",
+            "qmul1_mpp_m32_k2", "qmul1_mpp_m32_k3", "qmul1_mpp_m32_k4", "qmul1_mpp_m32_k5", "qmul1_mpp_m32_k6",
+            "qmul1_mpp_m64_k2", "qmul1_mpp_m64_k3", "qmul1_mpp_m64_k4", "qmul1_mpp_m64_k5", "qmul1_mpp_m64_k6",
+        ]
+        for idx in 0..15u64 {
+            let fname = names[idx]
+            let f = lib.new_function(fname)?
+            defer f.close()
+            let p = dev.new_pipeline(f)?
+            let need = mul1_mpp_threads(idx / 5u64)
+            if p.thread_execution_width() != 32 || p.max_threads() < need {
+                p.close()
+                fail metal.Error { message: "EXL3 Mul1 MPP requires 32-lane SIMD and 128/256 threads per group" }
+            }
+            pipes.push(move p)
+        }
+        let in_pipe = mul1_mpp_fwht_pipeline(dev, lib, "project_in_batch")?
+        errdefer in_pipe.close()
+        let out_pipe = mul1_mpp_fwht_pipeline(dev, lib, "project_out_batch")?
+        errdefer out_pipe.close()
+        Option<Mul1Mpp>.Some(Mul1Mpp {
+            pipes,
+            m72_pipe: metal.Pipeline.empty(),
+            m72s4_pipe: metal.Pipeline.empty(),
+            m80_pipe: metal.Pipeline.empty(),
+            m80b_pipe: metal.Pipeline.empty(),
+            m96_pipe: metal.Pipeline.empty(),
+            m128_pipe: metal.Pipeline.empty(),
+            has_m72: false,
+            has_m72s4: false,
+            has_m80: false,
+            has_m80b: false,
+            has_m96: false,
+            has_m128: false,
+            ext_pref: MUL1_MPP_PREF_DEFAULT,
+            in_pipe,
+            out_pipe,
+            rate_mask: MUL1_MPP_RATE_MASK_ALL,
+        })
+    } catch {
+        metal.Error { message } => Option<Mul1Mpp>.None,
+    }
+    attempt
+}
+
+/// Qwen4/Cyber selective v10 instance: compiles only the K=5 (rate2 10)
+/// QMV pipelines for the three legacy batch buckets (m16/m32/m64) plus the
+/// shared block-128 FWHT prologue/epilogue: 5 pipelines instead of 17. The MSL
+/// source is trimmed with EXL3_MUL1_MPP_QWEN_K5 so the unused K instantiations
+/// are not parsed; EXL3_MUL1_MPP_EXT_* are not defined, so the emitted MSL is
+/// byte-identical to v10. Batches stay 1..64 only.
+pub fn Mul1Mpp.new_qwen_v10(dev: metal.Device) -> Option<Mul1Mpp> needs { metal.MetalSys } {
+    let name = dev.name()
+    if !(name == "Apple M5" || name.starts_with("Apple M5 ")) {
+        return Option<Mul1Mpp>.None
+    }
+    let attempt: Option<Mul1Mpp> = try {
+        let opts = metal.CompileOptions.new()
+        defer opts.close()
+        opts.set_fast_math(false)
+        opts.set_language_version(metal.LanguageVersion.V4_0)?
+        let source = std.text.concat("#define EXL3_MUL1_MPP_QWEN_K5 1\n", MUL1_MPP_MSL)
+        let lib = dev.new_library_with_options(source, opts)?
+        defer lib.close()
+        let pipes: Vec<metal.Pipeline> = Vec.with_capacity(15)
+        errdefer {
+            for p in move pipes { p.close() }
+        }
+        let names: [str; 3] = ["qmul1_mpp_m16_k5", "qmul1_mpp_m32_k5", "qmul1_mpp_m64_k5"]
+        for variant in 0..3u64 {
+            for slot in 0..5u64 {
+                if slot == 3u64 {
+                    let f = lib.new_function(names[variant])?
+                    defer f.close()
+                    let p = dev.new_pipeline(f)?
+                    let need = mul1_mpp_threads(variant)
+                    if p.thread_execution_width() != 32 || p.max_threads() < need {
+                        p.close()
+                        fail metal.Error { message: "EXL3 Mul1 MPP requires 32-lane SIMD and 128/256 threads per group" }
+                    }
+                    pipes.push(move p)
+                } else {
+                    pipes.push(metal.Pipeline.empty())
+                }
+            }
+        }
+        let in_pipe = mul1_mpp_fwht_pipeline(dev, lib, "project_in_batch")?
+        errdefer in_pipe.close()
+        let out_pipe = mul1_mpp_fwht_pipeline(dev, lib, "project_out_batch")?
+        errdefer out_pipe.close()
+        Option<Mul1Mpp>.Some(Mul1Mpp {
+            pipes,
+            m72_pipe: metal.Pipeline.empty(),
+            m72s4_pipe: metal.Pipeline.empty(),
+            m80_pipe: metal.Pipeline.empty(),
+            m80b_pipe: metal.Pipeline.empty(),
+            m96_pipe: metal.Pipeline.empty(),
+            m128_pipe: metal.Pipeline.empty(),
+            has_m72: false,
+            has_m72s4: false,
+            has_m80: false,
+            has_m80b: false,
+            has_m96: false,
+            has_m128: false,
+            ext_pref: MUL1_MPP_PREF_DEFAULT,
+            in_pipe,
+            out_pipe,
+            rate_mask: MUL1_MPP_RATE_MASK_QWEN,
+        })
+    } catch {
+        metal.Error { message } => Option<Mul1Mpp>.None,
+    }
+    attempt
+}
+
+priv fn mul1_mpp_ext_pipeline(dev: metal.Device, lib: metal.Library, name: str, threads: u64) -> metal.Pipeline needs { metal.MetalSys } fails { metal.Error } {
+    let f = lib.new_function(name)?
+    defer f.close()
+    let p = dev.new_pipeline(f)?
+    if p.thread_execution_width() != 32u64 || p.max_threads() < threads {
+        p.close()
+        fail metal.Error { message: "EXL3 Mul1 MPP extended pipeline $name requires 32-lane SIMD and $threads threads per group" }
+    }
+    p
+}
+
+priv fn mul1_mpp_new_qwen_ext_all(dev: metal.Device, want_m72: bool, want_m72s4: bool, want_m80: bool, want_m80b: bool, want_m96: bool, want_m128: bool, pref: u64) -> Option<Mul1Mpp> needs { metal.MetalSys } {
+    let name = dev.name()
+    if !(name == "Apple M5" || name.starts_with("Apple M5 ")) {
+        return Option<Mul1Mpp>.None
+    }
+    let attempt: Option<Mul1Mpp> = try {
+        let opts = metal.CompileOptions.new()
+        defer opts.close()
+        opts.set_fast_math(false)
+        opts.set_language_version(metal.LanguageVersion.V4_0)?
+        let source = "#define EXL3_MUL1_MPP_QWEN_K5 1\n"
+        if want_m72 {
+            source = std.text.concat(source, "#define EXL3_MUL1_MPP_EXT_M72 1\n")
+        }
+        if want_m72s4 {
+            source = std.text.concat(source, "#define EXL3_MUL1_MPP_EXT_M72S4 1\n")
+        }
+        if want_m80 {
+            source = std.text.concat(source, "#define EXL3_MUL1_MPP_EXT_ALT80 1\n")
+        }
+        if want_m80b {
+            source = std.text.concat(source, "#define EXL3_MUL1_MPP_EXT_ALT80B 1\n")
+        }
+        if want_m96 {
+            source = std.text.concat(source, "#define EXL3_MUL1_MPP_EXT_M96 1\n")
+        }
+        if want_m128 {
+            source = std.text.concat(source, "#define EXL3_MUL1_MPP_EXT_M128 1\n")
+        }
+        source = std.text.concat(source, MUL1_MPP_MSL)
+        let lib = dev.new_library_with_options(source, opts)?
+        defer lib.close()
+        let pipes: Vec<metal.Pipeline> = Vec.with_capacity(15)
+        errdefer {
+            for p in move pipes { p.close() }
+        }
+        let names: [str; 3] = ["qmul1_mpp_m16_k5", "qmul1_mpp_m32_k5", "qmul1_mpp_m64_k5"]
+        for variant in 0..3u64 {
+            for slot in 0..5u64 {
+                if slot == 3u64 {
+                    let f = lib.new_function(names[variant])?
+                    defer f.close()
+                    let p = dev.new_pipeline(f)?
+                    let need = mul1_mpp_threads(variant)
+                    if p.thread_execution_width() != 32 || p.max_threads() < need {
+                        p.close()
+                        fail metal.Error { message: "EXL3 Mul1 MPP requires 32-lane SIMD and 128/256 threads per group" }
+                    }
+                    pipes.push(move p)
+                } else {
+                    pipes.push(metal.Pipeline.empty())
+                }
+            }
+        }
+        let m72_pipe = if want_m72 {
+            mul1_mpp_ext_pipeline(dev, lib, "qmul1_mpp_m72_k5", 192u64)?
+        } else {
+            metal.Pipeline.empty()
+        }
+        errdefer m72_pipe.close()
+        let m72s4_pipe = if want_m72s4 {
+            mul1_mpp_ext_pipeline(dev, lib, "qmul1_mpp_m72s4_k5", 384u64)?
+        } else {
+            metal.Pipeline.empty()
+        }
+        errdefer m72s4_pipe.close()
+        let m80_pipe = if want_m80 {
+            mul1_mpp_ext_pipeline(dev, lib, "qmul1_mpp_m80_k5", 128u64)?
+        } else {
+            metal.Pipeline.empty()
+        }
+        errdefer m80_pipe.close()
+        let m80b_pipe = if want_m80b {
+            mul1_mpp_ext_pipeline(dev, lib, "qmul1_mpp_m80b_k5", 320u64)?
+        } else {
+            metal.Pipeline.empty()
+        }
+        errdefer m80b_pipe.close()
+        let m96_pipe = if want_m96 {
+            mul1_mpp_ext_pipeline(dev, lib, "qmul1_mpp_m96_k5", 192u64)?
+        } else {
+            metal.Pipeline.empty()
+        }
+        errdefer m96_pipe.close()
+        let m128_pipe = if want_m128 {
+            mul1_mpp_ext_pipeline(dev, lib, "qmul1_mpp_m128_k5", 256u64)?
+        } else {
+            metal.Pipeline.empty()
+        }
+        errdefer m128_pipe.close()
+        let in_pipe = mul1_mpp_fwht_pipeline(dev, lib, "project_in_batch")?
+        errdefer in_pipe.close()
+        let out_pipe = mul1_mpp_fwht_pipeline(dev, lib, "project_out_batch")?
+        errdefer out_pipe.close()
+        Option<Mul1Mpp>.Some(Mul1Mpp {
+            pipes,
+            m72_pipe,
+            m72s4_pipe,
+            m80_pipe,
+            m80b_pipe,
+            m96_pipe,
+            m128_pipe,
+            has_m72: want_m72 || want_m72s4,
+            has_m72s4: want_m72s4,
+            has_m80: want_m80,
+            has_m80b: want_m80b,
+            has_m96: want_m96,
+            has_m128: want_m128,
+            ext_pref: pref,
+            in_pipe,
+            out_pipe,
+            rate_mask: MUL1_MPP_RATE_MASK_QWEN,
+        })
+    } catch {
+        metal.Error { message } => Option<Mul1Mpp>.None,
+    }
+    attempt
+}
+
+priv fn mul1_mpp_new_qwen_ext(dev: metal.Device, want_m72: bool, want_m96: bool, want_m128: bool) -> Option<Mul1Mpp> needs { metal.MetalSys } {
+    mul1_mpp_new_qwen_ext_all(dev, want_m72, false, false, false, want_m96, want_m128, MUL1_MPP_PREF_DEFAULT)
+}
+
+/// Qwen4/Cyber v11 default: loads the legacy K=5 m16/m32/m64 pipelines plus
+/// all three extended buckets (m72 BM24 x R3S2 192 threads 9 KiB, m96 BM32 x
+/// R3S2 192 threads 12 KiB, m128 BM32 x R4S2 256 threads 16 KiB) from one
+/// compiled library (8 MPP + 2 FWHT pipelines). Batches 1..64 keep the exact
+/// v10 buckets; 65..72 dispatch m72, 73..96 m96 and 97..128 m128. Any
+/// failure falls back to Mul1Mpp.new_qwen_v10 (5 pipelines, 1..64 only), so
+/// the caller still compiles the SIMT fallback for batches above 64.
+pub fn Mul1Mpp.new_qwen_v11(dev: metal.Device) -> Option<Mul1Mpp> needs { metal.MetalSys } {
+    let res = match mul1_mpp_new_qwen_ext(dev, true, true, true) {
+        .Some(mpp) => Option<Mul1Mpp>.Some(mpp),
+        .None => Mul1Mpp.new_qwen_v10(dev),
+    }
+    res
+}
+
+/// Qwen4/Cyber v11 with an explicit A/B extended-bucket preference from
+/// TB_QWEN_MUL1_EXT_BUCKET (mul1_mpp_ext_pref_parse). Only the pipelines
+/// needed for that preference are compiled; on any loading failure the
+/// native v11 plan (m72/m96/m128) is tried before the v10 fallback.
+pub fn Mul1Mpp.new_qwen_v11_pref(dev: metal.Device, pref: u64) -> Option<Mul1Mpp> needs { metal.MetalSys } {
+    let res = if pref == MUL1_MPP_PREF_M80 {
+        match mul1_mpp_new_qwen_ext_all(dev, false, false, true, false, true, true, pref) {
+            .Some(mpp) => Option<Mul1Mpp>.Some(mpp),
+            .None => Mul1Mpp.new_qwen_v11(dev),
+        }
+    } else if pref == MUL1_MPP_PREF_M80B {
+        match mul1_mpp_new_qwen_ext_all(dev, false, false, false, true, true, true, pref) {
+            .Some(mpp) => Option<Mul1Mpp>.Some(mpp),
+            .None => Mul1Mpp.new_qwen_v11(dev),
+        }
+    } else if pref == MUL1_MPP_PREF_M72S4 {
+        match mul1_mpp_new_qwen_ext_all(dev, false, true, false, false, true, true, pref) {
+            .Some(mpp) => Option<Mul1Mpp>.Some(mpp),
+            .None => Mul1Mpp.new_qwen_v11(dev),
+        }
+    } else if pref == MUL1_MPP_PREF_M96 {
+        match mul1_mpp_new_qwen_ext_all(dev, false, false, false, false, true, true, pref) {
+            .Some(mpp) => Option<Mul1Mpp>.Some(mpp),
+            .None => Mul1Mpp.new_qwen_v11(dev),
+        }
+    } else if pref == MUL1_MPP_PREF_M128 {
+        match mul1_mpp_new_qwen_ext_all(dev, false, false, false, false, false, true, pref) {
+            .Some(mpp) => Option<Mul1Mpp>.Some(mpp),
+            .None => Mul1Mpp.new_qwen_v11(dev),
+        }
+    } else {
+        Mul1Mpp.new_qwen_v11(dev)
+    }
+    res
+}
+
+/// Extended Qwen4/Cyber default alias of new_qwen_v11 (kept for merge-v11
+/// callers): 65..72 -> m72, 73..96 -> m96, 97..128 -> m128; falls back to
+/// new_qwen_v10 on any extended compilation/loading failure.
+pub fn Mul1Mpp.new_qwen(dev: metal.Device) -> Option<Mul1Mpp> needs { metal.MetalSys } {
+    Mul1Mpp.new_qwen_v11(dev)
+}
+
+/// Qwen4/Cyber + m72 variant (A/B): legacy buckets plus qmul1_mpp_m72_k5
+/// only; batches 65..72 use m72 (BM=24, R=3, S=2, 192 threads, 9 KiB),
+/// 73..128 unsupported. Falls back to new_qwen_v10 if m72 fails.
+pub fn Mul1Mpp.new_qwen_m72(dev: metal.Device) -> Option<Mul1Mpp> needs { metal.MetalSys } {
+    let res = match mul1_mpp_new_qwen_ext(dev, true, false, false) {
+        .Some(mpp) => Option<Mul1Mpp>.Some(mpp),
+        .None => Mul1Mpp.new_qwen_v10(dev),
+    }
+    res
+}
+
+/// Qwen4/Cyber + m96 variant (A/B): legacy buckets plus qmul1_mpp_m96_k5
+/// only; batches 65..96 use m96 (192 threads, 12 KiB), 97..128 unsupported.
+/// Falls back to new_qwen_v10 if m96 compilation/loading fails.
+pub fn Mul1Mpp.new_qwen_m96(dev: metal.Device) -> Option<Mul1Mpp> needs { metal.MetalSys } {
+    let res = match mul1_mpp_new_qwen_ext(dev, false, true, false) {
+        .Some(mpp) => Option<Mul1Mpp>.Some(mpp),
+        .None => Mul1Mpp.new_qwen_v10(dev),
+    }
+    res
+}
+
+/// Qwen4/Cyber + m128 variant (A/B): legacy buckets plus qmul1_mpp_m128_k5
+/// only; every batch 65..128 uses the 128-row bucket (256 threads, 16 KiB).
+/// Falls back to new_qwen_v10 if m128 compilation/loading fails.
+pub fn Mul1Mpp.new_qwen_m128(dev: metal.Device) -> Option<Mul1Mpp> needs { metal.MetalSys } {
+    let res = match mul1_mpp_new_qwen_ext(dev, false, false, true) {
+        .Some(mpp) => Option<Mul1Mpp>.Some(mpp),
+        .None => Mul1Mpp.new_qwen_v10(dev),
+    }
+    res
+}
+
+pub fn Mul1Mpp.close(move mpp: Mul1Mpp) needs { metal.MetalSys } {
+    mpp.m128_pipe.close()
+    mpp.m96_pipe.close()
+    mpp.m80b_pipe.close()
+    mpp.m80_pipe.close()
+    mpp.m72s4_pipe.close()
+    mpp.m72_pipe.close()
+    mpp.out_pipe.close()
+    mpp.in_pipe.close()
+    for p in move mpp.pipes { p.close() }
+}
+
+/// Batched Mul1 projection y = hadamard_out(svh * fp16(qmv_mul1(
+/// hadamard_in(suh * x)))) for batch 1..128, rows/cols multiples of 128 and
+/// book Mul1 K=2..6. Batches 1..64 keep the v10 m16/m32/m64 buckets; batches
+/// 65..128 require an extended m72/m96/m128 pipeline loaded by
+/// new_qwen_m72 / new_qwen_m96 / new_qwen_m128 / new_qwen_v11 / new_qwen
+/// (geometric errors otherwise). Three dispatches:
+///   1. existing Kernels project_in_batch_pipe (FP32 x -> FP16 tmp_in);
+///   2. Mul1 MPP QMV (packed weights -> FP16 tmp_out);
+///   3. existing Kernels project_out_batch_pipe (FP16 tmp_out -> FP32 y).
+/// x [batch, rows] FP32, y [batch, cols] FP32, suh [rows] FP16, svh [cols] FP16,
+/// tmp_out [batch, cols] FP16, tmp_in [pad, rows] FP16 with pad=16/32/64 or
+/// extended 72/96/128 rows (only the first batch rows are written by the
+/// prologue; padding rows are read by the padded matmul2d M tile and never
+/// contribute to y rows < batch).
+/// Buffers must be distinct and non-overlapping; the caller owns encode/
+/// commit/wait. Caller must have created exl3.Kernels for the same device.
+pub fn Mul1Mpp.project_batch(mpp: Mul1Mpp, enc: metal.Encoder, m: Matrix,
+                            packed: metal.Buffer, suh: metal.Buffer, svh: metal.Buffer,
+                            x: metal.Buffer, y: metal.Buffer, tmp_in: metal.Buffer,
+                            tmp_out: metal.Buffer, batch: u64)
+    needs { metal.MetalSys } fails { metal.Error } {
+    let ext_pad = if batch > 64u64 {
+        mul1_mpp_ext_bucket_pad_pref(
+            batch, mpp.has_m72, mpp.has_m72s4, mpp.has_m80, mpp.has_m80b,
+            mpp.has_m96, mpp.has_m128, mpp.ext_pref,
+        )
+    } else {
+        0u64
+    }
+    if batch > 64u64 {
+        if ext_pad == 0u64 {
+            fail metal.Error { message: "EXL3 Mul1 MPP batch above 64 requires a loaded m72/m96/m128 pipeline" }
+        }
+        mul1_mpp_validate_ext(
+            m,
+            batch,
+            ext_pad,
+            packed.length(),
+            suh.length(),
+            svh.length(),
+            x.length(),
+            y.length(),
+            tmp_in.length(),
+            tmp_out.length(),
+        )?
+        if !mul1_mpp_mask_supports(mpp.rate_mask, m.rate2) {
+            fail metal.Error { message: "EXL3 Mul1 MPP rate not compiled in this instance" }
+        }
+    } else {
+        mul1_mpp_validate(
+            m,
+            batch,
+            packed.length(),
+            suh.length(),
+            svh.length(),
+            x.length(),
+            y.length(),
+            tmp_in.length(),
+            tmp_out.length(),
+        )?
+        if !mul1_mpp_mask_supports(mpp.rate_mask, m.rate2) {
+            fail metal.Error { message: "EXL3 Mul1 MPP rate not compiled in this instance" }
+        }
+    }
+    let threads = if ext_pad != 0u64 {
+        mul1_mpp_ext_bucket_threads_pref(
+            batch, mpp.has_m72, mpp.has_m72s4, mpp.has_m80, mpp.has_m80b,
+            mpp.has_m96, mpp.has_m128, mpp.ext_pref,
+        )
+    } else {
+        let variant = match mul1_mpp_variant(batch) {
+            .Some(v) => v,
+            .None => fail metal.Error { message: "EXL3 Mul1 MPP unsupported batch" },
+        }
+        mul1_mpp_threads(variant)
+    }
+
+    // 1) Existing block-128 input FWHT (bit-identical to Kernels.project_batch).
+    let in_blocks = batch * (m.rows / 128u64)
+    let in_shape: [u32; 3] = [m.rows.to_u32(), (m.rows / 128u64).to_u32(), batch.to_u32()]
+    enc.set_pipeline(mpp.in_pipe)?
+    enc.set_buffer(0, x, 0)?
+    enc.set_buffer(1, suh, 0)?
+    enc.set_buffer(2, tmp_in, 0)?
+    enc.set_u32s(3, in_shape)?
+    enc.dispatch((in_blocks + 3u64) / 4u64, 1, 1, 128, 1, 1)?
+    enc.memory_barrier(.Buffers)?
+
+    // 2) Mul1 MPP QMV over 32-column blocks, split K, padded M bucket.
+    // Batches 65..128 select m72/m96/m128; 1..64 keep the v10 pipeline index.
+    let shape: [u32; 3] = [m.rows.to_u32(), m.cols.to_u32(), batch.to_u32()]
+    if ext_pad == 72u64 {
+        if mpp.ext_pref == MUL1_MPP_PREF_M72S4 && mpp.has_m72s4 {
+            enc.set_pipeline(mpp.m72s4_pipe)?
+        } else {
+            enc.set_pipeline(mpp.m72_pipe)?
+        }
+    } else if ext_pad == 80u64 {
+        if mpp.ext_pref == MUL1_MPP_PREF_M80B && mpp.has_m80b {
+            enc.set_pipeline(mpp.m80b_pipe)?
+        } else {
+            enc.set_pipeline(mpp.m80_pipe)?
+        }
+    } else if ext_pad == 96u64 {
+        enc.set_pipeline(mpp.m96_pipe)?
+    } else if ext_pad == 128u64 {
+        enc.set_pipeline(mpp.m128_pipe)?
+        } else {
+        let pip_idx = match mul1_mpp_pipeline_index(batch, m.rate2) {
+            .Some(i) => i,
+            .None => fail metal.Error { message: "EXL3 Mul1 MPP unsupported batch/rate" },
+        }
+        enc.set_pipeline(mpp.pipes[pip_idx])?
+    }
+    enc.set_buffer(0, packed, 0)?
+    enc.set_buffer(1, tmp_in, 0)?
+    enc.set_buffer(2, tmp_out, 0)?
+    enc.set_u32s(3, shape)?
+    enc.dispatch(m.cols / 32u64, 1, 1, threads, 1, 1)?
+    enc.memory_barrier(.Buffers)?
+
+    // 3) Existing block-128 output FWHT + svh scale (bit-identical to existing).
+    let out_blocks = batch * (m.cols / 128u64)
+    let out_shape: [u32; 3] = [m.cols.to_u32(), (m.cols / 128u64).to_u32(), batch.to_u32()]
+    enc.set_pipeline(mpp.out_pipe)?
+    enc.set_buffer(0, tmp_out, 0)?
+    enc.set_buffer(1, svh, 0)?
+    enc.set_buffer(2, y, 0)?
+    enc.set_u32s(3, out_shape)?
+    enc.dispatch((out_blocks + 3u64) / 4u64, 1, 1, 128, 1, 1)?
+}

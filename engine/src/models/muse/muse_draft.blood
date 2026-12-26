@@ -1,0 +1,303 @@
+/// Muse Glimmer 1.5 EXL3 DFlash2 assistant. The target owns the committed
+/// position, verifies every proposal and advances only on a successful submit.
+namespace lfm3
+
+struct MdPipes {
+    embed: metal.Pipeline,
+    norm: metal.Pipeline,
+    dense: metal.Pipeline,
+    conv: metal.Pipeline,
+    swiglu: metal.Pipeline,
+    qk: metal.Pipeline,
+    attention: metal.Pipeline,
+    top: metal.Pipeline,
+    edges: metal.Pipeline,
+    pick: metal.Pipeline,
+}
+
+fn MdPipes.new(dev: metal.Device) -> MdPipes needs { metal.MetalSys } fails { metal.Error } {
+    let opts = metal.CompileOptions.new()
+    defer opts.close()
+    opts.set_fast_math(false)
+    let lib = dev.new_library_with_options(std.text.concat(MD_MSL, MD_SELECTOR_MSL), opts)?
+    defer lib.close()
+    let embed = q4_ops_pipeline(dev, lib, "md_embed", 256)?
+    errdefer embed.close()
+    let norm = q4_ops_pipeline(dev, lib, "md_norm", 256)?
+    errdefer norm.close()
+    let dense = q4_ops_pipeline(dev, lib, "md_dense", 32)?
+    errdefer dense.close()
+    let conv = q4_ops_pipeline(dev, lib, "md_conv", 256)?
+    errdefer conv.close()
+    let swiglu = q4_ops_pipeline(dev, lib, "md_swiglu", 256)?
+    errdefer swiglu.close()
+    let qk = q4_ops_pipeline(dev, lib, "md_qk", 32)?
+    errdefer qk.close()
+    let attention = q4_ops_pipeline(dev, lib, "md_attention", 256)?
+    errdefer attention.close()
+    let top = q4_ops_pipeline(dev, lib, "md_top", 256)?
+    errdefer top.close()
+    let edges = q4_ops_pipeline(dev, lib, "md_edges", 256)?
+    errdefer edges.close()
+    let pick = q4_ops_pipeline(dev, lib, "md_pick", 1)?
+    MdPipes { embed, norm, dense, conv, swiglu, qk, attention, top, edges, pick }
+}
+
+fn MdPipes.close(move p: MdPipes) needs { metal.MetalSys } {
+    p.embed.close()
+    p.norm.close()
+    p.dense.close()
+    p.conv.close()
+    p.swiglu.close()
+    p.qk.close()
+    p.attention.close()
+    p.top.close()
+    p.edges.close()
+    p.pick.close()
+}
+
+struct MuseDraft {
+    w: Weights,
+    qmm: MuseQmm,
+    pipe: MdPipes,
+    mask: u32,
+}
+
+priv fn md_scratch(dev: metal.Device, mut w: Weights) needs { metal.MetalSys } fails { metal.Error } {
+    // At most 64 context rows or 16 proposal rows. The LM head has the
+    // widest output, but only runs over the requested 1..15 proposal rows.
+    md_alloc(dev, mut w, "tmp_in", 64 * MD_TAP_DIM * 2)?
+    md_alloc(dev, mut w, "tmp_out", MD_BLOCK * MD_LOGIT_STRIDE * 2)?
+    md_alloc(dev, mut w, "embedding", 2 * MD_HIDDEN * 2)?
+    md_alloc(dev, mut w, "residual", MD_BLOCK * MD_HIDDEN * 4)?
+    md_alloc(dev, mut w, "norm", 64 * MD_HIDDEN * 4)?
+    md_alloc(dev, mut w, "out", 64 * MD_HIDDEN * 4)?
+    md_alloc(dev, mut w, "x", MD_BLOCK * MD_HIDDEN * 4)?
+    md_alloc(dev, mut w, "coef", MD_BLOCK * 1664 * 4)?
+    md_alloc(dev, mut w, "q", MD_BLOCK * 4096 * 4)?
+    md_alloc(dev, mut w, "k", 64 * MD_KV_DIM * 4)?
+    md_alloc(dev, mut w, "v", 64 * MD_KV_DIM * 4)?
+    md_alloc(dev, mut w, "attended", MD_BLOCK * 4096 * 4)?
+    md_alloc(dev, mut w, "gate", MD_BLOCK * MD_FFN * 4)?
+    md_alloc(dev, mut w, "up", MD_BLOCK * MD_FFN * 4)?
+    md_alloc(dev, mut w, "logits", MD_BLOCK * MD_LOGIT_STRIDE * 4)?
+    md_alloc(dev, mut w, "selector", MD_BLOCK * 256 * 4)?
+    md_alloc(dev, mut w, "scores", MD_BLOCK * 128 * 4)?
+    md_alloc(dev, mut w, "ids", MD_BLOCK * 128 * 4)?
+    md_alloc(dev, mut w, "candidates", MD_BLOCK * 16 * 4)?
+    md_alloc(dev, mut w, "unary", MD_BLOCK * 16 * 4)?
+    md_alloc(dev, mut w, "edges", MD_BLOCK * 16 * 16 * 4)?
+    md_alloc(dev, mut w, "tokens", MD_BLOCK * 4)?
+    for i in 0..MD_LAYERS {
+        md_alloc(dev, mut w, "layers.$i.kv", (MD_WINDOW + MD_BLOCK) * 2 * MD_KV_DIM * 2)?
+    }
+}
+
+fn MuseDraft.load(dev: metal.Device, dir: str) -> MuseDraft needs { std.sys.Fs, metal.MetalSys } fails { metal.Error } {
+    let mask = md_config(read_checkpoint_config(dir)?)?
+    let w = md_load(dev, dir)?
+    errdefer w.close()
+    let qmm = MuseQmm.compile(dev)?
+    qmm.draft = true
+    errdefer qmm.close()
+    let pipe = MdPipes.new(dev)?
+    errdefer pipe.close()
+    md_scratch(dev, mut w)?
+    MuseDraft { w, qmm, pipe, mask }
+}
+
+fn MuseDraft.close(move d: MuseDraft) needs { metal.MetalSys } {
+    d.pipe.close()
+    d.qmm.close()
+    d.w.close()
+}
+
+priv fn md_check_append(start: u64, count: u64, bytes: u64) fails { metal.Error } {
+    if count == 0 || count > 64 || start > MD_POSITIONS || count > MD_POSITIONS - start
+        || bytes < count * MD_TAP_DIM * 4 {
+        fail metal.Error { message: "Invalid Muse DFlash2 context taps or position" }
+    }
+}
+
+priv fn md_check_proposal(anchor: u32, start: u64, width: u64, embed: NanoTensorLoc) fails { metal.Error } {
+    if width == 0 || width >= MD_BLOCK || anchor.to_u64() >= MUSE_VOCAB
+        || start > MD_POSITIONS || width + 1 > MD_POSITIONS - start
+        || embed.byte_len != MUSE_VOCAB * MD_HIDDEN * 2 || embed.file_off > 18446744073709551615u64 - embed.byte_len {
+        fail metal.Error { message: "Invalid Muse DFlash2 anchor, position, width or embedding" }
+    }
+}
+
+priv fn MuseDraft.project(d: MuseDraft, e: metal.Encoder, weights: Weights, key: str, x: metal.Buffer, y: str, count: u64)
+    needs { metal.MetalSys } fails { metal.Error } {
+    d.qmm.project_batch(e, weights.matrix(key)?, weights.get("$key.trellis")?, weights.get("$key.suh")?,
+        weights.get("$key.svh")?, x, d.w.get(y)?, d.w.get("tmp_in")?, d.w.get("tmp_out")?, count)?
+    e.memory_barrier(.Buffers)?
+}
+
+fn MuseDraft.norm(d: MuseDraft, e: metal.Encoder, key: str, src: str, first: u64, count: u64)
+    needs { metal.MetalSys } fails { metal.Error } {
+    e.set_pipeline(d.pipe.norm)?
+    e.set_buffer(0, d.w.get(src)?, first * MD_HIDDEN * 4)?
+    e.set_buffer(1, d.w.get(key)?, 0)?
+    e.set_buffer(2, d.w.get("norm")?, 0)?
+    e.dispatch(count, 1, 1, 256, 1, 1)?
+    e.memory_barrier(.Buffers)?
+}
+
+priv fn MuseDraft.dense(d: MuseDraft, e: metal.Encoder, key: str, dst: str, cols: u64)
+    needs { metal.MetalSys } fails { metal.Error } {
+    e.set_pipeline(d.pipe.dense)?
+    e.set_buffer(0, d.w.get("norm")?, 0)?
+    e.set_buffer(1, d.w.get(key)?, 0)?
+    e.set_buffer(2, d.w.get(dst)?, 0)?
+    e.set_u32s(3, [cols.to_u32()])?
+    e.dispatch(cols / 8, 1, 1, 32, 1, 1)?
+    e.memory_barrier(.Buffers)?
+}
+
+fn MuseDraft.conv(d: MuseDraft, e: metal.Encoder, key: str, post: bool)
+    needs { metal.MetalSys } fails { metal.Error } {
+    if !post { d.dense(e, "$key.kernel_projection.weight", "coef", 1664)? }
+    e.set_pipeline(d.pipe.conv)?
+    e.set_buffer(0, d.w.get(if post { "out" } else { "norm" })?, 0)?
+    e.set_buffer(1, d.w.get("coef")?, 0)?
+    e.set_buffer(2, d.w.get("$key.base_kernel")?, 0)?
+    e.set_buffer(3, d.w.get(if post { "residual" } else { "x" })?, 0)?
+    e.set_u32s(4, [if post { 1u32 } else { 0u32 }])?
+    e.dispatch(MD_BLOCK * MD_HIDDEN / 256, 1, 1, 256, 1, 1)?
+    e.memory_barrier(.Buffers)?
+}
+
+priv fn MuseDraft.kv(d: MuseDraft, e: metal.Encoder, p: str, start: u64, count: u64, block: bool)
+    needs { metal.MetalSys } fails { metal.Error } {
+    let input = d.w.get(if block { "x" } else { "norm" })?
+    d.project(e, d.w, "$p.self_attn.k_proj", input, "k", count)?
+    d.project(e, d.w, "$p.self_attn.v_proj", input, "v", count)?
+    let cfg: [u32; 2] = [start.to_u32(), if block { 1u32 } else { 0u32 }]
+    e.set_pipeline(d.pipe.qk)?
+    e.set_buffer(0, d.w.get("q")?, 0)?
+    e.set_buffer(1, d.w.get("k")?, 0)?
+    e.set_buffer(2, d.w.get("v")?, 0)?
+    e.set_buffer(3, d.w.get("$p.kv")?, 0)?
+    e.set_buffer(4, d.w.get("$p.self_attn.q_norm.weight")?, 0)?
+    e.set_buffer(5, d.w.get("$p.self_attn.k_norm.weight")?, 0)?
+    e.set_u32s(6, cfg)?
+    e.dispatch(if block { 40u64 } else { 8u64 }, count, 1, 32, 1, 1)?
+    e.memory_barrier(.Buffers)?
+}
+
+/// Taps hold contiguous F32 rows [count,5,6656] in MD_TAPS order.
+/// Only committed target rows may be appended. On cancellation or a failed
+/// submission invalidate the target prefix and resume at zero. No slots outside
+/// [max(0,start-2048),start) are visible to the next proposal.
+fn MuseDraft.append(d: MuseDraft, enc: metal.Encoder, taps: metal.Buffer, start: u64, count: u64)
+    needs { metal.MetalSys } fails { metal.Error } {
+    md_check_append(start, count, taps.length())?
+    d.project(enc, d.w, "fc", taps, "out", count)?
+    d.norm(enc, "hidden_norm.weight", "out", 0, count)?
+    for i in 0..MD_LAYERS { d.kv(enc, "layers.$i", start, count, false)? }
+}
+
+priv fn MuseDraft.block(d: MuseDraft, e: metal.Encoder, start: u64) needs { metal.MetalSys } fails { metal.Error } {
+    e.set_pipeline(d.pipe.embed)?
+    e.set_buffer(0, d.w.get("embedding")?, 0)?
+    e.set_buffer(1, d.w.get("residual")?, 0)?
+    e.dispatch(MD_BLOCK * MD_HIDDEN / 256, 1, 1, 256, 1, 1)?
+    e.memory_barrier(.Buffers)?
+    for i in 0..MD_LAYERS {
+        let p = "layers.$i"
+        d.norm(e, "$p.input_layernorm.weight", "residual", 0, MD_BLOCK)?
+        d.conv(e, "$p.attention_conv", false)?
+        d.project(e, d.w, "$p.self_attn.q_proj", d.w.get("x")?, "q", MD_BLOCK)?
+        d.kv(e, p, start, MD_BLOCK, true)?
+        e.set_pipeline(d.pipe.attention)?
+        e.set_buffer(0, d.w.get("q")?, 0)?
+        e.set_buffer(1, d.w.get("$p.kv")?, 0)?
+        e.set_buffer(2, d.w.get("attended")?, 0)?
+        e.set_u32s(3, [start.to_u32()])?
+        e.dispatch(32, MD_BLOCK, 1, 256, 1, 1)?
+        e.memory_barrier(.Buffers)?
+        d.project(e, d.w, "$p.self_attn.o_proj", d.w.get("attended")?, "out", MD_BLOCK)?
+        d.conv(e, "$p.attention_conv", true)?
+        d.norm(e, "$p.post_attention_layernorm.weight", "residual", 0, MD_BLOCK)?
+        d.conv(e, "$p.mlp_conv", false)?
+        d.project(e, d.w, "$p.mlp.gate_proj", d.w.get("x")?, "gate", MD_BLOCK)?
+        d.project(e, d.w, "$p.mlp.up_proj", d.w.get("x")?, "up", MD_BLOCK)?
+        e.set_pipeline(d.pipe.swiglu)?
+        e.set_buffer(0, d.w.get("gate")?, 0)?
+        e.set_buffer(1, d.w.get("up")?, 0)?
+        e.dispatch(MD_FFN * MD_BLOCK / 256, 1, 1, 256, 1, 1)?
+        e.memory_barrier(.Buffers)?
+        d.project(e, d.w, "$p.mlp.down_proj", d.w.get("gate")?, "out", MD_BLOCK)?
+        d.conv(e, "$p.mlp_conv", true)?
+    }
+}
+
+fn MuseDraft.select_tokens(d: MuseDraft, e: metal.Encoder, anchor: u32, width: u64)
+    needs { metal.MetalSys } fails { metal.Error } {
+    e.set_pipeline(d.pipe.top)?
+    e.set_buffer(0, d.w.get("logits")?, 0)?
+    e.set_buffer(1, d.w.get("scores")?, 0)?
+    e.set_buffer(2, d.w.get("ids")?, 0)?
+    e.dispatch(width * 8, 1, 1, 256, 1, 1)?
+    e.memory_barrier(.Buffers)?
+    e.set_pipeline(d.pipe.edges)?
+    e.set_buffer(0, d.w.get("scores")?, 0)?
+    e.set_buffer(1, d.w.get("ids")?, 0)?
+    e.set_buffer(2, d.w.get("selector")?, 0)?
+    e.set_buffer(3, d.w.get("candidate_selector.predecessor_codebook")?, 0)?
+    e.set_buffer(4, d.w.get("candidate_selector.successor_codebook")?, 0)?
+    e.set_buffer(5, d.w.get("candidates")?, 0)?
+    e.set_buffer(6, d.w.get("unary")?, 0)?
+    e.set_buffer(7, d.w.get("edges")?, 0)?
+    e.set_u32s(8, [anchor])?
+    e.dispatch(width, 1, 1, 256, 1, 1)?
+    e.memory_barrier(.Buffers)?
+    e.set_pipeline(d.pipe.pick)?
+    e.set_buffer(0, d.w.get("candidates")?, 0)?
+    e.set_buffer(1, d.w.get("unary")?, 0)?
+    e.set_buffer(2, d.w.get("edges")?, 0)?
+    e.set_buffer(3, d.w.get("tokens")?, 0)?
+    e.set_u32s(4, [width.to_u32()])?
+    e.dispatch(1, 1, 1, 1, 1, 1)?
+}
+
+/// Proposal uses the target's raw embedding rows and LM head. The normalized
+/// start state and scaled, softcapped target distribution stay target-only.
+fn MuseDraft.propose(d: MuseDraft, mut bank: MoeBank, embed: NanoTensorLoc, anchor: u32, start: u64, width: u64)
+    -> Vec<u32> needs { std.sys.Fs, std.os.Libc, metal.MetalSys } fails { metal.Error } {
+    md_check_proposal(anchor, start, width, embed)?
+    let head = bank.weights.matrix("lm_head")?
+    if head.rows != MD_HIDDEN || head.cols != MD_LOGIT_STRIDE || head.rate2 != 12 || head.book != 2u32 {
+        fail metal.Error { message: "Invalid Muse DFlash2 target head" }
+    }
+    let bytes = std.bytes.Bytes.new()
+    let table = d.w.get("embedding")?
+    for i in 0..2u64 {
+        let token = if i == 0 { anchor } else { d.mask }
+        let offset = embed.file_off + token.to_u64() * MD_HIDDEN * 2
+        let _ = bank.shards.read_span_into(embed.shard, offset, MD_HIDDEN * 2, mut bytes)?
+        table.write(i * MD_HIDDEN * 2, bytes.view_of())?
+    }
+    let cb = bank.queue.new_command_buffer()?
+    defer cb.close()
+    let e = cb.compute_encoder()?
+    defer e.close()
+    d.block(e, start)?
+    d.norm(e, "norm.weight", "residual", 1, width)?
+    d.project(e, bank.weights, "lm_head", d.w.get("norm")?, "logits", width)?
+    d.dense(e, "candidate_selector.hidden_projection.weight", "selector", 256)?
+    d.select_tokens(e, anchor, width)?
+    e.end()?
+    cb.commit()?
+    cb.wait()?
+    let raw: [f32; 16] = [0.0f32; 16]
+    d.w.get("tokens")?.read_f32(0, mut raw)?
+    let out = Vec.with_capacity<u32>(width)
+    for i in 0..width {
+        let token = raw[i].to_bits()
+        if token.to_u64() >= MUSE_VOCAB { fail metal.Error { message: "Invalid Muse DFlash2 proposal" } }
+        out.push(token)
+    }
+    out
+}

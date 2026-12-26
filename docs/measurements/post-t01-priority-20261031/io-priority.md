@@ -12,7 +12,7 @@ L'attente routes est un autre poste : 40,056 ms d'enveloppe, dont 39,947 ms de c
 
 ## T18a : borne de déséquilibre, distincte de la queue complète
 
-La [source actuelle](../../../native/ffi/disk_reader.h) attribue `i=worker; i+=workers` puis rejoint tous les callbacks GCD. [`fill_many`](../../../native/src/ssd_moe.rs) attend ce retour ; le remplissage est ensuite commis, puis Cold construit. Les erreurs sont mémorisées par job, tous les jobs drainés, puis la première erreur dans l'ordre des indices est rejouée. Il existe donc une différence falsifiable avec une attribution dynamique, sans changer kernels, requêtes, banques ni soumissions.
+La [source actuelle](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/native/ffi/disk_reader.h) attribue `i=worker; i+=workers` puis rejoint tous les callbacks GCD. [`fill_many`](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/native/src/ssd_moe.rs) attend ce retour ; le remplissage est ensuite commis, puis Cold construit. Les erreurs sont mémorisées par job, tous les jobs drainés, puis la première erreur dans l'ordre des indices est rejouée. Il existe donc une différence falsifiable avec une attribution dynamique, sans changer kernels, requêtes, banques ni soumissions.
 
 Recalcul indépendant sur les **traces HOLD conservées**, une trace par mode et 127 transitions/sorties de decode (les pas MTP/DF sans nouveau calcul cible restent dans ce dénominateur). Chaque job est unique, fini sans erreur, retourne 1 248 012 octets et appartient au worker `job % min(4,n)` ; tous ces contrôles passent dans les données. Ces résultats ne sont pas les traces MAIN auxquelles #59 attribue 26,69/60,84/61,89 % et 2,31/4,12/3,81 ms : ne pas fusionner les jeux.
 
@@ -39,7 +39,7 @@ Les deux fenêtres AR MAIN avec calage CPU/GPU permettent aussi de borner la por
 
 ## Choix et validation minimale avant tout chronométrage
 
-**T18a est le premier candidat I/O raisonnable**, reprenant sélectivement le port PR61 `a36ba5077bf386466660d6b478058fbe6880245c` : `DiskWorkQueue.claim`, compteur atomique relaxed pour attribuer les indices ; la publication reste assurée par la jointure synchrone. Les tests portables et sanitizers cloud archivés ne qualifient pas GCD, `preadv` réel vers Metal ni le débit M5. [Patch primaire archivé](../issues-triage-20261030/pr-61/changes.patch), régions 2870–2953 ; sa concaténation sans noms de fichiers n'est pas directement applicable comme patch Git. T18a n'est pas porté localement.
+**T18a est le premier candidat I/O raisonnable**, reprenant sélectivement le port PR61 `a36ba5077bf386466660d6b478058fbe6880245c` : `DiskWorkQueue.claim`, compteur atomique relaxed pour attribuer les indices ; la publication reste assurée par la jointure synchrone. Les tests portables et sanitizers cloud archivés ne qualifient pas GCD, `preadv` réel vers Metal ni le débit M5. [Patch primaire archivé](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/docs/measurements/issues-triage-20261030/pr-61/changes.patch), régions 2870–2953 ; sa concaténation sans noms de fichiers n'est pas directement applicable comme patch Git. T18a n'est pas porté localement.
 
 Ce choix a moins de risque numérique et de coût d'encodage nouveau que T18b ; **il ne domine pas le budget CPU/GPU**, qui mérite l'attribution parallèle. Une cible de kernel/encodeur avec un coût exposé effectivement identifié peut passer devant. T01-P ne ferme pas T01B. Ni une file dynamique ni une nouvelle fusion ne justifie seule l'objectif 15 tok/s.
 

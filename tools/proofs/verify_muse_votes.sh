@@ -1,0 +1,141 @@
+#!/bin/sh
+# Translate the scalar decisions in a successful Muse cycle. Target votes
+# and proposals are unconstrained. This does not model Metal or its logits.
+set -eu
+cd "$(dirname "$0")/../.."
+work=$(mktemp -d "${TMPDIR:-/tmp}/trellis-votes.XXXXXXXX")
+trap 'rm -r "$work"' EXIT
+python3 -IB - "$work/votes.c" <<'PY'
+from pathlib import Path
+import re
+import sys
+
+root = Path("engine/src/models/muse")
+src = (root / "muse_verify.blood").read_text()
+assert "const MD_BLOCK: u64 = 16\n" in (root / "muse_draft_weights.blood").read_text()
+assert "const MUSE_LIMIT: u64 = 1_048_576\n" in (root / "muse_model.blood").read_text()
+
+def body(name):
+    start = "fn " + name + "("
+    if src.count(start) != 1:
+        raise ValueError(f"review definition of {name}")
+    code = src.split(start)[1].split("\n}", 1)[0].split("{\n", 1)[1]
+    return " ".join(code.split())
+
+def extract(name, pattern):
+    m = re.fullmatch(pattern, body(name))
+    if m is None:
+        raise ValueError(f"review Blood translation of {name}")
+    return m.groups()
+
+empty, choose, first, second, fits, small, clipped = extract(
+    "muse_proposal_count",
+    r"if (.+?) \{ return 0 \} let n = if (.+?) \{ (.+?) \} else \{ (.+?) \} "
+    r"if (.+?) \{ (.+?) \} else \{ (.+?) \}",
+)
+shape, compare = extract(
+    "muse_matches",
+    r'if (.+?) \{ fail metal.Error \{ message: "[^"]+" \} \} '
+    r'let n = 0u64 while (.+?) \{ n \+= 1 \} n',
+)
+excess, bonus, keep, stop = extract(
+    "muse_finish_votes",
+    r'if (.+?) \{ fail metal.Error \{ message: "[^"]+" \} \} '
+    r'let accepted = muse_matches\(proposals, target.view_of\(\)\)\? '
+    r'target.truncate\(if (.+?) \{ (.+?) \} else \{ (.+?) \}\) accepted',
+)
+def lengths(expr):
+    return (expr.replace("proposals.is_empty()", "(count == 0)")
+                .replace("proposals.len()", "count")
+                .replace("target.len()", "votes"))
+
+# A prefix computed with a different budget or consumed with a different
+# length needs a new model, even if the arithmetic helpers did not change.
+cycle = body("MuseModel.cycle")
+for step in (
+    "let n = muse_proposal_count(m.active_width, remaining, m.limit - m.pos)",
+    "if n == 0 || !m.tensor",
+    "m.reserve(m.pos + n + 1)?",
+    "ids.push(anchor) for id in proposals { ids.push(id) }",
+    "let target = muse_verify_rows(m, a, ids.view_of())?",
+    "let accepted = muse_finish_votes(proposals.view_of(), mut target, remaining)? let retained = target.len()",
+    "a.draft.append(e, a.taps, m.pos, retained)?",
+    "for i in 0u64..retained { m.history.push(ids[i]) } m.pos += retained",
+):
+    if cycle.count(step) != 1:
+        raise ValueError(f"review use of {step}")
+    cycle = cycle.split(step)[1]
+
+# A witness for each exact budget is essential. A bound that prevents every
+# full match must not pass merely because it also prevents every overrun.
+covers = "\n".join(
+    f"    __CPROVER_cover(remaining == {i} && accepted == {i} && retained == {i});"
+    for i in range(1, 16)
+)
+Path(sys.argv[1]).write_text(f"""
+#include <stdint.h>
+#include <assert.h>
+#define MD_BLOCK 16ULL
+extern uint64_t nondet_u64(void);
+extern void __CPROVER_havoc_object(void *);
+static uint64_t proposal_count(uint64_t width, uint64_t remaining, uint64_t room) {{
+    if ({empty}) return 0;
+    uint64_t n = ({choose}) ? ({first}) : ({second});
+    return ({fits}) ? ({small}) : ({clipped});
+}}
+int main(void) {{
+    uint64_t width = nondet_u64(), remaining = nondet_u64();
+    uint64_t limit = nondet_u64(), pos = nondet_u64();
+    __CPROVER_assume(pos <= limit && limit <= 1048576);
+    // The error branch must reject invalid shapes before indexing either vector.
+    uint64_t count = nondet_u64(), votes = nondet_u64();
+    _Bool invalid = ({lengths(shape)});
+    assert(invalid == (count == 0 || count > 15 || (__uint128_t)count + 1 != votes));
+    assert(({lengths(excess)}) == (count > remaining));
+#ifdef WITNESS
+    __CPROVER_cover(invalid && count == 0 && votes == 1);
+    __CPROVER_cover(invalid && count == 15 && votes == 15);
+    __CPROVER_cover(!invalid && count == 15 && votes == 16);
+#endif
+    uint64_t room = limit - pos;
+    count = proposal_count(width, remaining, room);
+    assert((count == 0) == (width == 0 || width > 15 || remaining == 0 || room < 2));
+#ifdef WITNESS
+    __CPROVER_cover(width > 15 && remaining && room > 1 && count == 0);
+    __CPROVER_cover(width == 15 && remaining && room == 1 && count == 0);
+    __CPROVER_cover(width == 15 && !remaining && room > 1 && count == 0);
+#endif
+    if (!count) return 0;
+    assert(count <= width && count <= remaining && count <= 15);
+    assert(pos + count + 1 <= limit);
+    assert(count == width || count == remaining || count + 1 == room);
+    votes = count + 1;
+    assert(!({lengths(shape)}) && !({lengths(excess)}));
+    uint32_t proposals[15], target[16];
+    __CPROVER_havoc_object(proposals);
+    __CPROVER_havoc_object(target);
+    uint64_t n = 0;
+    while ({lengths(compare)}) n++;
+    uint64_t accepted = n;
+    uint64_t retained = ({bonus}) ? ({keep}) : ({stop});
+    assert(accepted <= count);
+    uint64_t i = nondet_u64();
+    if (i < accepted) assert(proposals[i] == target[i]);
+    if (accepted < count) assert(proposals[accepted] != target[accepted]);
+    assert(retained == accepted + (accepted != remaining));
+    assert(retained >= 1 && retained <= remaining && retained <= count + 1);
+    assert(pos + retained <= limit);
+    // Every committed input after the anchor equals the previous target vote.
+    if (i > 0 && i < retained) assert(i <= accepted && proposals[i-1] == target[i-1]);
+#ifdef WITNESS
+{covers}
+    __CPROVER_cover(accepted == 0 && count == 15 && retained == 1);
+    __CPROVER_cover(accepted == 14 && count == 15 && retained == 15);
+    __CPROVER_cover(count == 15 && accepted == count && retained == 16);
+    __CPROVER_cover(limit == 1048576 && pos + retained == limit && retained == 2);
+#endif
+}}
+""")
+PY
+"${CBMC:-cbmc}" "$work/votes.c" --unwind 17 --unwinding-assertions --unsigned-overflow-check
+"${CBMC:-cbmc}" "$work/votes.c" -DWITNESS --unwind 17 --cover cover

@@ -1,0 +1,148 @@
+/// Opt-in import into an empty native profile. Leave the old application,
+/// its JSON, backups and stream checkpoint usable for rollback.
+namespace trellis
+
+@derive(std.Json)
+priv struct RuneCheckpoint {
+    base: str
+    conversation: str
+    reply: SnapMessage
+}
+
+// Rune store/stream.rs. A stale or incomplete sidecar never supersedes a
+// committed reply, and must not prevent the main history from being read.
+priv fn adoption_checkpoint(mut snap: Snapshot, path: str, original: str) needs { std.sys.Fs } {
+    let dir = std.path.parent(path) ?? return
+    let leaf = std.path.file_name(path) ?? return
+    let side = std.path.join(dir, ".${leaf}.trellis-stream")
+    let data = std.sys.Fs.read_regular_bounded_nofollow(side, 8 * 1024 * 1024) ?? return
+    let saved = std.json.decode<RuneCheckpoint>(data.to_str() ?? return) ?? return
+    if saved.base != std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(original).view_of())) { return }
+    for i in 0..snap.conversations.len() {
+        let c = snap.conversations[i]
+        if c.id != saved.conversation || c.messages.is_empty() { continue }
+        let last = c.messages.len() - 1
+        let m = c.messages[last]
+        if m.role == "assistant" && m.wasStreaming && !m.id.is_empty() && saved.reply.id == m.id
+            && saved.reply.wasStreaming && saved.reply.role == m.role
+            && saved.reply.content.starts_with(m.content) && saved.reply.thinking.starts_with(m.thinking) {
+            snap.conversations[i].messages[last] = saved.reply.clone()
+        }
+        return
+    }
+}
+
+priv fn adoption_native(src: str, text: str) -> Option<str> needs { std.sys.Fs } {
+    let snap = parse_snapshot(text) ?? return .None
+    let ids = std.Map.new<str, bool>()
+    let latest = ""
+    let interrupted = ""
+    for c in snap.conversations {
+        let id = std.text.upper(c.id)
+        if id.is_empty() || ids.contains(id) { return .None }
+        ids.insert(id, true)
+        let messages = std.Map.new<str, bool>()
+        for m in c.messages {
+            let mid = std.text.upper(m.id)
+            if mid.is_empty() || messages.contains(mid) || (m.role != "assistant" && m.role != "user") { return .None }
+            messages.insert(mid, true)
+        }
+        if c.messages.is_empty() { continue }
+        let m = c.messages[c.messages.len() - 1]
+        let activity = c.updatedAt ?? c.createdAt
+        if m.wasStreaming && m.role == "assistant" && !(std.text.cmp(activity, latest) is .Less) {
+            latest = activity.clone()
+            interrupted = c.id.clone()
+        }
+    }
+    if snap.drafts is .Some(drafts) {
+        let seen = std.Map.new<str, bool>()
+        for d in drafts {
+            let id = std.text.upper(d.conversationID)
+            if !ids.contains(id) || seen.contains(id) { return .None }
+            seen.insert(id, true)
+        }
+    }
+    if !interrupted.is_empty() {
+        adoption_checkpoint(mut snap, src, text)
+        snap.selectedConversationID = .Some(interrupted)
+    }
+    // A Rune project name is a label, never a filesystem authorization.
+    if snap.projects is .Some(projects) {
+        let safe = projects.clone()
+        for i in 0..safe.len() {
+            if safe[i].name.trim().starts_with("/") { safe[i].name = "Trellis · ${safe[i].name}" }
+        }
+        snap.projects = .Some(safe)
+    }
+    let next = App {}
+    if !apply_snapshot_checked(mut next, snap) { return .None }
+    for project in next.projects { if project.starts_with("/") { return .None } }
+    for task in next.tasks { if task.project.starts_with("/") { return .None } }
+    let encoded = encode_store(next, MAX_STORE_BYTES) ?? return .None
+    if parse_native(encoded) is .None { return .None }
+    .Some(encoded)
+}
+
+priv fn adoption_stat(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { Option.Some(std.sys.Fs.lstat(path)?) } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .None,
+        other => fail other,
+    }
+}
+
+// Publish a newly written, private inode in the destination directory. The
+// hard link is exclusive even if another instance starts at the same time.
+priv fn adoption_write(dst: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (pid, nonce) = std.sys.Fs.temp_seed(dst)
+    let stage = std.path.OsPath.from_str("${dst}.adopt-$pid-$nonce")
+    let fd = std.sys.Fs.open_mode_os(stage, .CreateNew, 0o600u32)?
+    defer std.sys.Fs.remove_os(stage) ?? ()
+    try {
+        std.sys.Fs.write_all(fd, std.bytes.of_str(text).view_of())?
+        std.sys.Fs.sync(fd, .Ordered)?
+    } catch {
+        error => { std.sys.Fs.close_quiet(move fd); fail error },
+    }
+    std.sys.Fs.close(move fd)?
+    std.sys.Fs.link_os(stage, std.path.OsPath.from_str(dst))?
+}
+
+fn load_desktop_store(mut s: App, home: str) needs { std.sys.Fs, std.sys.Env } {
+    if std.sys.Env.var("TRELLIS_IMPORT_RUST_HISTORY") != .Some("1") {
+        load_store(mut s)
+        return
+    }
+    let dst = s.store_path.clone()
+    try {
+        if adoption_stat(dst)? is .Some(st) {
+            if !(st.kind is .File) { load_error(mut s, "Stockage : entrée non régulière."); return }
+            load_store(mut s)
+            return
+        }
+        let custom = std.sys.Env.var("MLXL3_CONVERSATIONS_PATH") ?? ""
+        let src = if custom.is_empty() {
+            std.path.join(home, "Library/Application Support/io.mlxl3.desktop/conversations.json")
+        } else { custom }
+        let .Some(before) = adoption_stat(src)? else { load_store(mut s); return }
+        for other in [recovery_rolling_path(dst), recovery_initial_path(dst), recovery_undo_path(dst), mem_path(dst)] {
+            if adoption_stat(other)? is .Some(_) {
+                load_error(mut s, "Stockage : sauvegarde locale détectée. Import suspendu.")
+                return
+            }
+        }
+        let text = read_text_bounded(src) ?? { load_error(mut s, "Stockage : historique Trellis illisible."); return }
+        let .Some(native) = adoption_native(src, text) else {
+            load_error(mut s, "Stockage : historique ou pièce jointe incompatible. Import annulé, fichiers d’origine conservés.")
+            return
+        }
+        if std.sys.Fs.lstat(src)? != before {
+            load_error(mut s, "Stockage : historique modifié pendant la migration. Relancez Trellis.")
+            return
+        }
+        adoption_write(dst, native)?
+        load_store(mut s)
+    } catch {
+        std.sys.IoError { .. } => load_error(mut s, "Stockage : migration impossible. Fichiers d’origine conservés."),
+    }
+}

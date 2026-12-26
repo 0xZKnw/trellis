@@ -33,13 +33,13 @@ les routes groupées gardent le chemin stock ; « Cold » ne signifie pas que
 chaque appel du domaine ne pourrait contenir que des misses.
 
 Ces descriptions s'appliquent désormais aux [neuf sources exactes archivées](candidate-source-identity.json),
-notamment [Array](candidate-source/native/src/array.rs), la
-[FFI](candidate-source/native/ffi/mlx_bridge.cpp), le
-[helper down](candidate-source/native/src/linear.rs), le
-[raccord SSD](candidate-source/native/src/ssd_moe.rs), la
-[garde CPU](candidate-source/native/src/flash_support.rs) et les
-[oracles T04](candidate-source/native/src/ssd_moe/swiglu_down_tests.rs).
-Le [patch local complet](candidate-complete-local.patch) et toutes les preuves
+notamment [Array](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/docs/measurements/issue59-t04-20261031/candidate-source/native/src/array.rs), la
+[FFI](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/docs/measurements/issue59-t04-20261031/candidate-source/native/ffi/mlx_bridge.cpp), le
+[helper down](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/docs/measurements/issue59-t04-20261031/candidate-source/native/src/linear.rs), le
+[raccord SSD](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/docs/measurements/issue59-t04-20261031/candidate-source/native/src/ssd_moe.rs), la
+[garde CPU](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/docs/measurements/issue59-t04-20261031/candidate-source/native/src/flash_support.rs) et les
+[oracles T04](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/docs/measurements/issue59-t04-20261031/candidate-source/native/src/ssd_moe/swiglu_down_tests.rs).
+Le [patch local complet](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/docs/measurements/issue59-t04-20261031/candidate-complete-local.patch) et toutes les preuves
 historiques sont conservés ; le nouveau fichier de tests n'existe plus dans
 le code actif.
 

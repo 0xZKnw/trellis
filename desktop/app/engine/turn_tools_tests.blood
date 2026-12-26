@@ -1,0 +1,156 @@
+namespace trellis
+
+priv fn tool_fixture(root: str, answer: str) -> App {
+    App { page: "agent", active: 0i64, busy: true, request_id: "one", project: root.clone(),
+        projects: [root.clone()], allowed_tools: ["bash"], prefs: Prefs { model: "/local" },
+        store_path: "$root/workspace.json",
+        tasks: [Task { id: "batch", project: root.clone(), allowed_tools: ["bash"], turns: [
+            Turn { role: "user", content: "Go" },
+            Turn { role: "assistant", content: answer.clone(), was_streaming: true }] }] }
+}
+
+test "Tool events keep utf8 offsets and the exact model transcript for all three wire formats" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("turn-tools")?
+        defer td.close_quiet()
+        let root = std.path.resolve(td.path())?
+        std.sys.write_text("$root/été.txt", "untrusted file payload")?
+        let read = att_call("read", [("path", "été.txt")])
+        let nano = r#"[TOOL_CALLS]read[ARGS]{"path":"été.txt"}"#
+        let muse = r#"<atem:function_calls><atem:invoke name="read"><atem:parameter name="path">été.txt</atem:parameter></atem:invoke></atem:function_calls>"#
+        for body in ["D’abord…\n$read\n$read", "Vérifier\n$nano", muse] {
+            let expected = agent_continue("", body, root)
+            assert !expected.is_empty()
+            let s = tool_fixture(root, body)
+            s.tasks[0].turns[1].reasoning = "🔎"
+            let t = Transport {}
+            handle_complete(mut s)
+            assert s.pending_call == body && s.tasks[0].turns[1].tools[0].status == "running"
+            approve_call(mut s, mut t)
+            let turn = s.tasks[0].turns[1]
+            let text = if body.starts_with("<atem:") { "🔎" } else if body.starts_with("Vérifier") { "🔎\nVérifier\n" } else { "🔎\nD’abord…\n" }
+            assert s.transcript == expected && s.tasks[0].transcript == expected
+            assert turn.content.is_empty() && turn.reasoning == text
+            assert turn.tools.len() == att_msgs(expected).len() - 1u64
+            for tool in turn.tools {
+                assert tool.status == "done" && tool.at == text.len() && tool.name == "read" && tool.detail == "été.txt"
+            }
+        }
+        let broken = tool_fixture(root, "$read\n${att_call("read", [("path", "absent.txt")])}\n$read")
+        let t = Transport {}
+        handle_complete(mut broken)
+        approve_call(mut broken, mut t)
+        let steps = broken.tasks[0].turns[1].tools
+        assert steps.len() == 3u64 && steps[0].status == "done" && steps[1].status == "error" && steps[2].status == "done"
+        assert steps[1].issue == "missing" && broken.busy && broken.error.is_empty()
+        let messages = att_msgs(broken.transcript)
+        assert messages.len() == 4u64 && messages[2].1.contains("Error (read)") && messages[3].1 == messages[1].1
+        let quoted = tool_fixture(root, "Voici un exemple : `$read`")
+        handle_complete(mut quoted)
+        assert quoted.tasks[0].turns[1].tools.is_empty()
+    }
+}
+
+test "Mixed bash tool events use exit status, preserve live output and never copy arguments or writes" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("turn-bash")?
+        defer td.close_quiet()
+        let root = std.path.resolve(td.path())?
+        let first = att_call("bash", [("command", "printf 'été'; exit 7")])
+        let second = att_call("bash", [("command", "printf 'Error: command exited with status 8.'")])
+        let third = att_call("write", [("path", "notes.txt"), ("content", "confidential answer")])
+        let answer = "$first\n$second\n$third"
+        let s = tool_fixture(root, answer)
+        defer agent_bash_kill(mut s.bash_proc)
+        let t = Transport {}
+        assert agent_set_allowed_tool(mut s, AGENT_TOOL_WRITE, true)
+        handle_complete(mut s)
+        approve_call(mut s, mut t)
+        assert s.bash_proc.active && s.tasks[0].turns[1].tools.len() == 1u64
+        let deadline = std.perf.now_ns() + 3_000_000_000u64
+        while s.bash_proc.active && std.perf.now_ns() < deadline {
+            driver_pump_bash(mut s, mut t)
+        }
+        let turn = s.tasks[0].turns[1]
+        assert !s.bash_proc.active && turn.tools.len() == 3u64
+        assert turn.reasoning == "étéError: command exited with status 8."
+        assert turn.tools[0].at == 0u64 && turn.tools[0].status == "error"
+        assert turn.tools[1].at == "été".len() && turn.tools[1].status == "done"
+        assert turn.tools[0].detail == "printf" && turn.tools[1].detail == "printf"
+        assert turn.tools[2].at == turn.reasoning.len() && turn.tools[2].detail == "notes.txt" && turn.tools[2].status == "done"
+        assert att_msgs(s.transcript)[0].1 == answer && std.sys.Fs.read_text("$root/notes.txt")? == "confidential answer"
+        assert !std.json.encode<Turn>(turn).contains("confidential answer")
+        finish_turn(mut s, "")
+        save_store(mut s)
+        let back = App { store_path: s.store_path.clone() }
+        load_store(mut back)
+        assert !back.readonly && back.tasks[0].transcript == s.transcript
+        assert std.json.encode<Turn>(back.tasks[0].turns[1]) == std.json.encode<Turn>(s.tasks[0].turns[1])
+    }
+}
+
+test "Pending tool recovery, refusal and denial never replay or expose a command in the event label" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("turn-pending")?
+        defer td.close_quiet()
+        let root = std.path.resolve(td.path())?
+        let cmd = att_call("bash", [("command", "TOKEN=dummy-secret printf leaked > unwanted")])
+        let s = tool_fixture(root, cmd)
+        handle_complete(mut s)
+        assert s.tasks[0].turns[1].tools[0].detail.is_empty()
+        save_store(mut s)
+        let back = App { store_path: s.store_path.clone() }
+        load_store(mut back)
+        assert !back.readonly && agent_interrupted(back) && back.pending_call.is_empty()
+        assert back.tasks[0].turns[1].tools[0].status == "interrupted" && !back.busy
+        let t = Transport {}
+        stop_turn(mut s, mut t)
+        assert s.tasks[0].turns[1].tools[0].status == "interrupted"
+        let denied = tool_fixture(root, cmd)
+        denied.allowed_tools = []
+        handle_complete(mut denied)
+        assert !denied.busy && denied.tasks[0].turns[1].tools[0].status == "error"
+        assert !std.sys.Fs.exists("$root/unwanted")?
+    }
+}
+
+test "Legacy turns default to no tools and offsets must align to UTF-8 bytes" {
+    let legacy = App { tasks: [Task { turns: [Turn { role: "assistant", content: "ancienne réponse" }] }] }
+    let raw = encode_store(legacy, MAX_STORE_BYTES) ?? ""
+    let old = raw.replace(",\"tools\":[]", "")
+    assert !old.contains("\"tools\":[]") && parse_native(old) is .Some(back) && back.tasks[0].turns[0].tools.is_empty()
+    let v = std.json.decode<Turn>(r#"{"role":"assistant","content":"legacy","reasoning":"a🔎é"}"#)?
+    assert v.tools.is_empty() && turn_tools_valid(v)
+    for pos in 0u64..10u64 {
+        v.tools = [TurnTool { name: "list", at: pos, status: "done" }]
+        assert turn_tools_valid(v) == (pos == 0u64 || pos == 1u64 || pos == 5u64 || pos == 7u64)
+    }
+    v.tools = [TurnTool { name: "read", at: 5u64, status: "done" }, TurnTool { name: "read", at: 1u64, status: "done" }]
+    assert !turn_tools_valid(v)
+}
+
+test "Screenshot success and failure finalize one entry without persisting the preview report there" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("turn-preview")?
+        defer td.close_quiet()
+        let root = std.path.resolve(td.path())?
+        std.sys.write_text("$root/site.html", "<p>Example</p>")?
+        let call = att_call("screenshot", [("path", "site.html"), ("steps", r#"[{"type":"private"}]"#)])
+        for fail_preview in [true, false] {
+            let s = tool_fixture(root, call)
+            s.images_supported = true
+            s.model_family = MODEL_FAMILY_QWEN4
+            let t = Transport {}
+            handle_complete(mut s)
+            approve_call(mut s, mut t)
+            assert capture_is_current(s) && !s.capture.launched
+            s.capture.result = if fail_preview { r#"{"error":"unavailable"}"# } else { r#"{"images":["AA=="],"report":"private report"}"# }
+            driver_capture_finish(mut s, mut t)
+            let turn = s.tasks[0].turns[1]
+            assert turn.tools.len() == 1u64 && turn.tools[0].detail == "site.html"
+            assert turn.tools[0].status == (if fail_preview { "error" } else { "done" })
+            assert turn.reasoning.is_empty() && turn.content.is_empty()
+            assert s.transcript.contains("private") && !std.json.encode<Turn>(turn).contains("private")
+        }
+    }
+}

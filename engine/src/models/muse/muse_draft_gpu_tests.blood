@@ -1,0 +1,253 @@
+/// Opt-in Metal tests, independent of production models. Exercise the
+/// deployed pipelines with exactly representable inputs and known results.
+namespace lfm3
+
+priv fn md_test_draft(dev: metal.Device, selector: bool) -> MuseDraft needs { metal.MetalSys } fails { metal.Error } {
+    let w = md_empty()
+    errdefer w.close()
+    md_scratch(dev, mut w)?
+    if selector {
+        md_alloc(dev, mut w, "candidate_selector.predecessor_codebook", MUSE_VOCAB * 256 * 2)?
+        md_alloc(dev, mut w, "candidate_selector.successor_codebook", MUSE_VOCAB * 256 * 2)?
+    } else {
+        md_alloc(dev, mut w, "scale", MD_HIDDEN * 2)?
+        md_alloc(dev, mut w, "c.kernel_projection.weight", 1664 * MD_HIDDEN * 2)?
+        md_alloc(dev, mut w, "c.base_kernel", 4 * MD_HIDDEN * 2)?
+    }
+    let qmm = MuseQmm.compile(dev)?
+    errdefer qmm.close()
+    let pipe = MdPipes.new(dev)?
+    MuseDraft { w, qmm, pipe, mask: 201818u32 }
+}
+
+test "Muse DFlash2 Metal selector uses F32, ignores padding and takes full predecessor edges" {
+    provide { std.sys.Host, metal.MetalSys } {
+        if std.sys.Env.var("TB_MUSE_DRAFT_METAL") != .Some("1") { return }
+        let dev = metal.Device.system_default()?
+        defer dev.close()
+        let d = md_test_draft(dev, true)?
+        defer d.close()
+        let queue = dev.new_queue()?
+        defer queue.close()
+        let pred = d.w.get("candidate_selector.predecessor_codebook")?
+        let succ = d.w.get("candidate_selector.successor_codebook")?
+        let init = queue.new_command_buffer()?
+        defer init.close()
+        let clear = init.blit_encoder()?
+        defer clear.close()
+        clear.fill_buffer(pred, 0, pred.length(), 0u8)?
+        clear.fill_buffer(succ, 0, succ.length(), 0u8)?
+        clear.end()?
+        init.commit()?
+        init.wait()?
+        pred.write_u16(201818 * 256, [0x3f80u16])?
+        succ.write_u16(202047 * 256, [0x3f80u16])?
+        pred.write_u16(202047 * 256 + 1, [0x3f80u16])?
+        succ.write_u16(6 * 256 + 1, [0x3f80u16])?
+        let logits = Vec.filled<f32>(4 * MD_LOGIT_STRIDE, -50.0f32)
+        // 0.75 * 0.011 would choose token 1. The raw edge selects 202047.
+        logits[1] = 1.01f32
+        logits[202047] = 1.0f32
+        logits[MD_LOGIT_STRIDE + 5] = 3.0f32
+        logits[MD_LOGIT_STRIDE + 6] = 2.2f32
+        logits[2 * MD_LOGIT_STRIDE + 9] = 1.0f32
+        logits[2 * MD_LOGIT_STRIDE + 10] = 1.00001f32
+        // Exact tie across a shard boundary prefers the smaller ID.
+        logits[3 * MD_LOGIT_STRIDE + 25255] = 2.0f32
+        logits[3 * MD_LOGIT_STRIDE + 25256] = 2.0f32
+        for row in 0..4u64 {
+            for j in MUSE_VOCAB..MD_LOGIT_STRIDE { logits[row * MD_LOGIT_STRIDE + j] = 100.0f32 }
+        }
+        let selector = Vec.filled<f32>(4 * 256, 0.0f32)
+        selector[0] = 0.011f32
+        selector[257] = 1.0f32
+        d.w.get("logits")?.write_f32(0, logits.view_of())?
+        d.w.get("selector")?.write_f32(0, selector.view_of())?
+        let cb = queue.new_command_buffer()?
+        defer cb.close()
+        let e = cb.compute_encoder()?
+        defer e.close()
+        d.select_tokens(e, 201818u32, 4)?
+        e.end()?
+        cb.commit()?
+        cb.wait()?
+        let tokens: [f32; 4] = [0.0f32; 4]
+        d.w.get("tokens")?.read_f32(0, mut tokens)?
+        assert tokens[0].to_bits() == 202047u32 && tokens[1].to_bits() == 6u32
+        assert tokens[2].to_bits() == 10u32 && tokens[3].to_bits() == 25255u32
+    }
+}
+
+test "Muse DFlash2 Metal F16 coefficient projection and two sided grouped convolution" {
+    provide { std.sys.Host, metal.MetalSys } {
+        if std.sys.Env.var("TB_MUSE_DRAFT_METAL") != .Some("1") { return }
+        let dev = metal.Device.system_default()?
+        defer dev.close()
+        let d = md_test_draft(dev, false)?
+        defer d.close()
+        let queue = dev.new_queue()?
+        defer queue.close()
+        d.w.get("scale")?.write_u16(0, Vec.filled<u16>(6656, 0x3f80u16).view_of())?
+        d.w.get("residual")?.write_f32(0, Vec.filled<f32>(16 * 6656, 1.0f32).view_of())?
+        d.w.get("out")?.write_f32(0, Vec.filled<f32>(16 * 6656, 0.25f32).view_of())?
+        let proj = Vec.filled<u16>(1664 * 6656, 0u16)
+        for t in 0..4u64 { proj[t * 416 * 6656 + 17] = (2.0f32 + t.to_f32()).to_f16().to_bits() }
+        d.w.get("c.kernel_projection.weight")?.write_u16(0, proj.view_of())?
+        let base = Vec.filled<u16>(4 * 6656, 0u16)
+        base[16] = 0x3f00u16
+        d.w.get("c.base_kernel")?.write_u16(0, base.view_of())?
+        let cb = queue.new_command_buffer()?
+        defer cb.close()
+        let e = cb.compute_encoder()?
+        defer e.close()
+        d.norm(e, "scale", "residual", 0, 16)?
+        d.conv(e, "c", false)?
+        d.conv(e, "c", true)?
+        e.end()?
+        cb.commit()?
+        cb.wait()?
+        for row in 0..16u64 {
+            let a: [f32; 17] = [0.0f32; 17]
+            let b: [f32; 17] = [0.0f32; 17]
+            d.w.get("x")?.read_f32(row * 6656, mut a)?
+            d.w.get("residual")?.read_f32(row * 6656, mut b)?
+            let pre = if row == 0 { 2.0f32 } else { 5.0f32 }
+            let post = if row == 0 { 2.0f32 } else { 3.25f32 }
+            for c in 0..16u64 { assert a[c] == pre && b[c] == post }
+            assert a[16] == 0.5f32 && b[16] == 1.0f32
+        }
+    }
+}
+
+test "Muse DFlash2 Metal window retains the whole noncausal block after wrap" {
+    provide { std.sys.Host, metal.MetalSys } {
+        if std.sys.Env.var("TB_MUSE_DRAFT_METAL") != .Some("1") { return }
+        let dev = metal.Device.system_default()?
+        defer dev.close()
+        let p = MdPipes.new(dev)?
+        defer p.close()
+        let queue = dev.new_queue()?
+        defer queue.close()
+        let q = dev.new_buffer(16 * 4096 * 4)?
+        defer q.close()
+        let k = dev.new_buffer(16 * 1024 * 4)?
+        defer k.close()
+        let v = dev.new_buffer(16 * 1024 * 4)?
+        defer v.close()
+        let norm = dev.new_buffer(128 * 2)?
+        defer norm.close()
+        let kv = dev.new_buffer(2064 * 2048 * 2)?
+        defer kv.close()
+        let out = dev.new_buffer(16 * 4096 * 4)?
+        defer out.close()
+        norm.write_u16(0, Vec.filled<u16>(128, 0x3f80u16).view_of())?
+        k.write_f32(0, Vec.filled<f32>(16 * 1024, 0.0f32).view_of())?
+        v.write_f32(0, Vec.filled<f32>(16 * 1024, 1.0f32).view_of())?
+        for start in [0u64, 2032u64, 2047u64, 2048u64, 4095u64, 1048560u64] {
+            q.write_f32(0, Vec.filled<f32>(16 * 4096, 0.0f32).view_of())?
+            let cb = queue.new_command_buffer()?
+            defer cb.close()
+            let blit = cb.blit_encoder()?
+            defer blit.close()
+            blit.fill_buffer(kv, 0, kv.length(), 0u8)?
+            blit.end()?
+            let e = cb.compute_encoder()?
+            defer e.close()
+            e.set_pipeline(p.qk)?
+            e.set_buffer(0, q, 0)?
+            e.set_buffer(1, k, 0)?
+            e.set_buffer(2, v, 0)?
+            e.set_buffer(3, kv, 0)?
+            e.set_buffer(4, norm, 0)?
+            e.set_buffer(5, norm, 0)?
+            e.set_u32s(6, [start.to_u32(), 1u32])?
+            e.dispatch(40, 16, 1, 32, 1, 1)?
+            e.memory_barrier(.Buffers)?
+            e.set_pipeline(p.attention)?
+            e.set_buffer(0, q, 0)?
+            e.set_buffer(1, kv, 0)?
+            e.set_buffer(2, out, 0)?
+            e.set_u32s(3, [start.to_u32()])?
+            e.dispatch(32, 16, 1, 256, 1, 1)?
+            e.end()?
+            cb.commit()?
+            cb.wait()?
+            let result = Vec.filled<f32>(16 * 4096, 0.0f32)
+            let dst = result.slice_mut(0, 16 * 4096)
+            out.read_f32(0, mut dst)?
+            for row in 0..16u64 {
+                let prefix = if start + row >= 2048 { 2047 - row } else { start }
+                let expected = (16.0f32 / (prefix + 16).to_f32()).to_f16().to_f32()
+                for j in 0..4096u64 { assert result[row * 4096 + j] == expected }
+            }
+        }
+    }
+}
+
+test "Muse DFlash2 Metal down recovers FWHT and scale overflow with exact half precision" {
+    provide { std.sys.Host, metal.MetalSys } {
+        if std.sys.Env.var("TB_MUSE_DRAFT_METAL") != .Some("1") { return }
+        let dev = metal.Device.system_default()?
+        defer dev.close()
+        let q = MuseQmm.compile(dev)?
+        defer q.close()
+        let queue = dev.new_queue()?
+        defer queue.close()
+        let n = 16 * MD_HIDDEN
+        let tmp = dev.new_buffer(n * 2)?
+        defer tmp.close()
+        let sv = dev.new_buffer(MD_HIDDEN * 2)?
+        defer sv.close()
+        let out = dev.new_buffer(n * 4)?
+        defer out.close()
+        let samples = Vec.filled<u16>(n, 0u16)
+        let scale = Vec.filled<u16>(MD_HIDDEN, 0x3c00u16)
+        // A signed Walsh basis vector puts all its energy at column
+        // 4352 + 33, the single overflowing lane in the long prompt.
+        for j in 0..128u64 {
+            let sign = if (j & 1) == ((j >> 5) & 1) { 0u16 } else { 0x8000u16 }
+            samples[8 * MD_HIDDEN + 4352 + j] = 0x6400u16 | sign
+            samples[9 * MD_HIDDEN + 4352 + j] = 0xf000u16
+        }
+        // Independent scale overflow and a rounding control away from overflow.
+        samples[0] = 0x7400u16
+        scale[1] = 0x5800u16
+        samples[MD_HIDDEN] = 0x3c00u16
+        tmp.write_u16(0, samples.view_of())?
+        sv.write_u16(0, scale.view_of())?
+        let stock = Vec.filled<f32>(n, 0.0f32)
+        for extend in [0u32, 1u32] {
+            let cb = queue.new_command_buffer()?
+            defer cb.close()
+            let e = cb.compute_encoder()?
+            defer e.close()
+            e.set_pipeline(q.output)?
+            e.set_buffer(0, tmp, 0)?
+            e.set_buffer(1, sv, 0)?
+            e.set_buffer(2, out, 0)?
+            e.set_u32s(3, [MD_HIDDEN.to_u32(), extend])?
+            e.dispatch(MD_HIDDEN / 128, 16, 1, 32, 1, 1)?
+            e.end()?
+            cb.commit()?
+            cb.wait()?
+            let result = Vec.filled<f32>(n, 0.0f32)
+            let dest = result.slice_mut(0, n)
+            out.read_f32(0, mut dest)?
+            if extend == 0 {
+                assert !result[8 * MD_HIDDEN + 4385].is_finite()
+                assert !result[9 * MD_HIDDEN + 4352].is_finite()
+                assert !result[1].is_finite()
+                for i in 0..n { stock[i] = result[i] }
+            } else {
+                for i in 0..n {
+                    assert result[i].is_finite()
+                    if stock[i].is_finite() { assert result[i].to_bits() == stock[i].to_bits() }
+                }
+                assert result[8 * MD_HIDDEN + 4385] == 11584.0f32
+                assert result[9 * MD_HIDDEN + 4352] == -92672.0f32
+                assert result[1] == 185344.0f32
+                assert result[MD_HIDDEN] == 0.08837890625f32
+            }
+        }
+    }
+}

@@ -1,0 +1,492 @@
+// Local text documents attached to the composer draft.
+//
+// The document library in Trellis Rune (`documents.rs`) sends untrusted
+// excerpts inside a delimited block. Here a single local text file is inserted
+// at the end of `s.draft` in the same spirit:
+//
+//     <document name="notes.txt" path="/absolute/notes.txt">
+//     document text, XML-escaped
+//     </document>
+//
+// Only regular UTF-8 text files are accepted. `&`, `<` and `>` are escaped in
+// the body, so file contents can neither close the block nor form an LFM3
+// special token (`<|startoftext|>`, `<|im_start|>`, `<|im_end|>`, ...).
+// Names and paths are attribute-escaped. The final draft, separator, block and
+// truncation note included, never exceeds `draft_limit_bytes(s)`: at least
+// 64 KiB (65536 UTF-8 bytes), growing up to 1 MiB with the negotiated context.
+//
+// CPU-only module: no window, GPU or inference work happens here.
+
+namespace trellis
+
+pub const ATTACHMENT_POPUP: str = "attachments"
+/// Minimum size of `s.draft` after insertion (64 KiB); the actual limit
+/// grows with the engine-negotiated context via `draft_limit_bytes(s)`.
+pub const ATTACHMENT_LIMIT: u64 = 65536u64
+/// Upper bound on the source file read before the draft limit is applied.
+pub const ATTACHMENT_SOURCE_LIMIT: u64 = 4_194_304u64
+/// Upper bound for each new picture. Restored pictures use the separate snapshot limit.
+pub const ATTACHMENT_IMAGE_MAX_BYTES: u64 = 5_242_880u64
+/// Rune stored at most 8 MiB of decoded pictures per message or draft.
+const ATTACHMENT_SNAPSHOT_IMAGE_BYTES: u64 = 8_388_608u64
+pub const ATTACHMENT_IMAGE_MAX_COUNT: u64 = 8u64
+pub const ATTACHMENT_KEY_INPUT: str = "attachment_input"
+pub const ATTACHMENT_KEY_ADD: str = "attach_file"
+
+priv fn attach_truncated_note(limit: u64) -> str {
+    let kib = limit / 1024u64
+    if kib == 64u64 { return "\n[attachment truncated at the 64 KiB draft limit]".clone() }
+    "\n[attachment truncated at the ${kib} KiB draft limit]"
+}
+
+// ---------------------------------------------------------------------------
+// Escaping and limits
+// ---------------------------------------------------------------------------
+
+priv fn attach_scalar_len(c: u32) -> u64 {
+    if c < 0x80u32 { 1u64 } else if c < 0x800u32 { 2u64 } else if c < 0x10000u32 { 3u64 } else { 4u64 }
+}
+
+/// Escapes the text for a double-quoted XML-like attribute.
+priv fn attach_escape_attr(text: str) -> str {
+    let out = std.text.replace(text, "&", "&amp;")
+    out = std.text.replace(out, "<", "&lt;")
+    out = std.text.replace(out, ">", "&gt;")
+    out = std.text.replace(out, "\"", "&quot;")
+    out = std.text.replace(out, "\n", "&#10;")
+    out = std.text.replace(out, "\r", "&#13;")
+    out = std.text.replace(out, "\t", "&#9;")
+    out
+}
+
+/// Escapes document text (`&`, `<`, `>`) and keeps the escaped result within
+/// `room` UTF-8 bytes. Returns the fitted text and whether input was cut. The
+/// cut is always on a scalar boundary and leaves no partial entity.
+priv fn attach_escape_fit(text: str, room: u64) -> (str, bool) {
+    let out = ""
+    let used: u64 = 0u64
+    let cut = false
+    for c in text.chars() {
+        let repl = if c == 38u32 { "&amp;" } else if c == 60u32 { "&lt;" } else if c == 62u32 { "&gt;" } else { "" }
+        let need = if repl.is_empty() { attach_scalar_len(c) } else { repl.len() }
+        if used + need > room {
+            cut = true
+            break
+        }
+        if repl.is_empty() {
+            out.push_scalar(c)
+        } else {
+            out.push(repl)
+        }
+        used += need
+    }
+    (out, cut)
+}
+
+/// UTF-8 text must not carry binary C0 controls (tab, LF and CR are allowed).
+priv fn attach_plain_text(text: str) -> bool {
+    for c in text.chars() {
+        if ((c < 32u32) && (c != 9u32) && (c != 10u32) && (c != 13u32)) || c == 127u32 {
+            return false
+        }
+    }
+    true
+}
+
+/// Last path component (`/a/b/notes.txt` -> `notes.txt`).
+priv fn attach_basename(path: str) -> str {
+    let end = path.len()
+    while end > 0u64 && path.byte(end - 1u64) == 47u8 { end -= 1u64 }
+    let start = end
+    while start > 0u64 && path.byte(start - 1u64) != 47u8 { start -= 1u64 }
+    if end > start { path[start..end].clone() } else { path.clone() }
+}
+
+priv fn attach_io_error(s: App, kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => tr(s, "Fichier introuvable.", "File not found."),
+        .Denied => tr(s, "Lecture refusée pour ce fichier.", "Permission denied while reading this file."),
+        .IsDir => tr(s, "Choisissez un fichier texte, pas un dossier.", "Choose a text file, not a folder."),
+        _ => tr(s, "Lecture du fichier impossible.", "Could not read the file."),
+    }
+}
+
+priv fn attach_image_mime(path: str) -> str {
+    let low = std.text.lower(path.clone())
+    if low.ends_with(".png") { return "image/png" }
+    if low.ends_with(".jpg") || low.ends_with(".jpeg") { return "image/jpeg" }
+    if low.ends_with(".webp") { return "image/webp" }
+    "".clone()
+}
+
+priv fn attach_is_pdf(path: str) -> bool {
+    std.text.lower(path.clone()).ends_with(".pdf")
+}
+
+priv fn attach_is_audio(path: str) -> bool {
+    let low = std.text.lower(path.clone())
+    low.ends_with(".wav") || low.ends_with(".m4a") || low.ends_with(".mp3")
+        || low.ends_with(".aac") || low.ends_with(".caf") || low.ends_with(".aiff")
+}
+
+priv fn attach_document_header(target: str) -> str {
+    let name = attach_basename(target)
+    "<document name=\"${attach_escape_attr(name)}\" path=\"${attach_escape_attr(target)}\">\n"
+}
+
+/// A saved document must survive import independently of the active model's
+/// composer budget. Escaping an ampersand takes five bytes at most.
+fn attach_restore_text(mut dest: str, name: str, body: str) -> bool {
+    if body.len() > ATTACHMENT_SOURCE_LIMIT || !attach_plain_text(body) || !attach_plain_text(name) {
+        return false
+    }
+    let (escaped, cut) = attach_escape_fit(body, body.len() * 5u64)
+    if cut { return false }
+    if !dest.is_empty() { dest.push("\n\n") }
+    dest.push(attach_document_header(name))
+    dest.push(escaped)
+    dest.push("\n</document>")
+    true
+}
+
+/// Inserts already-extracted UTF-8 text (plain file, PDFKit/Vision OCR, or
+/// local audio transcript) into `s.draft` inside a safe escaped `<document>` block.
+pub fn attach_insert_text(mut s: App, target: str, text: str) {
+    if !attach_plain_text(text) {
+        s.error = tr(s, "Ce fichier contient des caractères de contrôle binaires.", "This file contains binary control characters.")
+        return
+    }
+    let header = attach_document_header(target)
+    let footer = "\n</document>"
+    let sep = if s.draft.is_empty() { "" } else { "\n\n" }
+    let limit = draft_limit_bytes(s)
+    let limit_kib = limit / 1024u64
+    let base = s.draft.len() + sep.len() + header.len() + footer.len()
+    if base > limit {
+        s.error = tr(s, "Brouillon plein : ${limit_kib} Kio au maximum avec le document.", "Draft full: ${limit_kib} KiB maximum including the document.")
+        return
+    }
+    let room = limit - base
+    if room == 0u64 && !text.is_empty() {
+        s.error = tr(s, "Brouillon plein : ${limit_kib} Kio au maximum avec le document.", "Draft full: ${limit_kib} KiB maximum including the document.")
+        return
+    }
+    let note = attach_truncated_note(limit)
+    let (fitted, cut) = attach_escape_fit(text, room)
+    let body = fitted
+    if cut && room >= note.len() + 8u64 {
+        let (short, _more) = attach_escape_fit(text, room - note.len())
+        body = short
+        body.push(note)
+    }
+    let next = s.draft.clone()
+    next.push(sep)
+    next.push(header)
+    next.push(body)
+    next.push(footer)
+    if next.len() > limit {
+        s.error = tr(s, "Brouillon plein : ${limit_kib} Kio au maximum avec le document.", "Draft full: ${limit_kib} KiB maximum including the document.")
+        return
+    }
+    s.draft = next
+    s.attachment_input = ""
+    s.error = ""
+    if s.overlay == ATTACHMENT_POPUP { s.overlay = "" }
+    sync_draft(mut s)
+}
+
+pub fn attach_remove_image(mut s: App, index: u64) {
+    if s.busy || index >= s.draft_images.len() { return }
+    let next: Vec<AttachedImage> = []
+    for i in 0..s.draft_images.len() {
+        if i != index { next.push(s.draft_images[i].clone()) }
+    }
+    s.draft_images = next
+    sync_draft(mut s)
+}
+
+priv fn attach_image_file(mut s: App, target: str, st: std.sys.Stat, mime: str) needs { std.sys.Fs } {
+    if s.ready && !s.images_supported {
+        s.error = tr(s, "Ce modèle actif ne prend pas en charge les images.", "The active model does not support images.")
+        return
+    }
+    if s.draft_images.len() >= ATTACHMENT_IMAGE_MAX_COUNT {
+        s.error = tr(s, "Nombre maximal d’images atteint (8 par message).", "Maximum number of images reached (8 per message).")
+        return
+    }
+    if st.len == 0u64 {
+        s.error = tr(s, "Ce fichier image est vide.", "This image file is empty.")
+        return
+    }
+    if st.len > ATTACHMENT_IMAGE_MAX_BYTES {
+        s.error = tr(s, "Image trop volumineuse (5 Mio au maximum).", "Image is too large (5 MiB maximum).")
+        return
+    }
+    let bytes = try { std.sys.Fs.read_regular_bounded_nofollow(target, ATTACHMENT_IMAGE_MAX_BYTES)? } catch {
+        std.sys.IoError { kind, .. } => {
+            s.error = attach_io_error(s, kind)
+            return
+        }
+    }
+    let encoded = decision_base64(bytes)
+    let name = attach_basename(target)
+    s.draft_images.push(AttachedImage {
+        path: target.clone(),
+        name,
+        data_url: "data:${mime};base64,${encoded}",
+    })
+    s.attachment_input = ""
+    s.error = ""
+    if s.overlay == ATTACHMENT_POPUP { s.overlay = "" }
+    sync_draft(mut s)
+}
+
+// ---------------------------------------------------------------------------
+// Insertion
+// ---------------------------------------------------------------------------
+
+/// Reads one regular UTF-8 text file and appends it to `s.draft` inside a
+/// delimited `<document>` block, or attaches one PNG/JPEG/WebP image (up to
+/// 5 MiB, max 8 per message) to `s.draft_images`.
+pub fn attach_file(mut s: App, path: str) needs { std.sys.Fs } {
+    let target = path.trim()
+    if target.is_empty() {
+        s.error = tr(s, "Choisissez un fichier texte ou une image.", "Choose a text file or an image.")
+        return
+    }
+    if !target.starts_with("/") {
+        s.error = tr(s, "Sélectionnez un fichier local.", "Select a local file.")
+        return
+    }
+    let st = try { std.sys.Fs.lstat(target)? } catch {
+        std.sys.IoError { kind, .. } => {
+            s.error = attach_io_error(s, kind)
+            return
+        }
+    }
+    if st.kind is .Dir {
+        s.error = tr(s, "Choisissez un fichier, pas un dossier.", "Choose a file, not a folder.")
+        return
+    }
+    if st.kind is .Symlink {
+        s.error = tr(s, "Les liens symboliques ne sont pas acceptés.", "Symbolic links are not accepted.")
+        return
+    }
+    if !(st.kind is .File) {
+        s.error = tr(s, "Seuls les fichiers réguliers sont acceptés.", "Only regular files are accepted.")
+        return
+    }
+    let mime = attach_image_mime(target)
+    if !mime.is_empty() {
+        attach_image_file(mut s, target, st, mime)
+        return
+    }
+    if attach_is_pdf(target) {
+        if st.len > 64u64 * 1024u64 * 1024u64 {
+            s.error = tr(s, "PDF trop volumineux (64 Mio au maximum).", "PDF is too large (64 MiB maximum).")
+            return
+        }
+        s.pending_attach_pdf = target.clone()
+        s.error = ""
+        if s.overlay == ATTACHMENT_POPUP { s.overlay = "" }
+        s.status = tr(s, "Extraction PDF / OCR local…", "Extracting PDF / local OCR…")
+        return
+    }
+    if attach_is_audio(target) {
+        if st.len > 32u64 * 1024u64 * 1024u64 {
+            s.error = tr(s, "Fichier audio trop volumineux (32 Mio au maximum).", "Audio file is too large (32 MiB maximum).")
+            return
+        }
+        s.pending_attach_audio = target.clone()
+        s.audio_task = mac_audio_task(s)
+        s.error = ""
+        if s.overlay == ATTACHMENT_POPUP { s.overlay = "" }
+        s.status = tr(s, "Transcription audio locale…", "Transcribing audio locally…")
+        return
+    }
+    if st.len > ATTACHMENT_SOURCE_LIMIT {
+        s.error = tr(s, "Document trop volumineux (4 Mio au maximum).", "Document is too large (4 MiB maximum).")
+        return
+    }
+    let bytes = try { std.sys.Fs.read_regular_bounded_nofollow(target, ATTACHMENT_SOURCE_LIMIT)? } catch {
+        std.sys.IoError { kind, .. } => {
+            s.error = attach_io_error(s, kind)
+            return
+        }
+    }
+    let text = try { bytes.to_str()? } catch {
+        std.Malformed { .. } => {
+            s.error = tr(s, "Ce fichier n’est pas un texte UTF-8 valide.", "This file is not valid UTF-8 text.")
+            return
+        }
+    }
+    attach_insert_text(mut s, target, text)
+}
+
+// ---------------------------------------------------------------------------
+// Attachment picker
+// ---------------------------------------------------------------------------
+
+/// Pasting a path only stages it. The shared attachment checks run on Join.
+fn attach_paste(mut s: App) needs { std.sys.Process } {
+    if s.readonly || s.busy || s.page != "agent" || s.overlay != ATTACHMENT_POPUP { return }
+    let raw = conv_clipboard_read(s.editor.clipboard) ?? ""
+    let path = raw.trim()
+    if !path.starts_with("/") || path.len() > 4096u64 || path.contains("\0") || path.contains("\n") || path.contains("\r") {
+        s.attachment_input = ""
+        s.error = tr(s, "Copiez le chemin d’un seul fichier.", "Copy the path of a single file.")
+        return
+    }
+    s.attachment_input = path.clone()
+    s.error = ""
+}
+
+/// Modal popup shown over the composer when `s.overlay == "attachments"`.
+pub fn draw_attachments(s: App, mut v: ui.View<Msg>) {
+    let p = palette(s)
+    let layer = popup_layer(s, mut v, 0.32, .Popup { name: "" })
+    let panel_st = v.style(popup_surface(s, ui.Style {
+        bg: .Some(p.composer)
+        border_w: 1.0
+        border: .Some(p.border)
+        radius: 14.0
+        shadow_blur: 32.0
+        shadow_dy: 12.0
+        shadow_alpha: 0.26
+        clip_children: true
+    }))
+    let head_st = text_style(mut v, 15.5, ui.FACE_SEMIBOLD, p.ink)
+    let body_st = text_style(mut v, 13.0, ui.FACE_REGULAR, p.secondary)
+    let err_st = text_style(mut v, 12.0, ui.FACE_REGULAR, p.live)
+    let cancel_st = v.style(ui.Style {
+        bg: .None
+        hover_bg: .Some(p.hover)
+        pressed_bg: .Some(p.active)
+        border_w: 1.0
+        border: .Some(p.border)
+        color: .Some(p.ink)
+        radius: 8.0
+        pad: ui.Insets.xy(12.0, 6.0)
+        font: ui.Font.aligned(13.0, ui.FACE_MEDIUM, .Center)
+    })
+    let confirm_st = v.style(ui.Style {
+        bg: .Some(p.accent)
+        hover_bg: .Some(p.accent)
+        pressed_bg: .Some(p.accent)
+        color: .Some(p.on_accent)
+        radius: 8.0
+        pad: ui.Insets.xy(12.0, 6.0)
+        font: ui.Font.aligned(13.0, ui.FACE_MEDIUM, .Center)
+    })
+
+    let head_text = tr(s, "Joindre un fichier", "Attach a file")
+    let hint = tr(s,
+        "Déposez ici un texte, un PDF, un fichier audio ou une image PNG, JPEG ou WebP.",
+        "Drop a text file, PDF, audio file or PNG, JPEG or WebP image here.")
+    let can_pick = !s.readonly && !s.busy
+    let staged = can_pick && !s.attachment_input.is_empty()
+    // Swallow clicks inside the card without dismissing it.
+    let shield_msg: Msg = .Set { key: ATTACHMENT_KEY_INPUT, value: s.attachment_input.clone() }
+
+    v.stack("popup", ui.Box { w: .Fill, h: .Fill, style: layer }) { mut v =>
+        popup_toggle_keys(mut v, 'o', true)
+        if can_pick { v.key(.Char { ch: 'v' }, ui.Mods { cmd: true }, .Set { key: "attach_paste", value: "" }) }
+        v.row("popup-position", ui.Box {
+            w: .Fill
+            h: .Fill
+            align: .Center
+            justify: .Center
+            pad: ui.Insets.all(24.0)
+        }) { mut v =>
+            v.col("popup-attachments", ui.Box {
+                w: .Fixed(460.0)
+                h: .Hug
+                style: panel_st
+                pad: ui.Insets.all(20.0)
+                gap: 10.0
+            }) { mut v =>
+                popup_shield(s, mut v, shield_msg)
+                v.row("attachments-head", ui.Box {
+                    w: .Fill
+                    h: .Hug
+                    align: .Center
+                    gap: 8.0
+                }) { mut v =>
+                    v.system_symbol("ic", "plus", 18.0, 14.0, ui.FACE_MEDIUM, ui.IconTint.Color { color: p.secondary })
+                    v.text("title", head_text, head_st)
+                }
+                v.text_box("attachments-hint", hint, .Fill, .Hug, body_st)
+                if staged {
+                    v.row("attachments-file", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                        v.system_symbol("icon", "doc", 16.0, 13.0, ui.FACE_REGULAR, ui.IconTint.Color { color: p.secondary })
+                        v.text_box("name", popup_clip(attach_basename(s.attachment_input), 42u64), .Fill, .Hug, text_style(mut v, 13.0, ui.FACE_MEDIUM, p.ink))
+                        v.button_box("clear", tr(s, "Retirer", "Remove"), .Fixed(84.0), .Fixed(30.0), cancel_st, .Set { key: ATTACHMENT_KEY_INPUT, value: "" })
+                    }
+                }
+                if !s.error.is_empty() {
+                    v.row("attachments-error", ui.Box {
+                        w: .Fill
+                        h: .Hug
+                        align: .Start
+                        gap: 7.0
+                    }) { mut v =>
+                        v.system_symbol("ic", "exclamationmark.triangle", 15.0, 11.5, ui.FACE_MEDIUM, ui.IconTint.Color { color: p.live })
+                        v.text_box("message", s.error, .Fill, .Fixed(34.0), err_st)
+                    }
+                }
+                v.row("attachments-actions", ui.Box {
+                    w: .Fill
+                    h: .Fixed(38.0)
+                    align: .Center
+                    justify: .End
+                    gap: 8.0
+                    pad: ui.Insets { left: 0.0, top: 6.0, right: 0.0, bottom: 0.0 }
+                }) { mut v =>
+                    if can_pick {
+                        v.button_box("attachments-paste", tr(s, "Coller le chemin", "Paste path"), .Fixed(132.0), .Fixed(32.0), cancel_st, .Set { key: "attach_paste", value: "" })
+                    }
+                    v.space()
+                    v.button_box("attachments-cancel", tr(s, "Annuler", "Cancel"), .Fixed(84.0), .Fixed(32.0), cancel_st, .Popup { name: "" })
+                    if staged {
+                        v.button_box("attachments-add", tr(s, "Joindre", "Attach"), .Fixed(100.0), .Fixed(32.0), confirm_st, .Set { key: ATTACHMENT_KEY_ADD, value: s.attachment_input.clone() })
+                    } else if can_pick {
+                        v.button_box("attachments-pick", tr(s, "Choisir un fichier…", "Choose a file…"), .Fixed(164.0), .Fixed(32.0), confirm_st, .Set { key: "attach_pick", value: "" })
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Only data URLs for local image formats may reach the bridge from a saved
+/// workspace. Validate the decoded byte count without allocating a second copy.
+fn attached_image_bytes(url: str) -> u64 {
+    let start = 0u64
+    for prefix in ["data:image/png;base64,", "data:image/jpeg;base64,", "data:image/webp;base64,"] {
+        if url.starts_with(prefix) { start = prefix.len(); break }
+    }
+    if start == 0u64 || url.len() <= start { return 0u64 }
+    let n = url.len() - start
+    if n % 4u64 != 0u64 { return 0u64 }
+    let pad = if url.ends_with("==") { 2u64 } else if url.ends_with("=") { 1u64 } else { 0u64 }
+    let bytes = n / 4u64 * 3u64 - pad
+    if bytes > ATTACHMENT_SNAPSHOT_IMAGE_BYTES { return 0u64 }
+    for i in start..url.len() - pad {
+        let b = url.byte(i)
+        if (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+            || b == 43u8 || b == 47u8 { continue }
+        return 0u64
+    }
+    bytes
+}
+
+fn attached_image_valid(url: str) -> bool {
+    let bytes = attached_image_bytes(url)
+    bytes != 0u64 && bytes <= ATTACHMENT_IMAGE_MAX_BYTES
+}
+
+fn attached_images_valid(images: Vec<AttachedImage>) -> bool {
+    if images.len() > ATTACHMENT_IMAGE_MAX_COUNT { return false }
+    for image in images { if attached_image_bytes(image.data_url) == 0u64 { return false } }
+    true
+}

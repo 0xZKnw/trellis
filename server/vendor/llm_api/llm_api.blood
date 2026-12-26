@@ -1,0 +1,1513 @@
+/// llm_api: a server-side OpenAI Chat Completions compatibility layer.
+///
+/// This package is transport-free. It parses untrusted request bodies with
+/// `std.json`, serializes completion and SSE payloads, lists models, and builds
+/// the OpenAI error envelope. It does not call a model, make outbound network
+/// requests, or implement an HTTP client or server; the example uses Blood's
+/// official `http` package for loopback transport.
+namespace llm_api
+
+/// Bounds applied to untrusted Chat Completions request bodies.
+pub struct Limits {
+    /// Maximum request body size in bytes. Larger bodies fail with HTTP 413.
+    pub max_body_bytes: u64 = 8_388_608
+    /// Maximum messages in one `messages` array.
+    pub max_messages: u64 = 128
+    /// Maximum text content parts in one message's array content.
+    pub max_content_parts: u64 = 32
+    /// Maximum UTF-8 bytes of flattened content in one message.
+    pub max_message_bytes: u64 = 65_536
+    /// Maximum UTF-8 bytes in a model id (also rejects whitespace and controls).
+    pub max_model_bytes: u64 = 256
+    /// Maximum stop sequences (string or array form).
+    pub max_stop_sequences: u64 = 16
+    /// Maximum UTF-8 bytes in each stop sequence.
+    pub max_stop_bytes: u64 = 256
+    /// Maximum accepted value for `max_tokens` and `max_completion_tokens`.
+    pub max_tokens_limit: u64 = 32_768
+    /// Maximum accepted value for `n`.
+    pub max_n: u64 = 4
+    /// Maximum UTF-8 bytes in the optional `user` string.
+    pub max_user_bytes: u64 = 256
+    /// Maximum JSON nesting depth passed to `std.json.Doc`.
+    pub max_json_depth: u64 = 16
+}
+
+/// Default limits: 1 MiB body, 128 messages, 32 parts, 32,768 tokens, n <= 4.
+pub fn Limits.default() -> Limits {
+    Limits {}
+}
+
+/// A Chat Completions message after validation. Array content made only of
+/// text parts is flattened in order into `content`.
+pub struct Message {
+    pub role: Role
+    pub content: str
+    pub image_urls: Vec<str> = []
+    /// Byte positions in content preserve interleaved text/image prompts.
+    pub image_offsets: Vec<u64> = []
+    pub reasoning_content: Option<str> = .None
+    pub tool_calls_json: Option<str> = .None
+    pub tool_call_id: Option<str> = .None
+    pub name: Option<str> = .None
+}
+
+/// Construct a validated message value for tests or local server code.
+pub fn Message.new(role: Role, move content: str) -> Message {
+    Message { role, content, image_urls: [], tool_calls_json: .None, tool_call_id: .None, name: .None }
+}
+
+/// The roles accepted by the Chat Completions surface.
+@derive(Eq, Copy)
+pub enum Role {
+    System
+    Developer
+    User
+    Assistant
+    Tool
+}
+
+/// Wire spelling of a role.
+pub fn Role.name(role: Role) -> str {
+    match role {
+        Role.System => "system",
+        Role.Developer => "developer",
+        Role.User => "user",
+        Role.Assistant => "assistant",
+        Role.Tool => "tool",
+    }
+}
+
+/// Parse an exact, lowercase role name.
+pub fn Role.parse(name: str) -> Option<Role> {
+    if name == "system" {
+        .Some(Role.System)
+    } else if name == "developer" {
+        .Some(Role.Developer)
+    } else if name == "user" {
+        .Some(Role.User)
+    } else if name == "assistant" {
+        .Some(Role.Assistant)
+    } else if name == "tool" {
+        .Some(Role.Tool)
+    } else {
+        .None
+    }
+}
+
+/// Finish reasons this layer can emit in completions and stream chunks.
+@derive(Eq, Copy)
+pub enum FinishReason {
+    Stop
+    Length
+    ContentFilter
+    ToolCalls
+}
+
+/// Wire spelling of a finish reason.
+pub fn FinishReason.name(reason: FinishReason) -> str {
+    match reason {
+        FinishReason.Stop => "stop",
+        FinishReason.Length => "length",
+        FinishReason.ContentFilter => "content_filter",
+        FinishReason.ToolCalls => "tool_calls",
+    }
+}
+
+/// A parsed, validated Chat Completions request.
+///
+/// `max_tokens` is the resolved value of either `max_tokens` or
+/// `max_completion_tokens`; supplying both is rejected. `stop` is always a
+/// list, empty when the caller omitted it or sent `[]`. `include_usage` is the
+/// resolved value of `stream_options.include_usage`, false when omitted.
+pub struct ChatRequest {
+    pub model: str
+    pub messages: Vec<Message>
+    pub temperature: f64
+    pub top_p: f64
+    pub n: u64
+    pub stream: bool
+    pub include_usage: bool
+    pub max_tokens: Option<u64>
+    pub stop: Vec<str>
+    pub presence_penalty: f64
+    pub frequency_penalty: f64
+    pub top_k: u64
+    pub min_p: f64
+    pub repetition_penalty: f64
+    pub seed: Option<i64>
+    pub user: Option<str>
+    pub prompt_cache_key: Option<str> = .None
+    pub reasoning_effort: Option<str> = .None
+    pub enable_thinking: Option<bool> = .None
+    pub preserve_thinking: Option<bool> = .None
+    pub tools_json: Option<str> = .None
+    pub tool_choice_json: Option<str> = .None
+    pub parallel_tool_calls: Option<bool> = .None
+    pub response_format_json: Option<str> = .None
+    pub logit_bias_json: Option<str> = .None
+}
+
+/// The token cap the server should use: the request's explicit value or the
+/// server default when neither token field was supplied.
+pub fn ChatRequest.token_limit(req: ChatRequest, default: u64) -> u64 {
+    req.max_tokens ?? default
+}
+
+/// A failure with the HTTP status and fields of the OpenAI error envelope.
+///
+/// `kind` is serialized as the envelope's `type` field. `code` is a stable
+/// machine-readable string such as `invalid_json`, `unknown_parameter`,
+/// `invalid_value`, or `request_too_large`.
+pub struct Error {
+    pub message: str
+    pub status: u16 = 400
+    pub kind: str = "invalid_request_error"
+    pub code: str = "invalid_request"
+    pub param: Option<str> = .None
+}
+
+/// Error for a model id the server does not serve (HTTP 404).
+pub fn Error.model_not_found(model: str) -> Error {
+    let msg = "The model '"
+    msg.push(model)
+    msg.push("' does not exist")
+    Error {
+        message: msg,
+        status: 404,
+        kind: "invalid_request_error",
+        code: "model_not_found",
+        param: .Some("model"),
+    }
+}
+
+/// Error for an unknown route (HTTP 404).
+pub fn Error.not_found() -> Error {
+    Error {
+        message: "Unknown endpoint",
+        status: 404,
+        kind: "invalid_request_error",
+        code: "not_found",
+        param: .None,
+    }
+}
+
+/// Error for a known route called with the wrong method (HTTP 405).
+pub fn Error.method_not_allowed() -> Error {
+    Error {
+        message: "Method not allowed for this endpoint",
+        status: 405,
+        kind: "invalid_request_error",
+        code: "method_not_allowed",
+        param: .None,
+    }
+}
+
+/// Error for a request whose Content-Type is not JSON (HTTP 415).
+pub fn Error.unsupported_media_type() -> Error {
+    Error {
+        message: "Content-Type must be application/json",
+        status: 415,
+        kind: "invalid_request_error",
+        code: "unsupported_media_type",
+        param: .None,
+    }
+}
+
+/// Error for an internal server failure (HTTP 500).
+pub fn Error.internal(move message: str) -> Error {
+    Error {
+        message,
+        status: 500,
+        kind: "server_error",
+        code: "internal_error",
+        param: .None,
+    }
+}
+
+/// OpenAI-compatible error envelope:
+/// `{"error":{"message":...,"type":...,"param":...,"code":...}}`.
+pub fn Error.json(err: Error) -> str {
+    let out = "{\"error\":{\"message\":"
+    push_json_string(mut out, err.message)
+    out.push(",\"type\":")
+    push_json_string(mut out, err.kind)
+    out.push(",\"param\":")
+    match err.param.clone() {
+        .Some(p) => push_json_string(mut out, p),
+        .None => out.push("null"),
+    }
+    out.push(",\"code\":")
+    push_json_string(mut out, err.code)
+    out.push("}}")
+    out
+}
+
+/// One entry in a `/v1/models` listing.
+pub struct Model {
+    pub id: str
+    pub created: u64
+    pub owned_by: str
+}
+
+/// Construct a model entry.
+pub fn Model.new(move id: str, created: u64, move owned_by: str) -> Model {
+    Model { id, created, owned_by }
+}
+
+/// Serialize one model as `{"id":...,"object":"model","created":...,"owned_by":...}`.
+pub fn Model.json(model: Model) -> str {
+    let out = "{\"id\":"
+    push_json_string(mut out, model.id)
+    out.push(",\"object\":\"model\",\"created\":")
+    push_json_u64(mut out, model.created)
+    out.push(",\"owned_by\":")
+    push_json_string(mut out, model.owned_by)
+    out.push("}")
+    out
+}
+
+/// Serialize a models listing in input order:
+/// `{"object":"list","data":[...]}`.
+pub fn models_json(models: [Model]) -> str {
+    let out = "{\"object\":\"list\",\"data\":["
+    for i in 0..models.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        out.push(models[i].json())
+    }
+    out.push("]}")
+    out
+}
+
+/// Token accounting for a completion or a final stream usage chunk.
+@derive(Copy)
+pub struct Usage {
+    pub prompt_tokens: u64
+    pub completion_tokens: u64
+    pub total_tokens: u64
+    pub cached_prompt_tokens: u64 = 0u64
+}
+
+/// Construct usage with a saturating `prompt_tokens + completion_tokens` total.
+pub fn Usage.new(prompt_tokens: u64, completion_tokens: u64) -> Usage {
+    Usage {
+        prompt_tokens,
+        completion_tokens,
+        total_tokens: std.u64.saturating_add(prompt_tokens, completion_tokens),
+    }
+}
+
+/// One non-streaming completion choice. The response message role is always
+/// `assistant`.
+pub struct Choice {
+    pub index: u64
+    pub content: str
+    pub finish_reason: FinishReason
+    pub reasoning_content: Option<str> = .None
+    pub tool_calls_json: Option<str> = .None
+}
+
+/// Construct a completion choice.
+pub fn Choice.new(index: u64, move content: str, finish_reason: FinishReason) -> Choice {
+    Choice { index, content, finish_reason, reasoning_content: .None, tool_calls_json: .None }
+}
+
+/// A non-streaming `chat.completion` response.
+pub struct Completion {
+    pub id: str
+    pub created: u64
+    pub model: str
+    pub choices: Vec<Choice>
+    pub usage: Usage
+}
+
+/// Construct a completion response.
+pub fn Completion.new(
+    move id: str,
+    created: u64,
+    move model: str,
+    move choices: Vec<Choice>,
+    usage: Usage,
+) -> Completion {
+    Completion { id, created, model, choices, usage }
+}
+
+/// Serialize a non-streaming `chat.completion` object.
+pub fn Completion.json(completion: Completion) -> str {
+    let out = "{\"id\":"
+    push_json_string(mut out, completion.id)
+    out.push(",\"object\":\"chat.completion\",\"created\":")
+    push_json_u64(mut out, completion.created)
+    out.push(",\"model\":")
+    push_json_string(mut out, completion.model)
+    out.push(",\"choices\":[")
+    for i in 0..completion.choices.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        let choice = completion.choices.get_view(i) ?? {
+            continue
+        }
+        out.push("{\"index\":")
+        push_json_u64(mut out, choice.index)
+        out.push(",\"message\":{\"role\":\"assistant\",\"content\":")
+        if choice.content.len() == 0u64 && choice.tool_calls_json is .Some(_) {
+            out.push("null")
+        } else {
+            push_json_string(mut out, choice.content)
+        }
+        if choice.reasoning_content is .Some(rc) && rc.len() > 0u64 {
+            out.push(",\"reasoning_content\":")
+            push_json_string(mut out, rc)
+        }
+        if choice.tool_calls_json is .Some(tc) && tc.len() > 0u64 {
+            out.push(",\"tool_calls\":")
+            out.push(tc)
+        }
+        out.push("},\"finish_reason\":")
+        push_json_string(mut out, choice.finish_reason.name())
+        out.push("}")
+    }
+    out.push("],\"usage\":")
+    push_usage(mut out, completion.usage)
+    out.push("}")
+    out
+}
+
+/// Serialize one `chat.completion.chunk` object.
+///
+/// `delta` contains `role` and/or `content` only when supplied; a chunk with a
+/// `finish_reason` normally has neither. `finish_reason` is `null` when absent.
+pub fn chunk_json(
+    id: str,
+    created: u64,
+    model: str,
+    index: u64,
+    role: Option<Role>,
+    content: Option<str>,
+    finish_reason: Option<FinishReason>,
+) -> str {
+    let out = "{\"id\":"
+    push_json_string(mut out, id)
+    out.push(",\"object\":\"chat.completion.chunk\",\"created\":")
+    push_json_u64(mut out, created)
+    out.push(",\"model\":")
+    push_json_string(mut out, model)
+    out.push(",\"choices\":[{\"index\":")
+    push_json_u64(mut out, index)
+    out.push(",\"delta\":{")
+    let wrote = false
+    if role is .Some(r) {
+        out.push("\"role\":")
+        push_json_string(mut out, r.name())
+        wrote = true
+    }
+    if content is .Some(text) {
+        if wrote {
+            out.push(",")
+        }
+        out.push("\"content\":")
+        push_json_string(mut out, text)
+    }
+    out.push("},\"finish_reason\":")
+    if finish_reason is .Some(reason) {
+        push_json_string(mut out, reason.name())
+    } else {
+        out.push("null")
+    }
+    out.push("}]}")
+    out
+}
+
+/// Serialize one stream chunk as an SSE `data:` frame ending in a blank line.
+pub fn chunk_sse(
+    id: str,
+    created: u64,
+    model: str,
+    index: u64,
+    role: Option<Role>,
+    content: Option<str>,
+    finish_reason: Option<FinishReason>,
+) -> str {
+    let out = "data: "
+    out.push(chunk_json(id, created, model, index, role, content, finish_reason))
+    out.push("\n\n")
+    out
+}
+
+/// Serialize the `stream_options.include_usage` final chunk with `choices: []`
+/// and `usage` populated.
+pub fn usage_chunk_json(id: str, created: u64, model: str, usage: Usage) -> str {
+    let out = "{\"id\":"
+    push_json_string(mut out, id)
+    out.push(",\"object\":\"chat.completion.chunk\",\"created\":")
+    push_json_u64(mut out, created)
+    out.push(",\"model\":")
+    push_json_string(mut out, model)
+    out.push(",\"choices\":[],\"usage\":")
+    push_usage(mut out, usage)
+    out.push("}")
+    out
+}
+
+/// Serialize the usage-only final chunk as an SSE frame.
+pub fn usage_chunk_sse(id: str, created: u64, model: str, usage: Usage) -> str {
+    let out = "data: "
+    out.push(usage_chunk_json(id, created, model, usage))
+    out.push("\n\n")
+    out
+}
+
+/// The SSE stream terminator: `data: [DONE]\n\n`.
+pub fn done_sse() -> str {
+    "data: [DONE]\n\n"
+}
+
+/// Parse a request body with default limits.
+pub fn parse_request(body: [u8]) -> ChatRequest fails { Error } {
+    parse_request_with_limits(body, Limits {})?
+}
+
+/// Parse a UTF-8 request body with default limits.
+pub fn parse_request_text(text: str) -> ChatRequest fails { Error } {
+    parse_request_text_with_limits(text, Limits {})?
+}
+
+/// Parse a UTF-8 request body with explicit limits.
+pub fn parse_request_text_with_limits(text: str, limits: Limits) -> ChatRequest fails { Error } {
+    parse_request_with_limits(std.bytes.of_str(text), limits)?
+}
+
+/// Parse an untrusted Chat Completions request body under `limits`.
+///
+/// The parser is strict: the body must be one RFC 8259 JSON object with valid
+/// UTF-8 and no lone UTF-16 surrogates; duplicate or unknown fields at every
+/// supported object level are rejected; wrong types and out-of-range values
+/// fail with an `Error` carrying an HTTP status and field path. Unsupported
+/// OpenAI features (tools, multimodal content parts, logprobs, and similar
+/// fields) are rejected as unknown parameters rather than silently ignored.
+pub fn parse_request_with_limits(body: [u8], limits: Limits) -> ChatRequest fails { Error } {
+    parse_for_model(body, limits, .None)?
+}
+
+/// The single-model server accepts a client's alias but always reports the
+/// actual served model. Other llm_api callers keep strict model validation.
+pub fn parse_for_model(body: [u8], limits: Limits, served: Option<str>) -> ChatRequest fails { Error } {
+    if body.len() > limits.max_body_bytes {
+        fail body_too_large(limits.max_body_bytes)
+    }
+    if body.len() == 0 {
+        fail invalid_json("Request body is empty; expected a JSON object")
+    }
+    let doc = try {
+        std.json.Doc.parse_bytes_with(
+            body,
+            std.json.ParseOptions {
+                max_depth: limits.max_json_depth,
+                surrogates: .Reject,
+            },
+        )?
+    } catch {
+        std.json.Bad { .. } => fail invalid_json("Request body is not valid JSON"),
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        fail invalid("invalid_request", .None, "Request body must be a JSON object")
+    }
+
+    let model = ""
+    let model_seen = false
+    let messages: Vec<Message> = []
+    let messages_seen = false
+    let temperature = if served is .Some(_) { 0.0 } else { 1.0 }
+    let top_p = 1.0
+    let n = 1
+    let stream = false
+    let include_usage = false
+    let stream_options_seen = false
+    let max_tokens: Option<u64> = .None
+    let max_tokens_seen = false
+    let max_completion_tokens_seen = false
+    let stop: Vec<str> = []
+    let stop_seen = false
+    let presence_penalty = 0.0
+    let frequency_penalty = 0.0
+    let top_k = 0u64
+    let min_p = 0.0
+    let repetition_penalty_value = 1.0
+    let repeat_penalty_value = 1.0
+    let repeat_penalty_seen = false
+    let repetition_penalty_seen = false
+    let tools_seen = false
+    let tool_choice_seen = false
+    let parallel_tool_calls_seen = false
+    let prompt_cache_key_seen = false
+    let response_format_seen = false
+    let logit_bias_seen = false
+    let logprobs_seen = false
+    let top_logprobs_seen = false
+    let modalities_seen = false
+    let seed: Option<i64> = .None
+    let seed_seen = false
+    let user: Option<str> = .None
+    let user_seen = false
+    let reasoning_effort: Option<str> = .None
+    let reasoning_effort_seen = false
+    let enable_thinking: Option<bool> = .None
+    let enable_thinking_seen = false
+    let preserve_thinking: Option<bool> = .None
+    let preserve_thinking_seen = false
+    let template_seen = false
+    let tools_json: Option<str> = .None
+    let tool_choice_json: Option<str> = .None
+    let parallel_tool_calls: Option<bool> = .None
+    let prompt_cache_key: Option<str> = .None
+    let response_format_json: Option<str> = .None
+    let logit_bias_json: Option<str> = .None
+
+    let fields = root.fields()
+    loop {
+        let field = fields.next(root) ?? break
+        let key = field.key_str()
+        let value = field.value
+        if key == "model" {
+            if model_seen {
+                fail duplicate_parameter("model")
+            }
+            model_seen = true
+            if served is .Some(name) {
+                if !value.is_null() && !value.is_str() { fail invalid_type("model", "must be a string") }
+                model = name.clone()
+            } else { model = parse_model(value, limits)? }
+        } else if key == "messages" {
+            if messages_seen {
+                fail duplicate_parameter("messages")
+            }
+            messages_seen = true
+            messages = parse_messages(value, limits)?
+        } else if key == "temperature" {
+            let v = parse_number(value, "temperature")?
+            if v < 0.0 || v > 2.0 {
+                fail invalid_value("temperature", "must be between 0 and 2")
+            }
+            temperature = v
+        } else if key == "top_p" {
+            let v = parse_number(value, "top_p")?
+            if !(v > 0.0) || v > 1.0 {
+                fail invalid_value("top_p", "must be greater than 0 and at most 1")
+            }
+            top_p = v
+        } else if key == "n" {
+            n = parse_uint(value, "n", 1, limits.max_n)?
+        } else if key == "stream" {
+            stream = parse_bool(value, "stream")?
+        } else if key == "stream_options" {
+            if stream_options_seen {
+                fail duplicate_parameter("stream_options")
+            }
+            stream_options_seen = true
+            include_usage = parse_stream_options(value)?
+        } else if key == "max_tokens" || (key == "n_predict" && served is .Some(_)) {
+            if max_tokens_seen {
+                fail duplicate_parameter("max_tokens")
+            }
+            max_tokens_seen = true
+            if served is .Some(_) && value.as_i64() == .Some(-1i64) { max_tokens = .None }
+            else { max_tokens = .Some(parse_uint(value, "max_tokens", 1, limits.max_tokens_limit)?) }
+        } else if key == "max_completion_tokens" {
+            if max_completion_tokens_seen {
+                fail duplicate_parameter("max_completion_tokens")
+            }
+            max_completion_tokens_seen = true
+            if served is .Some(_) && value.as_i64() == .Some(-1i64) { max_tokens = .None; continue }
+            max_tokens = .Some(parse_uint(
+                value,
+                "max_completion_tokens",
+                1,
+                limits.max_tokens_limit,
+            )?)
+        } else if key == "stop" {
+            if stop_seen {
+                fail duplicate_parameter("stop")
+            }
+            stop_seen = true
+            stop = parse_stop(value, limits)?
+        } else if key == "presence_penalty" {
+            let v = parse_number(value, "presence_penalty")?
+            if v < -2.0 || v > 2.0 {
+                fail invalid_value("presence_penalty", "must be between -2 and 2")
+            }
+            presence_penalty = v
+        } else if key == "frequency_penalty" {
+            let v = parse_number(value, "frequency_penalty")?
+            if v < -2.0 || v > 2.0 {
+                fail invalid_value("frequency_penalty", "must be between -2 and 2")
+            }
+            frequency_penalty = v
+        } else if key == "top_k" {
+            top_k = parse_uint(value, "top_k", 0, 128_000)?
+        } else if key == "min_p" {
+            let v = parse_number(value, "min_p")?
+            if v < 0.0 || v > 1.0 {
+                fail invalid_value("min_p", "must be between 0 and 1")
+            }
+            min_p = v
+        } else if key == "repetition_penalty" {
+            if repetition_penalty_seen {
+                fail duplicate_parameter("repetition_penalty")
+            }
+            repetition_penalty_seen = true
+            let v = parse_number(value, "repetition_penalty")?
+            if !(v > 0.0) || !(v.to_f32() > 0.0f32) || !v.to_f32().is_finite() {
+                fail invalid_value("repetition_penalty", "must be greater than 0")
+            }
+            repetition_penalty_value = v
+        } else if key == "repeat_penalty" {
+            if repeat_penalty_seen {
+                fail duplicate_parameter("repeat_penalty")
+            }
+            repeat_penalty_seen = true
+            let v = parse_number(value, "repeat_penalty")?
+            if !(v > 0.0) || !(v.to_f32() > 0.0f32) || !v.to_f32().is_finite() {
+                fail invalid_value("repeat_penalty", "must be greater than 0")
+            }
+            repeat_penalty_value = v
+        } else if key == "tools" {
+            if tools_seen {
+                fail duplicate_parameter("tools")
+            }
+            tools_seen = true
+            if value.is_null() {
+                // no tools offered
+            } else if value.is_array() {
+                if value.len() != 0 {
+                    tools_json = .Some(doc_to_json(value))
+                }
+            } else {
+                fail invalid_type("tools", "must be an array")
+            }
+        } else if key == "tool_choice" {
+            if tool_choice_seen {
+                fail duplicate_parameter("tool_choice")
+            }
+            tool_choice_seen = true
+            if value.is_null() {
+                // default auto
+            } else if value.as_str() is .Some(choice) {
+                if choice != "auto" && choice != "none" && choice != "required" {
+                    fail invalid_value("tool_choice", "must be auto, none, required or a function object")
+                }
+                tool_choice_json = .Some(doc_to_json(value))
+            } else if value.is_object() {
+                tool_choice_json = .Some(doc_to_json(value))
+            } else {
+                fail invalid_type("tool_choice", "must be a string or object")
+            }
+        } else if key == "response_format" {
+            if response_format_seen {
+                fail duplicate_parameter("response_format")
+            }
+            response_format_seen = true
+            if value.is_null() {
+                // default text
+            } else if value.is_object() {
+                let kind = ""
+                let fields = value.fields()
+                let seen_type = false
+                let seen_schema = false
+                loop {
+                    let field = fields.next(value) ?? break
+                    let k = field.key_str()
+                    if k == "type" {
+                        if seen_type {
+                            fail duplicate_parameter("response_format.type")
+                        }
+                        seen_type = true
+                        let .Some(text) = field.value.as_str() else {
+                            fail invalid_type("response_format.type", "must be a string")
+                        }
+                        kind = text
+                    } else if k == "json_schema" {
+                        if seen_schema { fail duplicate_parameter("response_format.json_schema") }
+                        if !field.value.is_object() { fail invalid_type("response_format.json_schema", "must be an object") }
+                        seen_schema = true
+                    } else {
+                        let bad = at_field("response_format", safe_key(k))
+                        fail unknown_parameter(bad)
+                    }
+                }
+                if kind == "text" {
+                    // plain text response
+                } else if kind == "json_object" || kind == "json_schema" {
+                    response_format_json = .Some(doc_to_json(value))
+                } else {
+                    fail invalid_value("response_format", "unsupported response format type")
+                }
+            } else {
+                fail invalid_type("response_format", "must be an object")
+            }
+        } else if key == "logit_bias" {
+            if logit_bias_seen {
+                fail duplicate_parameter("logit_bias")
+            }
+            logit_bias_seen = true
+            if value.is_null() {
+                // neutral
+            } else if value.is_object() {
+                if value.len() > 1024u64 {
+                    fail invalid_value("logit_bias", "must contain at most 1024 entries")
+                }
+                let bf = value.fields()
+                loop {
+                    let f = bf.next(value) ?? break
+                    let bk = f.key_str()
+                    let _ = try { std.num.parse_u64(bk)? } catch {
+                        std.Malformed { .. } => fail invalid_value("logit_bias", "keys must be integer token IDs"),
+                        std.Overflow { .. } => fail invalid_value("logit_bias", "token ID out of range"),
+                    }
+                    let .Some(num) = f.value.as_f64() else {
+                        fail invalid_type("logit_bias", "values must be numeric")
+                    }
+                    if !num.is_finite() || num < -100.0 || num > 100.0 {
+                        fail invalid_value("logit_bias", "values must be in [-100, 100]")
+                    }
+                }
+                if value.len() != 0u64 {
+                    logit_bias_json = .Some(doc_to_json(value))
+                }
+            } else {
+                fail invalid_type("logit_bias", "must be an object")
+            }
+        } else if key == "logprobs" {
+            if logprobs_seen {
+                fail duplicate_parameter("logprobs")
+            }
+            logprobs_seen = true
+            if value.is_null() {
+                // neutral
+            } else if value.as_bool() is .Some(flag) {
+                if flag { fail unsupported_feature("logprobs", "logprobs are not supported by this engine") }
+            } else {
+                fail invalid_type("logprobs", "must be a boolean")
+            }
+        } else if key == "top_logprobs" {
+            if top_logprobs_seen {
+                fail duplicate_parameter("top_logprobs")
+            }
+            top_logprobs_seen = true
+            if value.is_null() {
+                // neutral
+            } else if value.as_u64() is .Some(num) {
+                if num != 0u64 { fail unsupported_feature("top_logprobs", "logprobs are not supported by this engine") }
+            } else {
+                fail invalid_type("top_logprobs", "must be an integer")
+            }
+        } else if key == "modalities" {
+            if modalities_seen {
+                fail duplicate_parameter("modalities")
+            }
+            modalities_seen = true
+            if value.is_null() {
+                // neutral
+            } else if value.is_array() && value.len() == 1u64 {
+                let elems = value.elems()
+                let item = elems.next(value) ?? {
+                    fail invalid_type("modalities", "must be an array of strings")
+                }
+                if item.as_str() is .Some(text) && text == "text" {
+                    // text-only modality
+                } else {
+                    fail unsupported_feature("modalities", "non-text modalities are not supported by this text-only engine")
+                }
+            } else {
+                fail unsupported_feature("modalities", "non-text modalities are not supported by this text-only engine")
+            }
+        } else if key == "parallel_tool_calls" {
+            if parallel_tool_calls_seen {
+                fail duplicate_parameter("parallel_tool_calls")
+            }
+            parallel_tool_calls_seen = true
+            if value.is_null() {
+                // default true
+            } else if value.as_bool() is .Some(flag) {
+                parallel_tool_calls = .Some(flag)
+            } else {
+                fail invalid_type("parallel_tool_calls", "must be a boolean")
+            }
+        } else if key == "prompt_cache_key" {
+            if prompt_cache_key_seen {
+                fail duplicate_parameter("prompt_cache_key")
+            }
+            prompt_cache_key_seen = true
+            if value.is_null() {
+                // absent
+            } else if value.as_str() is .Some(ck) {
+                if ck.len() > 256u64 {
+                    fail invalid_value("prompt_cache_key", "must be at most 256 bytes")
+                }
+                if ck.len() > 0u64 {
+                    prompt_cache_key = .Some(ck.clone())
+                }
+            } else {
+                fail invalid_type("prompt_cache_key", "must be a string")
+            }
+        } else if key == "metadata" || key == "store" || key == "service_tier"
+            || key == "safety_identifier" {
+            // Accepted compatibility fields that do not change a text-only local answer.
+        } else if key == "seed" {
+            if seed_seen {
+                fail duplicate_parameter("seed")
+            }
+            seed_seen = true
+            if !value.is_null() { seed = .Some(parse_seed(value)?) }
+        } else if key == "reasoning_effort" {
+            if reasoning_effort_seen { fail duplicate_parameter("reasoning_effort") }
+            reasoning_effort_seen = true
+            if value.is_null() {
+                // default
+            } else if value.as_str() is .Some(s) {
+                if s != "none" && s != "off" && s != "low" && s != "medium" && s != "high" && s != "xhigh" && s != "max" {
+                    fail invalid_value("reasoning_effort", "must be one of none, off, low, medium, high, xhigh, max")
+                }
+                reasoning_effort = .Some(s.clone())
+            } else {
+                fail invalid_type("reasoning_effort", "must be a string")
+            }
+        } else if key == "enable_thinking" {
+            if enable_thinking_seen { fail duplicate_parameter("enable_thinking") }
+            enable_thinking_seen = true
+            if value.is_null() {
+                // default
+            } else if value.as_bool() is .Some(b) {
+                enable_thinking = .Some(b)
+            } else {
+                fail invalid_type("enable_thinking", "must be a boolean")
+            }
+        } else if key == "chat_template_kwargs" {
+            if template_seen { fail duplicate_parameter("chat_template_kwargs") }
+            template_seen = true
+            if !value.is_null() {
+                if !value.is_object() { fail invalid_type("chat_template_kwargs", "must be an object") }
+                let kwargs = value.fields()
+                loop {
+                    let kw = kwargs.next(value) ?? break
+                    if kw.key_str() != "preserve_thinking" {
+                        fail unknown_parameter(at_field("chat_template_kwargs", safe_key(kw.key_str())))
+                    }
+                    if preserve_thinking_seen { fail duplicate_parameter("preserve_thinking") }
+                    preserve_thinking_seen = true
+                    let .Some(b) = kw.value.as_bool() else {
+                        fail invalid_type("chat_template_kwargs.preserve_thinking", "must be a boolean")
+                    }
+                    preserve_thinking = .Some(b)
+                }
+            }
+        } else if key == "preserve_thinking" {
+            if preserve_thinking_seen { fail duplicate_parameter("preserve_thinking") }
+            preserve_thinking_seen = true
+            if value.is_null() {
+                // default
+            } else if value.as_bool() is .Some(b) {
+                preserve_thinking = .Some(b)
+            } else {
+                fail invalid_type("preserve_thinking", "must be a boolean")
+            }
+        } else if key == "user" {
+            if user_seen {
+                fail duplicate_parameter("user")
+            }
+            user_seen = true
+            user = .Some(parse_user(value, limits)?)
+        } else {
+            let k = safe_key(key)
+            fail unknown_parameter(k)
+        }
+    }
+
+    if !model_seen {
+        if served is .Some(name) { model = name.clone() } else { fail missing_parameter("model") }
+    }
+    if !messages_seen {
+        fail missing_parameter("messages")
+    }
+    if max_tokens_seen && max_completion_tokens_seen {
+        fail invalid_value(
+            "max_completion_tokens",
+            "cannot be combined with max_tokens; supply only one token limit",
+        )
+    }
+    if stream_options_seen && !stream {
+        fail invalid_value("stream_options", "is only allowed when stream is true")
+    }
+
+    ChatRequest {
+        model,
+        messages,
+        temperature,
+        top_p,
+        n,
+        stream,
+        include_usage,
+        max_tokens,
+        stop,
+        presence_penalty,
+        frequency_penalty,
+        top_k,
+        min_p,
+        repetition_penalty: if repeat_penalty_seen { repeat_penalty_value } else { repetition_penalty_value },
+        seed,
+        user,
+        prompt_cache_key,
+        reasoning_effort,
+        enable_thinking,
+        preserve_thinking,
+        tools_json,
+        tool_choice_json,
+        parallel_tool_calls,
+        response_format_json,
+        logit_bias_json,
+    }
+}
+
+priv fn doc_to_json(node: std.json.DocNode) -> str {
+    node.encode()
+}
+
+priv fn parse_messages(node: std.json.DocNode, limits: Limits) -> Vec<Message> fails { Error } {
+    if !node.is_array() {
+        fail invalid_type("messages", "must be an array")
+    }
+    let count = node.len()
+    if count == 0 {
+        fail invalid_value("messages", "must contain at least one message")
+    }
+    if count > limits.max_messages {
+        fail invalid_value("messages", "contains more messages than the configured limit")
+    }
+    let out: Vec<Message> = []
+    let elems = node.elems()
+    let index: u64 = 0
+    loop {
+        let item = elems.next(node) ?? break
+        let path = indexed_path("messages", index)
+        if !item.is_object() {
+            fail invalid_type(path, "must be an object")
+        }
+        let role: Option<Role> = .None
+        let role_seen = false
+        let content = ""
+        let image_urls: Vec<str> = []
+        let image_offsets: Vec<u64> = []
+        let reasoning_content: Option<str> = .None
+        let reasoning_seen = false
+        let content_seen = false
+        let content_is_null = false
+        let tool_calls_json: Option<str> = .None
+        let tool_call_id: Option<str> = .None
+        let name: Option<str> = .None
+        let fields = item.fields()
+        loop {
+            let field = fields.next(item) ?? break
+            let key = field.key_str()
+            let value = field.value
+            if key == "role" {
+                if role_seen {
+                    fail duplicate_parameter(at_field(path, "role"))
+                }
+                role_seen = true
+                let role_path = at_field(path, "role")
+                if !value.is_str() {
+                    fail invalid_type(role_path, "must be a string")
+                }
+                let raw = match value.as_str() {
+                    .Some(v) => v,
+                    .None => fail invalid_type(role_path, "must be a string"),
+                }
+                match Role.parse(raw) {
+                    .Some(r) => role = .Some(r),
+                    .None => fail invalid_value(
+                        role_path,
+                        "must be one of: system, developer, user, assistant, tool",
+                    ),
+                }
+            } else if key == "content" {
+                if content_seen {
+                    fail duplicate_parameter(at_field(path, "content"))
+                }
+                content_seen = true
+                if value.is_null() {
+                    content_is_null = true
+                } else if value.as_str() is .Some(s) && s.is_empty() {
+                    content = ""
+                } else {
+                    let (ctext, cimgs) = parse_content_with_images(value, at_field(path, "content"), limits, mut image_offsets)?
+                    content = ctext
+                    image_urls = cimgs
+                }
+            } else if key == "function_call" && value.is_null() {
+                // Older clients serialize absent legacy calls as null.
+            } else if key == "reasoning_content" {
+                if reasoning_seen { fail duplicate_parameter(at_field(path, "reasoning_content")) }
+                reasoning_seen = true
+                if !value.is_null() {
+                    let .Some(rc) = value.as_str() else { fail invalid_type(at_field(path, "reasoning_content"), "must be a string") }
+                    if rc.len() > limits.max_message_bytes { fail invalid_value(at_field(path, "reasoning_content"), "too long") }
+                    reasoning_content = .Some(rc.clone())
+                }
+            } else if key == "tool_calls" {
+                if !value.is_null() {
+                    if !value.is_array() { fail invalid_type(at_field(path, "tool_calls"), "must be an array") }
+                    tool_calls_json = .Some(doc_to_json(value))
+                }
+            } else if key == "tool_call_id" {
+                if !value.is_null() {
+                    let .Some(tid) = value.as_str() else { fail invalid_type(at_field(path, "tool_call_id"), "must be a string") }
+                    tool_call_id = .Some(tid.clone())
+                }
+            } else if key == "name" {
+                if !value.is_null() {
+                    let .Some(nm) = value.as_str() else { fail invalid_type(at_field(path, "name"), "must be a string") }
+                    name = .Some(nm.clone())
+                }
+            } else {
+                let bad = at_field(path, safe_key(key))
+                fail unknown_parameter(bad)
+            }
+        }
+        if !role_seen {
+            fail missing_parameter(at_field(path, "role"))
+        }
+        let role_value = match role {
+            .Some(r) => r,
+            .None => fail missing_parameter(at_field(path, "role")),
+        }
+        if !image_urls.is_empty() && role_value != Role.User {
+            fail invalid_value(at_field(path, "content"), "only user messages may contain images")
+        }
+        if role_value != Role.Assistant && (reasoning_content is .Some(_) || tool_calls_json is .Some(_)) {
+            fail invalid_value(path, "reasoning_content and tool_calls require the assistant role")
+        }
+        if role_value is Role.Tool {
+            if !content_seen { fail missing_parameter(at_field(path, "content")) }
+            if content_is_null { fail invalid_type(at_field(path, "content"), "must be a string or an array of text parts") }
+            if tool_call_id is .None && name is .None { fail missing_parameter(at_field(path, "tool_call_id")) }
+        } else if role_value is Role.Assistant && tool_calls_json is .Some(_) {
+            // assistant tool-call turns may omit content or pass null
+        } else {
+            if !content_seen { fail missing_parameter(at_field(path, "content")) }
+            if content_is_null { fail invalid_type(at_field(path, "content"), "must be a string or an array of text parts") }
+            if content.is_empty() && image_urls.is_empty() && reasoning_content is .None {
+                fail invalid_value(at_field(path, "content"), "must not be empty")
+            }
+            if name is .Some(_) { fail unknown_parameter(at_field(path, "name")) }
+        }
+        out.push(Message { role: role_value, content, image_urls, image_offsets, reasoning_content, tool_calls_json, tool_call_id, name })
+        index += 1
+    }
+    out
+}
+
+priv fn parse_content_with_images(
+    node: std.json.DocNode,
+    path: str,
+    limits: Limits,
+    mut offsets: Vec<u64>,
+) -> (str, Vec<str>) fails { Error } {
+    if node.is_str() {
+        let text = match node.as_str() {
+            .Some(v) => v,
+            .None => fail invalid_type(path, "must be a string or an array of content parts"),
+        }
+        if text.len() == 0 {
+            fail invalid_value(path, "must not be empty")
+        }
+        if text.len() > limits.max_message_bytes {
+            fail invalid_value(path, "exceeds the configured message byte limit")
+        }
+        return (text, [])
+    }
+    if !node.is_array() {
+        fail invalid_type(path, "must be a string or an array of content parts")
+    }
+    let count = node.len()
+    if count == 0 {
+        fail invalid_value(path, "must not be empty")
+    }
+    if count > limits.max_content_parts {
+        fail invalid_value(path, "contains more content parts than the configured limit")
+    }
+    let out = ""
+    let imgs: Vec<str> = []
+    let total: u64 = 0
+    let elems = node.elems()
+    let index: u64 = 0
+    loop {
+        let part = elems.next(node) ?? break
+        let part_path = indexed_path(path, index)
+        if !part.is_object() {
+            fail invalid_type(part_path, "must be an object")
+        }
+        let type_seen = false
+        let text_seen = false
+        let img_seen = false
+        let part_type = ""
+        let part_text = ""
+        let part_img = ""
+        let fields = part.fields()
+        loop {
+            let field = fields.next(part) ?? break
+            let key = field.key_str()
+            let value = field.value
+            if key == "type" {
+                if type_seen { fail duplicate_parameter(at_field(part_path, "type")) }
+                type_seen = true
+                let p = at_field(part_path, "type")
+                let .Some(v) = value.as_str() else { fail invalid_type(p, "must be a string") }
+                part_type = v
+            } else if key == "text" {
+                if text_seen { fail duplicate_parameter(at_field(part_path, "text")) }
+                text_seen = true
+                let p = at_field(part_path, "text")
+                let .Some(v) = value.as_str() else { fail invalid_type(p, "must be a string") }
+                part_text = v
+            } else if key == "image_url" {
+                if img_seen { fail duplicate_parameter(at_field(part_path, "image_url")) }
+                img_seen = true
+                let p = at_field(part_path, "image_url")
+                if value.is_str() {
+                    part_img = value.as_str() ?? ""
+                } else if value.is_object() {
+                    let iuf = value.fields()
+                    loop {
+                        let f2 = iuf.next(value) ?? break
+                        if f2.key_str() == "url" { part_img = f2.value.as_str() ?? "" }
+                    }
+                } else {
+                    fail invalid_type(p, "must be an object with url or a string")
+                }
+            } else {
+                let bad = at_field(part_path, safe_key(key))
+                fail unknown_parameter(bad)
+            }
+        }
+        if !type_seen { fail missing_parameter(at_field(part_path, "type")) }
+        if part_type == "text" {
+            if img_seen { fail unknown_parameter(at_field(part_path, "image_url")) }
+            if !text_seen { fail missing_parameter(at_field(part_path, "text")) }
+            if part_text.len() == 0 { fail invalid_value(at_field(part_path, "text"), "must not be empty") }
+            total = std.u64.saturating_add(total, part_text.len())
+            if total > limits.max_message_bytes { fail invalid_value(path, "exceeds the configured message byte limit") }
+            out.push(part_text)
+        } else if part_type == "image_url" {
+            if text_seen { fail unknown_parameter(at_field(part_path, "text")) }
+            if !img_seen || !part_img.starts_with("data:image/") {
+                fail invalid_value(at_field(part_path, "image_url"), "image_url requires a base64 data:image/ URL")
+            }
+            if imgs.len() >= 8u64 {
+                fail invalid_value(path, "at most 8 images are allowed per message")
+            }
+            offsets.push(out.len())
+            imgs.push(part_img)
+        } else {
+            fail invalid_value(at_field(part_path, "type"), "content part type must be \"text\" or \"image_url\"")
+        }
+        index += 1
+    }
+    (out, imgs)
+}
+
+priv fn parse_model(node: std.json.DocNode, limits: Limits) -> str fails { Error } {
+    if !node.is_str() {
+        fail invalid_type("model", "must be a string")
+    }
+    let s = match node.as_str() {
+        .Some(v) => v,
+        .None => fail invalid_type("model", "must be a string"),
+    }
+    if s.len() == 0 {
+        fail invalid_value("model", "must not be empty")
+    }
+    if s.len() > limits.max_model_bytes {
+        fail invalid_value("model", "exceeds the configured model length limit")
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b <= 0x20 || b == 0x7f {
+            fail invalid_value("model", "must not contain whitespace or control characters")
+        }
+    }
+    s
+}
+
+priv fn parse_stream_options(node: std.json.DocNode) -> bool fails { Error } {
+    if !node.is_object() {
+        fail invalid_type("stream_options", "must be an object")
+    }
+    let include_usage = false
+    let seen = false
+    let fields = node.fields()
+    loop {
+        let field = fields.next(node) ?? break
+        let key = field.key_str()
+        if key == "include_usage" {
+            if seen {
+                fail duplicate_parameter("stream_options.include_usage")
+            }
+            seen = true
+            include_usage = parse_bool(field.value, "stream_options.include_usage")?
+        } else {
+            let mut_path = "stream_options."
+            mut_path.push(safe_key(key))
+            fail unknown_parameter(mut_path)
+        }
+    }
+    include_usage
+}
+
+priv fn parse_stop(node: std.json.DocNode, limits: Limits) -> Vec<str> fails { Error } {
+    let out: Vec<str> = []
+    if node.is_str() {
+        let s = match node.as_str() {
+            .Some(v) => v,
+            .None => fail invalid_type("stop", "must be a string or an array of strings"),
+        }
+        if s.len() == 0 {
+            fail invalid_value("stop", "stop sequences must not be empty")
+        }
+        if s.len() > limits.max_stop_bytes {
+            fail invalid_value("stop", "exceeds the configured stop sequence byte limit")
+        }
+        out.push(s)
+        return out
+    }
+    if !node.is_array() {
+        fail invalid_type("stop", "must be a string or an array of strings")
+    }
+    let count = node.len()
+    if count > limits.max_stop_sequences {
+        fail invalid_value("stop", "contains more stop sequences than the configured limit")
+    }
+    let elems = node.elems()
+    let index: u64 = 0
+    loop {
+        let item = elems.next(node) ?? break
+        let path = indexed_path("stop", index)
+        if !item.is_str() {
+            fail invalid_type(path, "must be a string")
+        }
+        let s = match item.as_str() {
+            .Some(v) => v,
+            .None => fail invalid_type(path, "must be a string"),
+        }
+        if s.len() == 0 {
+            fail invalid_value(path, "stop sequences must not be empty")
+        }
+        if s.len() > limits.max_stop_bytes {
+            fail invalid_value(path, "exceeds the configured stop sequence byte limit")
+        }
+        out.push(s)
+        index += 1
+    }
+    out
+}
+
+priv fn parse_user(node: std.json.DocNode, limits: Limits) -> str fails { Error } {
+    if !node.is_str() {
+        fail invalid_type("user", "must be a string")
+    }
+    let s = match node.as_str() {
+        .Some(v) => v,
+        .None => fail invalid_type("user", "must be a string"),
+    }
+    if s.len() == 0 {
+        fail invalid_value("user", "must not be empty")
+    }
+    if s.len() > limits.max_user_bytes {
+        fail invalid_value("user", "exceeds the configured user length limit")
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 0x20 || b == 0x7f {
+            fail invalid_value("user", "must not contain control characters")
+        }
+    }
+    s
+}
+
+priv fn parse_seed(node: std.json.DocNode) -> i64 fails { Error } {
+    if !node.is_number() {
+        fail invalid_type("seed", "must be an integer")
+    }
+    if node.as_i64() is .Some(v) { return v }
+    if node.as_u64() is .Some(v) {
+        // Preserve the full unsigned bit pattern in the signed request API.
+        if v <= 9223372036854775807u64 { return v.to_i64() }
+        return -1i64 - (18446744073709551615u64 - v).to_i64()
+    }
+    fail invalid_type("seed", "must be a 64-bit integer")
+}
+
+priv fn parse_bool(node: std.json.DocNode, path: str) -> bool fails { Error } {
+    match node.as_bool() {
+        .Some(v) => v,
+        .None => fail invalid_type(path, "must be a boolean"),
+    }
+}
+
+priv fn parse_uint(
+    node: std.json.DocNode,
+    path: str,
+    min: u64,
+    max: u64,
+) -> u64 fails { Error } {
+    if !node.is_number() {
+        fail invalid_type(path, "must be an integer")
+    }
+    let value = match node.as_u64() {
+        .Some(v) => v,
+        .None => fail invalid_value(path, "must be a non-negative integer"),
+    }
+    if value < min || value > max {
+        let msg = path.clone()
+        msg.push(" must be between ")
+        std.text.push_u64(mut msg, min)
+        msg.push(" and ")
+        std.text.push_u64(mut msg, max)
+        fail invalid_value(path, msg)
+    }
+    value
+}
+
+priv fn parse_number(node: std.json.DocNode, path: str) -> f64 fails { Error } {
+    if !node.is_number() {
+        fail invalid_type(path, "must be a number")
+    }
+    let value = match node.as_f64() {
+        .Some(v) => v,
+        .None => fail invalid_value(path, "must be a finite number"),
+    }
+    if !std.f64.is_finite(value) {
+        fail invalid_value(path, "must be a finite number")
+    }
+    value
+}
+
+priv fn indexed_path(base: str, index: u64) -> str {
+    let out = base.clone()
+    out.push("[")
+    std.text.push_u64(mut out, index)
+    out.push("]")
+    out
+}
+
+priv fn at_field(base: str, field: str) -> str {
+    let out = base.clone()
+    out.push(".")
+    out.push(field)
+    out
+}
+
+priv fn safe_key(key: str) -> str {
+    if key.len() <= 64 {
+        key.clone()
+    } else {
+        "<key>"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Error helpers
+
+priv fn invalid(move code: str, move param: Option<str>, move message: str) -> Error {
+    Error {
+        message,
+        status: 400,
+        kind: "invalid_request_error",
+        code,
+        param,
+    }
+}
+
+priv fn invalid_json(move message: str) -> Error {
+    invalid("invalid_json", .None, message)
+}
+
+priv fn duplicate_parameter(path: str) -> Error {
+    let msg = "Duplicate parameter: "
+    msg.push(path)
+    invalid("duplicate_parameter", .Some(path.clone()), msg)
+}
+
+priv fn unsupported_feature(path: str, move message: str) -> Error {
+    Error {
+        message,
+        status: 400,
+        kind: "invalid_request_error",
+        code: "unsupported_feature",
+        param: .Some(path.clone()),
+    }
+}
+
+priv fn unknown_parameter(path: str) -> Error {
+    let msg = "Unknown parameter: "
+    msg.push(path)
+    invalid("unknown_parameter", .Some(path.clone()), msg)
+}
+
+priv fn missing_parameter(path: str) -> Error {
+    let msg = "Missing required parameter: "
+    msg.push(path)
+    invalid("missing_required_parameter", .Some(path.clone()), msg)
+}
+
+priv fn invalid_type(path: str, expected: str) -> Error {
+    let msg = path.clone()
+    msg.push(" ")
+    msg.push(expected)
+    invalid("invalid_type", .Some(path.clone()), msg)
+}
+
+priv fn invalid_value(path: str, reason: str) -> Error {
+    let msg = path.clone()
+    msg.push(" ")
+    msg.push(reason)
+    invalid("invalid_value", .Some(path.clone()), msg)
+}
+
+priv fn body_too_large(limit: u64) -> Error {
+    let msg = "Request body exceeds the limit of "
+    std.text.push_u64(mut msg, limit)
+    msg.push(" bytes")
+    Error {
+        message: msg,
+        status: 413,
+        kind: "invalid_request_error",
+        code: "request_too_large",
+        param: .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// JSON output helpers. Output goes through std.json for string escaping.
+
+priv fn push_json_string(mut out: str, s: str) {
+    out.push(std.json.encode(s.clone()))
+}
+
+priv fn push_json_u64(mut out: str, n: u64) {
+    out.push(std.json.encode(n))
+}
+
+priv fn push_usage(mut out: str, usage: Usage) {
+    out.push("{\"prompt_tokens\":")
+    push_json_u64(mut out, usage.prompt_tokens)
+    out.push(",\"completion_tokens\":")
+    push_json_u64(mut out, usage.completion_tokens)
+    out.push(",\"total_tokens\":")
+    push_json_u64(mut out, usage.total_tokens)
+    out.push(",\"prompt_tokens_details\":{\"cached_tokens\":")
+    push_json_u64(mut out, usage.cached_prompt_tokens)
+    out.push("}}")
+}

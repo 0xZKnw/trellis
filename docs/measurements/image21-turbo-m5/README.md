@@ -140,7 +140,7 @@ CrossHair 0.0.114 explored the production Python wrapper with a modeled
 allocator, an integer previous limit and a decoder that can return or raise.
 It confirmed the restoration contract and found a counterexample when restoration
 was removed. The actual Metal allocator and its concurrency are outside that
-model. [Restoration contract](check_restore.py).
+model. [Restoration contract](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/docs/measurements/image21-turbo-m5/check_restore.py).
 
 ## Packaged worker and Studio gallery
 

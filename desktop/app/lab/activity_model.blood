@@ -1,0 +1,391 @@
+/// Activity support model: memory pressure (sysctl), Battery plan / Reduce,
+/// CPU calibration state machine, allow-listed diagnostic report and notifications.
+namespace trellis
+
+pub const BLOOD_COMPILER_VERSION: str = "0.0.23"
+pub const ACT_CALIB_ROWS: u64 = 4u64
+
+pub struct ActPlan {
+    pub limit: u64 = 0u64
+    pub mtp: bool = false
+}
+
+pub struct ActDiagnosis {
+    pub kind: str = "unknown"
+    pub message: str = ""
+}
+
+pub struct CalibRow {
+    pub depth: i64 = 0i64
+    pub tok_s: f64 = 0.0
+}
+
+// ---------------------------------------------------------------------------
+// Memory pressure (kern.memorystatus_vm_pressure_level)
+// ---------------------------------------------------------------------------
+
+/// Darwin pressure level: 1 normal, 2 warning, 4 critical; anything above 1 is
+/// treated as pressure (Rune profiles::under_pressure).
+pub fn act_pressure_from_level(level: i64) -> bool {
+    level > 1i64
+}
+
+/// Parses sysctl -n output ("1\n", " 2 ") or a key/value line; invalid text is
+/// treated as normal rather than inventing pressure.
+pub fn act_parse_pressure(text: str) -> bool {
+    let t = text.trim()
+    if t.is_empty() { return false }
+    let cut_a = t.rfind(":") ?? std.u64.MAX
+    let cut_b = t.rfind("=") ?? std.u64.MAX
+    let cut = if cut_a < cut_b { cut_a } else { cut_b }
+    let raw = if cut != std.u64.MAX && cut + 1u64 < t.len() { t[cut + 1u64..t.len()].trim() } else { t }
+    let n = std.num.parse_u64(raw) ?? 0u64
+    if n == 0u64 { return false }
+    act_pressure_from_level(n.to_i64())
+}
+
+pub fn act_read_pressure() -> bool needs { std.sys.Process } {
+    let args: Vec<str> = ["-n".clone(), "kern.memorystatus_vm_pressure_level".clone()]
+    if lab_run_capture("/usr/sbin/sysctl", args) is .Some(text) {
+        return act_parse_pressure(text)
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Battery plan and Reduce
+// ---------------------------------------------------------------------------
+
+fn act_min(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+
+pub fn act_goal_target(goal: str) -> u64 {
+    if goal == "battery" { return 4096u64 }
+    if goal == "balanced" { return 8192u64 }
+    if goal == "performance" { return 32768u64 }
+    0u64
+}
+
+/// Pure guidance::plan equivalent. Never shrinks below 512 or under the used
+/// context; returns None when no useful plan exists.
+pub fn act_plan(goal: str, ram_gib: u64, pressure: bool, ceiling: u64, used: u64, builtin_mtp: bool) -> Option<ActPlan> {
+    if ram_gib == 0u64 { return .None }
+    let target = act_goal_target(goal)
+    if target == 0u64 { return .None }
+    let cap = if pressure || ram_gib < 12u64 {
+        4096u64
+    } else if ram_gib < 24u64 {
+        8192u64
+    } else {
+        32768u64
+    }
+    let limit = act_min(act_min(target, cap), ceiling)
+    if limit < 512u64 || used >= limit { return .None }
+    let mtp = builtin_mtp && !pressure && goal != "battery"
+    .Some(ActPlan { limit, mtp })
+}
+
+fn act_ram_gib(s: App) -> u64 {
+    s.memory_total_bytes >> 30u64
+}
+
+fn act_current_context(s: App) -> u64 {
+    if s.context_limit > 0u64 { s.context_limit } else { s.prefs.context }
+}
+
+/// Battery reduction target for the Reduce button, or None when blocked.
+pub fn act_reduction(s: App) -> Option<u64> {
+    if !s.ready { return .None }
+    if s.busy || s.serving || s.calib_running || s.compare.running { return .None }
+    let ram = act_ram_gib(s)
+    if ram == 0u64 { return .None }
+    let ceiling = context_ceiling(s)
+    let current = act_current_context(s)
+    let .Some(plan) = act_plan("battery", ram, s.memory_pressure, ceiling, s.context_used, false) else { return .None }
+    if plan.limit >= 512u64 && plan.limit < current && s.context_used < plan.limit { .Some(plan.limit) } else { .None }
+}
+
+/// Applies the Battery plan: reload target context, memory saver and 1 min
+/// idle unload. Refused while blocked or when no reduction is available.
+pub fn act_apply_battery(mut s: App) -> bool {
+    let .Some(limit) = act_reduction(s) else { return false }
+    s.prefs.context = limit
+    s.prefs.memory_saver = true
+    s.prefs.idle_unload = "1m"
+    s.mtp_wanted = false
+    remember_model_tuning(mut s)
+    s.memory_saver = true
+    s.idle_unload_min = 1u64
+    s.dirty = true
+    s.error = ""
+    true
+}
+
+pub fn act_battery_detail(s: App, limit: u64, fr: bool) -> str {
+    if fr {
+        "Batterie · recharger avec un contexte de ${limit} · Économiseur activé · déchargement après 1 min".clone()
+    } else {
+        "Battery · reload with context ${limit} · Memory saver on · unload after 1 min".clone()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Diagnostic: fixed categories + allow-listed technical report
+// ---------------------------------------------------------------------------
+
+pub fn act_diagnosis(error: str, fr: bool) -> ActDiagnosis {
+    let lower = popup_fold(error)
+    if lower.contains("no space") || lower.contains("disk full") || lower.contains("enospc") || lower.contains("espace disque") {
+        return ActDiagnosis {
+            kind: "disk"
+            message: if fr {
+                "Disque plein. Vérifiez les téléchargements partiels dans Stockage.".clone()
+            } else {
+                "Disk full. Review partial downloads in Storage.".clone()
+            }
+        }
+    }
+    if lower.contains("out of memory") || lower.contains("allocat") || lower.contains("memory pressure") || lower.contains("memoire")
+        || lower.contains("insufficient memory") || lower.contains("working set") {
+        return ActDiagnosis {
+            kind: "memory"
+            message: if fr {
+                "Mémoire insuffisante. Réduisez le contexte ou choisissez une variante plus légère.".clone()
+            } else {
+                "Low memory. Reduce context or choose a smaller variant.".clone()
+            }
+        }
+    }
+    if lower.contains("checksum") || lower.contains("digest") || lower.contains("sha256") || lower.contains("truncated") || lower.contains("corrupt") {
+        return ActDiagnosis {
+            kind: "integrity"
+            message: if fr {
+                "Poids incomplets ou altérés. Vérifiez les fichiers de la révision avant de réessayer.".clone()
+            } else {
+                "Incomplete or damaged weights. Check the revision files before retrying.".clone()
+            }
+        }
+    }
+    if lower.contains("unsupported") || lower.contains("not supported") || lower.contains("incompatible") || lower.contains("unknown architecture")
+        || lower.contains("non pris en charge") {
+        return ActDiagnosis {
+            kind: "format"
+            message: if fr {
+                "Format non pris en charge. Vérifiez la famille et la quantification dans Modèles.".clone()
+            } else {
+                "Unsupported format. Check family and quantization in Models.".clone()
+            }
+        }
+    }
+    if lower.contains("tokenizer") || lower.contains("chat_template") {
+        return ActDiagnosis {
+            kind: "tokenizer"
+            message: if fr {
+                "Vérifiez le tokenizer et le modèle de conversation de cette révision.".clone()
+            } else {
+                "Check the tokenizer and chat template for this revision.".clone()
+            }
+        }
+    }
+    if lower.contains("missing") || lower.contains("not found") || lower.contains("no such file") || lower.contains("introuvable") {
+        return ActDiagnosis {
+            kind: "missing"
+            message: if fr {
+                "Fichiers manquants. Vérifiez le dossier ou reprenez le téléchargement.".clone()
+            } else {
+                "Missing files. Check the folder or resume the download.".clone()
+            }
+        }
+    }
+    if lower.contains("timed out") || lower.contains("timeout") || lower.contains("delai") {
+        return ActDiagnosis {
+            kind: "timeout"
+            message: if fr {
+                "Délai dépassé. Fermez les tâches lourdes puis rechargez le modèle.".clone()
+            } else {
+                "Timed out. Close demanding tasks and reload the model.".clone()
+            }
+        }
+    }
+    ActDiagnosis {
+        kind: "unknown"
+        message: if fr {
+            "Chargement interrompu. Consultez le diagnostic et vérifiez le modèle sélectionné.".clone()
+        } else {
+            "Loading failed. Review diagnostics and check the selected model.".clone()
+        }
+    }
+}
+
+fn act_engine_name(s: App) -> str {
+    if s.busy { return "generating".clone() }
+    if s.ready { return "ready".clone() }
+    "idle".clone()
+}
+
+/// Technical report constructed only from an allow-list of booleans, enums and
+/// numbers. It never copies errors, paths, task text, model names or prompts.
+pub fn act_diagnostic(s: App) -> str {
+    let w = std.json.Writer.with_capacity(512u64)
+    w.begin_object()
+    w.field_str("version", UPDATER_CURRENT_VERSION)
+    w.field_str("blood_version", BLOOD_COMPILER_VERSION)
+    w.field_str("platform", "macos")
+    w.field_u64("ram_gib", act_ram_gib(s))
+    w.field_bool("memory_pressure", s.memory_pressure)
+    w.field_str("engine", act_engine_name(s))
+    if s.error.is_empty() {
+        w.field_null("load_issue")
+    } else {
+        w.field_str("load_issue", act_diagnosis(s.error, true).kind.clone())
+    }
+    w.field_u64("context_limit", s.context_limit)
+    w.field_u64("context_used", s.context_used)
+    w.field_bool("generating", s.busy)
+    w.field_bool("dflash", s.prefs.dflash)
+    w.field_bool("memory_saver", s.prefs.memory_saver)
+    w.field_str("calibration", if s.calib_running { "running".clone() } else if s.calib_best >= 0i64 { "complete".clone() } else { "idle".clone() })
+    w.field_i64("calibration_best", s.calib_best)
+    w.field_bool("notification", s.prefs.notify)
+    w.field_bool("dirty", s.dirty)
+    w.field_bool("warning", !s.error.is_empty() || !s.status.is_empty())
+    w.end_object()
+    w.finish()
+}
+
+// ---------------------------------------------------------------------------
+// Calibration state machine (pure CPU; engine measurements injected)
+// ---------------------------------------------------------------------------
+
+fn act_calib_score(r: CalibRow) -> u64 {
+    if !r.tok_s.is_finite() || r.tok_s <= 0.0 { return 0u64 }
+    let scaled = r.tok_s * 1000.0
+    if !scaled.is_finite() || scaled >= 1.0e15 { return 0u64 }
+    let n = scaled.to_u64()
+    if n == 0u64 { 1u64 } else { n }
+}
+
+/// Require one valid measure per mode, and a gain strictly above 3%.
+fn calibration_winner(rows: Vec<CalibRow>, count: u64) -> i64 {
+    if rows.len() != count || count < 2u64 || count > DFLASH_WIDTH_LIMIT + 1u64 { return -1i64 }
+    let scores = Vec.filled<u64>(count, 0u64)
+    for row in rows {
+        if row.depth < 0i64 || row.depth.to_u64() >= count { return -1i64 }
+        let d = row.depth.to_u64()
+        if scores[d] != 0u64 { return -1i64 }
+        let score = act_calib_score(row)
+        if score == 0u64 { return -1i64 }
+        scores[d] = score
+    }
+    let best = 0u64
+    for d in 1..count {
+        if scores[d] > scores[best] && scores[d] * 100u64 > scores[0] * 103u64 { best = d }
+    }
+    best.to_i64()
+}
+
+pub fn act_calibration_winner(rows: Vec<CalibRow>) -> i64 {
+    calibration_winner(rows, ACT_CALIB_ROWS)
+}
+
+pub fn act_calibration_can_start(s: App) -> bool {
+    s.ready && !s.busy && !s.serving && !s.calib_running
+}
+
+pub fn act_calibration_begin(mut s: App) -> bool {
+    if !act_calibration_can_start(s) { return false }
+    s.calib_running = true
+    s.calib_progress = 0.0
+    s.calib_rows.clear()
+    s.calib_best = -1i64
+    s.calib_error = "".clone()
+    true
+}
+
+pub fn act_calibration_record(mut s: App, depth: i64, tok_s: f64) -> bool {
+    if !s.calib_running { return false }
+    if depth < 0i64 || depth >= calibration_count(s).to_i64() || !tok_s.is_finite() || tok_s <= 0.0 { return false }
+    s.calib_rows.push(CalibRow { depth, tok_s })
+    let total = s.calib_rows.len().to_f64() / calibration_count(s).to_f64()
+    s.calib_progress = if total > 1.0 { 1.0 } else { total }
+    true
+}
+
+pub fn act_calibration_finish(mut s: App) -> i64 {
+    if !s.calib_running { return -1i64 }
+    s.calib_running = false
+    s.calib_progress = 1.0
+    let best = calibration_winner(s.calib_rows, calibration_count(s))
+    s.calib_best = best
+    if best < 0i64 {
+        s.calib_error = tr(s, "Mesures de calibration incomplètes.",
+            "Incomplete calibration measurements.")
+    } else {
+        s.calib_error = "".clone()
+    }
+    best
+}
+
+pub fn act_calibration_cancel(mut s: App) {
+    if !s.calib_running { return }
+    s.calib_running = false
+    s.calib_progress = 0.0
+    s.calib_error = tr(s, "Calibration annulée.", "Calibration cancelled.")
+}
+
+pub fn act_calibration_percent(progress: f64) -> u64 {
+    if !progress.is_finite() || progress <= 0.0 { return 0u64 }
+    if progress >= 1.0 { return 100u64 }
+    (progress * 100.0 + 0.5).to_u64()
+}
+
+// ---------------------------------------------------------------------------
+// Reducer keys
+// ---------------------------------------------------------------------------
+
+pub fn activity_apply_set(mut s: App, key: str, value: str) -> bool {
+    if key == "activity_reduce" {
+        act_apply_battery(mut s)
+        return true
+    }
+    if key == "activity_pressure_refresh" { return true }
+    if key == "activity_pressure" {
+        if value == "true" { s.memory_pressure = true }
+        else if value == "false" { s.memory_pressure = false }
+        return true
+    }
+    if key == "activity_calib_start" {
+        act_calibration_begin(mut s)
+        return true
+    }
+    if key == "activity_calib_cancel" {
+        act_calibration_cancel(mut s)
+        return true
+    }
+    if key == "activity_calib_finish" {
+        act_calibration_finish(mut s)
+        return true
+    }
+    if key == "activity_calib_reset" {
+        if !s.calib_running {
+            s.calib_rows.clear()
+            s.calib_best = -1i64
+            s.calib_progress = 0.0
+            s.calib_error = "".clone()
+        }
+        return true
+    }
+    if key == "activity_copy" {
+        s.diag_copied = true
+        return true
+    }
+    if key.starts_with("activity_") { return true }
+    false
+}
+
+pub fn act_notify_status(s: App, fr: bool) -> str {
+    if s.prefs.notify {
+        if fr { "Activées · fin de tâche en arrière-plan".clone() } else { "On · task completion in the background".clone() }
+    } else {
+        if fr { "Désactivées".clone() } else { "Off".clone() }
+    }
+}

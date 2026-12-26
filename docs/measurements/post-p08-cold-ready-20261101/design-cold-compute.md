@@ -21,25 +21,25 @@ non masqué vers le chemin resident masqué. Elle n'est pas le premier choix.
 
 ## Chemin réellement exécuté
 
-- [ssd_moe.rs:968](../../../native/src/ssd_moe.rs#L968) : `jobs` contient une
+- [ssd_moe.rs:968](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/native/src/ssd_moe.rs#L968) : `jobs` contient une
   seule lecture par slot Cold manquant, mais `cold` contient **les occurrences**
   de routes en ordre token puis rang Top10. Les hits arrivés via un préfetch
   depuis le snapshot initial peuvent rester dans `cold` sans être dans `jobs`.
-- [ssd_moe.rs:986](../../../native/src/ssd_moe.rs#L986) : `fill_many` attend
+- [ssd_moe.rs:986](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/native/src/ssd_moe.rs#L986) : `fill_many` attend
   actuellement toutes les lectures avant `fill.commit()` et le calcul Cold.
   Une première cohorte prête est donc inutilisée pendant la fin du lot.
-- [ssd_moe.rs:1016](../../../native/src/ssd_moe.rs#L1016) : `routed_x.take`
+- [ssd_moe.rs:1016](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/native/src/ssd_moe.rs#L1016) : `routed_x.take`
   sélectionne les activations de chaque occurrence, puis `calculate` réutilise
   les banques slot-major. En présence de Hot, un concat + take rétablit les
   contributions canoniques. Avec GPU Hot, son output garde toutes les lignes
   originales, même les lignes masquées ; son offset est `ids.len()`, pas le
   nombre de hits.
-- [ssd_moe.rs:1071](../../../native/src/ssd_moe.rs#L1071) : une conversion vers
+- [ssd_moe.rs:1071](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/native/src/ssd_moe.rs#L1071) : une conversion vers
   `x.dtype()`, une multiplication avec les poids canoniques, puis **une seule**
   somme de `[tokens,10,2560]` sur l'axe Top10. La contribution shared est ajoutée
   après cette somme. Garder cet ordre exactement.
 
-`calculate_slots` ([ssd_moe.rs:348](../../../native/src/ssd_moe.rs#L348)) :
+`calculate_slots` ([ssd_moe.rs:348](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/native/src/ssd_moe.rs#L348)) :
 entrée `[n,2560]` F16, deux projections gate/up `[2n,2560]→[2n,640]`, SwiGLU
 puis down `[n,640]→[n,2560]`. Chaque route utilise les scales de son slot ;
 les activations et sorties de ce parcours restent F16. Le cast F16/F32 final
@@ -47,16 +47,16 @@ et les poids du routeur sont appliqués seulement à l'assemblage stock.
 
 ## Ce qui change et ce qui ne change pas avec n
 
-[linear.rs:1492](../../../native/src/linear.rs#L1492) sélectionne les splits
+[linear.rs:1492](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/native/src/linear.rs#L1492) sélectionne les splits
 slot-major par les dimensions internes, pas par `local_tiles` :
 `reference_splits(160,40)=1` en gate/up et `reference_splits(40,160)=1` en down.
-Le prédicat de [flash_support.rs:286](../../../native/src/flash_support.rs#L286)
+Le prédicat de [flash_support.rs:286](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/native/src/flash_support.rs#L286)
 ne double les splits que si `input_tiles/(2*splits)>=128`, faux dans les deux cas.
 Slot-major force NT1 et SG4, même sur M5. La branche NT4 liée à `rows>=64` n'est
 pas sélectionnée. Il n'y a pas de bascule vers TensorOps/GEMM dans cette fonction.
 
 Le kernel de référence conserve l'ordre FMA/réduction par ligne
-([_qmv_mapped_tile_kernel.metal](../../../native/shaders/_qmv_mapped_tile_kernel.metal)).
+([_qmv_mapped_tile_kernel.metal](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/native/shaders/_qmv_mapped_tile_kernel.metal)).
 Les transformations Hadamard portent sur des groupes de128 valeurs de chaque
 ligne. Compacter les routes ne demande pas de changer leurs calculs internes.
 
@@ -119,8 +119,8 @@ zéro/non-finis et conserve le chemin de réduction canonique.
 `ExpertSlots::residents` sait construire un vecteur de slots masqué, et
 `gather_scales` met les scales absents à0. Le kernel sort avant les lectures du
 trellis pour un slot `u32::MAX`/hors capacité
-([linear.rs:1318](../../../native/src/linear.rs#L1318),
-[_qmv_mapped_tile_kernel.metal:107](../../../native/shaders/_qmv_mapped_tile_kernel.metal#L107)).
+([linear.rs:1318](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/native/src/linear.rs#L1318),
+[_qmv_mapped_tile_kernel.metal:107](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/native/shaders/_qmv_mapped_tile_kernel.metal#L107)).
 On pourrait produire W1 et W2 sur toutes les `10B` lignes, avec deux maps
 immuables prêtes/non prêtes, puis sélectionner la source correcte par ligne.
 

@@ -2,7 +2,7 @@
 
 ## Ce que mesure le compteur de Trellis
 
-Le tour observé dans Trellis Desktop 3.0.4 b140 a produit 1 101 tokens sur trois appels du moteur 3.0.0. [Rune](../../../apps/MLXL3Rune/src/pi.rs) additionne les durées de décodage et divise le nombre d’intervalles par cette somme. Le premier token de chaque appel est imputé au préremplissage. Le résultat est **13,99 tok/s**, soit 71,5 ms par intervalle. Atteindre 25 tok/s demande de descendre à 40 ms. Les résultats d’outils grossissent le contexte du dernier appel.
+Le tour observé dans Trellis Desktop 3.0.4 b140 a produit 1 101 tokens sur trois appels du moteur 3.0.0. [Rune](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/apps/MLXL3Rune/src/pi.rs) additionne les durées de décodage et divise le nombre d’intervalles par cette somme. Le premier token de chaque appel est imputé au préremplissage. Le résultat est **13,99 tok/s**, soit 71,5 ms par intervalle. Atteindre 25 tok/s demande de descendre à 40 ms. Les résultats d’outils grossissent le contexte du dernier appel.
 
 | Appel | Entrée | Repris | À traiter | Sortie |
 |---|---:|---:|---:|---:|
@@ -72,7 +72,7 @@ Le dernier appel lit environ 64,71 Mo par fragment intérieur sur A3 et 63,71 su
 
 ## Parcours Agent avec les outils de l’app
 
-Le [test de Rune](../../../apps/MLXL3Rune/src/pi_tests.rs#L666) utilise le composant pi de Trellis Desktop 3.0.4 installé et lance le serveur et son bridge. Les cinq messages passent par l’état de l’app, sans intervention dans la fenêtre de l’utilisateur. Le test vérifie les événements, la lecture de code.txt, le remplacement de CEDAR par PINE, le contenu final, la désactivation de la réflexion sur le dernier tour, le contexte de 131 072 et MTP inactif. Il impose la température zéro. Le préfiltre min-p de B ne s’applique donc pas ici. Le dernier tour produit un seul token et ne fournit aucun intervalle de décodage.
+Le [test de Rune](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/apps/MLXL3Rune/src/pi_tests.rs#L666) utilise le composant pi de Trellis Desktop 3.0.4 installé et lance le serveur et son bridge. Les cinq messages passent par l’état de l’app, sans intervention dans la fenêtre de l’utilisateur. Le test vérifie les événements, la lecture de code.txt, le remplacement de CEDAR par PINE, le contenu final, la désactivation de la réflexion sur le dernier tour, le contexte de 131 072 et MTP inactif. Il impose la température zéro. Le préfiltre min-p de B ne s’applique donc pas ici. Le dernier tour produit un seul token et ne fournit aucun intervalle de décodage.
 
 Le test initial `pi::tests::packaged_nano_agent_uses_tools --exact --ignored --test-threads=1 --nocapture` réussit avec A puis C, un test par configuration, 410 autres filtrés à chaque invocation. Les dossiers comportent un UUID. Dès le premier prompt, les comptes diffèrent (2 158 et 2 157 tokens). Les sorties comptent respectivement 124/294/80/159/1 et 124/204/95/180/1 tokens. La lecture et la modification réussissent, mais la comparaison directe de vitesse est écartée. Les traces Aui et Cui restent distinctes des essais suivants.
 
@@ -102,7 +102,7 @@ Au retour, les quatre tours mesurables donnent 20,36 / 21,70 / 19,93 / 19,57 tok
 
 ## Essai local et décision
 
-Le lanceur local `build/ar25-1218/Trellis AR.command` utilise le [sélecteur de moteur de Rune](../../../apps/MLXL3Rune/src/engine.rs#L349) pour ouvrir Trellis Desktop avec le moteur local. Quitter Trellis avec ⌘Q avant de l’utiliser. Conserver Nano en AR, MTP désactivé. Pour revenir au moteur installé, quitter et rouvrir Trellis depuis Applications. La commande a passé sh -n, ShellCheck et les tests des arguments de lancement, y compris les refus si le moteur manque ou si l’app est déjà ouverte. Le lancement graphique manuel n’a pas été vérifié.
+Le lanceur local `build/ar25-1218/Trellis AR.command` utilise le [sélecteur de moteur de Rune](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/apps/MLXL3Rune/src/engine.rs#L349) pour ouvrir Trellis Desktop avec le moteur local. Quitter Trellis avec ⌘Q avant de l’utiliser. Conserver Nano en AR, MTP désactivé. Pour revenir au moteur installé, quitter et rouvrir Trellis depuis Applications. La commande a passé sh -n, ShellCheck et les tests des arguments de lancement, y compris les refus si le moteur manque ou si l’app est déjà ouverte. Le lancement graphique manuel n’a pas été vérifié.
 
 Les variables de C sont `MLXL3_NEMO_DECODE=32`, `MLXL3_NEMO_PIPELINE=concurrent`, `MLXL3_NEMO_DENSE=both`, `MLXL3_NEMO_GDP=1` et `MLXL3_NEMO_EXPERT_ROTATIONS=1`. D emploie `budget` et `scheduled` à la place des deux premières valeurs. B utilise le moteur local sans ces variables.
 

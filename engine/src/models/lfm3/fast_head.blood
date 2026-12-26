@@ -1,0 +1,1562 @@
+/// Greedy-only LFM3 vocabulary head: exact single-row path plus a Metal
+/// Performance Primitives Q4+top-K rescore batch path for DFlash verification.
+///
+/// Single-row `encode` keeps the exact INT4 screen, conservative bounds,
+/// provisional FP16 score and exact candidate rescore. Batched `encode_batch`
+/// (2..=16 rows) quantizes the FP16 [128000, 2048] table once into affine
+/// unsigned Q4 groups of 64 weights (levels 0..15, BF16 scale and bias per
+/// group/row), packed for TensorOps `uint4b_format` as
+/// [tile 256][group 64][row][32 bytes]. It pads real rows into an 8-row BF16
+/// activation tile, computes full MPP logits with
+/// `matmul2d_descriptor(8, 256, 64, false, true, false)`, extracts each row's
+/// top-16 candidates, fills other logits with -FLT_MAX, and bit-exactly
+/// rescores the 16 candidates from the FP16 table in FP32. Non-finite inputs
+/// propagate non-finite logits. Exported logits and non-greedy paths still use
+/// `nn_metal.Ops.head` unchanged.
+namespace lfm3
+
+const FAST_HEAD_VOCAB: u64 = 128000u64
+const FAST_HEAD_DIM: u64 = 2048u64
+const FAST_HEAD_TABLE_BYTES: u64 = FAST_HEAD_VOCAB * FAST_HEAD_DIM * 2u64
+const FAST_HEAD_GROUP: u64 = 64u64
+const FAST_HEAD_GROUPS_PER_ROW: u64 = FAST_HEAD_DIM / FAST_HEAD_GROUP
+const FAST_HEAD_WORDS_PER_ROW: u64 = FAST_HEAD_DIM / 8u64
+const FAST_HEAD_PACKED_BYTES: u64 = FAST_HEAD_VOCAB * FAST_HEAD_WORDS_PER_ROW * 4u64
+const FAST_HEAD_SCALE_BYTES: u64 = FAST_HEAD_VOCAB * FAST_HEAD_GROUPS_PER_ROW * 2u64
+const FAST_HEAD_ROWS_BYTES: u64 = FAST_HEAD_VOCAB * 4u64
+const FAST_HEAD_GROUPS: u64 = FAST_HEAD_VOCAB / 8u64
+const FAST_HEAD_MAX_BATCH: u64 = 16u64
+const FAST_HEAD_BOUNDS_BYTES: u64 = FAST_HEAD_MAX_BATCH * FAST_HEAD_ROWS_BYTES
+const FAST_HEAD_BATCH_BYTES: u64 = FAST_HEAD_MAX_BATCH * 4u64
+const FAST_HEAD_TILES: u64 = FAST_HEAD_VOCAB / 256u64
+const FAST_HEAD_CAND: u64 = 16u64
+const FAST_HEAD_CAND_BYTES: u64 = 8u64 * FAST_HEAD_CAND * 4u64
+const FAST_HEAD_WEIGHT_BYTES: u64 = FAST_HEAD_VOCAB * FAST_HEAD_DIM / 2u64
+const FAST_HEAD_PARAM_BYTES: u64 = FAST_HEAD_TILES * FAST_HEAD_GROUPS_PER_ROW * 256u64 * 2u64
+const FAST_HEAD_A_BYTES: u64 = 8u64 * FAST_HEAD_DIM * 2u64
+const FAST_HEAD_SUMS_BYTES: u64 = FAST_HEAD_GROUPS_PER_ROW * 8u64 * 4u64
+const FAST_HEAD_DISPATCH_GROUPS: u64 = 250u64
+
+const FAST_HEAD_MSL: str = """
+
+#include <metal_stdlib>
+using namespace metal;
+
+constant uint FH_VOCAB = 128000u;
+constant uint FH_DIM = 2048u;
+constant uint FH_VECS = 512u;
+constant uint FH_GROUPS_PER_ROW = 32u;
+constant uint FH_WORDS_PER_ROW = 256u;
+constant float FH_U = 5.9604644775390625e-8f;
+constant float FH_DOT_GAMMA = 0.00025f;
+constant float FH_SCREEN_GAMMA = 0.001f;
+constant float FH_PAD_NORM = 1.0e-20f;
+constant float FH_PAD_BOUND = 1.0e-25f;
+constant float FH_NEG_FLT_MAX = -3.4028234663852886e+38f;
+
+inline bool fh_finite(float v) {
+    return (as_type<uint>(v) & 0x7f800000u) != 0x7f800000u;
+}
+
+inline bool fh_nan(float v) {
+    const uint bits = as_type<uint>(v) & 0x7fffffffu;
+    return bits > 0x7f800000u;
+}
+
+inline bool fh_finite4(float4 v) {
+    return fh_finite(v.x) && fh_finite(v.y) && fh_finite(v.z) && fh_finite(v.w);
+}
+
+// One SIMD group per vocabulary row. Each lane owns one group of 64 weights:
+// it finds the group max-abs, stores the FP16 scale, packs signed levels
+// (-7..7, biased by +8) two per byte low-nibble first, and accumulates the
+// row's residual and norm bounds. The FP16 scale is the one both the screen
+// and the bound use.
+kernel void fh_prepack_q4(device const half* table [[buffer(0)]],
+                       device uint* packed [[buffer(1)]],
+                       device half* scales [[buffer(2)]],
+                       device float* rbounds [[buffer(3)]],
+                       uint lane [[thread_index_in_simdgroup]],
+                       uint sg [[simdgroup_index_in_threadgroup]],
+                       uint group [[threadgroup_position_in_grid]]) {
+    const uint row = group * 8u + sg;
+    if (row >= FH_VOCAB) {
+        return;
+    }
+    const ulong wbase = ulong(row) * ulong(FH_DIM);
+    const uint g = lane;
+    const uint jbase = g * 64u;
+    bool ok = true;
+    float amax = 0.0f;
+    for (uint j = 0u; j < 64u; ++j) {
+        const float w = float(table[wbase + ulong(jbase) + ulong(j)]);
+        if (!fh_finite(w)) {
+            ok = false;
+        } else {
+            amax = fmax(amax, fabs(w));
+        }
+    }
+    half hs = half(1.0f);
+    float fs = 1.0f;
+    if (ok) {
+        hs = amax > 0.0f ? half(amax / 7.0f) : half(1.0f);
+        fs = float(hs);
+        if (!(fs > 0.0f) || !fh_finite(fs)) {
+            ok = false;
+        }
+    }
+    device uint* qrow = packed + ulong(row) * ulong(FH_WORDS_PER_ROW);
+    device half* srow = scales + ulong(row) * ulong(FH_GROUPS_PER_ROW);
+    float r2 = 0.0f;
+    float w2 = 0.0f;
+    float a2 = 0.0f;
+    if (ok) {
+        for (uint wi = 0u; wi < 8u; ++wi) {
+            uint word = 0u;
+            for (uint bi = 0u; bi < 8u; ++bi) {
+                const uint j = jbase + wi * 8u + bi;
+                const float w = float(table[wbase + ulong(j)]);
+                const float q = clamp(rint(w / fs), -7.0f, 7.0f);
+                const uint nibble = static_cast<uint>(static_cast<int>(q) + 8);
+                word |= nibble << (4u * bi);
+                const float a = fs * q;
+                w2 += w * w;
+                a2 += a * a;
+                const float r = w - a;
+                r2 += r * r;
+            }
+            qrow[g * 8u + wi] = word;
+        }
+        srow[g] = hs;
+    } else {
+        for (uint wi = 0u; wi < 8u; ++wi) {
+            qrow[g * 8u + wi] = 0u;
+        }
+        srow[g] = half(1.0f);
+    }
+    const float bad = simd_sum(ok ? 0.0f : 1.0f);
+    const float r2s = simd_sum(r2);
+    const float w2s = simd_sum(w2);
+    const float a2s = simd_sum(a2);
+    if (lane == 0u) {
+        if (bad != 0.0f) {
+            rbounds[row] = INFINITY;
+        } else {
+            const float rn = sqrt(r2s) * 1.01f + FH_PAD_NORM;
+            const float wn = sqrt(w2s) * 1.01f + FH_PAD_NORM;
+            const float an = sqrt(a2s) * 1.01f + FH_PAD_NORM;
+            const float br = rn * 1.01f * 1.02f + FH_PAD_BOUND;
+            const float tb = (br + FH_DOT_GAMMA * wn + FH_SCREEN_GAMMA * an) * 1.01f + FH_PAD_BOUND;
+            if (!fh_finite(rn) || !fh_finite(wn) || !fh_finite(an)
+                || !fh_finite(br) || !fh_finite(tb)) {
+                rbounds[row] = INFINITY;
+            } else {
+                rbounds[row] = tb;
+            }
+        }
+    }
+}
+
+// One threadgroup computes an outward upper bound on ||x||_2.
+kernel void fh_xnorm(device const float* x [[buffer(0)]],
+                     device float* xnorm [[buffer(1)]],
+                     uint lid [[thread_index_in_threadgroup]],
+                     uint lane [[thread_index_in_simdgroup]],
+                     uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float partial[8];
+    float sum = 0.0f;
+    for (uint i = lid; i < FH_DIM; i += 256u) {
+        const float v = x[i];
+        sum += v * v;
+    }
+    sum = simd_sum(sum);
+    if (lane == 0u) {
+        partial[sg] = sum;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lid == 0u) {
+        float total = 0.0f;
+        for (uint i = 0u; i < 8u; ++i) {
+            total += partial[i];
+        }
+        if (!fh_finite(total)) {
+            xnorm[0] = INFINITY;
+        } else {
+            xnorm[0] = sqrt(total) * 1.01f + FH_PAD_NORM;
+        }
+    }
+}
+
+// One SIMD group per vocabulary row scores the INT4 row against FP32 x and
+// emits conservative lower/upper bounds for the exact FP32 Ops.head logit.
+// Each of the 256 packed uint words holds eight signed 4-bit levels.
+kernel void fh_score(device const float* x [[buffer(0)]],
+                     device const uint* packed [[buffer(1)]],
+                     device const half* scales [[buffer(2)]],
+                     device const float* rbounds [[buffer(3)]],
+                     device const float* xnorm_buf [[buffer(4)]],
+                     device float* lower [[buffer(5)]],
+                     device float* upper [[buffer(6)]],
+                     uint lane [[thread_index_in_simdgroup]],
+                     uint sg [[simdgroup_index_in_threadgroup]],
+                     uint group [[threadgroup_position_in_grid]],
+                     uint tid [[thread_index_in_threadgroup]]) {
+    // Stage x once per threadgroup (8 vocabulary rows share it) instead of
+    // every SIMD group re-reading the same 8 KiB through global loads.
+    threadgroup float4 sx4[FH_DIM / 4u];
+    device const float4* xg = reinterpret_cast<device const float4*>(x);
+    for (uint i = tid; i < FH_DIM / 4u; i += 256u) {
+        sx4[i] = xg[i];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint row = group * 8u + sg;
+    if (row >= FH_VOCAB) {
+        return;
+    }
+    device const uint* qrow = packed + ulong(row) * ulong(FH_WORDS_PER_ROW);
+    device const half* srow = scales + ulong(row) * ulong(FH_GROUPS_PER_ROW);
+    threadgroup const float4* xv = sx4;
+    float acc = 0.0f;
+    for (uint k = lane; k < FH_WORDS_PER_ROW; k += 32u) {
+        const uint v = qrow[k];
+        const float s = float(srow[k >> 3]);
+        const float4 xa = xv[k * 2u];
+        const float4 xb = xv[k * 2u + 1u];
+        const float qa0 = float(int(v & 15u) - 8);
+        const float qa1 = float(int((v >> 4u) & 15u) - 8);
+        const float qa2 = float(int((v >> 8u) & 15u) - 8);
+        const float qa3 = float(int((v >> 12u) & 15u) - 8);
+        const float qb0 = float(int((v >> 16u) & 15u) - 8);
+        const float qb1 = float(int((v >> 20u) & 15u) - 8);
+        const float qb2 = float(int((v >> 24u) & 15u) - 8);
+        const float qb3 = float(int((v >> 28u) & 15u) - 8);
+        const float d = dot(xa, float4(qa0, qa1, qa2, qa3))
+                      + dot(xb, float4(qb0, qb1, qb2, qb3));
+        acc += s * d;
+    }
+    acc = simd_sum(acc);
+    if (lane == 0u) {
+        const float xn = xnorm_buf[0];
+        const float tb = rbounds[row];
+        float lo = INFINITY;
+        float hi = INFINITY;
+        if (fh_finite(xn) && fh_finite(tb) && fh_finite(acc)
+            && xn >= 0.0f && tb >= 0.0f) {
+            const float raw = tb * xn;
+            const float safe = (fabs(acc) + raw) * (8.0f * FH_U) + FH_PAD_BOUND;
+            const float radius = raw * 1.02f + safe;
+            const float l = acc - radius;
+            const float u = acc + radius;
+            if (fh_finite(raw) && fh_finite(radius) && fh_finite(l) && fh_finite(u)) {
+                lo = l;
+                hi = u;
+            }
+        }
+        lower[row] = lo;
+        upper[row] = hi;
+    }
+}
+
+// One SIMD group per vocabulary row. Two passes compute a row max, then
+// quantize to signed INT8 and accumulate conservative norms and residual bounds.
+kernel void fh_prepack_i8(device const half* table [[buffer(0)]],
+                       device char* packed [[buffer(1)]],
+                       device float* scales [[buffer(2)]],
+                       device float* qnorms [[buffer(3)]],
+                       device float* wnorms [[buffer(4)]],
+                       device float* rbounds [[buffer(5)]],
+                       uint lane [[thread_index_in_simdgroup]],
+                       uint sg [[simdgroup_index_in_threadgroup]],
+                       uint group [[threadgroup_position_in_grid]]) {
+    const uint row = group * 8u + sg;
+    if (row >= FH_VOCAB) {
+        return;
+    }
+    const ulong base = ulong(row) * ulong(FH_DIM);
+    device const half4* wrow = reinterpret_cast<device const half4*>(table + base);
+    device char4* prow = reinterpret_cast<device char4*>(packed + base);
+
+    float local_max = 0.0f;
+    float local_w2 = 0.0f;
+    float nonfinite_count = 0.0f;
+    for (uint k = lane; k < FH_VECS; k += 32u) {
+        const float4 w = float4(wrow[k]);
+        if (!fh_finite4(w)) {
+            nonfinite_count += 1.0f;
+        }
+        const float aw = max(max(fabs(w.x), fabs(w.y)), max(fabs(w.z), fabs(w.w)));
+        local_max = fmax(local_max, aw);
+        local_w2 += dot(w, w);
+    }
+    const float row_max = simd_max(local_max);
+    const float w2 = simd_sum(local_w2);
+    const float bad = simd_sum(nonfinite_count);
+    const bool valid = bad == 0.0f && fh_finite(row_max) && fh_finite(w2);
+    if (!valid) {
+        for (uint k = lane; k < FH_VECS; k += 32u) {
+            prow[k] = char4(0, 0, 0, 0);
+        }
+        if (lane == 0u) {
+            scales[row] = INFINITY;
+            qnorms[row] = INFINITY;
+            wnorms[row] = INFINITY;
+            rbounds[row] = INFINITY;
+        }
+        return;
+    }
+    if (row_max == 0.0f) {
+        for (uint k = lane; k < FH_VECS; k += 32u) {
+            prow[k] = char4(0, 0, 0, 0);
+        }
+        if (lane == 0u) {
+            scales[row] = 0.0f;
+            qnorms[row] = 0.0f;
+            wnorms[row] = 0.0f;
+            rbounds[row] = FH_PAD_BOUND;
+        }
+        return;
+    }
+
+    const float sc = row_max / 127.0f;
+    if (!(sc > 0.0f) || !fh_finite(sc)) {
+        for (uint k = lane; k < FH_VECS; k += 32u) {
+            prow[k] = char4(0, 0, 0, 0);
+        }
+        if (lane == 0u) {
+            scales[row] = INFINITY;
+            qnorms[row] = INFINITY;
+            wnorms[row] = INFINITY;
+            rbounds[row] = INFINITY;
+        }
+        return;
+    }
+
+    const float inv_sc = 1.0f / sc;
+    const float wn = sqrt(w2) * 1.01f + FH_PAD_NORM;
+    float local_q2 = 0.0f;
+    float local_r2 = 0.0f;
+    for (uint k = lane; k < FH_VECS; k += 32u) {
+        const float4 w = float4(wrow[k]);
+        const float qx = clamp(rint(w.x * inv_sc), -127.0f, 127.0f);
+        const float qy = clamp(rint(w.y * inv_sc), -127.0f, 127.0f);
+        const float qz = clamp(rint(w.z * inv_sc), -127.0f, 127.0f);
+        const float qw = clamp(rint(w.w * inv_sc), -127.0f, 127.0f);
+        const char4 qc = char4(static_cast<char>(qx), static_cast<char>(qy),
+                               static_cast<char>(qz), static_cast<char>(qw));
+        prow[k] = qc;
+        const float4 qf = float4(float(qc.x), float(qc.y), float(qc.z), float(qc.w));
+        const float4 r = w - qf * sc;
+        local_q2 += dot(qf, qf);
+        local_r2 += dot(r, r);
+    }
+    const float q2 = simd_sum(local_q2);
+    const float r2 = simd_sum(local_r2);
+    if (lane == 0u) {
+        const float qn = sqrt(q2) * 1.01f + FH_PAD_NORM;
+        const float rn = sqrt(r2) * 1.01f + FH_PAD_NORM;
+        const float br = rn * 1.02f + 1.0e-4f * (fabs(sc) * qn + rn) + FH_PAD_BOUND;
+        if (!fh_finite(qn) || !fh_finite(wn) || !fh_finite(rn) || !fh_finite(br)) {
+            scales[row] = INFINITY;
+            qnorms[row] = INFINITY;
+            wnorms[row] = INFINITY;
+            rbounds[row] = INFINITY;
+        } else {
+            scales[row] = sc;
+            qnorms[row] = qn;
+            wnorms[row] = wn;
+            rbounds[row] = br;
+        }
+    }
+}
+
+
+struct FHBatchShape {
+    uint vocab;
+    uint dim;
+    uint batch;
+};
+
+// One threadgroup computes an outward upper bound on ||x||_2 per batch row.
+kernel void fh_xnorm_batch(device const float* x [[buffer(0)]],
+                           device float* xnorm [[buffer(1)]],
+                           constant FHBatchShape& m [[buffer(2)]],
+                           uint r [[threadgroup_position_in_grid]],
+                           uint lid [[thread_index_in_threadgroup]],
+                           uint lane [[thread_index_in_simdgroup]],
+                           uint sg [[simdgroup_index_in_threadgroup]]) {
+    if (r >= m.batch) {
+        return;
+    }
+    threadgroup float partial[8];
+    const ulong dim = ulong(m.dim);
+    device const float* xr = x + ulong(r) * dim;
+    float sum = 0.0f;
+    for (uint i = lid; i < m.dim; i += 256u) {
+        const float v = xr[i];
+        sum += v * v;
+    }
+    sum = simd_sum(sum);
+    if (lane == 0u) {
+        partial[sg] = sum;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lid == 0u) {
+        float total = 0.0f;
+        for (uint i = 0u; i < 8u; ++i) {
+            total += partial[i];
+        }
+        if (!fh_finite(total)) {
+            xnorm[r] = INFINITY;
+        } else {
+            xnorm[r] = sqrt(total) * 1.01f + FH_PAD_NORM;
+        }
+    }
+}
+
+// One SIMD group scores one packed INT8 vocabulary row against B input rows,
+// reusing each INT8 weight read across the batch. Bounds layout is
+// [batch, vocab]. Every row uses the same arithmetic as fh_score.
+template <uint B, bool Full>
+inline void fh_score_batch_tile(device const char4* qrow,
+                                device const float4* xv,
+                                device const float* scales,
+                                device const float* qnorms,
+                                device const float* wnorms,
+                                device const float* rbounds,
+                                device const float* xnorm_buf,
+                                device float* lower,
+                                device float* upper,
+                                ulong vocab,
+                                ulong row,
+                                ulong batch,
+                                uint lane) {
+    float acc[B];
+    #pragma unroll
+    for (uint r = 0u; r < B; ++r) {
+        acc[r] = 0.0f;
+    }
+    for (uint k = lane; k < FH_VECS; k += 32u) {
+        const char4 qc = qrow[k];
+        const float4 q = float4(float(qc.x), float(qc.y), float(qc.z), float(qc.w));
+        #pragma unroll
+        for (uint r = 0u; r < B; ++r) {
+            if (Full || ulong(r) < batch) {
+                const ulong xb = ulong(r) * ulong(FH_VECS);
+                acc[r] += dot(xv[xb + ulong(k)], q);
+            }
+        }
+    }
+    const float sc = scales[row];
+    const float qn = qnorms[row];
+    const float wn = wnorms[row];
+    const float br = rbounds[row];
+    #pragma unroll
+    for (uint r = 0u; r < B; ++r) {
+        if (Full || ulong(r) < batch) {
+            const float sum = simd_sum(acc[r]);
+            if (lane == 0u) {
+                const float xn = xnorm_buf[r];
+                float lo = INFINITY;
+                float hi = INFINITY;
+                if (fh_finite(xn) && fh_finite(sc) && fh_finite(qn) && fh_finite(wn) && fh_finite(br)
+                    && xn >= 0.0f && sc >= 0.0f && qn >= 0.0f && wn >= 0.0f && br >= 0.0f) {
+                    const float p = sc * sum;
+                    const float eq = FH_DOT_GAMMA * qn * xn;
+                    const float eh = FH_DOT_GAMMA * wn * xn;
+                    const float rr = br * xn;
+                    const float raw = fabs(sc) * (eq + FH_U * fabs(sum)) + rr + eh;
+                    const float safe = (fabs(p) + raw) * (8.0f * FH_U) + FH_PAD_BOUND;
+                    const float radius = raw * 1.02f + safe;
+                    const float l = p - radius;
+                    const float u = p + radius;
+                    if (fh_finite(p) && fh_finite(raw) && fh_finite(radius) && fh_finite(l) && fh_finite(u)) {
+                        lo = l;
+                        hi = u;
+                    }
+                }
+                const ulong idx = ulong(r) * vocab + row;
+                lower[idx] = lo;
+                upper[idx] = hi;
+            }
+        }
+    }
+}
+
+template <uint B>
+inline void fh_score_batch_body(device const float* x,
+                                device const char* packed,
+                                device const float* scales,
+                                device const float* qnorms,
+                                device const float* wnorms,
+                                device const float* rbounds,
+                                device const float* xnorm_buf,
+                                device float* lower,
+                                device float* upper,
+                                FHBatchShape m,
+                                uint lane,
+                                uint sg,
+                                uint group) {
+    const ulong vocab = ulong(m.vocab);
+    const ulong row = ulong(group) * 8ul + ulong(sg);
+    if (row >= vocab) {
+        return;
+    }
+    const ulong batch = ulong(m.batch);
+    const ulong dim = ulong(m.dim);
+    device const char4* qrow = reinterpret_cast<device const char4*>(packed + row * dim);
+    device const float4* xv = reinterpret_cast<device const float4*>(x);
+    if (ulong(B) <= batch) {
+        fh_score_batch_tile<B, true>(qrow, xv, scales, qnorms, wnorms, rbounds,
+                                     xnorm_buf, lower, upper, vocab, row, batch, lane);
+    } else {
+        fh_score_batch_tile<B, false>(qrow, xv, scales, qnorms, wnorms, rbounds,
+                                      xnorm_buf, lower, upper, vocab, row, batch, lane);
+    }
+}
+
+kernel void fh_score_batch2(device const float* x [[buffer(0)]],
+                            device const char* packed [[buffer(1)]],
+                            device const float* scales [[buffer(2)]],
+                            device const float* qnorms [[buffer(3)]],
+                            device const float* wnorms [[buffer(4)]],
+                            device const float* rbounds [[buffer(5)]],
+                            device const float* xnorm_buf [[buffer(6)]],
+                            device float* lower [[buffer(7)]],
+                            device float* upper [[buffer(8)]],
+                            constant FHBatchShape& m [[buffer(9)]],
+                            uint lane [[thread_index_in_simdgroup]],
+                            uint sg [[simdgroup_index_in_threadgroup]],
+                            uint group [[threadgroup_position_in_grid]]) {
+    fh_score_batch_body<2u>(x, packed, scales, qnorms, wnorms, rbounds, xnorm_buf,
+                            lower, upper, m, lane, sg, group);
+}
+
+kernel void fh_score_batch4(device const float* x [[buffer(0)]],
+                            device const char* packed [[buffer(1)]],
+                            device const float* scales [[buffer(2)]],
+                            device const float* qnorms [[buffer(3)]],
+                            device const float* wnorms [[buffer(4)]],
+                            device const float* rbounds [[buffer(5)]],
+                            device const float* xnorm_buf [[buffer(6)]],
+                            device float* lower [[buffer(7)]],
+                            device float* upper [[buffer(8)]],
+                            constant FHBatchShape& m [[buffer(9)]],
+                            uint lane [[thread_index_in_simdgroup]],
+                            uint sg [[simdgroup_index_in_threadgroup]],
+                            uint group [[threadgroup_position_in_grid]]) {
+    fh_score_batch_body<4u>(x, packed, scales, qnorms, wnorms, rbounds, xnorm_buf,
+                            lower, upper, m, lane, sg, group);
+}
+
+kernel void fh_score_batch8(device const float* x [[buffer(0)]],
+                            device const char* packed [[buffer(1)]],
+                            device const float* scales [[buffer(2)]],
+                            device const float* qnorms [[buffer(3)]],
+                            device const float* wnorms [[buffer(4)]],
+                            device const float* rbounds [[buffer(5)]],
+                            device const float* xnorm_buf [[buffer(6)]],
+                            device float* lower [[buffer(7)]],
+                            device float* upper [[buffer(8)]],
+                            constant FHBatchShape& m [[buffer(9)]],
+                            uint lane [[thread_index_in_simdgroup]],
+                            uint sg [[simdgroup_index_in_threadgroup]],
+                            uint group [[threadgroup_position_in_grid]]) {
+    fh_score_batch_body<8u>(x, packed, scales, qnorms, wnorms, rbounds, xnorm_buf,
+                            lower, upper, m, lane, sg, group);
+}
+
+kernel void fh_score_batch16(device const float* x [[buffer(0)]],
+                             device const char* packed [[buffer(1)]],
+                             device const float* scales [[buffer(2)]],
+                             device const float* qnorms [[buffer(3)]],
+                             device const float* wnorms [[buffer(4)]],
+                             device const float* rbounds [[buffer(5)]],
+                             device const float* xnorm_buf [[buffer(6)]],
+                             device float* lower [[buffer(7)]],
+                             device float* upper [[buffer(8)]],
+                             constant FHBatchShape& m [[buffer(9)]],
+                             uint lane [[thread_index_in_simdgroup]],
+                             uint sg [[simdgroup_index_in_threadgroup]],
+                             uint group [[threadgroup_position_in_grid]]) {
+    fh_score_batch_body<16u>(x, packed, scales, qnorms, wnorms, rbounds, xnorm_buf,
+                             lower, upper, m, lane, sg, group);
+}
+
+// One threadgroup per batch row reduces max(lower) across the vocabulary.
+kernel void fh_max_lower_batch(device const float* lower [[buffer(0)]],
+                               device float* max_buf [[buffer(1)]],
+                               constant FHBatchShape& m [[buffer(2)]],
+                               uint r [[threadgroup_position_in_grid]],
+                               uint lid [[thread_index_in_threadgroup]]) {
+    if (r >= m.batch) {
+        return;
+    }
+    threadgroup float partial[256];
+    float mm = -INFINITY;
+    device const float* row = lower + ulong(r) * ulong(m.vocab);
+    for (uint i = lid; i < m.vocab; i += 256u) {
+        float v = row[i];
+        if (fh_nan(v)) {
+            v = INFINITY;
+        }
+        mm = fmax(mm, v);
+    }
+    partial[lid] = mm;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (lid < stride) {
+            partial[lid] = fmax(partial[lid], partial[lid + stride]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (lid == 0u) {
+        max_buf[r] = partial[0];
+    }
+}
+
+// One SIMD group rescores one FP16 vocabulary row for all batch rows that
+// remain contenders. Non-contenders get -FLT_MAX without reading the table.
+// Every rescorable row uses the same FP32 accumulation order as fh_rescore
+// and nn_metal.Ops.head_batch.
+template <uint B>
+inline void fh_rescore_batch_body(device const float* x,
+                                  device const half* table,
+                                  device float* logits,
+                                  device const float* upper,
+                                  device const float* max_buf,
+                                  FHBatchShape m,
+                                  uint lane,
+                                  uint sg,
+                                  uint group) {
+    const ulong vocab = ulong(m.vocab);
+    const ulong row = ulong(group) * 8ul + ulong(sg);
+    if (row >= vocab) {
+        return;
+    }
+    const ulong batch = ulong(m.batch);
+    bool take[B];
+    bool any = false;
+    #pragma unroll
+    for (uint r = 0u; r < B; ++r) {
+        if (ulong(r) < batch) {
+            const float lmax = max_buf[r];
+            const bool fallback = !fh_finite(lmax);
+            const bool t = fallback || !(upper[ulong(r) * vocab + row] < lmax);
+            take[r] = t;
+            any = any || t;
+        } else {
+            take[r] = false;
+        }
+    }
+    if (!any) {
+        if (lane == 0u) {
+            #pragma unroll
+            for (uint r = 0u; r < B; ++r) {
+                if (ulong(r) < batch) {
+                    logits[ulong(r) * vocab + row] = FH_NEG_FLT_MAX;
+                }
+            }
+        }
+        return;
+    }
+    const ulong dim = ulong(m.dim);
+    device const half* wrow = table + row * dim;
+    const uint vecs = m.dim / 4u;
+    const uint tail_start = vecs * 4u;
+    float acc[B];
+    #pragma unroll
+    for (uint r = 0u; r < B; ++r) {
+        acc[r] = 0.0f;
+    }
+    if ((m.dim & 3u) == 0u) {
+        device const half4* weights = reinterpret_cast<device const half4*>(wrow);
+        for (uint k = lane; k < vecs; k += 32u) {
+            const float4 w = float4(weights[k]);
+            #pragma unroll
+            for (uint r = 0u; r < B; ++r) {
+                if (take[r]) {
+                    device const float4* xv = reinterpret_cast<device const float4*>(x + ulong(r) * dim);
+                    acc[r] += dot(xv[k], w);
+                }
+            }
+        }
+    } else {
+        for (uint k = lane; k < vecs; k += 32u) {
+            const ulong b = ulong(k) * 4ul;
+            const float4 w = float4(float(wrow[b]), float(wrow[b + 1ul]),
+                                    float(wrow[b + 2ul]), float(wrow[b + 3ul]));
+            #pragma unroll
+            for (uint r = 0u; r < B; ++r) {
+                if (take[r]) {
+                    const ulong xb = ulong(r) * dim + b;
+                    const float4 xv = float4(x[xb], x[xb + 1ul], x[xb + 2ul], x[xb + 3ul]);
+                    acc[r] += dot(xv, w);
+                }
+            }
+        }
+        const uint tail = m.dim - tail_start;
+        if (lane < tail) {
+            const ulong j = ulong(tail_start) + ulong(lane);
+            const float wv = float(wrow[j]);
+            #pragma unroll
+            for (uint r = 0u; r < B; ++r) {
+                if (take[r]) {
+                    acc[r] += x[ulong(r) * dim + j] * wv;
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (uint r = 0u; r < B; ++r) {
+        if (take[r]) {
+            const float sum = simd_sum(acc[r]);
+            if (lane == 0u) {
+                logits[ulong(r) * vocab + row] = sum;
+            }
+        } else if (lane == 0u && ulong(r) < batch) {
+            logits[ulong(r) * vocab + row] = FH_NEG_FLT_MAX;
+        }
+    }
+}
+
+kernel void fh_rescore_batch2(device const float* x [[buffer(0)]],
+                              device const half* table [[buffer(1)]],
+                              device float* logits [[buffer(2)]],
+                              device const float* upper [[buffer(3)]],
+                              device const float* max_buf [[buffer(4)]],
+                              constant FHBatchShape& m [[buffer(5)]],
+                              uint lane [[thread_index_in_simdgroup]],
+                              uint sg [[simdgroup_index_in_threadgroup]],
+                              uint group [[threadgroup_position_in_grid]]) {
+    fh_rescore_batch_body<2u>(x, table, logits, upper, max_buf, m, lane, sg, group);
+}
+
+kernel void fh_rescore_batch4(device const float* x [[buffer(0)]],
+                              device const half* table [[buffer(1)]],
+                              device float* logits [[buffer(2)]],
+                              device const float* upper [[buffer(3)]],
+                              device const float* max_buf [[buffer(4)]],
+                              constant FHBatchShape& m [[buffer(5)]],
+                              uint lane [[thread_index_in_simdgroup]],
+                              uint sg [[simdgroup_index_in_threadgroup]],
+                              uint group [[threadgroup_position_in_grid]]) {
+    fh_rescore_batch_body<4u>(x, table, logits, upper, max_buf, m, lane, sg, group);
+}
+
+kernel void fh_rescore_batch8(device const float* x [[buffer(0)]],
+                              device const half* table [[buffer(1)]],
+                              device float* logits [[buffer(2)]],
+                              device const float* upper [[buffer(3)]],
+                              device const float* max_buf [[buffer(4)]],
+                              constant FHBatchShape& m [[buffer(5)]],
+                              uint lane [[thread_index_in_simdgroup]],
+                              uint sg [[simdgroup_index_in_threadgroup]],
+                              uint group [[threadgroup_position_in_grid]]) {
+    fh_rescore_batch_body<8u>(x, table, logits, upper, max_buf, m, lane, sg, group);
+}
+
+kernel void fh_rescore_batch16(device const float* x [[buffer(0)]],
+                               device const half* table [[buffer(1)]],
+                               device float* logits [[buffer(2)]],
+                               device const float* upper [[buffer(3)]],
+                               device const float* max_buf [[buffer(4)]],
+                               constant FHBatchShape& m [[buffer(5)]],
+                               uint lane [[thread_index_in_simdgroup]],
+                               uint sg [[simdgroup_index_in_threadgroup]],
+                               uint group [[threadgroup_position_in_grid]]) {
+    fh_rescore_batch_body<16u>(x, table, logits, upper, max_buf, m, lane, sg, group);
+}
+
+// One threadgroup reduces max(lower) across all vocabulary rows and records
+// the row index of that provisional winner.
+kernel void fh_max_lower(device const float* lower [[buffer(0)]],
+                         device float* max_buf [[buffer(1)]],
+                         device uint* best_row [[buffer(2)]],
+                         uint lid [[thread_index_in_threadgroup]]) {
+    threadgroup float partial[256];
+    threadgroup uint partial_row[256];
+    float m = -INFINITY;
+    uint mr = 0u;
+    for (uint r = lid; r < FH_VOCAB; r += 256u) {
+        float v = lower[r];
+        if (fh_nan(v)) {
+            v = INFINITY;
+        }
+        if (v > m) {
+            m = v;
+            mr = r;
+        }
+    }
+    partial[lid] = m;
+    partial_row[lid] = mr;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (lid < stride) {
+            if (partial[lid + stride] > partial[lid]) {
+                partial[lid] = partial[lid + stride];
+                partial_row[lid] = partial_row[lid + stride];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (lid == 0u) {
+        max_buf[0] = partial[0];
+        best_row[0] = partial_row[0];
+    }
+}
+
+// Exact FP32 score of the single provisional row with the same accumulation
+// order as nn_metal.Ops.head's head_f16 kernel.
+kernel void fh_provisional(device const float* x [[buffer(0)]],
+                           device const half* table [[buffer(1)]],
+                           device const uint* best_row [[buffer(2)]],
+                           device float* prov [[buffer(3)]],
+                           uint lane [[thread_index_in_simdgroup]],
+                           uint sg [[simdgroup_index_in_threadgroup]]) {
+    if (sg != 0u) {
+        return;
+    }
+    const ulong row = ulong(best_row[0]);
+    const ulong dim = ulong(FH_DIM);
+    device const half* wrow = table + row * dim;
+    device const half4* weights = reinterpret_cast<device const half4*>(wrow);
+    device const float4* xv = reinterpret_cast<device const float4*>(x);
+    float acc = 0.0f;
+    for (uint k = lane; k < FH_VECS; k += 32u) {
+        const float4 w = float4(weights[k]);
+        acc += dot(xv[k], w);
+    }
+    acc = simd_sum(acc);
+    if (lane == 0u) {
+        prov[0] = acc;
+    }
+}
+
+struct FHHeadShape {
+    uint vocab;
+    uint dim;
+};
+
+// Exact rescore for rows whose upper bound reaches the provisional exact
+// score, plus the provisional row itself. Non-finite provisional scores select
+// the exact full-head fallback. The arithmetic matches Ops.head's head_f16.
+kernel void fh_rescore(device const float* x [[buffer(0)]],
+                       device const half* table [[buffer(1)]],
+                       device float* logits [[buffer(2)]],
+                       device const float* upper [[buffer(3)]],
+                       device const float* prov [[buffer(4)]],
+                       device const uint* best_row [[buffer(5)]],
+                       constant FHHeadShape& m [[buffer(6)]],
+                       uint lane [[thread_index_in_simdgroup]],
+                       uint sg [[simdgroup_index_in_threadgroup]],
+                       uint group [[threadgroup_position_in_grid]]) {
+    const ulong row = ulong(group) * 8ul + ulong(sg);
+    if (row >= ulong(m.vocab)) {
+        return;
+    }
+    const float threshold = prov[0];
+    const bool fallback = !fh_finite(threshold);
+    if (!fallback && row != ulong(best_row[0]) && (upper[row] < threshold)) {
+        if (lane == 0u) {
+            logits[row] = FH_NEG_FLT_MAX;
+        }
+        return;
+    }
+    const ulong dim = ulong(m.dim);
+    device const half* wrow = table + row * dim;
+    const uint vecs = m.dim / 4u;
+    const uint tail_start = vecs * 4u;
+    float acc = 0.0f;
+    if ((m.dim & 3u) == 0u) {
+        device const half4* weights = reinterpret_cast<device const half4*>(wrow);
+        device const float4* xv = reinterpret_cast<device const float4*>(x);
+        for (uint k = lane; k < vecs; k += 32u) {
+            const float4 w = float4(weights[k]);
+            acc += dot(xv[k], w);
+        }
+    } else {
+        device const float4* xv = reinterpret_cast<device const float4*>(x);
+        for (uint k = lane; k < vecs; k += 32u) {
+            const ulong b = ulong(k) * 4ul;
+            const float4 w = float4(float(wrow[b]), float(wrow[b + 1ul]),
+                                    float(wrow[b + 2ul]), float(wrow[b + 3ul]));
+            acc += dot(xv[k], w);
+        }
+        const uint tail = m.dim - tail_start;
+        if (lane < tail) {
+            const ulong j = ulong(tail_start) + ulong(lane);
+            acc += x[j] * float(wrow[j]);
+        }
+    }
+    acc = simd_sum(acc);
+    if (lane == 0u) {
+        logits[row] = acc;
+    }
+}
+"""
+
+const MPP_HEAD_MSL: str = """
+
+#include <metal_stdlib>
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+using namespace metal;
+using namespace mpp::tensor_ops;
+
+template <class Tensor, class Body>
+__attribute__((always_inline)) inline void fh_visit(
+    const thread Tensor &values, const thread Body &body) {
+#pragma unroll
+  for (ushort index = 0; index < values.get_capacity(); ++index)
+    if (values.is_valid_element(index)) body(index);
+}
+
+// One SIMD group per vocabulary row; each lane owns one 64-weight K group.
+// Packs affine Q4 with levels 0..15, low nibble first along K, into
+// [tile 256][group 64][row][32 bytes], plus BF16 scales/biases in
+// [tile 256][group 64][row] order.
+kernel void fh_mpp_pack_q4(device const half *table [[buffer(0)]],
+                           device uchar *packed [[buffer(1)]],
+                           device bfloat *scales [[buffer(2)]],
+                           device bfloat *biases [[buffer(3)]],
+                           uint lane [[thread_index_in_simdgroup]],
+                           uint sg [[simdgroup_index_in_threadgroup]],
+                           uint group [[threadgroup_position_in_grid]]) {
+  const uint row = group * 8u + sg;
+  if (row >= 128000u) return;
+  const uint g = lane;
+  const ulong base = ulong(row) * 2048ul + ulong(g) * 64ul;
+  float lo = INFINITY;
+  float hi = -INFINITY;
+  for (uint j = 0u; j < 64u; ++j) {
+    const float w = float(table[base + ulong(j)]);
+    lo = fmin(lo, w);
+    hi = fmax(hi, w);
+  }
+  float fscale = (hi - lo) / 15.0f;
+  if (!(fscale > 0.0f) || !isfinite(fscale)) {
+    fscale = 1.0f;
+  }
+  if (!isfinite(lo)) {
+    lo = 0.0f;
+  }
+  const bfloat bs = bfloat(fscale);
+  const bfloat bb = bfloat(lo);
+  const float sf = float(bs);
+  const float bf = float(bb);
+  const float inv = 1.0f / fmax(sf, 1.0e-20f);
+  const uint tile = row >> 8u;
+  const uint within = row & 255u;
+  const ulong parameter =
+      (ulong(tile) * 32ul + ulong(g)) * 256ul + ulong(within);
+  scales[parameter] = bs;
+  biases[parameter] = bb;
+  device uint *q = reinterpret_cast<device uint *>(packed + parameter * 32ul);
+  for (uint wi = 0u; wi < 8u; ++wi) {
+    uint word = 0u;
+    for (uint bi = 0u; bi < 8u; ++bi) {
+      const uint j = wi * 8u + bi;
+      const float w = float(table[base + ulong(j)]);
+      int qv = int(rint((w - bf) * inv));
+      qv = clamp(qv, 0, 15);
+      word |= (uint(qv) & 15u) << (4u * bi);
+    }
+    q[wi] = word;
+  }
+}
+
+// Convert up to eight real FP32 rows to BFloat16 (zero padding the rest) and
+// keep one FP32 sum per 64-value group and row for the affine bias term.
+kernel void fh_mpp_x(device const float *x [[buffer(0)]],
+                     device bfloat *a [[buffer(1)]],
+                     device float *sums [[buffer(2)]],
+                     constant uint *p [[buffer(3)]],
+                     uint r [[threadgroup_position_in_grid]],
+                     uint lane [[thread_index_in_simdgroup]]) {
+  const uint rows = p[0];
+  const uint row_base = p[1];
+  const uint real = row_base + r;
+  const bool valid = r < 8u && real < rows;
+  const ulong kbase = ulong(lane) * 64ul;
+  float sum = 0.0f;
+  for (uint j = 0u; j < 64u; ++j) {
+    const float v = valid ? x[ulong(real) * 2048ul + kbase + ulong(j)] : 0.0f;
+    const bfloat bv = bfloat(v);
+    if (r < 8u) {
+      a[ulong(r) * 2048ul + kbase + ulong(j)] = bv;
+    }
+    sum += float(bv);
+  }
+  if (r < 8u) {
+    sums[lane * 8u + r] = sum;
+  }
+}
+
+// Eight-row Q4 vocabulary projection: each threadgroup owns a strided subset
+// of the 500 output tiles of 256 vocabulary entries.
+kernel void fh_mpp_head(device const bfloat *a [[buffer(0)]],
+                        device const uchar *weights [[buffer(1)]],
+                        device const bfloat *scales [[buffer(2)]],
+                        device const bfloat *biases [[buffer(3)]],
+                        device const float *sums [[buffer(4)]],
+                        device float *logits [[buffer(5)]],
+                        constant uint *p [[buffer(6)]],
+                        uint tg [[threadgroup_position_in_grid]],
+                        uint lane [[thread_index_in_simdgroup]],
+                        uint sg [[simdgroup_index_in_threadgroup]]) {
+  constexpr uint TileN = 256u;
+  constexpr uint QuantGroups = 32u;
+  const uint rows = p[0];
+  const uint row_base = p[1];
+  const uint tiles = p[2];
+  const uint stride = p[3];
+  auto activation = tensor(const_cast<device bfloat *>(a),
+                           dextents<int, 2>{2048, 8},
+                           array<int, 2>{1, 2048});
+  constexpr auto descriptor =
+      matmul2d_descriptor(8, TileN, 64, false, true, false);
+  matmul2d<descriptor, execution_simdgroups<8>> operation;
+  for (uint tile = tg; tile < tiles; tile += stride) {
+    device uchar *tile_weights = const_cast<device uchar *>(weights)
+        + ulong(tile) * QuantGroups * 256ul * 32ul;
+    auto first_input = activation.slice<64, 8>(0, 0);
+    tensor<device uint4b_format, dextents<int, 2>, tensor_inline> first_weight(
+        tile_weights, dextents<int, 2>{64, TileN}, array<int, 2>{1, 64});
+    auto first_weight_slice = first_weight.slice<64, TileN>(0, 0);
+    auto accumulated = operation.template get_destination_cooperative_tensor<
+        decltype(first_input), decltype(first_weight_slice), float>();
+    fh_visit(accumulated, [&](ushort index) { accumulated[index] = 0.0f; });
+    for (uint group = 0u; group < QuantGroups; ++group) {
+      auto input_slice = activation.slice<64, 8>(group * 64u, 0);
+      device uchar *group_weights =
+          tile_weights + ulong(group) * 256ul * 32ul;
+      tensor<device uint4b_format, dextents<int, 2>, tensor_inline> weight(
+          group_weights, dextents<int, 2>{64, TileN}, array<int, 2>{1, 64});
+      auto weight_slice = weight.slice<64, TileN>(0, 0);
+      decltype(accumulated) partial;
+      operation.run(input_slice, weight_slice, partial);
+      fh_visit(accumulated, [&](ushort index) __attribute__((always_inline)) {
+        auto coordinate = accumulated.get_multidimensional_index(index);
+        const uint row = uint(coordinate[1]);
+        const uint col = uint(coordinate[0]);
+        const ulong parameter =
+            (ulong(tile) * QuantGroups + ulong(group)) * 256ul + ulong(col);
+        accumulated[index] += float(partial[index]) * float(scales[parameter])
+            + sums[group * 8u + row] * float(biases[parameter]);
+      });
+    }
+    fh_visit(accumulated, [&](ushort index) {
+      auto coordinate = accumulated.get_multidimensional_index(index);
+      const uint row = uint(coordinate[1]);
+      const uint col = uint(coordinate[0]);
+      const uint real = row_base + row;
+      if (real < rows) {
+        logits[ulong(real) * 128000ul + ulong(tile) * TileN + ulong(col)] =
+            accumulated[index];
+      }
+    });
+  }
+}
+
+#define FH_CAND 16u
+
+// Per-row top-k candidate extraction from MPP logits (one 256-thread group
+// per row). Each thread keeps a sorted local top-k; the group selects the
+// global top-k with repeated max reductions.
+inline bool fh_beats(float value, uint id, float other, uint other_id) {
+  return value > other || (value == other && id < other_id);
+}
+
+kernel void fh_select_candidates(
+    device const float *logits [[buffer(0)]],
+    device uint *candidates [[buffer(1)]],
+    constant uint *p [[buffer(2)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+  if (row >= p[0]) return;
+  device const float *lr = logits + ulong(row) * 128000ul;
+  float lv[FH_CAND];
+  uint li[FH_CAND];
+#pragma unroll
+  for (uint i = 0u; i < FH_CAND; ++i) {
+    lv[i] = -INFINITY;
+    li[i] = 0xffffffffu;
+  }
+  float thresh = -INFINITY;
+  uint thresh_id = 0xffffffffu;
+  for (uint tok = tid; tok < 128000u; tok += 256u) {
+    const float v = lr[tok];
+    if (fh_beats(v, tok, thresh, thresh_id)) {
+#pragma unroll
+      for (int s = int(FH_CAND) - 1; s > 0; --s) {
+        const bool here = fh_beats(v, tok, lv[s], li[s]);
+        const bool above = fh_beats(v, tok, lv[s - 1], li[s - 1]);
+        if (here) {
+          lv[s] = above ? lv[s - 1] : v;
+          li[s] = above ? li[s - 1] : tok;
+        }
+      }
+      if (fh_beats(v, tok, lv[0], li[0])) {
+        lv[0] = v;
+        li[0] = tok;
+      }
+      thresh = lv[FH_CAND - 1];
+      thresh_id = li[FH_CAND - 1];
+    }
+  }
+  threadgroup float warp_v[8];
+  threadgroup uint warp_i[8];
+  threadgroup float best_v;
+  threadgroup uint best_i;
+  uint ptr = 0u;
+  for (uint round = 0u; round < FH_CAND; ++round) {
+    const float v = (ptr < FH_CAND) ? lv[ptr] : -INFINITY;
+    const uint id = (ptr < FH_CAND) ? li[ptr] : 0xffffffffu;
+    const float mv = simd_max(v);
+    const uint mi = simd_min((v == mv) ? id : 0xffffffffu);
+    if (lane == 0u) {
+      warp_v[sg] = mv;
+      warp_i[sg] = mi;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+      float bv = warp_v[0];
+      uint bi = warp_i[0];
+      for (uint w = 1u; w < 8u; ++w) {
+        if (fh_beats(warp_v[w], warp_i[w], bv, bi)) {
+          bv = warp_v[w];
+          bi = warp_i[w];
+        }
+      }
+      best_v = bv;
+      best_i = bi;
+      candidates[row * FH_CAND + round] = bi;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (id == best_i) ++ptr;
+  }
+}
+
+kernel void fh_fill_neg(device float *logits [[buffer(0)]],
+                        constant uint *p [[buffer(1)]],
+                        uint gid [[thread_position_in_grid]]) {
+  if (gid < p[0]) logits[gid] = -3.4028234663852886e+38f;
+}
+
+// Exact FP32 rescore of selected candidate rows with the same accumulation
+// order as F16 head_f16; non-candidates stay -FLT_MAX.
+kernel void fh_rescore_candidates(
+    device const float *x [[buffer(0)]],
+    device const half *table [[buffer(1)]],
+    device const uint *candidates [[buffer(2)]],
+    device float *logits [[buffer(3)]],
+    constant uint *p [[buffer(4)]],
+    uint group [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  const uint rows = p[0];
+  const uint k = p[1];
+  const uint row = group / k;
+  const uint c = group - row * k;
+  if (row >= rows) return;
+  const uint id = candidates[row * k + c];
+  if (id >= 128000u) return;
+  device const half4 *weights =
+      reinterpret_cast<device const half4 *>(table + ulong(id) * 2048ul);
+  device const float4 *xv =
+      reinterpret_cast<device const float4 *>(x + ulong(row) * 2048ul);
+  float acc = 0.0f;
+  for (uint kk = lane; kk < 512u; kk += 32u) {
+    const float4 w = float4(weights[kk]);
+    acc += dot(xv[kk], w);
+  }
+  acc = simd_sum(acc);
+  if (lane == 0u) {
+    logits[ulong(row) * 128000ul + ulong(id)] = acc;
+  }
+}
+"""
+
+/// MPP Q4 batch prepack, scratch buffers, and pipelines (built only when a
+/// draft checkpoint enables DFlash verification).
+priv struct MppHead {
+    weights: metal.Buffer,
+    scales: metal.Buffer,
+    biases: metal.Buffer,
+    a: metal.Buffer,
+    sums: metal.Buffer,
+    candidates: metal.Buffer,
+    prepack_pipe: metal.Pipeline,
+    x_pipe: metal.Pipeline,
+    head_pipe: metal.Pipeline,
+    select_pipe: metal.Pipeline,
+    fill_pipe: metal.Pipeline,
+    rescore_pipe: metal.Pipeline,
+}
+
+priv fn close_mpp(move m: MppHead) needs { metal.MetalSys } {
+    m.rescore_pipe.close()
+    m.fill_pipe.close()
+    m.select_pipe.close()
+    m.head_pipe.close()
+    m.x_pipe.close()
+    m.prepack_pipe.close()
+    m.candidates.close()
+    m.sums.close()
+    m.a.close()
+    m.biases.close()
+    m.scales.close()
+    m.weights.close()
+}
+
+/// Exact single-row prepacked table plus optional batched MPP Q4 scratch and
+/// pipelines. Close after all queued work using this head has completed.
+pub struct FastHead {
+    packed: metal.Buffer,
+    scales: metal.Buffer,
+    rbounds: metal.Buffer,
+    lower: metal.Buffer,
+    upper: metal.Buffer,
+    xnorm: metal.Buffer,
+    max_lower: metal.Buffer,
+    best_row: metal.Buffer,
+    prov: metal.Buffer,
+    prepack_pipe: metal.Pipeline,
+    xnorm_pipe: metal.Pipeline,
+    score_pipe: metal.Pipeline,
+    max_pipe: metal.Pipeline,
+    provisional_pipe: metal.Pipeline,
+    rescore_pipe: metal.Pipeline,
+    mpp: Option<MppHead>,
+}
+
+priv fn fast_head_need(buf: metal.Buffer, bytes: u64, label: str) needs { metal.MetalSys } fails { metal.Error } {
+    if buf.length() < bytes {
+        fail metal.Error { message: "lfm3: FastHead $label buffer too small" }
+    }
+}
+
+priv fn fast_head_pipeline(dev: metal.Device, lib: metal.Library, name: str) -> metal.Pipeline needs { metal.MetalSys } fails { metal.Error } {
+    let f = lib.new_function(name)?
+    defer f.close()
+    let p = dev.new_pipeline(f)?
+    if p.max_threads() < 256u64 || p.thread_execution_width() != 32u64 {
+        p.close()
+        fail metal.Error { message: "lfm3: FastHead requires 32-lane SIMD and 256 threads per group" }
+    }
+    p
+}
+
+/// Compile the single-row exact pipelines and prepack `table` into symmetric
+/// INT4 plus conservative row bounds. When `with_mpp` is true, also compile
+/// the MPP Q4 batch pipelines and prepack the affine Q4 batch table. The
+/// prepack command buffer is committed and awaited before returning.
+pub fn FastHead.new_with_mpp(dev: metal.Device, queue: metal.Queue, table: metal.Buffer, with_mpp: bool) -> FastHead needs { metal.MetalSys } fails { metal.Error } {
+    fast_head_need(table, FAST_HEAD_TABLE_BYTES, "table")?
+
+    let opts = metal.CompileOptions.new()
+    defer opts.close()
+    opts.set_fast_math(false)
+    let lib = dev.new_library_with_options(FAST_HEAD_MSL, opts)?
+    defer lib.close()
+
+    let prepack_pipe = fast_head_pipeline(dev, lib, "fh_prepack_q4")?
+    errdefer prepack_pipe.close()
+    let xnorm_pipe = fast_head_pipeline(dev, lib, "fh_xnorm")?
+    errdefer xnorm_pipe.close()
+    let score_pipe = fast_head_pipeline(dev, lib, "fh_score")?
+    errdefer score_pipe.close()
+    let max_pipe = fast_head_pipeline(dev, lib, "fh_max_lower")?
+    errdefer max_pipe.close()
+    let provisional_pipe = fast_head_pipeline(dev, lib, "fh_provisional")?
+    errdefer provisional_pipe.close()
+    let rescore_pipe = fast_head_pipeline(dev, lib, "fh_rescore")?
+    errdefer rescore_pipe.close()
+
+    let packed = dev.new_buffer(FAST_HEAD_PACKED_BYTES)?
+    errdefer packed.close()
+    let scales = dev.new_buffer(FAST_HEAD_SCALE_BYTES)?
+    errdefer scales.close()
+    let rbounds = dev.new_buffer(FAST_HEAD_ROWS_BYTES)?
+    errdefer rbounds.close()
+    let lower = dev.new_buffer(FAST_HEAD_BOUNDS_BYTES)?
+    errdefer lower.close()
+    let upper = dev.new_buffer(FAST_HEAD_BOUNDS_BYTES)?
+    errdefer upper.close()
+    let xnorm = dev.new_buffer(FAST_HEAD_BATCH_BYTES)?
+    errdefer xnorm.close()
+    let max_lower = dev.new_buffer(FAST_HEAD_BATCH_BYTES)?
+    errdefer max_lower.close()
+    let best_row = dev.new_buffer(4u64)?
+    errdefer best_row.close()
+    let prov = dev.new_buffer(4u64)?
+    errdefer prov.close()
+
+    let cb = queue.new_command_buffer()?
+    defer cb.close()
+    let enc = cb.compute_encoder()?
+    defer enc.close()
+    enc.set_pipeline(prepack_pipe)?
+    enc.set_buffers(0u64, [
+        table.at(0u64),
+        packed.at(0u64),
+        scales.at(0u64),
+        rbounds.at(0u64),
+    ])?
+    enc.dispatch(FAST_HEAD_GROUPS, 1u64, 1u64, 256u64, 1u64, 1u64)?
+
+    let mpp: Option<MppHead> = if with_mpp {
+        enc.memory_barrier(.Buffers)?
+        let mpp_opts = metal.CompileOptions.new()
+        defer mpp_opts.close()
+        mpp_opts.set_fast_math(false)
+        mpp_opts.set_language_version(.V4_0)?
+        let mpp_lib = dev.new_library_with_options(MPP_HEAD_MSL, mpp_opts)?
+        defer mpp_lib.close()
+        let mpp_prepack_pipe = fast_head_pipeline(dev, mpp_lib, "fh_mpp_pack_q4")?
+        errdefer mpp_prepack_pipe.close()
+        let mpp_x_pipe = fast_head_pipeline(dev, mpp_lib, "fh_mpp_x")?
+        errdefer mpp_x_pipe.close()
+        let mpp_head_pipe = fast_head_pipeline(dev, mpp_lib, "fh_mpp_head")?
+        errdefer mpp_head_pipe.close()
+        let mpp_select_pipe = fast_head_pipeline(dev, mpp_lib, "fh_select_candidates")?
+        errdefer mpp_select_pipe.close()
+        let mpp_fill_pipe = fast_head_pipeline(dev, mpp_lib, "fh_fill_neg")?
+        errdefer mpp_fill_pipe.close()
+        let mpp_rescore_pipe = fast_head_pipeline(dev, mpp_lib, "fh_rescore_candidates")?
+        errdefer mpp_rescore_pipe.close()
+        let mpp_weights = dev.new_buffer(FAST_HEAD_WEIGHT_BYTES)?
+        errdefer mpp_weights.close()
+        let mpp_scales = dev.new_buffer(FAST_HEAD_PARAM_BYTES)?
+        errdefer mpp_scales.close()
+        let mpp_biases = dev.new_buffer(FAST_HEAD_PARAM_BYTES)?
+        errdefer mpp_biases.close()
+        let mpp_a = dev.new_buffer(FAST_HEAD_A_BYTES)?
+        errdefer mpp_a.close()
+        let mpp_sums = dev.new_buffer(FAST_HEAD_SUMS_BYTES)?
+        errdefer mpp_sums.close()
+        let mpp_candidates = dev.new_buffer(FAST_HEAD_CAND_BYTES)?
+        errdefer mpp_candidates.close()
+        enc.set_pipeline(mpp_prepack_pipe)?
+        enc.set_buffers(0u64, [
+            table.at(0u64),
+            mpp_weights.at(0u64),
+            mpp_scales.at(0u64),
+            mpp_biases.at(0u64),
+        ])?
+        enc.dispatch(FAST_HEAD_VOCAB / 8u64, 1u64, 1u64, 256u64, 1u64, 1u64)?
+        .Some(MppHead {
+            weights: mpp_weights,
+            scales: mpp_scales,
+            biases: mpp_biases,
+            a: mpp_a,
+            sums: mpp_sums,
+            candidates: mpp_candidates,
+            prepack_pipe: mpp_prepack_pipe,
+            x_pipe: mpp_x_pipe,
+            head_pipe: mpp_head_pipe,
+            select_pipe: mpp_select_pipe,
+            fill_pipe: mpp_fill_pipe,
+            rescore_pipe: mpp_rescore_pipe,
+        })
+    } else {
+        .None
+    }
+
+    enc.end()?
+    cb.commit()?
+    cb.wait()?
+
+    FastHead {
+        packed,
+        scales,
+        rbounds,
+        lower,
+        upper,
+        xnorm,
+        max_lower,
+        best_row,
+        prov,
+        prepack_pipe,
+        xnorm_pipe,
+        score_pipe,
+        max_pipe,
+        provisional_pipe,
+        rescore_pipe,
+        mpp,
+    }
+}
+
+pub fn FastHead.new(dev: metal.Device, queue: metal.Queue, table: metal.Buffer) -> FastHead needs { metal.MetalSys } fails { metal.Error } {
+    FastHead.new_with_mpp(dev, queue, table, true)?
+}
+
+/// Append the exact single-row INT4 screen, bounds, provisional score, and
+/// candidate rescore to `enc`, then barrier so `logits` is ready for the
+/// greedy selector. `table` must be the same FP16 table passed to `new`.
+pub fn FastHead.encode(h: FastHead, enc: metal.Encoder, x: metal.Buffer, table: metal.Buffer, logits: metal.Buffer) needs { metal.MetalSys } fails { metal.Error } {
+    fast_head_need(x, FAST_HEAD_DIM * 4u64, "x")?
+    fast_head_need(table, FAST_HEAD_TABLE_BYTES, "table")?
+    fast_head_need(logits, FAST_HEAD_ROWS_BYTES, "logits")?
+
+    enc.set_pipeline(h.xnorm_pipe)?
+    enc.set_buffers(0u64, [x.at(0u64), h.xnorm.at(0u64)])?
+    enc.dispatch(1u64, 1u64, 1u64, 256u64, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+
+    enc.set_pipeline(h.score_pipe)?
+    enc.set_buffers(0u64, [
+        x.at(0u64),
+        h.packed.at(0u64),
+        h.scales.at(0u64),
+        h.rbounds.at(0u64),
+        h.xnorm.at(0u64),
+        h.lower.at(0u64),
+        h.upper.at(0u64),
+    ])?
+    enc.dispatch(FAST_HEAD_GROUPS, 1u64, 1u64, 256u64, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+
+    enc.set_pipeline(h.max_pipe)?
+    enc.set_buffers(0u64, [h.lower.at(0u64), h.max_lower.at(0u64), h.best_row.at(0u64)])?
+    enc.dispatch(1u64, 1u64, 1u64, 256u64, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+
+    enc.set_pipeline(h.provisional_pipe)?
+    enc.set_buffers(0u64, [
+        x.at(0u64),
+        table.at(0u64),
+        h.best_row.at(0u64),
+        h.prov.at(0u64),
+    ])?
+    enc.dispatch(1u64, 1u64, 1u64, 256u64, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+
+    let shape: [u32; 2] = [FAST_HEAD_VOCAB.to_u32(), FAST_HEAD_DIM.to_u32()]
+    enc.set_pipeline(h.rescore_pipe)?
+    enc.set_buffers(0u64, [
+        x.at(0u64),
+        table.at(0u64),
+        logits.at(0u64),
+        h.upper.at(0u64),
+        h.prov.at(0u64),
+        h.best_row.at(0u64),
+    ])?
+    enc.set_u32s(6u64, shape)?
+    enc.dispatch(FAST_HEAD_GROUPS, 1u64, 1u64, 256u64, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+}
+
+priv fn mpp_rows(m: MppHead, enc: metal.Encoder, x: metal.Buffer, table: metal.Buffer, logits: metal.Buffer, rows: u64) needs { metal.MetalSys } fails { metal.Error } {
+    let blocks = (rows + 7u64) / 8u64
+    let block: u64 = 0
+    while block < blocks {
+        let row_base = block * 8u64
+        let xp: [u32; 2] = [rows.to_u32(), row_base.to_u32()]
+        enc.set_pipeline(m.x_pipe)?
+        enc.set_buffers(0u64, [x.at(0u64), m.a.at(0u64), m.sums.at(0u64)])?
+        enc.set_u32s(3u64, xp)?
+        enc.dispatch(8u64, 1u64, 1u64, 32u64, 1u64, 1u64)?
+        enc.memory_barrier(.Buffers)?
+
+        let hp: [u32; 4] = [
+            rows.to_u32(),
+            row_base.to_u32(),
+            FAST_HEAD_TILES.to_u32(),
+            FAST_HEAD_DISPATCH_GROUPS.to_u32(),
+        ]
+        enc.set_pipeline(m.head_pipe)?
+        enc.set_buffers(0u64, [
+            m.a.at(0u64),
+            m.weights.at(0u64),
+            m.scales.at(0u64),
+            m.biases.at(0u64),
+            m.sums.at(0u64),
+            logits.at(0u64),
+        ])?
+        enc.set_u32s(6u64, hp)?
+        enc.dispatch(FAST_HEAD_DISPATCH_GROUPS, 1u64, 1u64, 256u64, 1u64, 1u64)?
+        enc.memory_barrier(.Buffers)?
+
+        let block_rows = if rows - row_base < 8u64 { rows - row_base } else { 8u64 }
+        let row_offset = row_base * FAST_HEAD_VOCAB * 4u64
+        let x_offset = row_base * FAST_HEAD_DIM * 4u64
+        let sp: [u32; 1] = [block_rows.to_u32()]
+        enc.set_pipeline(m.select_pipe)?
+        enc.set_buffer(0u64, logits, row_offset)?
+        enc.set_buffer(1u64, m.candidates, 0u64)?
+        enc.set_u32s(2u64, sp)?
+        enc.dispatch(block_rows, 1u64, 1u64, 256u64, 1u64, 1u64)?
+        enc.memory_barrier(.Buffers)?
+
+        let fill_count = block_rows * FAST_HEAD_VOCAB
+        let fp: [u32; 1] = [fill_count.to_u32()]
+        enc.set_pipeline(m.fill_pipe)?
+        enc.set_buffer(0u64, logits, row_offset)?
+        enc.set_u32s(1u64, fp)?
+        enc.dispatch((fill_count + 255u64) / 256u64, 1u64, 1u64, 256u64, 1u64, 1u64)?
+        enc.memory_barrier(.Buffers)?
+
+        let rp: [u32; 2] = [block_rows.to_u32(), FAST_HEAD_CAND.to_u32()]
+        enc.set_pipeline(m.rescore_pipe)?
+        enc.set_buffer(0u64, x, x_offset)?
+        enc.set_buffer(1u64, table, 0u64)?
+        enc.set_buffer(2u64, m.candidates, 0u64)?
+        enc.set_buffer(3u64, logits, row_offset)?
+        enc.set_u32s(4u64, rp)?
+        enc.dispatch(block_rows * FAST_HEAD_CAND, 1u64, 1u64, 32u64, 1u64, 1u64)?
+        enc.memory_barrier(.Buffers)?
+        block += 1u64
+    }
+}
+
+/// Whether the batched MPP vocabulary head was built.
+pub fn FastHead.has_mpp_batch(h: FastHead) -> bool {
+    match h.mpp {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+/// Append the batched MPP Q4 projection + top-16 exact rescore for `rows`
+/// contiguous FP32 rows of `x` (1..=16). Every row's logits contain -FLT_MAX
+/// outside its 16 candidates; candidate scores are bit-identical to
+/// `nn_metal.Ops.head_batch`. `table` must be the same FP16 table passed to
+/// `FastHead.new`.
+pub fn FastHead.encode_batch(h: FastHead, enc: metal.Encoder, x: metal.Buffer, table: metal.Buffer, logits: metal.Buffer, rows: u64) needs { metal.MetalSys } fails { metal.Error } {
+    if rows == 0 || rows > FAST_HEAD_MAX_BATCH {
+        fail metal.Error { message: "lfm3: FastHead batch rows must be in 1..=$FAST_HEAD_MAX_BATCH" }
+    }
+    fast_head_need(x, rows * FAST_HEAD_DIM * 4u64, "batch x")?
+    fast_head_need(table, FAST_HEAD_TABLE_BYTES, "table")?
+    fast_head_need(logits, rows * FAST_HEAD_ROWS_BYTES, "batch logits")?
+    match h.mpp {
+        .Some(m) => mpp_rows(m, enc, x, table, logits, rows)?,
+        .None => fail metal.Error { message: "lfm3: FastHead MPP batch head was not built" },
+    }
+}
+
+/// Release prepacked buffers and pipelines. Close only after all queued work
+/// using this head has completed.
+pub fn FastHead.close(move h: FastHead) needs { metal.MetalSys } {
+    match move h.mpp {
+        .Some(m) => close_mpp(move m),
+        .None => {}
+    }
+    h.prov.close()
+    h.best_row.close()
+    h.max_lower.close()
+    h.xnorm.close()
+    h.upper.close()
+    h.lower.close()
+    h.rbounds.close()
+    h.scales.close()
+    h.packed.close()
+    h.rescore_pipe.close()
+    h.provisional_pipe.close()
+    h.max_pipe.close()
+    h.score_pipe.close()
+    h.xnorm_pipe.close()
+    h.prepack_pipe.close()
+}

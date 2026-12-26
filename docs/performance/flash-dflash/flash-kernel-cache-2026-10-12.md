@@ -55,5 +55,5 @@ Preuves : [commandes et conditions du modèle](../../measurements/flash-next-ssd
 [contrôle des compteurs](../../measurements/flash-next-ssd-impl/opt-19-factories/cache-quality.json),
 [checks](../../measurements/flash-next-ssd-impl/opt-19-factories/checks.json),
 [identités](../../measurements/flash-next-ssd-impl/opt-19-factories/identity.json),
-[patch temporaire](../../measurements/flash-next-ssd-impl/opt-19-factories/diagnostic.patch),
+[patch temporaire](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/docs/measurements/flash-next-ssd-impl/opt-19-factories/diagnostic.patch),
 [vérification du retrait](../../measurements/flash-next-ssd-impl/opt-19-factories/restore-identity.json).

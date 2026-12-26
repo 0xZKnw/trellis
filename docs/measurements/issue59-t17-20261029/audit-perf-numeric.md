@@ -15,9 +15,9 @@ mesure. Le diagnostic historique à trois sorties ne suffit pas.
 
 ## Ce qui diffère réellement du chemin stock
 
-La vraie API [apply](../../../native/src/gdn_epilogue.rs) transmet chaque
+La vraie API [apply](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/native/src/gdn_epilogue.rs) transmet chaque
 norme F32 directement, avec `z` F16, et retourne une seule sortie F16. Le
-[shader](../../../native/shaders/flash_gdn_epilogue.metal) calcule :
+[shader](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/native/shaders/flash_gdn_epilogue.metal) calcule :
 
 1. `gate` F32 issu du F16 ;
 2. `y = 1 / (1 + precise::exp(abs(gate)))` en F32 ;
@@ -33,7 +33,7 @@ réelles entre kernels. Le stock n'utilise pas nos deux variables locales
 locaux ; elle n'introduit ici aucune nouvelle allocation Metal de taille
 `rows × 6144` pour ces scalaires.
 
-Les assertions de l'oracle [stock](../../../native/src/gdn_epilogue/tests.rs)
+Les assertions de l'oracle [stock](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/native/src/gdn_epilogue/tests.rs)
 suivent justement `astype(F32) → sigmoid → multiply(F32) → astype(F16)` par
 ligne, avec concaténation F16 pour plusieurs lignes. Une valeur finale F16
 identique ne permet pas à elle seule de conclure que tous les intermédiaires

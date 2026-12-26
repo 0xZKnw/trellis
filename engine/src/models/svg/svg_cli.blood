@@ -1,0 +1,466 @@
+/// `lfm3_blood svg` CLI: end-to-end native image -> SVG generation on Metal.
+/// Emits the exact JSONL event protocol consumed by desktop/app/media/svg.blood and Rune:
+///   {"event":"loaded","seconds":...}
+///   {"event":"progress","tokens":N,"text":"..."}
+///   {"event":"done","svg":...,"text":"...","tokens":N,"finished":bool,"stop_reason":...,"encode_seconds":...,"prefill_seconds":...,"decode_seconds":...,"output":...}
+///   {"event":"error","message":"..."}
+namespace lfm3
+
+/// Lightweight ByteLevel BPE decoder built directly from tokenizer.json
+/// (model.vocab + added_tokens), bypassing regex pre-tokenizer parsing.
+struct SvgDecoder {
+    tokens: std.Map<u32, str>,
+    special: std.Set<u32>,
+    added: std.Set<u32>,
+    byte_map: std.Map<u32, u8>,
+}
+
+priv fn svg_build_byte_decoder() -> std.Map<u32, u8> {
+    let m = std.Map.with_capacity<u32, u8>(256u64)
+    let used = std.Set.with_capacity<u32>(256u64)
+    // Printable ranges in GPT-2 bytes_to_unicode(): 33..=126, 161..=172, 174..=255.
+    for b in 33u32..127u32 {
+        m.insert(b, b.to_u8())
+        used.insert(b)
+    }
+    for b in 161u32..173u32 {
+        m.insert(b, b.to_u8())
+        used.insert(b)
+    }
+    for b in 174u32..256u32 {
+        m.insert(b, b.to_u8())
+        used.insert(b)
+    }
+    let next = 256u32
+    for b in 0u32..256u32 {
+        if !used.contains(b) {
+            m.insert(next, b.to_u8())
+            next += 1u32
+        }
+    }
+    m
+}
+
+priv fn SvgDecoder.load(path: str) -> SvgDecoder needs { std.sys.Fs } fails { CliError } {
+    let bytes = try {
+        std.sys.Fs.read_regular_bounded(path, 64 * 1024 * 1024)?
+    } catch {
+        std.sys.IoError { .. } => fail CliError { message: "cannot read tokenizer.json" },
+    }
+    let doc = try {
+        std.json.Doc.parse_bytes(bytes.view_of())?
+    } catch {
+        std.json.Bad { .. } => fail CliError { message: "invalid JSON in tokenizer.json" },
+    }
+    let root = doc.root()
+    let tokens = std.Map.with_capacity<u32, str>(131072u64)
+    let special = std.Set.with_capacity<u32>(64u64)
+    let added = std.Set.with_capacity<u32>(4600u64)
+
+    let rfields = root.fields()
+    loop {
+        let rf = rfields.next(root) ?? break
+        if rf.key_eq("model") && rf.value.is_object() {
+            let model = rf.value
+            let mfields = model.fields()
+            loop {
+                let mf = mfields.next(model) ?? break
+                if mf.key_eq("vocab") && mf.value.is_object() {
+                    let vocab = mf.value
+                    let fields = vocab.fields()
+                    loop {
+                        let f = fields.next(vocab) ?? break
+                        if f.value.as_u64() is .Some(id) {
+                            tokens.insert(id.to_u32(), f.key_str())
+                        }
+                    }
+                }
+            }
+        } else if rf.key_eq("added_tokens") && rf.value.is_array() {
+            let list = rf.value
+            let elems = list.elems()
+            loop {
+                let el = elems.next(list) ?? break
+                if !el.is_object() { continue }
+                let id_opt: Option<u64> = .None
+                let content_opt: Option<str> = .None
+                let is_spec = false
+                let efields = el.fields()
+                loop {
+                    let ef = efields.next(el) ?? break
+                    if ef.key_eq("id") { id_opt = ef.value.as_u64() }
+                    else if ef.key_eq("content") { content_opt = ef.value.as_str() }
+                    else if ef.key_eq("special") { is_spec = ef.value.as_bool() == .Some(true) }
+                }
+                if id_opt is .Some(id_u) && content_opt is .Some(content) {
+                    let id = id_u.to_u32()
+                    tokens.insert(id, content.clone())
+                    added.insert(id)
+                    if is_spec { let _ = special.insert(id) }
+                }
+            }
+        }
+    }
+    SvgDecoder { tokens, special, added, byte_map: svg_build_byte_decoder() }
+}
+
+priv fn svg_utf8_replace(raw: [u8], mut out: str) {
+    let i = 0u64
+    let n = raw.len()
+    while i < n {
+        let b0 = raw[i].to_u32()
+        let len = if b0 < 0x80u32 { 1u64 }
+            else if (b0 & 0xE0u32) == 0xC0u32 { 2u64 }
+            else if (b0 & 0xF0u32) == 0xE0u32 { 3u64 }
+            else if (b0 & 0xF8u32) == 0xF0u32 { 4u64 }
+            else { 0u64 }
+        if len == 0u64 || i + len > n {
+            out.push("\u{FFFD}")
+            i += 1u64
+            continue
+        }
+        let valid = true
+        for k in 1u64..len {
+            if (raw[i + k].to_u32() & 0xC0u32) != 0x80u32 { valid = false }
+        }
+        if !valid {
+            out.push("\u{FFFD}")
+            i += 1u64
+            continue
+        }
+        let piece = try { std.text.from_utf8_slice(raw[i..i + len])? } catch {
+            std.Malformed { .. } => {
+                out.push("\u{FFFD}")
+                i += 1u64
+                continue
+            },
+        }
+        out.push(piece)
+        i += len
+    }
+}
+
+priv fn SvgDecoder.decode_skip_special(d: SvgDecoder, ids: [u32]) -> str {
+    let out = ""
+    let pending = std.bytes.Bytes.new()
+    for id in ids {
+        if d.special.contains(id) { continue }
+        let piece = try { d.tokens.get(id)? } catch { std.NotFound { .. } => continue }
+        if d.added.contains(id) {
+            if !pending.is_empty() {
+                svg_utf8_replace(pending.view_of(), mut out)
+                pending.clear()
+            }
+            out.push(piece)
+        } else {
+            for ch in piece.chars() {
+                let cp: u32 = ch
+                let mapped: Option<u8> = try { .Some(d.byte_map.get(cp)?) } catch { std.NotFound { .. } => .None }
+                match mapped {
+                    .Some(byte) => pending.push_byte(byte),
+                    .None => {
+                        if !pending.is_empty() {
+                            svg_utf8_replace(pending.view_of(), mut out)
+                            pending.clear()
+                        }
+                        out.push(std.text.from_scalar(cp))
+                    },
+                }
+            }
+        }
+    }
+    if !pending.is_empty() {
+        svg_utf8_replace(pending.view_of(), mut out)
+    }
+    out
+}
+
+priv fn svg_emit(v: std.json.Value) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let line: str = std.json.encode<std.json.Value>(v)
+    line.push("\n")
+    std.sys.Stdio.write_out(line)?
+}
+
+priv fn svg_emit_error(message: str) needs { std.sys.Stdio } {
+    let o = std.json.object()
+    o.push("event", std.json.Value.Str { value: "error" })
+    o.push("message", std.json.Value.Str { value: message.clone() })
+    let _ = try { svg_emit(o.finish())? } catch { std.sys.IoError { .. } => () }
+}
+
+priv fn svg_parse_f64_arg(raw: str, flag: str) -> f64 fails { CliError } {
+    let x = try {
+        std.num.parse_f64(raw)?
+    } catch {
+        std.Malformed { .. } => fail CliError { message: "invalid $flag: $raw" },
+    }
+    if x.is_finite() { x } else { fail CliError { message: "invalid $flag: $raw" } }
+}
+
+priv fn svg_is_ppm_path(path: str) -> bool {
+    if path.len() < 4u64 { return false }
+    let n = path.len()
+    let b0 = path.byte(n - 4u64)
+    let b1 = path.byte(n - 3u64)
+    let b2 = path.byte(n - 2u64)
+    let b3 = path.byte(n - 1u64)
+    b0 == 46u8 && (b1 == 112u8 || b1 == 80u8) && (b2 == 112u8 || b2 == 80u8) && (b3 == 109u8 || b3 == 77u8)
+}
+
+priv fn svg_load_image_rgb(path: str) -> (u64, u64, Vec<u8>) needs { std.sys.Fs, metal.MetalSys } fails { CliError } {
+    if svg_is_ppm_path(path) {
+        let bytes = try {
+            std.sys.Fs.read_regular_bounded(path, 64 * 1024 * 1024)?
+        } catch {
+            std.sys.IoError { .. } => fail CliError { message: "cannot read image: $path" },
+        }
+        return try { svg_decode_ppm(bytes.view_of())? } catch {
+            SvgError { message } => fail CliError { message },
+        }
+    }
+    try {
+        metal.decode_image_rgb(path)?
+    } catch {
+        metal.Error { message } => fail CliError { message },
+    }
+}
+
+priv fn svg_elapsed_s(start_ns: u64) -> f64 {
+    (std.perf.now_ns() - start_ns).to_f64() / 1_000_000_000.0
+}
+
+priv fn svg_write_output(path: str, content: str) needs { std.sys.Fs } fails { CliError } {
+    let tmp = "$path.tmp.${std.perf.now_ns()}"
+    let fd = try {
+        std.sys.Fs.open(tmp, std.sys.OpenHow.CreateNew)?
+    } catch {
+        std.sys.IoError { .. } => fail CliError { message: "cannot create output file: $path" },
+    }
+    let write_ok = true
+    try {
+        std.sys.Fs.write_all(fd, std.bytes.of_str(content).view_of())?
+    } catch {
+        std.sys.IoError { .. } => { write_ok = false },
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if !write_ok {
+        let _ = try { std.sys.Fs.remove(tmp)? } catch { std.sys.IoError { .. } => () }
+        fail CliError { message: "failed writing output file: $path" }
+    }
+    try {
+        std.sys.Fs.rename(tmp, path)?
+    } catch {
+        std.sys.IoError { .. } => {
+            let _ = try { std.sys.Fs.remove(tmp)? } catch { std.sys.IoError { .. } => () }
+            fail CliError { message: "failed moving output file into place: $path" }
+        },
+    }
+}
+
+priv fn svg_cancelled(watcher: std.sys.SignalWatcher) -> bool needs { std.sys.Signals } fails { std.sys.IoError } {
+    let cancelled = false
+    loop {
+        match std.sys.Signals.try_recv(watcher)? {
+            .Some(signal) => {
+                if signal == std.sys.Signal.Usr1 || signal == std.sys.Signal.Term {
+                    cancelled = true
+                }
+            }
+            .None => break,
+        }
+    }
+    cancelled
+}
+
+priv fn svg_cli_inner(args: [str]) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.os.Libc, metal.MetalSys }
+    fails { CliError, metal.Error, sampling.Error, std.sys.IoError } {
+    let model_dir = ""
+    let image_path = ""
+    let output_path = ""
+    let max_tokens = SVG_DEFAULT_MAX_TOKENS
+    let temperature = 0.0
+    let top_p = 1.0
+    let seed = 0u64
+    let progress_every = 64u64
+    let repetition_stop = true
+
+    let i = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--image" || a == "--output" || a == "--max-tokens" || a == "--temperature"
+            || a == "--top-p" || a == "--seed" || a == "--progress-every" {
+            if i + 1u64 >= args.len() || args[i + 1u64].len() == 0u64 {
+                fail CliError { message: "$a requires a value" }
+            }
+            let val = args[i + 1u64]
+            if a == "--image" { image_path = val.clone() }
+            else if a == "--output" { output_path = val.clone() }
+            else if a == "--max-tokens" { max_tokens = parse_count(val, "--max-tokens")? }
+            else if a == "--temperature" { temperature = svg_parse_f64_arg(val, "--temperature")? }
+            else if a == "--top-p" { top_p = svg_parse_f64_arg(val, "--top-p")? }
+            else if a == "--seed" { seed = parse_count(val, "--seed")? }
+            else if a == "--progress-every" { progress_every = parse_count(val, "--progress-every")? }
+            i += 2u64
+        } else if a == "--no-repetition-stop" {
+            repetition_stop = false
+            i += 1u64
+        } else if a.starts_with("-") {
+            fail CliError { message: "unknown svg option: $a" }
+        } else if model_dir.is_empty() {
+            model_dir = a.clone()
+            i += 1u64
+        } else {
+            fail CliError { message: "unexpected extra argument: $a" }
+        }
+    }
+    if model_dir.is_empty() || image_path.is_empty() {
+        fail CliError { message: "usage: lfm3_blood svg MODEL_DIR --image PATH [--max-tokens N] [--temperature F] [--top-p F] [--seed N] [--progress-every N] [--no-repetition-stop] [--output PATH]" }
+    }
+
+    let load_start = std.perf.now_ns()
+    // Validate checkpoint metadata and load decoder before opening Metal.
+    let info = try { svg_discover(model_dir)? } catch {
+        SvgError { message } => fail CliError { message },
+    }
+    try {
+        svg_validate_generate_options(max_tokens, SVG_PROMPT_LEN, info.max_positions, temperature, top_p)?
+    } catch {
+        SvgError { message } => fail CliError { message },
+    }
+    let decoder = SvgDecoder.load(std.path.join(model_dir, "tokenizer.json"))?
+    let load_s = svg_elapsed_s(load_start)
+
+    let loaded_ev = std.json.object()
+    loaded_ev.push("event", std.json.Value.Str { value: "loaded" })
+    loaded_ev.push("seconds", std.json.Value.from_f64(load_s))
+    svg_emit(loaded_ev.finish())?
+
+    // Decode input image (ImageIO or PPM).
+    let enc_start = std.perf.now_ns()
+    let img = svg_load_image_rgb(image_path)?
+    let dev = metal.Device.system_default()?
+    defer dev.close()
+
+    // Encode image through DeepEncoder, then release vision scratch before loading LM.
+    let features = {
+        let shards = NanoShards.open(model_dir)?
+        defer shards.close()
+        let vg = SvgVisionGpu.new(dev)?
+        defer vg.close()
+        vg.encode_rgb(dev, mut shards, img.2.view_of(), img.0, img.1)?
+    }
+    let encode_s = svg_elapsed_s(enc_start)
+
+    // Watch SIGUSR1 / SIGTERM for clean cancellation between decode tokens.
+    let watch = Vec.new<std.sys.Signal>()
+    watch.push(std.sys.Signal.Usr1)
+    watch.push(std.sys.Signal.Term)
+    let watcher = std.sys.Signals.open(watch)?
+    defer { std.sys.Signals.close(move watcher) ?? () }
+
+    // Load LM with KV capacity bounded to prompt + max_tokens.
+    let kv_need = SVG_PROMPT_LEN + max_tokens
+    let lm = SvgLmGpu.load(dev, model_dir, kv_need)?
+    defer lm.close()
+
+    let prefill_start = std.perf.now_ns()
+    lm.prefill_image(features.view_of())?
+    let prefill_s = svg_elapsed_s(prefill_start)
+
+    let greedy = temperature == 0.0
+    let rng = sampling.Rng.seeded(seed ^ 0x9e3779b97f4a7c15u64)
+    let opts = sampling.Options {
+        temperature: temperature.to_f32(),
+        top_k: 0u32,
+        top_p: top_p.to_f32(),
+        min_p: 0.0f32,
+        repetition_penalty: 1.0f32,
+    }
+    let ids = Vec.new<u32>()
+    let guard = SvgRepetitionGuard.new()
+    let stop_reason = "max_tokens"
+    let kept: Option<u64> = .None
+    let dec_start = std.perf.now_ns()
+
+    loop {
+        if svg_cancelled(watcher)? {
+            stop_reason = "cancelled"
+            break
+        }
+        let token = if greedy {
+            lm.argmax()?
+        } else {
+            let logits = lm.read_logits()?
+            sampling.sample_with_rng(logits.view_of(), opts, mut rng)?
+        }
+        if token == SVG_EOS {
+            stop_reason = "eos"
+            break
+        }
+        ids.push(token)
+        if repetition_stop {
+            if guard.observe(ids.view_of()) is .Some(keep) {
+                stop_reason = "repetition"
+                kept = .Some(keep)
+                break
+            }
+        }
+        if progress_every > 0u64 && ids.len() % progress_every == 0u64 {
+            let partial = decoder.decode_skip_special(ids.view_of())
+            let pev = std.json.object()
+            pev.push("event", std.json.Value.Str { value: "progress" })
+            pev.push("tokens", std.json.Value.from_u64(ids.len()))
+            pev.push("text", std.json.Value.Str { value: partial })
+            svg_emit(pev.finish())?
+        }
+        if ids.len() >= max_tokens {
+            stop_reason = "max_tokens"
+            break
+        }
+        lm.step(token)?
+    }
+    let decode_s = svg_elapsed_s(dec_start)
+    let final_len = match kept { .Some(k) => k, .None => ids.len() }
+    let text = decoder.decode_skip_special(ids[0..final_len])
+    let svg_opt = svg_extract_svg(text)
+    let written_out = false
+    if !output_path.is_empty() {
+        if svg_opt is .Some(doc) {
+            svg_write_output(output_path, doc)?
+            written_out = true
+        }
+    }
+    let done = std.json.object()
+    done.push("event", std.json.Value.Str { value: "done" })
+    match svg_opt {
+        .Some(doc) => done.push("svg", std.json.Value.Str { value: doc }),
+        .None => done.push("svg", std.json.Value.Null),
+    }
+    done.push("text", std.json.Value.Str { value: text })
+    done.push("tokens", std.json.Value.from_u64(ids.len()))
+    done.push("finished", std.json.Value.Bool { value: stop_reason == "eos" })
+    done.push("stop_reason", std.json.Value.Str { value: stop_reason.clone() })
+    done.push("encode_seconds", std.json.Value.from_f64(encode_s))
+    done.push("prefill_seconds", std.json.Value.from_f64(prefill_s))
+    done.push("decode_seconds", std.json.Value.from_f64(decode_s))
+    if written_out {
+        done.push("output", std.json.Value.Str { value: output_path.clone() })
+    } else {
+        done.push("output", std.json.Value.Null)
+    }
+    svg_emit(done.finish())?
+    0u8
+}
+
+pub fn svg_cli(args: [str]) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.os.Libc, metal.MetalSys } {
+    try {
+        svg_cli_inner(args)?
+    } catch {
+        CliError { message } => { svg_emit_error(message); 1u8 },
+        metal.Error { message } => { svg_emit_error(message); 1u8 },
+        sampling.Error { message } => { svg_emit_error(message); 1u8 },
+        std.sys.IoError { .. } => { svg_emit_error("I/O error during SVG generation"); 1u8 },
+    }
+}

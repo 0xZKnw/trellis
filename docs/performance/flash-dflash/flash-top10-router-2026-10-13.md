@@ -36,8 +36,8 @@ une nouvelle baseline batterie issue du dernier moteur retenu. Un succès
 isolé du kernel ne suffira pas : deux prompts, OFF/MTP, ordre H-C/C-H,
 128tokens, trois répétitions, seuils débit/RAM/swap préenregistrés dansopti.md.
 
-[Patch préparé](../../measurements/flash-next-ssd-impl/opt-28-router/candidate.patch),
-[shader préparé](../../measurements/flash-next-ssd-impl/opt-28-router/flash_top10.metal),
+[Patch préparé](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/docs/measurements/flash-next-ssd-impl/opt-28-router/candidate.patch),
+[shader préparé](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/docs/measurements/flash-next-ssd-impl/opt-28-router/flash_top10.metal),
 [identités du stage](../../measurements/flash-next-ssd-impl/opt-28-router/identity.json).
 L’attribution MTPLX/Apache2.0 est étendue dans le prototype ; elle sera
 conservée si le kernel est retenu.

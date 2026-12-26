@@ -71,7 +71,7 @@ absent pour les gardesPython (14cas frontières passent). Pas de preuveGPU.
 [identités](../../measurements/flash-next-ssd-impl/opt-24-hc-epilogues/identity.json).
 
 Candidat24 moteur86d58932, testscee96230 ; source23292112 plus
-[patch archivé](../../measurements/flash-next-ssd-impl/opt-24-hc-epilogues/source.patch).
+[patch archivé](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/docs/measurements/flash-next-ssd-impl/opt-24-hc-epilogues/source.patch).
 
 ## Résultat24 sur batterie
 

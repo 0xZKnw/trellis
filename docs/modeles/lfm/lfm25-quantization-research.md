@@ -190,7 +190,7 @@ différentes ne sont pas additionnés.
 Conditions avant09/10/11/12 : batterie62/50/45/40 % en décharge, pmset sans
 avertissement, température non mesurée, dépendances identiques au profil06.
 Aucun autre GPU/build/proveur lancé par cette tâche pendant les mesures.
-Tous les enfants sont terminés et rejoints. [Plans, bruts, patches et décisions](../../measurements/quant-lfm25-research-20261014/)
+Tous les enfants sont terminés et rejoints. [Plans, bruts, patches et décisions](https://github.com/0xZKnw/trellis/tree/bc0dff5bab2745eb86b1b15cdc264600f15041ba/docs/measurements/quant-lfm25-research-20261014)
 conservent les échecs, sources/hashes et budgets. Le driver mesuré est archivé
 verbatim dans `warmup-origin-k4/profile-measured.py` ; les plans09..12 en
 identifient la même empreinte.

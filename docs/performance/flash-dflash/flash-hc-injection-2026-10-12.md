@@ -18,7 +18,7 @@ La première version `7dc3cd14` passe les références HC mais refuse les flux
 FP16 de la tête MTP :10 tests modèle réussissent et2 échouent. Ce résultat
 est conservé dans [quality.json](../../measurements/flash-next-ssd-impl/opt-18-hc/quality.json)
 et [qwen.log](../../measurements/flash-next-ssd-impl/opt-18-hc/qwen.log), avec
-[source initiale](../../measurements/flash-next-ssd-impl/opt-18-hc/prototype-v1.patch).
+[source initiale](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/docs/measurements/flash-next-ssd-impl/opt-18-hc/prototype-v1.patch).
 Aucun débit n'est mesuré sur cette version.
 
 La correction garde les formes vérifiées avant dispatch et réutilise le
@@ -102,8 +102,8 @@ n'est retenue, aucun résultat du micro n'est présenté comme un gain modèle.
 [Matrice et identités](../../measurements/flash-next-ssd-impl/opt-18-hc/speed/matrix.json),
 [conditions et exécutions](../../measurements/flash-next-ssd-impl/opt-18-hc/speed/execution.json),
 [résultat](../../measurements/flash-next-ssd-impl/opt-18-hc/speed/result.json).
-[Prototype corrigé archivé](../../measurements/flash-next-ssd-impl/opt-18-hc/prototype-final.patch),
-[shader archivé](../../measurements/flash-next-ssd-impl/opt-18-hc/prototype-final.metal).
+[Prototype corrigé archivé](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/docs/measurements/flash-next-ssd-impl/opt-18-hc/prototype-final.patch),
+[shader archivé](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/docs/measurements/flash-next-ssd-impl/opt-18-hc/prototype-final.metal).
 La source rejetée a servi au [diagnostic19](flash-kernel-cache-2026-10-12.md),
 puis a été retirée. Le moteur local est restauré et qualifié par identité
 des octets exécutables, hors métadonnées Git/signature. Aucune installation

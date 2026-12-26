@@ -1,0 +1,311 @@
+namespace trellis
+
+const HANDOFF_FR: str = "Résume cette conversation pour une nouvelle tâche. Conserve l’objectif, les contraintes, les décisions, les fichiers utiles, les vérifications faites et les étapes restantes. N’exécute aucune action."
+const HANDOFF_EN: str = "Summarize this conversation for a new task. Include the goal, constraints, decisions, useful files, checks already run and next steps. Take no actions."
+
+fn handoff_answer(s: App) -> Option<str> {
+    if !has_task(s) { return .None }
+    let turns = s.tasks[s.active.to_u64()].turns
+    if turns.len() < 2 { return .None }
+    let q = turns[turns.len() - 2]
+    let a = turns[turns.len() - 1]
+    if q.role != "user" || !q.plan || (q.content != HANDOFF_FR && q.content != HANDOFF_EN) { return .None }
+    if a.role != "assistant" || a.content.trim().is_empty() || a.interrupted || a.was_streaming { return .None }
+    .Some(a.content.clone())
+}
+
+fn handoff_prepare(mut s: App) {
+    if !has_task(s) || s.busy || s.readonly || !s.draft.trim().is_empty() || !s.draft_images.is_empty() { return }
+    s.overlay = ""
+    if handoff_answer(s) is .Some(body) {
+        if body.len() > 65536u64 {
+            s.error = tr(s, "Résumé trop long. Demandez une version plus courte.", "Summary too long. Ask for a shorter version.")
+            return
+        }
+        if s.home_plan || !s.home_draft.trim().is_empty() || !s.home_images.is_empty() {
+            s.error = tr(s, "Conservez ou effacez d’abord le brouillon d’accueil.", "Save or clear the home draft first.")
+            return
+        }
+        select_task(mut s, -1)
+        s.draft = body
+        s.plan_draft = true
+        s.history = []
+        s.history_task = ""
+    } else {
+        s.draft = tr(s, HANDOFF_FR, HANDOFF_EN)
+        s.plan_draft = true
+    }
+    s.editor = ConvEditor {}
+    sync_draft(mut s)
+}
+
+struct StudioState {
+    id: str = ""
+    before: str = ""
+    path: str = ""
+    root: str = ""
+    source: str = ""
+    files: Vec<str> = []
+    changed: Vec<str> = []
+    text: str = ""
+    diff: str = ""
+    mode: str = "diff"
+    notice: str = ""
+    pending: str = ""
+    expected: str = ""
+    source_expected: str = ""
+    replacement: Option<Vec<u8>> = .None
+    edit_requested: bool = false
+}
+
+fn studio_live_hash(root: str, rel: str) -> str needs { std.sys.Fs } {
+    let .Some(abs) = agent_store_resolve_target(root, rel) else { return "" }
+    try {
+        let data = std.sys.Fs.read_regular_bounded_nofollow(abs, AGENT_STORE_FILE_MAX)?
+        agent_bytes_hash(data.view_of())
+    } catch {
+        std.sys.IoError { kind, path: _ } if kind == std.sys.IoKind.NotFound => "absent",
+        std.sys.IoError { .. } => "",
+    }
+}
+
+fn studio_choose(mut s: App, path: str) needs { std.sys.Fs } {
+    let base = agent_store_base_for(s)
+    let task = s.history_task.clone()
+    let id = s.studio.id.clone()
+    s.studio.pending = ""
+    s.studio.replacement = .None
+    s.studio.path = path.clone()
+    s.studio.expected = studio_live_hash(s.studio.root, path)
+    s.studio.source_expected = studio_live_hash(s.studio.source, path)
+    s.studio.mode = "diff"
+    s.studio.text = ""
+    s.studio.diff = ""
+    s.studio.notice = ""
+    if path.is_empty() { return }
+    s.studio.text = agent_checkpoint_read_text(base, task, id, path) ?? tr(s, "Fichier binaire ou absent.", "Binary or missing file.")
+    if !s.studio.before.is_empty() {
+        s.studio.diff = agent_checkpoint_diff_for(base, task, s.studio.before, id, path)
+    }
+    if s.studio.diff.is_empty() { s.studio.mode = "text" }
+}
+
+fn studio_load(mut s: App, id: str, before: str, path: str) needs { std.sys.Fs } {
+    let base = agent_store_base_for(s)
+    let task = s.history_task.clone()
+    let .Some(now) = agent_store_manifest(base, task, id) else { return }
+    let old = agent_store_manifest(base, task, before) ?? AgentManifest {}
+    let files: Vec<str> = []
+    let changed: Vec<str> = []
+    for f in now.files {
+        files.push(f.path.clone())
+        if before.is_empty() { continue }
+        if agent_manifest_find(old, f.path) is .Some(prev) && prev.hash == f.hash { continue }
+        changed.push(f.path.clone())
+    }
+    for f in old.files {
+        if !files.contains(f.path) { files.push(f.path.clone()); changed.push(f.path.clone()) }
+    }
+    s.studio.files = files
+    s.studio.changed = changed
+    s.studio.id = id.clone()
+    s.studio.before = before.clone()
+    let selected = if s.studio.files.contains(path) { path.clone() }
+        else if !s.studio.changed.is_empty() { s.studio.changed[0].clone() }
+        else if !s.studio.files.is_empty() { s.studio.files[0].clone() } else { "" }
+    studio_choose(mut s, selected)
+}
+
+fn studio_latest(mut s: App, path: str) needs { std.sys.Fs } {
+    agent_store_refresh(mut s)
+    if s.history.is_empty() { return }
+    let prev = if s.history.len() > 1 { s.history[1].id.clone() } else { "" }
+    studio_load(mut s, s.history[0].id.clone(), prev, path)
+}
+
+fn studio_copy_verified(base: str, task: str, id: str, dest: str) -> bool needs { std.sys.Fs } {
+    let .Some(m) = agent_store_manifest(base, task, id) else { return false }
+    if m.files.is_empty() { return false }
+    try {
+        std.sys.Fs.create_dir_mode(dest, 448u32)?
+        let copied = 0u64
+        for f in m.files {
+            if !agent_store_valid_rel(f.path) || f.size > AGENT_STORE_FILE_MAX || f.size > AGENT_STORE_MAX_BYTES - copied { return false }
+            let .Some(data) = agent_checkpoint_read(base, task, id, f.path) else { return false }
+            let abs = "$dest/${f.path}"
+            std.sys.Fs.make_dir_all(storage_parent(abs))?
+            if agent_store_resolve_target(dest, f.path) != .Some(abs.clone()) { return false }
+            std.sys.Fs.write_atomic(abs, data.view_of())?
+            copied += f.size
+        }
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+fn studio_export(s: App) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let .Some(home) = std.sys.Env.var("HOME") else { return .None }
+    if !home.starts_with("/") { return .None }
+    studio_export_into(s, "$home/Downloads")
+}
+
+fn studio_export_into(s: App, directory: str) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    let .Some(output) = agent_clean_root_dir(directory) else { return .None }
+    let id = s.studio.id.clone()
+    if agent_store_version_no(id).is_none() { return .None }
+    let stamp = std.perf.now_ns()
+    let dest = "$output/Trellis-$id-$stamp.zip"
+    let base = agent_store_base_for(s)
+    // Keep unfinished archives private, on the same volume as the destination.
+    let folder = "$output/.trellis-export-$stamp"
+    try { std.sys.Fs.create_dir_mode(folder, 448u32)? } catch { std.sys.IoError { .. } => return .None }
+    defer { try { std.sys.Fs.remove_tree(folder)? } catch { std.sys.IoError { .. } => () } }
+    let tree = "$folder/files"
+    if !studio_copy_verified(base, s.history_task, id, tree) { return .None }
+    let archive = "$folder/archive.zip"
+    let cmd = std.sys.command("/usr/bin/ditto")
+    cmd.args = ["-c", "-k", "--norsrc", "--noextattr", "--noacl", tree, archive.clone()]
+    cmd.timeout_ns = 30_000_000_000u64
+    try {
+        let _ = std.sys.Process.run(cmd)?
+        // link(2) publishes the completed ZIP in one step and never replaces an existing path.
+        let publish = std.sys.command("/bin/link")
+        publish.args = [archive, dest.clone()]
+        let _ = std.sys.Process.run(publish)?
+        .Some(dest)
+    } catch { std.sys.IoError { .. } => .None, std.sys.Nonzero { .. } => .None }
+}
+
+fn studio_fork(mut s: App) -> bool needs { std.sys.Fs } {
+    if !has_task(s) || s.busy || s.readonly || s.serving || !s.pending_call.is_empty() { return false }
+    let base = agent_store_base_for(s)
+    let task = s.history_task.clone()
+    let id = s.studio.id.clone()
+    let .Some(m) = agent_store_manifest(base, task, id) else { return false }
+    let n = s.tasks[s.active.to_u64()].turns.len()
+    let count = if m.turn_count == 0 || m.turn_count > n { n } else { m.turn_count }
+    if count == 0 { return false }
+    let dest = "$base/branch-${std.perf.now_ns()}"
+    if !studio_copy_verified(base, task, id, dest) { return false }
+    if !branch_turn(mut s, count - 1, false) { return false }
+    s.projects.push(dest.clone())
+    s.tasks[s.active.to_u64()].project = dest.clone()
+    s.project = dest
+    s.allowed_tools = []
+    s.propose_edits = false
+    s.dirty = true
+    s.studio = StudioState {}
+    let _ = driver_checkpoint(mut s, tr(s, "Branche privée de $id", "Private branch from $id"))
+    true
+}
+
+fn studio_source(s: App) -> str {
+    if !has_task(s) || !s.project.starts_with("${agent_store_base_for(s)}/branch-") { return "" }
+    let parent = s.tasks[s.active.to_u64()].parent_id.clone()
+    for task in s.tasks {
+        if task.id == parent && s.projects.contains(task.project) && s.project != task.project { return task.project.clone() }
+    }
+    ""
+}
+
+fn studio_commit(mut s: App) -> bool needs { std.sys.Fs } {
+    if s.busy || s.readonly || !has_task(s) || s.studio.pending.is_empty() { return false }
+    let source = s.studio.pending == "apply"
+    let target = if source { studio_source(s) } else { s.project.clone() }
+    let active = s.tasks[s.active.to_u64()]
+    if active.id != s.history_task || s.project != s.studio.root || active.project != s.project || !s.projects.contains(target) { return false }
+    let expected = if source { s.studio.source_expected.clone() } else { s.studio.expected.clone() }
+    let file = s.studio.path.clone()
+    if expected.is_empty() || studio_live_hash(target, file) != expected { return false }
+    let .Some(data) = s.studio.replacement else { return false }
+    if data.len() > AGENT_STORE_FILE_MAX { return false }
+    let task = if source { active.parent_id.clone() } else { active.id.clone() }
+    let base = agent_store_base_for(s)
+    let .Some(safe) = agent_checkpoint_at(target, base, task, tr(s, "Avant modification", "Before change"), if source { 0u64 } else { active.turns.len() }) else { return false }
+    if expected != "absent" {
+        let .Some(saved) = agent_checkpoint_read(base, task, safe.id, file) else { return false }
+        if agent_bytes_hash(saved.view_of()) != expected { return false }
+    }
+    let .Some(path) = agent_store_resolve_target(target, file) else { return false }
+    if studio_live_hash(target, file) != expected { return false }
+    try { std.sys.Fs.write(path, data)? } catch { std.sys.IoError { .. } => return false }
+    let after = agent_checkpoint_at(target, base, task, tr(s, "Modification de $file", "Updated $file"), if source { 0u64 } else { active.turns.len() })
+    if !source { studio_latest(mut s, file) } else { studio_choose(mut s, file) }
+    s.studio.notice = if after.is_some() { tr(s, "Enregistré dans $target", "Saved to $target") }
+        else { tr(s, "Enregistré, mais la nouvelle version n’a pas pu être créée.", "Saved, but the new checkpoint could not be created.") }
+    true
+}
+
+fn studio_action(mut s: App, key: str, value: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if !has_task(s) || s.busy || s.readonly || s.store_path.is_empty() { return }
+    if key == "studio_open" {
+        if s.project.is_empty() || !s.projects.contains(s.project) || s.project != s.tasks[s.active.to_u64()].project { return }
+        s.studio = StudioState { root: s.project.clone(), source: studio_source(s) }
+        s.overlay = "studio"
+        agent_store_refresh(mut s)
+        if s.history.is_empty() { let _ = driver_checkpoint(mut s, tr(s, "Version initiale", "Initial version")) }
+        studio_latest(mut s, "")
+        return
+    }
+    if s.overlay != "studio" || s.tasks[s.active.to_u64()].id != s.history_task || s.project != s.studio.root { return }
+    let path = s.studio.path.clone()
+    if key == "studio_confirm" {
+        if !studio_commit(mut s) {
+            s.studio.pending = ""
+            s.studio.replacement = .None
+            s.studio.notice = tr(s, "Écriture refusée. Vérifiez le fichier et rechargez la version.", "Write refused. Check the file and reload the revision.")
+        }
+        return
+    }
+    s.studio.pending = ""
+    s.studio.replacement = .None
+    if key == "studio_cancel" { studio_choose(mut s, path); return }
+    if key == "studio_save" {
+        if driver_checkpoint(mut s, tr(s, "Version manuelle", "Manual checkpoint")) { studio_latest(mut s, path) }
+        else { s.studio.notice = tr(s, "Version impossible à créer.", "Could not create checkpoint.") }
+    } else if key == "studio_file" && s.studio.files.contains(value) { studio_choose(mut s, value) }
+    else if key == "studio_id" || key == "studio_before" {
+        for i in 0..s.history.len() {
+            if s.history[i].id == value {
+                if key == "studio_before" { studio_load(mut s, s.studio.id.clone(), value, path) }
+                else {
+                    let before = if i + 1 < s.history.len() { s.history[i+1].id.clone() } else { "" }
+                    studio_load(mut s, value, before, path)
+                }
+                return
+            }
+        }
+    } else if key == "studio_mode" { s.studio.mode = value.clone() }
+    else if key == "studio_export" {
+        s.studio.notice = studio_export(s) ?? tr(s, "Impossible d’exporter dans Téléchargements.", "Could not export to Downloads.")
+    } else if key == "studio_fork" {
+        if !studio_fork(mut s) { s.studio.notice = tr(s, "Impossible de créer cette branche.", "Could not create branch.") }
+    } else if key == "studio_edit" { s.studio.edit_requested = true }
+    else if key == "studio_restore" || key == "studio_apply" {
+        s.studio.replacement = agent_checkpoint_read(agent_store_base_for(s), s.history_task, s.studio.id, path)
+        if s.studio.replacement.is_some() { s.studio.pending = if key == "studio_apply" { "apply" } else { "restore" } }
+        else { s.studio.notice = tr(s, "Choisissez une version contenant ce fichier.", "Choose a revision containing this file.") }
+    }
+}
+
+fn studio_editor(mut s: App) needs { MacSys, std.sys.Fs } {
+    s.studio.edit_requested = false
+    if s.overlay != "studio" || s.busy || s.readonly { return }
+    let file = s.studio.path.clone()
+    let .Some(text) = agent_checkpoint_read_text(agent_store_base_for(s), s.history_task, s.studio.id, file) else {
+        s.studio.notice = tr(s, "Seul un fichier texte présent dans cette version peut être modifié.", "Select a text file available in this revision.")
+        return
+    }
+    let buf = Vec.filled<u8>(AGENT_STORE_FILE_MAX, 0u8)
+    let n = MacSys.studio_edit(std.bytes.of_str(file).view_of(), std.bytes.of_str(text).view_of(), mut buf.slice_mut(0u64, AGENT_STORE_FILE_MAX), if s.prefs.french { 1u32 } else { 0u32 })
+    if n == -1 { return }
+    if n < 0 || n.to_u64() > AGENT_STORE_FILE_MAX {
+        s.studio.notice = tr(s, "Édition impossible. Taille maximale de 2 Mio.", "Cannot edit this file. Maximum size is 2 MiB.")
+        return
+    }
+    let result = try { std.text.from_utf8_slice(buf.slice(0u64, n.to_u64()))? } catch { std.Malformed { .. } => return }
+    if text == result { return }
+    s.studio.replacement = .Some(std.bytes.of_str(result))
+    s.studio.pending = "edit"
+    s.studio.diff = agent_unified_lines(agent_split_lines(text), agent_split_lines(result))
+    s.studio.mode = "diff"
+}

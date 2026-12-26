@@ -78,7 +78,7 @@ Dix replis, dont les six questions portant sur les notes de version 2.0.62 et 2.
 
 ## Réencodage du prototype PHOTON
 
-[Poids L3](../revision/photon-l3/model.safetensors), [résultats détaillés](refresh.json). MLX sur CPU. Le modèle reçoit un bloc de 16 symboles parmi quatre symboles possibles et doit le répéter six fois. Les 256 clés inédites sont distinctes des clés d’entraînement et de validation, ainsi que du contrôle précédent. Le premier bloc produit est identique dans les sept variantes. Après le premier bloc, seuls les symboles et états prédits sont réutilisés.
+[Poids L3](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/docs/measurements/prompt-selection-20261213/revision/photon-l3/model.safetensors), [résultats détaillés](refresh.json). MLX sur CPU. Le modèle reçoit un bloc de 16 symboles parmi quatre symboles possibles et doit le répéter six fois. Les 256 clés inédites sont distinctes des clés d’entraînement et de validation, ainsi que du contrôle précédent. Le premier bloc produit est identique dans les sept variantes. Après le premier bloc, seuls les symboles et états prédits sont réutilisés.
 
 | Mise à jour du contexte | Séquences de 96 symboles entièrement exactes |
 |---|---:|

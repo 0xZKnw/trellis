@@ -1,25 +1,26 @@
 ## Problem and change
 
-<!-- Explain the concrete problem and resulting behavior. Include a before/after example when useful. Link the related issue, if any. -->
+<!-- What did the user experience, and what happens now? Link the issue or give a short reproduction. -->
 
 ## Validation
 
-<!-- List commands and actual results. Include relevant regression/integration tests, UI screenshots and window sizes. For docs-only changes, check links and any configuration syntax. State skipped or unavailable checks and why. -->
+<!-- List commands, results and any skipped checks with reasons. Include the regression test and affected CLI, API or desktop journey. For UI changes, show the relevant states and window sizes. For docs, check links and examples. -->
 
 ## Compatibility and remaining limits
 
-<!-- Note changed defaults, data/format compatibility, user-visible risks or follow-up work. Write "None identified" when appropriate. -->
+<!-- Note changes to defaults, model formats, saved data, package locks or bundle contents. Mention migration or rollback risks if applicable. -->
 
 <details>
-<summary>Engine, numerical or performance changes — complete if applicable</summary>
+<summary>Engine, numerical or performance changes (remove if unused)</summary>
 
-- Source revisions and model/checkpoint/quantization:
-- Hardware, context, token budget, sampling and acceleration settings:
-- Correctness oracle and real CLI/bridge checks:
-- Measurements, repetitions, noise and regressions:
-- Proof command, properties, bounds and unresolved obligations:
-- Research note (`docs/research/YYYY-MM-DD/topic.md`) and evidence:
+- Source revisions, model, quantization and assistant (if any)
+- Hardware, cache state, context, output budget, sampling and acceleration settings
+- Reference and actual token, logit or state comparisons through the CLI or bridge
+- Hosted CPU checks and separate physical Metal checks
+- Measurements, repetitions, variability and regressions
+- Proof commands, properties, bounds and open obligations
+- Research note (`docs/research/YYYY-MM-DD/topic.md`) and evidence
 
-<!-- Distinguish CPU/hosted checks from physical GPU checks. A timeout, ignored test or empty selection is not a pass. Leave unmeasured gains unclaimed. Remove this section if it does not apply. -->
+<!-- A timeout, ignored test or empty selection is not a pass. Claim only measured gains. -->
 
 </details>

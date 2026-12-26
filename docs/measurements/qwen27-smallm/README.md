@@ -66,7 +66,7 @@ modèle, aucun build/proveur/test concurrent, warmups, ordre alterné et
 conditions d'alimentation relevées. Une nouvelle campagne doit conserver
 les résultats précédents et justifier son protocole dans `opti.md`.
 
-Le [patch MB3 archivé](mb3-prototype.patch) est fourni pour examen et
+Le [patch MB3 archivé](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/docs/measurements/qwen27-smallm/mb3-prototype.patch) est fourni pour examen et
 reconstruction explicite dans un checkout distinct. Pour le reconstruire,
 partir de la base `5de518e0fbe7d3367416b9bc5999c7bd1f92c74d`, puis appliquer
 le patch. Son flag reste OFF par défaut. Le driver bridge nécessite ce

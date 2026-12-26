@@ -1,0 +1,324 @@
+namespace trellis
+
+const HUB_TEST_SHA: str = "1234567890123456789012345678901234567890"
+
+test "Hub search escapes UTF8 and keeps the requested family in download order" {
+    assert hub_escape("é +?&/") == "%C3%A9%20%2B%3F%26%2F"
+    let state = HubState {}
+    assert hub_search_plan("Mistral EXL3", 2u64, mut state)
+    assert hub_search_next(mut state).contains("search=exl3&")
+    let doc = std.json.Value.parse(r#"[
+        {"id":"a/Mistral-EXL3","downloads":12},
+        {"id":"a/Mistral-GGUF","downloads":800},
+        {"id":"b/Mistral","downloads":77,"tags":["EXL3"]},
+        {"id":"b/mistral","downloads":4,"tags":["exl3"]},
+        {"id":"../Mistral-EXL3","downloads":9900},
+        {"id":"c/Mistral-EXL3","downloads":5}
+    ]"#)?
+    assert hub_search_results(mut state, doc)
+    assert state.hits.len() == 2u64
+    assert state.hits[0].repo == "b/Mistral" && state.hits[1].repo == "a/Mistral-EXL3"
+    assert hub_search_json(state.hits.view_of()).len() == 2u64
+    assert !hub_search_plan("", 0u64, mut state)
+    assert hub_search_plan("", 60u64, mut state)
+    assert state.searches.len() == 5u64
+}
+
+test "Hub details select a folder and descriptor without mixing weights or leaking remote paths" {
+    let doc = std.json.Value.parse(r#"{
+        "id":"a/b","sha":"1234567890123456789012345678901234567890",
+        "siblings":[
+            {"rfilename":"config.json","size":2},
+            {"rfilename":"tokenizer.json","size":4},
+            {"rfilename":"quantization_config.json","size":10},
+            {"rfilename":"model.safetensors","size":1000},
+            {"rfilename":"quantization_config-5bpw.json","size":11},
+            {"rfilename":"model-5bpw.safetensors","size":500},
+            {"rfilename":"config-5bpw.json","size":8},
+            {"rfilename":"mtp.safetensors","size":8},
+            {"rfilename":"nested/config.json","size":7},
+            {"rfilename":"nested/model.safetensors.index.json","size":12},
+            {"rfilename":"nested/native-model-00.safetensors","size":32},
+            {"rfilename":"../model.safetensors","size":100000},
+            {"rfilename":"payload.py","size":30}
+        ]
+    }"#)?
+    let state = HubState {}
+    assert hub_details_result(mut state, doc)
+    assert state.variants.len() == 3u64 && state.commit == HUB_TEST_SHA
+    assert state.variants[0].id.is_empty() && state.variants[0].size == 1024u64
+    assert state.variants[1].id == "#quantization_config-5bpw.json" && state.variants[1].size == 531u64
+    assert state.variants[2].id == "nested" && state.variants[2].size == 55u64
+    for v in state.variants {
+        for f in v.files {
+            assert !f.name.contains("/") && !f.name.ends_with(".py")
+            if v.id == "nested" && f.name == "config.json" { assert f.source == "nested/config.json" }
+        }
+    }
+    assert !hub_belongs("model-15bpw.safetensors", "5bpw")
+    assert !hub_belongs("model-4.5bpw.safetensors", "5bpw")
+    assert !hub_details_result(mut state, std.json.Value.parse(r#"{"id":"a/b","sha":"main"}"#)?)
+}
+
+test "Hub considers BPW branches once and bounds model cards at the pinned revision" {
+    let state = HubState {}
+    assert hub_references(mut state, std.json.Value.parse(r#"{"branches":[{"name":"main"},{"name":"../bad"},{"name":"5BPW"}],"tags":[{"name":"4bpw"}]}"#)?)
+    assert state.branches.len() == 3u64 && hub_branch_fallback(state) == "5BPW"
+    state.revision = "main"
+    assert hub_branch_fallback(state).is_empty()
+    state.revision = ""
+    state.variants.push(HubVariant {})
+    assert hub_branch_fallback(state).is_empty()
+    assert hub_readme_bytes(std.json.Value.parse(r#"{"siblings":[{"rfilename":"README.md","size":256000}]}"#)?) == 256_000u64
+    assert hub_readme_bytes(std.json.Value.parse(r#"{"siblings":[{"rfilename":"README.md","size":256001}]}"#)?) == 0u64
+    state.readme = "card"
+    let out = hub_details_json(state)
+    assert wire_text(out, "readme") == "card"
+    assert out.get_view("branches") is .Some(items) && items.len() == 3u64
+}
+
+test "Hub legacy stage migration and storage retain only validated bytes across a restart" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("trellis_hub_resume")?
+        defer td.close_quiet()
+        let root = std.path.resolve(td.path())?
+        let stage = "$root/Example.part"
+        std.sys.Fs.make_dir_all(stage.clone())?
+        let s = App { hf_dl: HfDownloadState {
+            repo: "owner/Example", revision: HUB_TEST_SHA, stage: stage.clone(),
+            files: ["config.json", "model.safetensors"], file_sizes: [2u64, 10u64],
+        } }
+        assert mac_hf_write_manifest(s)
+        std.sys.write_text("$stage/config.json", "{}".clone())?
+        std.sys.write_text("$stage/model.safetensors.part", "1234".clone())?
+        hub_migrate_jobs(root.clone())
+        let jobs = hub_jobs(root.clone())
+        assert jobs.len() == 1u64 && jobs[0].total == 12u64 && jobs[0].retained == 6u64
+        let id = jobs[0].id.clone()
+        let dest = "$root/.downloads/$id"
+        assert hub_stage_matches(dest.clone(), id.clone(), s.hf_dl.files.view_of())
+        assert hub_required(12u64, 6u64) == 67108870u64
+        assert hub_required(12u64, 12u64) == 0u64
+        let scan = storage_scan([], [], [id.clone()], root.clone(), "$root/cache")
+        assert scan.items.len() == 1u64 && scan.items[0].kind == "partial"
+        std.sys.write_text("$dest/config.json.part", "{".clone())?
+        assert !hub_stage_matches(dest.clone(), id.clone(), s.hf_dl.files.view_of())
+        std.sys.Fs.remove("$dest/config.json.part")?
+        std.sys.write_text("$dest/unexpected.py", "x".clone())?
+        assert !hub_stage_matches(dest.clone(), id.clone(), s.hf_dl.files.view_of())
+        std.sys.write_text("$dest/.hf-state.json", r#"{"repo":"owner/Example","revision":"1234567890123456789012345678901234567890","files":[{"path":"../config.json","size":123}]}"#.clone())?
+        assert hub_jobs(root.clone()).is_empty()
+        assert storage_discard_partial(dest.clone(), root.clone()) is .Ok(true)
+    }
+}
+
+test "Hub private token rejects extra lines and writes atomically" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("trellis_hub_token")?
+        defer td.close_quiet()
+        let path = "${td.path()}/private/token"
+        assert !hub_save_token(path.clone(), "hf_bad\nextra")
+        assert hub_save_token(path.clone(), "hf_fixture")
+        assert mac_read_bounded_str(path.clone(), 32u64) == .Some("hf_fixture\n")
+        assert hub_logout(path.clone()) && hub_logout(path.clone())
+        assert !std.sys.Fs.exists(path.clone())?
+    }
+}
+
+priv fn hub_test_draw(r: DataRec, mut v: ui.View<Msg>) {
+    hub_draw(r.app, mut v, palette(r.app))
+}
+
+test "Hub catalogue renders at compact and wide widths and submits the selected variant" {
+    for width in [460.0f32, 820.0f32] {
+        let r = DataRec { app: App { hub: HubState {
+            detail: HubModel { repo: "fixture/Model" },
+            commit: HUB_TEST_SHA,
+            variants: [HubVariant { id: "5bpw", label: "5bpw", size: 1024u64 }],
+        } } }
+        let w = ui.Scene.open<Msg>(256u64, width, 680.0)
+        defer w.close()
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let _ = w.step_with(r, mut sh, text, hub_test_draw)
+        let id = ui.key("hub-browser").child("variant-0").child("install")
+        let .Some(rect) = ui.Scene.rect_of(w, id) else { assert false; return }
+        assert rect.w > 0.0 && rect.x >= 0.0 && rect.x + rect.w <= width
+        let x = rect.x + rect.w * 0.5
+        let y = rect.y + rect.h * 0.5
+        w.input_with(mut r, .Down { x, y }, hub_test_draw, data_on)
+        w.input_with(mut r, .Up { x, y }, hub_test_draw, data_on)
+        assert r.sets.len() == 1u64 && r.sets[0].0 == "hub_install" && r.sets[0].1 == "5bpw"
+    }
+}
+
+test "Hub draft installation checks the target before staging and validates both pinned files" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("trellis_hub_draft")?
+        defer td.close_quiet()
+        let engine = "${td.path()}/engine"
+        std.sys.write_text(engine.clone(), r#"#!/bin/sh
+if [ "$1" = inspect ] && [ "$3" = --summary ]; then
+  if [ "$2" = good ]; then echo '{"model_type":"lfm3"}'; elif [ "$2" = muse ]; then echo '{"model_type":"muse_glimmer"}'; else echo '{"model_type":"other"}'; fi
+elif [ "$1" = dflash-draft ] && [ "$2" = --target ] && [ "$3" = good ] && [ "$4" = --inspect ] && [ -f "$5/model.safetensors" ]; then
+  echo '{"type":"installed"}'
+else
+  exit 1
+fi
+"#.clone())?
+        let chmod = std.sys.command("/bin/chmod")
+        chmod.args = ["700", engine.clone()]
+        let _ = std.sys.Process.run(chmod)?
+        let dest = "${td.path()}/draft"
+        assert hub_target_draft(engine, "bad", dest).is_none()
+        let .Some(plan) = hub_target_draft(engine, "good", dest) else { assert false; return }
+        let .Some(muse) = hub_target_draft(engine, "muse", dest) else { assert false; return }
+        assert muse.repo == "Honkware/Muse-Glimmer-1.5-30B-assistant-exl3-3.0bpw"
+        assert muse.revision == "0bf84e090e902fe40e99c3c269f50bad18e38456"
+        assert muse.files.len() == 3 && muse.files[1] == "quantization_config.json"
+        let total = 0u64
+        for i in 0..muse.files.len() {
+            assert muse.files[i] == muse.sources[i] && img_is_lower_hex(muse.file_sha256[i], 64u64)
+            total += muse.file_sizes[i]
+        }
+        assert total == 1388037163 && muse.total_bytes == total
+        let s = App { hf_dl: plan }
+        let stage = s.hf_dl.stage.clone()
+        assert s.hf_dl.files.len() == 2u64 && s.hf_dl.file_sizes[0] + s.hf_dl.file_sizes[1] == s.hf_dl.total_bytes
+        for digest in s.hf_dl.file_sha256 { assert img_is_lower_hex(digest, 64u64) }
+        assert img_is_lower_hex(s.hf_dl.revision, 40u64)
+        s.hf_dl.file_sizes = [2u64, 4u64]
+        s.hf_dl.total_bytes = 6u64
+        assert hub_draft_prepare(s)
+        assert !hub_draft_prepare(App { hf_dl: muse })
+        s.hf_dl.stage_fd = hub_stage_lock(stage)
+        assert s.hf_dl.stage_fd >= 0i32
+        defer hub_stage_unlock(mut s.hf_dl)
+        assert hub_draft_inspect(engine, "good", stage) != "installed"
+        assert !hub_draft_finish(s.hf_dl)
+        std.sys.write_text("$stage/config.json", "{}".clone())?
+        std.sys.write_text("$stage/model.safetensors", "abc".clone())?
+        s.hf_dl.index = 2u64
+        assert !hub_draft_finish(s.hf_dl)
+        assert hub_draft_prepare(s)
+        std.sys.write_text("$stage/model.safetensors", "abcd".clone())?
+        assert hub_draft_inspect(engine, "good", stage) == "installed"
+        assert hub_draft_finish(s.hf_dl)
+        assert !hub_draft_prepare(s)
+        assert !std.sys.Fs.exists("$dest/.hf-state.json")?
+        assert mac_hf_file_part_size("$dest/model.safetensors") == 4u64
+        std.sys.Fs.make_dir_all("$dest-other.part")?
+        assert !hub_draft_prepare(App { hf_dl: hub_draft_plan("$dest-other") })
+    }
+}
+
+priv fn hub_test_download(root: str) -> App {
+    App { hf_dl: HfDownloadState { active: true, phase: "meta", repo: "owner/checkpoint",
+        revision: HUB_TEST_SHA, folder: "checkpoint", target: "$root/checkpoint", api_path: "$root/.downloads/.query.json" } }
+}
+
+priv fn hub_test_metadata() -> std.json.Value {
+    std.json.Value.parse(r#"{"id":"owner/checkpoint","sha":"@commit@","siblings":[
+        {"rfilename":"config.json","size":2},{"rfilename":"model.safetensors","size":6,
+         "lfs":{"sha256":"bef57ec7f53a6d40beb640a780a639c83bc29ac8a9816f1fc6c5c6dcd93c4721","size":6}}]}"#.replace("@commit@", HUB_TEST_SHA)) ?? std.json.Value.Null
+}
+
+test "Hub staging rejects simultaneous owners and stale cancellation across a restart" {
+    provide { MacSys, std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("trellis_hub_busy")?
+        defer td.close_quiet()
+        let root = std.path.resolve(td.path())?
+        let a = hub_test_download(root)
+        let b = hub_test_download(root)
+        assert hub_plan(mut a, hub_test_metadata()).is_empty()
+        let stage = a.hf_dl.stage.clone()
+        std.sys.write_text("$stage/model.safetensors.part", "abc")?
+        assert !hub_plan(mut b, hub_test_metadata()).is_empty() && b.hf_dl.stage.is_empty()
+        mac_hf_pause(mut a)
+        b = hub_test_download(root)
+        assert hub_plan(mut b, hub_test_metadata()).is_empty()
+        mac_hf_cancel(mut a)
+        assert std.sys.Fs.read_text("$stage/model.safetensors.part")? == "abc"
+        mac_hf_cancel(mut b)
+        mac_hf_cancel(mut b)
+        assert !std.sys.Fs.exists(stage)?
+    }
+}
+
+test "Hub staging cancellation preserves foreign files and rejects linked manifests" {
+    provide { MacSys, std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("trellis_hub_cancel")?
+        defer td.close_quiet()
+        let root = std.path.resolve(td.path())?
+        let s = hub_test_download(root)
+        assert hub_plan(mut s, hub_test_metadata()).is_empty()
+        let stage = s.hf_dl.stage.clone()
+        std.sys.write_text("$stage/other.txt", "untouched")?
+        mac_hf_cancel(mut s)
+        assert std.sys.Fs.read_text("$stage/other.txt")? == "untouched"
+        std.sys.Fs.rename("$stage/.hf-state.json", "$root/manifest")?
+        std.sys.Fs.symlink("$root/manifest", "$stage/.hf-state.json")?
+        assert hub_read_job(stage) is .None
+    }
+}
+
+test "Hub staging discard never follows an alias to another partial download" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("trellis_hub_alias")?
+        defer td.close_quiet()
+        let root = std.path.resolve(td.path())?
+        let download = "$root/.downloads/owned"
+        let alias = "$root/.downloads/other"
+        std.sys.Fs.make_dir_all(download)?
+        std.sys.write_text("$download/prefix", "untouched")?
+        std.sys.Fs.symlink(download, alias)?
+        assert storage_discard_partial(alias, root) is .Err(_)
+        assert std.sys.Fs.read_text("$download/prefix")? == "untouched"
+    }
+}
+
+test "Hub staging rechecks folder identity, revision and complete file sizes" {
+    provide { MacSys, std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("trellis_hub_identity")?
+        defer td.close_quiet()
+        let root = std.path.resolve(td.path())?
+        let s = hub_test_download(root)
+        s.hf_dl.revision = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        assert !hub_plan(mut s, hub_test_metadata()).is_empty() && s.hf_dl.stage.is_empty()
+        s = hub_test_download(root)
+        assert hub_plan(mut s, hub_test_metadata()).is_empty()
+        let stage = s.hf_dl.stage.clone()
+        s.hf_dl.index = s.hf_dl.files.len()
+        std.sys.write_text("$stage/config.json", "{}")?
+        assert !hub_stage_complete(s.hf_dl)
+        std.sys.write_text("$stage/model.safetensors", "abcdef")?
+        assert hub_stage_complete(s.hf_dl)
+        assert mac_hf_verify_file("$stage/model.safetensors", 6u64, s.hf_dl.file_sha256[1])
+        std.sys.write_text("$stage/model.safetensors", "abcdeX")?
+        assert !mac_hf_verify_file("$stage/model.safetensors", 6u64, s.hf_dl.file_sha256[1])
+        std.sys.Fs.rename(stage, "$root/original")?
+        std.sys.Fs.make_dir_all(stage)?
+        assert mac_hf_write_manifest(s)
+        assert !hub_stage_current(s.hf_dl)
+        mac_hf_cancel(mut s)
+        assert std.sys.Fs.exists("$stage/.hf-state.json")?
+        assert std.sys.Fs.read_text("$root/original/model.safetensors")? == "abcdeX"
+    }
+}
+
+test "Hub staging pause removes disposable metadata and preserves neighbouring files" {
+    provide { MacSys, std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("trellis_hub_meta")?
+        defer td.close_quiet()
+        let root = std.path.resolve(td.path())?
+        let s = hub_test_download(root)
+        let dir = "$root/.downloads"
+        std.sys.Fs.make_dir_all(dir)?
+        s.hf_dl.api_path = "$dir/.query-1.json"
+        std.sys.write_text(s.hf_dl.api_path, "{}")?
+        std.sys.write_text("$dir/.query-2.json", "other")?
+        mac_hf_pause(mut s)
+        assert !std.sys.Fs.exists(s.hf_dl.api_path)?
+        assert std.sys.Fs.read_text("$dir/.query-2.json")? == "other"
+    }
+}

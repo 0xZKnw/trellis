@@ -1,0 +1,202 @@
+/// CPU reference for the BF16 DeepEncoder checkpoint. Load one transformer
+/// block at a time; the LM tensors and the unused CLIP patch kernel stay on disk.
+namespace lfm3
+
+fn svg_unpack_bf16(raw: [u8]) -> Vec<f32> fails { metal.Error } {
+    if raw.len() % 2 != 0 { fail metal.Error { message: "Incomplete BF16 element" } }
+    let out = Vec.with_capacity<f32>(raw.len() / 2)
+    for i in 0..(raw.len() / 2) {
+        let bits = (raw[2 * i].to_u32() << 16u32) | (raw[2 * i + 1].to_u32() << 24u32)
+        if (bits & 0x7f800000u32) == 0x7f800000u32 {
+            fail metal.Error { message: "Non-finite BF16 weight" }
+        }
+        out.push(std.f32.from_bits(bits))
+    }
+    out
+}
+
+fn NanoShards.svg_raw_bf16(mut s: NanoShards, name: str, dims: [u64]) -> std.bytes.Bytes
+    needs { std.sys.Fs, std.os.Libc } fails { metal.Error } {
+    let loc = s.locate(name, "BF16", dims)?
+    let bytes = std.bytes.Bytes.new()
+    let _ = s.read_span_into(loc.shard, loc.file_off, loc.byte_len, mut bytes)?
+    if bytes.len() % 2 != 0 { fail metal.Error { message: "$name: Incomplete BF16 element" } }
+    bytes
+}
+
+fn NanoShards.svg_weight(mut s: NanoShards, name: str, dims: [u64]) -> Vec<f32>
+    needs { std.sys.Fs, std.os.Libc } fails { metal.Error } {
+    let loc = s.locate(name, "BF16", dims)?
+    let bytes = std.bytes.Bytes.new()
+    let _ = s.read_span_into(loc.shard, loc.file_off, loc.byte_len, mut bytes)?
+    try { svg_unpack_bf16(bytes.view_of())? } catch {
+        metal.Error { message } => fail metal.Error { message: "$name: $message" },
+    }
+}
+
+/// OIHW to OHWI for NHWC convolution and (ky, kx, channel) patch order.
+fn svg_ohwi(w: [f32], outputs: u64, inputs: u64, kernel: u64) -> Vec<f32> {
+    let area = kernel * kernel
+    let out = Vec.with_capacity<f32>(w.len())
+    for o in 0..outputs {
+        for p in 0..area {
+            for i in 0..inputs { out.push(w[(o * inputs + i) * area + p]) }
+        }
+    }
+    out
+}
+
+priv fn NanoShards.svg_conv_weight(mut s: NanoShards, key: str, outputs: u64, inputs: u64, kernel: u64) -> Vec<f32>
+    needs { std.sys.Fs, std.os.Libc } fails { metal.Error } {
+    let w = s.svg_weight("model.sam_model.$key.weight", [outputs, inputs, kernel, kernel])?
+    svg_ohwi(w.view_of(), outputs, inputs, kernel)
+}
+
+/// Use the full position grid even when checking only its top-left window.
+fn NanoShards.svg_patches(mut s: NanoShards, pixel: [f32], grid: u64) -> Vec<f32>
+    needs { std.sys.Fs, std.os.Libc } fails { metal.Error } {
+    if grid == 0 || grid > SVG_GRID || pixel.len() != grid * grid * SVG_PATCH * SVG_PATCH * 3 {
+        fail metal.Error { message: "Invalid SAM pixel grid" }
+    }
+    let c = SVG_SAM_WIDTH
+    let patches = svg_patchify(pixel, grid * SVG_PATCH, SVG_PATCH, 3)
+    let w = s.svg_conv_weight("patch_embed.proj", c, 3, SVG_PATCH)?
+    let b = s.svg_weight("model.sam_model.patch_embed.proj.bias", [c])?
+    let base = s.svg_weight("model.sam_model.pos_embed", [1, 64, 64, c])?
+    let pos = svg_resize_grid_bicubic_aa(base.view_of(), 64, c, SVG_GRID)
+    let x = svg_linear(patches.view_of(), grid * grid, SVG_PATCH * SVG_PATCH * 3, w.view_of(), c, true, b.view_of())
+    for y in 0..grid {
+        for j in 0..(grid * c) { x[y * grid * c + j] += pos[y * SVG_GRID * c + j] }
+    }
+    x
+}
+
+fn NanoShards.svg_sam_block(mut s: NanoShards, i: u64) -> SvgRefSamBlock
+    needs { std.sys.Fs, std.os.Libc } fails { metal.Error } {
+    if i >= SVG_SAM_LAYERS { fail metal.Error { message: "Invalid SAM block" } }
+    let global = false
+    for layer in SVG_SAM_GLOBAL { if i == layer { global = true } }
+    let p = "model.sam_model.blocks.$i"
+    let c = SVG_SAM_WIDTH
+    let d = c / SVG_SAM_HEADS
+    let size = if global { SVG_GRID } else { SVG_SAM_WINDOW }
+    let stored = if global { 127u64 } else { 27u64 }
+    let h = s.svg_weight("$p.attn.rel_pos_h", [stored, d])?
+    let w = s.svg_weight("$p.attn.rel_pos_w", [stored, d])?
+    SvgRefSamBlock {
+        channels: c, heads: SVG_SAM_HEADS, window: if global { 0u64 } else { size },
+        norm1_w: s.svg_weight("$p.norm1.weight", [c])?,
+        norm1_b: s.svg_weight("$p.norm1.bias", [c])?,
+        qkv_w: s.svg_weight("$p.attn.qkv.weight", [3 * c, c])?,
+        qkv_b: s.svg_weight("$p.attn.qkv.bias", [3 * c])?,
+        proj_w: s.svg_weight("$p.attn.proj.weight", [c, c])?,
+        proj_b: s.svg_weight("$p.attn.proj.bias", [c])?,
+        rh_t: svg_sam_rel_table(h.view_of(), stored, d, size),
+        rw_t: svg_sam_rel_table(w.view_of(), stored, d, size),
+        norm2_w: s.svg_weight("$p.norm2.weight", [c])?,
+        norm2_b: s.svg_weight("$p.norm2.bias", [c])?,
+        lin1_w: s.svg_weight("$p.mlp.lin1.weight", [4 * c, c])?,
+        lin1_b: s.svg_weight("$p.mlp.lin1.bias", [4 * c])?,
+        lin2_w: s.svg_weight("$p.mlp.lin2.weight", [c, 4 * c])?,
+        lin2_b: s.svg_weight("$p.mlp.lin2.bias", [c])?,
+    }
+}
+
+fn NanoShards.svg_clip_layer(mut s: NanoShards, i: u64) -> SvgRefClipLayer
+    needs { std.sys.Fs, std.os.Libc } fails { metal.Error } {
+    if i >= SVG_CLIP_LAYERS { fail metal.Error { message: "Invalid CLIP layer" } }
+    let p = "model.vision_model.transformer.layers.$i"
+    let c = SVG_CLIP_WIDTH
+    SvgRefClipLayer {
+        channels: c, heads: SVG_CLIP_HEADS,
+        norm1_w: s.svg_weight("$p.layer_norm1.weight", [c])?,
+        norm1_b: s.svg_weight("$p.layer_norm1.bias", [c])?,
+        qkv_w: s.svg_weight("$p.self_attn.qkv_proj.weight", [3 * c, c])?,
+        qkv_b: s.svg_weight("$p.self_attn.qkv_proj.bias", [3 * c])?,
+        out_w: s.svg_weight("$p.self_attn.out_proj.weight", [c, c])?,
+        out_b: s.svg_weight("$p.self_attn.out_proj.bias", [c])?,
+        norm2_w: s.svg_weight("$p.layer_norm2.weight", [c])?,
+        norm2_b: s.svg_weight("$p.layer_norm2.bias", [c])?,
+        fc1_w: s.svg_weight("$p.mlp.fc1.weight", [4 * c, c])?,
+        fc1_b: s.svg_weight("$p.mlp.fc1.bias", [4 * c])?,
+        fc2_w: s.svg_weight("$p.mlp.fc2.weight", [c, 4 * c])?,
+        fc2_b: s.svg_weight("$p.mlp.fc2.bias", [c])?,
+    }
+}
+
+
+priv fn NanoShards.svg_norm(mut s: NanoShards, x: [f32], key: str, c: u64, eps: f32) -> Vec<f32>
+    needs { std.sys.Fs, std.os.Libc } fails { metal.Error } {
+    let w = s.svg_weight("$key.weight", [c])?
+    let b = s.svg_weight("$key.bias", [c])?
+    svg_ref_ln_rows(x, x.len() / c, c, w.view_of(), b.view_of(), eps)
+}
+
+/// SAM neck: two convolutions with channel normalization followed by
+/// two stride-2 convolutions. No biases or nonlinearities between the latter.
+fn NanoShards.svg_neck(mut s: NanoShards, x: [f32], grid: u64) -> Vec<f32>
+    needs { std.sys.Fs, std.os.Libc } fails { metal.Error } {
+    if grid == 0 || grid > SVG_GRID || grid % 4 != 0 || x.len() != grid * grid * SVG_SAM_WIDTH {
+        fail metal.Error { message: "Invalid SAM neck input" }
+    }
+    let a = s.svg_conv_weight("neck.0", 256, SVG_SAM_WIDTH, 1)?
+    let b = s.svg_conv_weight("neck.2", 256, 256, 3)?
+    let c = s.svg_conv_weight("net_2", 512, 256, 3)?
+    let d = s.svg_conv_weight("net_3", SVG_CLIP_WIDTH, 512, 3)?
+    let y = svg_linear(x, grid * grid, SVG_SAM_WIDTH, a.view_of(), 256, false, [])
+    let n1 = s.svg_norm(y.view_of(), "model.sam_model.neck.1", 256, SVG_SAM_EPS)?
+    let z = svg_conv2d(n1.view_of(), grid, grid, 256, b.view_of(), 256, 3, 3, 1, 1)
+    let n2 = s.svg_norm(z.2.view_of(), "model.sam_model.neck.3", 256, SVG_SAM_EPS)?
+    let half = svg_conv2d(n2.view_of(), grid, grid, 256, c.view_of(), 512, 3, 3, 1, 2)
+    let end = svg_conv2d(half.2.view_of(), half.0, half.1, 512, d.view_of(), SVG_CLIP_WIDTH, 3, 3, 1, 2)
+    end.2
+}
+
+/// CLIP receives SAM features directly. Keep the class position separate when
+/// expanding the 16x16 spatial table to 32x32, then apply the pre-layer norm.
+fn NanoShards.svg_clip_input(mut s: NanoShards, sam: [f32], grid: u64) -> Vec<f32>
+    needs { std.sys.Fs, std.os.Libc } fails { metal.Error } {
+    let c = SVG_CLIP_WIDTH
+    if grid == 0 || grid > SVG_FEATURE_GRID || sam.len() != grid * grid * c {
+        fail metal.Error { message: "Invalid SAM features" }
+    }
+    let p = "model.vision_model.embeddings"
+    let cls = s.svg_weight("$p.class_embedding", [c])?
+    let table = s.svg_weight("$p.position_embedding.weight", [257, c])?
+    let pos = svg_resize_grid_bicubic_aa(table[c..table.len()], 16, c, SVG_FEATURE_GRID)
+    let x = Vec.with_capacity<f32>(c + sam.len())
+    for i in 0..c { x.push(cls[i] + table[i]) }
+    for y in 0..grid {
+        for j in 0..(grid * c) { x.push(sam[y * grid * c + j] + pos[y * SVG_FEATURE_GRID * c + j]) }
+    }
+    s.svg_norm(x.view_of(), "model.vision_model.pre_layrnorm", c, SVG_CLIP_EPS)?
+}
+
+fn svg_join_features(sam: [f32], clip: [f32], c: u64) -> Vec<f32> fails { metal.Error } {
+    if c == 0 || sam.len() == 0 || sam.len() % c != 0 || clip.len() != sam.len() + c {
+        fail metal.Error { message: "Incompatible SAM/CLIP features" }
+    }
+    let joined = Vec.with_capacity<f32>(2 * sam.len())
+    for t in 0..(sam.len() / c) {
+        for j in 0..c { joined.push(clip[(t + 1) * c + j]) }
+        for j in 0..c { joined.push(sam[t * c + j]) }
+    }
+    joined
+}
+
+/// Drop CLS, concatenate CLIP then SAM per patch, project to the language
+/// width, and append one newline per row and a single view separator.
+fn NanoShards.svg_features(mut s: NanoShards, sam: [f32], clip: [f32], grid: u64) -> Vec<f32>
+    needs { std.sys.Fs, std.os.Libc } fails { metal.Error } {
+    if grid == 0 || grid > SVG_FEATURE_GRID || sam.len() != grid * grid * SVG_CLIP_WIDTH {
+        fail metal.Error { message: "Invalid projector grid" }
+    }
+    let joined = svg_join_features(sam, clip, SVG_CLIP_WIDTH)?
+    let h = 1280u64
+    let w = s.svg_weight("model.projector.layers.weight", [h, SVG_PROJECTOR_IN])?
+    let b = s.svg_weight("model.projector.layers.bias", [h])?
+    let newline = s.svg_weight("model.image_newline", [h])?
+    let separator = s.svg_weight("model.view_seperator", [h])?
+    let projected = svg_linear(joined.view_of(), grid * grid, SVG_PROJECTOR_IN, w.view_of(), h, true, b.view_of())
+    svg_assemble_vision_rows(projected.view_of(), h, newline.view_of(), separator.view_of(), grid)
+}

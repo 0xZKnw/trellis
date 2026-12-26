@@ -126,12 +126,12 @@ Ni15tok/s ni gain livré ne sont validés.
 ## Deux préalables de correction
 
 **Oracle de confidence incomplet, confirmé.**
-Dans [`flash_draft.rs`](../../../native/src/flash_draft.rs), le contrôle des744960
+Dans [`flash_draft.rs`](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/native/src/flash_draft.rs), le contrôle des744960
 logits utilise le hidden CPU indépendant ; les confidences comparées à1e-4
 sont aussi celles de ce hidden CPU. Les propositions issues du vrai hidden
 natif sont comparées exactement, mais leurs confidences ne reçoivent qu'un
 contrôle de compte/finitude/plage dans
-[`check_flash_drafts.py`](../../../scripts/check_flash_drafts.py).
+[`check_flash_drafts.py`](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/scripts/check_flash_drafts.py).
 Les anciens résumés de « chaîne couplée » doivent être lus avec cette restriction.
 
 Les trois valeurs natives existantes sont0,340676159/0,275671005/0,228091478,
@@ -147,7 +147,7 @@ séparée de l'effet des écarts du backbone. Ajouter des cas proches des seuils
 de décision et une mutation qui altère seulement `actual_confidence`.
 
 **Réservations après erreur hot, risque confirmé par lecture, non reproduit.**
-Dans [`ssd_moe.rs`](../../../native/src/ssd_moe.rs), `reserve` marque les nouveaux
+Dans [`ssd_moe.rs`](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/native/src/ssd_moe.rs), `reserve` marque les nouveaux
 slots avant le remplissage. Les erreurs de prédiction et de lecture invalident
 le cache ; les opérations fallibles de calcul/soumission hot antérieures
 peuvent sortir avant ces gardes. `FlashNext::reset` remet les états de session,
@@ -265,7 +265,7 @@ prouve pas le kernel. La tentative du vrai test MLX s'arrête sur une ICE,
 et CrossHair n'est pas installé. Les métadonnées et sources exactes sont
 conservées dans [closure.json](../../measurements/flash-next-ssd-impl/opt-46-slot-nt2/closure.json),
 [la fenêtre complète](../../measurements/flash-next-ssd-impl/opt-46-slot-nt2/speed-final/speed-result-0.json)
-et [le patch retiré](../../measurements/flash-next-ssd-impl/opt-46-slot-nt2/retired-nt2-source/candidate.patch).
+et [le patch retiré](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/docs/measurements/flash-next-ssd-impl/opt-46-slot-nt2/retired-nt2-source/candidate.patch).
 
 L'avis complémentaire reçu sur45-P est cohérent : les~94% incluent la cible
 nécessaire. Sur MAIN, atteindre15tok/s à même acceptation exige1,7599s de moins,

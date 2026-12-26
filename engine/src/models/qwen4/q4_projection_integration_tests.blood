@@ -1,0 +1,136 @@
+namespace lfm3
+
+test "Qwen projection integration CPU header and cache payload" {
+    provide { std.sys.Host } {
+        // Independent Python oracle: sort_keys=True, separators=(",", ":"), ASCII
+        // space padding to 8, little-endian u64 length. For one row, append i % 251.
+        let header = q4p_header(79616)
+        assert header.len() == 264
+        let sha = std.crypto.Sha256.new()
+        sha.update(header.view_of())
+        let key = std.enc.hex_32(sha.finish())
+        assert key == "bf7ed499978b496549be6b5c2dbacc1bfb47b95ea3dcea6bb6063c42ae28ffff"
+
+        let td = std.r#test.TempDir.with_prefix("q4payload")?
+        defer td.close_quiet()
+        let dest = q4mtp_cached_projection(td.path(), key, [1u32], 0, { => false }) { path, check =>
+            q4mtp_check_cancel(check)?
+            let bytes = q4p_header(1)
+            for i in 0u64..1152u64 { bytes.push_byte((i % 251).to_u8()) }
+            std.sys.Fs.write(path, bytes.into_vec())?
+        }?
+        assert std.sys.Fs.read_text("$dest/projection.sha256")? == "61b9d93ab72c477d3390a5706ae1d546471a5091715076ce239de2e63b59f20b"
+        assert q4mtp_cache_matches(dest, 1, q4mtp_projection_metadata([1u32])) { false }?
+    }
+}
+
+test "Qwen projection integration live rejects nonfinite unused output scales" {
+    provide { std.sys.Host, std.os.Libc, metal.MetalSys } {
+        if std.sys.Env.var("TB_Q4P_CACHE_LIVE") != .Some("1") { return }
+        let .Some(dir) = std.sys.Env.var("TB_QWEN4_CHECKPOINT") else { assert false; return }
+        let td = std.r#test.TempDir.new_in("/tmp", "q4invalid")?
+        defer td.close_quiet()
+        let dest = "${td.path()}/invalid.safetensors"
+        let dev = metal.Device.system_default()?
+        defer dev.close()
+        let b = MoeBank.open_fast(dev, dir)?
+        defer b.close()
+        b.linear("lm_head", Q4MD_HIDDEN, Q4MD_VOCAB, Q4MD_HEAD_RATE2)?
+        // MoeBank copies tensors into its own Metal buffers. Only change the
+        // last in-memory scale. The single requested row does not read it.
+        let sv = b.get("lm_head.svh")?
+        let offset = (Q4MD_VOCAB - 1) * 2
+        let saved: [u8; 2] = [0u8; 2]
+        sv.read(offset, mut saved)?
+        for high in [0x7cu8, 0x7eu8] {
+            sv.write(offset, [0u8, high])?
+            let rejected = try {
+                q4mtp_write_projection(dev, b.queue, b, [0u32], dest) { false }?
+                false
+            } catch { metal.Error { message } => message == "Non-finite Qwen4 MTP projection" }
+            sv.write(offset, saved)?
+            assert rejected && !std.sys.Fs.exists(dest)?
+        }
+    }
+}
+
+test "Qwen projection integration live cold warm cancel repair" {
+    provide { std.sys.Host, std.os.Libc, metal.MetalSys } {
+        if std.sys.Env.var("TB_Q4P_CACHE_LIVE") != .Some("1") {
+            std.sys.Stdio.eprintln("Live Qwen projection disabled. Set TB_Q4P_CACHE_LIVE=1 to run.")
+            return
+        }
+        let .Some(dir) = std.sys.Env.var("TB_QWEN4_CHECKPOINT") else { assert false; return }
+        let .Some(key) = std.sys.Env.var("TB_Q4P_REFERENCE_KEY") else { assert false; return }
+        let .Some(digest) = std.sys.Env.var("TB_Q4P_REFERENCE_SHA256") else { assert false; return }
+        assert key.len() == 64 && std.enc.is_lower_hex(key)
+        assert digest.len() == 64 && std.enc.is_lower_hex(digest)
+        let td = std.r#test.TempDir.new_in("/tmp", "q4projection")?
+        defer td.close_quiet()
+        let profile = td.path()
+        let root = "$profile/Drafts/qwen4-mtp-q4-v1"
+        let dest = "$root/$key"
+        let file = "$dest/draft_head_q4.safetensors"
+        // Only the read-only checkpoint and two Rust oracles come from the host.
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", profile)
+            std.sys.Env.Test.set("MLXL3_MODELS_DIR", "$profile/Models")
+            assert std.sys.Env.var("HOME") == .Some(profile.clone())
+            assert std.sys.Env.var("MLXL3_MODELS_DIR") == .Some("$profile/Models")
+            let dev = metal.Device.system_default()?
+            defer dev.close()
+            let b = MoeBank.open_fast(dev, dir)?
+            defer b.close()
+            b.linear("lm_head", Q4MD_HIDDEN, Q4MD_VOCAB, Q4MD_HEAD_RATE2)?
+            let (ids, _) = q4mtp_vocabulary()
+            let metadata = q4mtp_projection_metadata(ids.view_of())
+            assert q4mtp_prepare_compact(dev, b.queue, b, 0) { true } is .None
+            assert !std.sys.Fs.exists(root)?
+            let t0 = std.perf.now_ns()
+            assert q4mtp_prepare_compact(dev, b.queue, b, 0) { false } == .Some(dest.clone())
+            let cold = std.perf.now_ns() - t0
+            let original = std.sys.Fs.lstat(file)?
+            assert original.len == 91717896 && original.file_id() is .Some(_)
+            assert std.sys.Fs.read_text("$dest/projection.sha256")? == digest
+            assert q4mtp_cache_matches(dest, ids.len(), metadata) { false }?
+
+            // Exercise the runtime cosine gate and the actual GPU tensor uploads.
+            let opts = metal.CompileOptions.new()
+            defer opts.close()
+            opts.set_fast_math(false)
+            let lib = dev.new_library_with_options(Q4MTP_MSL, opts)?
+            defer lib.close()
+            let pipe = q4mtp_pipe(dev, lib, "q4mtp_q4_logits", 128)?
+            defer pipe.close()
+            let t1 = std.perf.now_ns()
+            let head = q4mtp_find_compact(dev, b.queue, b, pipe, 0) { false }
+            let warm = std.perf.now_ns() - t1
+            let .Some(c) = move head else { assert false; return }
+            let matches = c.token_ids.view_of() == ids.view_of()
+            q4mtp_close_compact(move c)
+            assert matches && std.sys.Fs.lstat(file)? == original
+
+            // Cancel after a real payload chunk. No partial stage may be published.
+            std.sys.write_text("$dest/projection.sha256", "invalid")?
+            let cancelled = try {
+                let _ = q4mtp_cached_projection(root, key, ids.view_of(), 0, { => false }) { path, _check =>
+                    q4mtp_write_projection(dev, b.queue, b, ids.view_of(), path) {
+                        let st = std.sys.Fs.lstat(path) ?? return false
+                        st.len > 1048576
+                    }?
+                }?
+                false
+            } catch { metal.Error { message } => message == "Qwen4 MTP projection cancelled", _ => ? }
+            assert cancelled
+            assert std.sys.Fs.list(root)?.len() == 2
+            assert std.sys.Fs.lstat(file)? == original
+            assert std.sys.Fs.read_text("$dest/projection.sha256")? == "invalid"
+            assert q4mtp_prepare_compact(dev, b.queue, b, 0) { false } == .Some(dest.clone())
+            assert std.sys.Fs.lstat(file)?.file_id() != original.file_id()
+            assert std.sys.Fs.read_text("$dest/projection.sha256")? == digest
+            assert q4mtp_cache_matches(dest, ids.len(), metadata) { false }?
+            assert std.sys.Fs.list(root)?.len() == 2
+            std.sys.Stdio.eprintln("Qwen projection cold prepare ns $cold, warm prepare and probe ns $warm")
+        }
+    }
+}

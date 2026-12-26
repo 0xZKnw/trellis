@@ -1,0 +1,666 @@
+namespace trellis
+
+priv fn buf_from(items: Vec<std.json.Value>) -> buf<std.json.Value> {
+    let b: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..items.len() { b.push(items[i].clone()) }
+    b
+}
+
+priv fn wire_str(value: str) -> std.json.Value {
+    std.json.Value.Str { value: value.clone() }
+}
+
+priv fn wire_message(role: str, content: str) -> std.json.Value {
+    let m = std.json.object()
+    m.push("role", wire_str(role))
+    m.push("content", wire_str(content))
+    m.finish()
+}
+
+// Keep the bytes in the request's images array. Mark their positions in
+// the transcript so each model can emit its own vision tokens exactly once.
+fn wire_user_message(content: str, images: u64) -> std.json.Value {
+    if images == 0 { return wire_message("user", content) }
+    let parts = std.buf.new<std.json.Value>()
+    for _ in 0..images {
+        let part = std.json.object()
+        part.push("type", wire_str("image"))
+        parts.push(part.finish())
+    }
+    if !content.is_empty() {
+        let text = std.json.object()
+        text.push("type", wire_str("text"))
+        text.push("text", wire_str(content))
+        parts.push(text.finish())
+    }
+    let m = std.json.object()
+    m.push("role", wire_str("user"))
+    m.push("content", std.json.Value.List { items: parts })
+    m.finish()
+}
+
+priv fn count_turn_images(images: Vec<AttachedImage>, mut count: u64, mut bytes: u64) -> bool {
+    for image in images {
+        if count >= ATTACHMENT_IMAGE_MAX_COUNT { return false }
+        let size = attached_image_bytes(image.data_url)
+        if size == 0 || size > ATTACHMENT_SNAPSHOT_IMAGE_BYTES - bytes { return false }
+        count += 1
+        bytes += size
+    }
+    true
+}
+
+// Check the complete outgoing set before clearing a draft or overwriting
+// the previous answer. Rendered project prompts only include the last user.
+priv fn can_send_turn_images(mut s: App, retry: bool) -> bool {
+    let count = 0u64
+    let bytes = 0u64
+    let ok = true
+    if has_task(s) {
+        let t = s.active.to_u64()
+        let n = s.tasks[t].turns.len()
+        for i in 0..n {
+            if !s.project.is_empty() && (!retry || i + 2 != n) { continue }
+            if s.tasks[t].turns[i].role != "user" { continue }
+            if !count_turn_images(s.tasks[t].turns[i].images, mut count, mut bytes) { ok = false; break }
+        }
+    }
+    if !ok || (!retry && !count_turn_images(s.draft_images, mut count, mut bytes)) {
+        s.error = tr(s, "Vérifiez les images. Limite de 8 images et 8 Mio par demande, historique compris.",
+            "Check the pictures. Each request can include up to 8 images and 8 MiB including history.")
+        return false
+    }
+    if count > 0 && s.ready && !s.images_supported {
+        s.error = tr(s, "Ce modèle actif ne prend pas en charge les images.", "The active model does not support images.")
+        return false
+    }
+    true
+}
+
+fn request_has_images(s: App, rendered: bool) -> bool {
+    if s.compacting { return false }
+    if !s.last_turn_images.is_empty() { return true }
+    if rendered || !has_task(s) { return false }
+    let t = s.active.to_u64()
+    for turn in s.tasks[t].turns {
+        if turn.role == "user" && !turn.images.is_empty() { return true }
+    }
+    false
+}
+
+fn draft_path(s: App) -> str {
+    if s.model_family == MODEL_FAMILY_MUSE { s.prefs.muse_draft_model.clone() } else { s.prefs.draft_model.clone() }
+}
+
+fn draft_width(s: App) -> u64 {
+    if s.model_family == MODEL_FAMILY_MUSE { s.prefs.muse_draft_width } else { s.prefs.dflash_width }
+}
+
+fn draft_configured(s: App) -> bool {
+    s.prefs.dflash && model_supports_dflash(s) && !draft_path(s).is_empty()
+}
+
+fn draft_enabled(s: App) -> bool {
+    // Match the bridge's greedy path. Desktop requests have no frequency penalty.
+    draft_configured(s) && (s.model_family != MODEL_FAMILY_MUSE ||
+        ((s.prefs.temperature == 0.0 || s.prefs.top_k == 1u64)
+            && s.prefs.repetition.to_f32() == 1.0f32 && s.prefs.presence.to_f32() == 0.0f32))
+}
+
+fn muse_can_apply_greedy(s: App) -> bool {
+    s.model_family == MODEL_FAMILY_MUSE && draft_configured(s) && !draft_enabled(s)
+        && !server_locked(s) && !s.preloading && s.quant.active.is_empty()
+}
+
+/// The UI reserves an empty assistant turn before dispatch. Never include it
+/// in the request, even on a retry after an interrupted stream.
+fn request_line(s: App, rendered: str) -> str {
+    if !has_task(s) || s.request_id.is_empty() { return "".clone() }
+    let ix = s.active.to_u64()
+    let count = s.tasks[ix].turns.len()
+    if count < 2 || s.tasks[ix].turns[count - 2].role != "user" ||
+        s.tasks[ix].turns[count - 1].role != "assistant" { return "".clone() }
+    let req = std.json.object()
+    let vision = request_has_images(s, !rendered.is_empty())
+    req.push("type", wire_str("generate"))
+    req.push("request_id", wire_str(s.request_id))
+    if model_family_uses_sharded_weights(s.model_family) {
+        req.push("prefill_progress", std.json.Value.Bool { value: true })
+    }
+    if s.model_family == MODEL_FAMILY_NANO || s.model_family == MODEL_FAMILY_MUSE ||
+        s.model_family == MODEL_FAMILY_QWEN4 || s.model_family == MODEL_FAMILY_LFM3 {
+        let id = s.tasks[ix].id
+        let reuse = !s.prefs.memory_saver && !id.trim().is_empty() && id.len() <= 512u64 &&
+            !s.compacting && (!vision || s.model_family == MODEL_FAMILY_QWEN4)
+        if reuse { req.push("conversation_id", wire_str(id)) }
+        // LFM3 retains its legacy per-process cache when both fields are absent.
+        req.push("reuse_prompt_cache", std.json.Value.Bool { value: reuse })
+    }
+    if vision {
+        let img_items = std.buf.new<std.json.Value>()
+        if rendered.is_empty() {
+            for i in 0..(count - 2) {
+                if s.tasks[ix].turns[i].role != "user" { continue }
+                for image in s.tasks[ix].turns[i].images {
+                    img_items.push(wire_str(image.data_url))
+                }
+            }
+        }
+        for i in 0..s.last_turn_images.len() {
+            img_items.push(wire_str(s.last_turn_images[i].data_url.clone()))
+        }
+        req.push("images", std.json.Value.List { items: img_items })
+    }
+    let effort = reasoning_level(s)
+    if !s.compacting && effort != "off" {
+        req.push("reasoning_effort", wire_str(if s.model_family == MODEL_FAMILY_LFM3 { "max" } else { effort }))
+    }
+    if !rendered.is_empty() {
+        req.push("rendered_prompt", wire_str(rendered))
+    } else {
+        let items = std.buf.new<std.json.Value>()
+        let system = project_system_prompt(s)
+        if !system.is_empty() { items.push(wire_message("system", system)) }
+        for i in 0..(count - 1) {
+            let role = s.tasks[ix].turns[i].role
+            let body = turn_prompt_content(s, i)
+            if role == "user" {
+                let images = if !vision { 0u64 } else if i == count - 2 { s.last_turn_images.len() }
+                    else { s.tasks[ix].turns[i].images.len() }
+                items.push(wire_user_message(body, images))
+            } else if role == "assistant" && !body.is_empty() {
+                items.push(wire_message(role, body))
+            }
+        }
+        req.push("messages", std.json.Value.List { items })
+    }
+    req.push("temperature", std.json.Value.from_f64(s.prefs.temperature))
+    req.push("top_k", std.json.Value.from_u64(s.prefs.top_k))
+    req.push("top_p", std.json.Value.from_f64(s.prefs.top_p))
+    req.push("repetition_penalty", std.json.Value.from_f64(s.prefs.repetition))
+    req.push("presence_penalty", std.json.Value.from_f64(s.prefs.presence))
+    req.push("max_tokens", std.json.Value.from_u64(s.prefs.max_tokens))
+    // Muse project prompts already contain the local tool declarations.
+    let local_tools = s.model_family == MODEL_FAMILY_MUSE && !rendered.is_empty()
+    req.push("mcp_enabled", std.json.Value.Bool { value: !local_tools && !s.compacting && agent_tools_enabled(s) && !s.project.is_empty() && s.prefs.mcp && mcp_available(s) })
+    let allowed_items: Vec<std.json.Value> = []
+    let allowed = mcp_allowed_tools(s)
+    for i in 0..allowed.len() { allowed_items.push(std.json.Value.Str { value: allowed[i].public_name.clone() }) }
+    req.push("allowed_tools", std.json.Value.List { items: buf_from(allowed_items) })
+    let draft = draft_enabled(s) && (s.model_family != MODEL_FAMILY_MUSE || !s.ready || s.dflash_loaded)
+    req.push("dflash2", std.json.Value.Bool { value: draft })
+    if draft && s.model_family != MODEL_FAMILY_MUSE { req.push("lfm3_dflash_width", std.json.Value.from_u64(s.prefs.dflash_width)) }
+    std.json.encode<std.json.Value>(req.finish())
+}
+
+/// An interrupted answer can be resumed but cannot serve as a finished reply.
+fn mark_turn_interrupted(mut s: App) {
+    if !s.busy || !has_task(s) { return }
+    let ix = s.active.to_u64()
+    let n = s.tasks[ix].turns.len()
+    if n > 0u64 && s.tasks[ix].turns[n - 1u64].role == "assistant" {
+        s.tasks[ix].turns[n - 1u64].interrupted = true
+    }
+}
+
+/// Clôt le tour en cours. Le transcript d'outils de la tâche est PERSISTÉ
+/// (jamais vidé ici) ; le marqueur `was_streaming` du tour assistant est
+/// retiré et les compteurs de tour sont remis à zéro pour le tour suivant.
+fn finish_turn(mut s: App, reason: str) {
+    s.busy = false
+    s.submitted = false
+    s.stopping = false
+    s.request_id = ""
+    s.pending_call = ""
+    s.edit_review = .None
+    if has_task(s) {
+        let t = s.active.to_u64()
+        let n = s.tasks[t].turns.len()
+        if n > 0u64 && s.tasks[t].turns[n - 1u64].role == "assistant" {
+            turn_tool_finish(mut s.tasks[t].turns[n - 1u64], reason.is_empty())
+            s.tasks[t].turns[n - 1u64].was_streaming = false
+        }
+        s.tasks[t].transcript = s.transcript.clone()
+    }
+    s.agent_retry = .Idle
+    s.corrected_tool_call = false
+    s.tool_round = 0u64
+    s.repeat_hash = 0u64
+    s.repeat_count = 0u64
+    s.repeat_tripped = false
+    s.compacting = false
+    s.compact_start = 0u64
+    s.compact_end = 0u64
+    s.compact_failed = false
+    s.compact_summary = ""
+    s.status = ""
+    // A delayed save can fail while tokens are still arriving. Completion
+    // must not erase the only explanation for the resulting read-only state.
+    if !s.readonly || !s.error.starts_with("Stockage") { s.error = reason.clone() }
+    s.dirty = true
+}
+
+fn short_title(body: str) -> str {
+    let first = body.trim().split("\n")
+    if first.len() == 0 { return "".clone() }
+    if first[0].len() <= 72 { return first[0].clone() }
+    let end = 72u64
+    while end > 0 && (first[0].byte(end) & 0xC0u8) == 0x80u8 { end -= 1 }
+    let out = first[0][0..end].clone()
+    out.push("…")
+    out
+}
+
+fn sync_draft(mut s: App) {
+    if has_task(s) {
+        let i = s.active.to_u64()
+        s.tasks[i].draft = s.draft.clone()
+        s.tasks[i].draft_images = s.draft_images.clone()
+        s.tasks[i].draft_plan = s.plan_draft
+    } else {
+        s.home_draft = s.draft.clone()
+        s.home_images = s.draft_images.clone()
+        s.home_plan = s.plan_draft
+    }
+    s.dirty = true
+}
+
+fn load_draft_media(mut s: App) {
+    if has_task(s) {
+        let i = s.active.to_u64()
+        s.draft_images = s.tasks[i].draft_images.clone()
+        s.plan_draft = s.tasks[i].draft_plan
+    } else {
+        s.draft_images = s.home_images.clone()
+        s.plan_draft = s.home_plan
+    }
+}
+
+fn select_task(mut s: App, ix: i64) {
+    if s.busy || ix < -1 || (ix >= 0 && ix.to_u64() >= s.tasks.len()) { return }
+    workspace_remember(mut s)
+    sync_draft(mut s)
+    s.editor = ConvEditor {}
+    s.propose_edits = false
+    s.edit_review = .None
+    s.pending_call = ""
+    s.active = ix
+    workspace_remember(mut s)
+    s.stats_open.clear()
+    s.thought_open = -1i64
+    s.code = CodeView {}
+    s.open_source = ""
+    s.page = "agent"
+    s.query = ""
+    s.overlay = ""
+    s.error = ""
+    s.agent_retry = .Idle
+    s.corrected_tool_call = false
+    s.tool_round = 0u64
+    s.repeat_hash = 0u64
+    s.repeat_count = 0u64
+    s.repeat_tripped = false
+    s.compacting = false
+    s.compact_failed = false
+    s.compact_summary = ""
+    load_draft_media(mut s)
+    s.last_turn_images = []
+    if ix >= 0 {
+        let t = ix.to_u64()
+        s.draft = s.tasks[t].draft.clone()
+        s.project = s.tasks[t].project.clone()
+        s.transcript = s.tasks[t].transcript.clone()
+        s.allowed_tools = s.tasks[t].allowed_tools.clone()
+    } else {
+        s.allowed_tools = []
+        s.draft = s.home_draft.clone()
+        s.transcript = ""
+    }
+}
+
+fn next_request(mut s: App) {
+    s.serial += 1
+    s.request_id = "turn-${s.serial}"
+    s.request_started_ns = std.perf.now_ns()
+    s.first_text_ns = 0u64
+    s.submitted = false
+    s.last_event = std.perf.now_ns()
+}
+
+fn start_turn(mut s: App, retry: bool) -> bool {
+    if s.busy || s.readonly { return false }
+    if s.prefs.model.is_empty() {
+        s.error = tr(s, "Choisissez un modèle dans Modèles.", "Choose a model in Models.")
+        s.page = "models"
+        return false
+    }
+    if retry {
+        if !has_task(s) { return false }
+        let t = s.active.to_u64()
+        let n = s.tasks[t].turns.len()
+        if n < 2 || s.tasks[t].turns[n - 1].role != "assistant" || s.tasks[t].turns[n - 2].role != "user" { return false }
+        if !can_send_turn_images(mut s, true) { return false }
+        s.tasks[t].turns[n - 1] = Turn { role: "assistant", was_streaming: true }
+        s.last_turn_images = s.tasks[t].turns[n - 2].images.clone()
+        s.transcript = s.tasks[t].transcript.clone()
+        s.allowed_tools = s.tasks[t].allowed_tools.clone()
+        s.plan_draft = false
+    } else {
+        if s.draft.trim().is_empty() && s.draft_images.is_empty() { return false }
+        if !can_send_turn_images(mut s, false) { return false }
+        if !has_task(s) {
+            let stamp = std.perf.now_ns()
+            s.active = s.tasks.len().to_i64()
+            s.tasks.push(Task {
+                id: "task-$stamp",
+                title: if s.draft.trim().is_empty() { short_title(s.draft_images[0].name) } else { short_title(s.draft) },
+                project: s.project.clone(),
+                allowed_tools: s.allowed_tools.clone(),
+            })
+            workspace_materialize(mut s)
+            s.home_draft = ""
+            s.home_images = []
+            s.home_plan = false
+        } else {
+            let t = s.active.to_u64()
+            s.transcript = s.tasks[t].transcript.clone()
+            s.allowed_tools = s.tasks[t].allowed_tools.clone()
+        }
+        let t = s.active.to_u64()
+        let plan = s.plan_draft
+        if s.tasks[t].turns.is_empty() {
+            s.tasks[t].memory_ids = []
+            for entry in s.memories { s.tasks[t].memory_ids.push(entry.id.clone()) }
+        }
+        let sources = project_turn_sources(s)
+        s.tasks[t].turns.push(Turn { role: "user", content: s.draft.clone(), plan, sources, images: s.draft_images.clone() })
+        s.tasks[t].turns.push(Turn { role: "assistant", was_streaming: true })
+        s.last_turn_images = s.draft_images.clone()
+        s.draft_images = []
+        s.plan_draft = false
+        s.draft = ""
+        s.editor = ConvEditor {}
+        sync_draft(mut s)
+    }
+    s.busy = true
+    s.dirty = true
+    s.error = ""
+    s.overlay = ""
+    s.page = "agent"
+    s.agent_retry = .Idle
+    s.corrected_tool_call = false
+    s.tool_round = 0u64
+    s.repeat_hash = 0u64
+    s.repeat_count = 0u64
+    s.repeat_tripped = false
+    s.compacting = false
+    s.compact_start = 0u64
+    s.compact_end = 0u64
+    s.compact_failed = false
+    s.compact_summary = ""
+    s.pending_call = ""
+    s.edit_review = .None
+    s.status = tr(s, "Préparation…", "Preparing…")
+    next_request(mut s)
+    true
+}
+
+priv fn wire_text(obj: std.json.Value, key: str) -> str {
+    if obj.get_view(key) is .Some(v) && v.as_str() is .Some(text) { return text }
+    "".clone()
+}
+
+priv fn wire_u64_opt(obj: std.json.Value, key: str) -> Option<u64> {
+    if obj.get_view(key) is .Some(v) && v.as_u64() is .Some(n) { return .Some(n) }
+    .None
+}
+
+priv fn wire_stats(obj: std.json.Value) -> str {
+    let text = ""
+    if obj.get_view("generated_tokens") is .Some(n) && n.as_u64() is .Some(count) {
+        text.push("$count tokens")
+    }
+    if obj.get_view("decode_tps") is .Some(v) && v.as_f64() is .Some(rate) && rate > 0.0 && rate < 1e9 {
+        let scaled = (rate * 10.0 + 0.5).to_u64()
+        if !text.is_empty() { text.push(" · ") }
+        text.push("${scaled / 10}.${scaled % 10} tok/s")
+    }
+    text
+}
+
+priv fn mcp_event_num(pairs: Vec<(str, std.json.Value)>, key: str) -> u64 {
+    match get_pair(pairs, key) {
+        .Some(.Number { value }) => {
+            let parsed: std.Result<u64, u64> = try { .Ok(std.num.parse_u64(value.text.clone())?) } catch {
+                std.Malformed { .. } => .Err(0u64),
+                std.Overflow { .. } => .Err(0u64),
+            }
+            match parsed { .Ok(n) => n, .Err(_) => 0u64 }
+        }
+        .Some(.Str { value }) => {
+            let parsed: std.Result<u64, u64> = try { .Ok(std.num.parse_u64(value.clone())?) } catch {
+                std.Malformed { .. } => .Err(0u64),
+                std.Overflow { .. } => .Err(0u64),
+            }
+            match parsed { .Ok(n) => n, .Err(_) => 0u64 }
+        }
+        _ => 0u64,
+    }
+}
+
+priv fn mcp_status_event(mut s: App, evt: std.json.Value) -> bool {
+    let .Some(pairs) = object_of(evt.clone()) else { return false }
+    let request_id: Option<str> = match get_pair(pairs.clone(), "request_id") {
+        .Some(.Str { value }) => .Some(value),
+        _ => .None,
+    }
+    let servers = mcp_event_num(pairs.clone(), "mcp_servers".clone())
+    let tools = mcp_event_num(pairs.clone(), "mcp_tools".clone())
+    let errors: Vec<(str, str)> = []
+    match get_pair(pairs.clone(), "mcp_errors") {
+        .Some(ev) => {
+            let .Some(ep) = object_of(ev) else { return false }
+            for i in 0..ep.len() {
+                match ep[i].1 {
+                    .Str { value } => errors.push((ep[i].0.clone(), value.clone())),
+                    _ => {}
+                }
+            }
+        }
+        .None => {}
+    }
+    let catalog: Option<Vec<McpTool>> = match get_pair(pairs, "mcp_tool_catalog") {
+        .Some(tv) => match tv {
+            .List { .. } => .Some(tools_of(tv)),
+            _ => .None,
+        },
+        .None => .None,
+    }
+    mcp_apply_status(mut s, request_id, servers, tools, errors, catalog)
+    true
+}
+
+/// Return an action for the transport owner. A stale event must never write
+/// into the new assistant turn, including after a cancelled request.
+fn receive_line(mut s: App, line: str) -> str {
+    let evt = try { std.json.decode_value_bytes(line, 32)? } catch {
+        std.json.Bad { .. } => return "invalid",
+    }
+    let kind = wire_text(evt, "type")
+    if kind == "loading" && !s.ready { return "loading" }
+    if kind == "ready" && !s.ready {
+        if wire_text(evt, "backend") != "metal" { return "invalid" }
+        if !(evt.get_view("bridge_protocol") is .Some(v) && v.as_u64() is .Some(n) && n == 1) { return "invalid" }
+        if !(evt.get_view("mlx_enabled") is .Some(m) && m.as_bool() is .Some(flag) && !flag) { return "invalid" }
+        // The engine reports the negotiated `context_limit` and the model's
+        // capacity (`model_context_limit`). Older/limited bridges may omit
+        // them: leaving context_limit at 0 selects the safe 2,048 fallback.
+        let cap = wire_u64_opt(evt, "model_context_limit") ?? 0u64
+        if cap > 0u64 { s.model_context_limit = cap }
+        let reported = wire_u64_opt(evt, "context_limit") ?? 0u64
+        if reported > 0u64 {
+            s.context_limit = reported
+        } else if s.model_context_limit > 0u64 {
+            let requested = effective_context(s)
+            s.context_limit = if requested < s.model_context_limit { requested } else { s.model_context_limit }
+        } else {
+            s.context_limit = 0u64
+        }
+        if s.context_limit > 0u64 && s.model_context_limit > 0u64 && s.context_limit > s.model_context_limit {
+            s.context_limit = s.model_context_limit
+        }
+        s.mtp_supported = evt.get_view("mtp_supported") is .Some(ms) && ms.as_bool() == .Some(true)
+        if s.model_family == MODEL_FAMILY_NANO {
+            let experimental = evt.get_view("mtp_experimental") is .Some(me) && me.as_bool() == .Some(true)
+            let depth = wire_u64_opt(evt, "mtp_max_depth") ?? 0u64
+            let limit = wire_u64_opt(evt, "mtp_context_limit") ?? 0u64
+            s.mtp_supported = s.mtp_supported && experimental && depth >= 1u64 && depth <= 2u64 && limit > 0u64
+            s.mtp_max_depth = if s.mtp_supported { depth } else { 0u64 }
+            s.mtp_context_limit = if s.mtp_supported { limit } else { 0u64 }
+            if !s.mtp_supported { s.mtp_wanted = false }
+            if s.mtp_depth > depth { s.mtp_depth = 1u64 }
+        }
+        s.mtp_active = evt.get_view("mtp_active") is .Some(ma) && ma.as_bool() == .Some(true)
+        s.mtp_compact = evt.get_view("mtp_compact_head") is .Some(mc) && mc.as_bool() == .Some(true)
+        s.dflash_loaded = evt.get_view("dflash_active") is .Some(df) && df.as_bool() == .Some(true)
+        if (!s.mtp_wanted || s.mtp_active) && wire_u64_opt(evt, "mtp_depth") is .Some(md) && md >= 1u64 && md <= mtp_depth_limit(s) { s.mtp_depth = md }
+        s.images_supported = evt.get_view("images_supported") is .Some(im) && im.as_bool() == .Some(true)
+        s.reasoning_effort_supported = evt.get_view("reasoning_effort_supported") is .Some(re) && re.as_bool() == .Some(true)
+        s.ready = true
+        return "ready"
+    }
+    if kind == "mtp_status" {
+        if s.model_family == MODEL_FAMILY_NANO && !mtp_configurable(s) { return "invalid" }
+        s.mtp_supported = evt.get_view("mtp_supported") is .Some(ms) && ms.as_bool() == .Some(true)
+        s.mtp_active = evt.get_view("mtp_active") is .Some(ma) && ma.as_bool() == .Some(true)
+        s.mtp_compact = evt.get_view("mtp_compact_head") is .Some(mc) && mc.as_bool() == .Some(true)
+        if wire_u64_opt(evt, "mtp_depth") is .Some(md) && md >= 1u64 && md <= mtp_depth_limit(s) { s.mtp_depth = md }
+        return "mtp"
+    }
+    if kind == "mcp_status" {
+        if mcp_status_event(mut s, evt.clone()) { return "mcp" }
+        return "invalid"
+    }
+    let rid = wire_text(evt, "request_id")
+    if !rid.is_empty() && rid != s.request_id { return "stale" }
+    if kind == "error" {
+        let reason = wire_text(evt, "message")
+        if reason.is_empty() { return "invalid" }
+        if s.submitted { mark_turn_interrupted(mut s) }
+        finish_turn(mut s, reason)
+        return "error"
+    }
+    if !s.busy || rid.is_empty() || !s.submitted || !has_task(s) { return "invalid" }
+    let t = s.active.to_u64()
+    let n = s.tasks[t].turns.len()
+    if n == 0 || s.tasks[t].turns[n - 1].role != "assistant" { return "invalid" }
+    if kind == "context_usage" {
+        if wire_u64_opt(evt, "used_tokens") is .Some(used) { s.context_used = used }
+        if wire_u64_opt(evt, "context_limit") is .Some(limit) && limit > 0u64 {
+            s.context_limit = if s.model_context_limit > 0u64 && limit > s.model_context_limit { s.model_context_limit } else { limit }
+        }
+        return "context"
+    }
+    if kind == "generation_status" && wire_text(evt, "phase") == "prefill" {
+        let .Some(done) = wire_u64_opt(evt, "completed") else { return "invalid" }
+        let .Some(total) = wire_u64_opt(evt, "total") else { return "invalid" }
+        if total == 0u64 || done > total || (s.context_limit > 0u64 && total > s.context_limit) { return "invalid" }
+        if !s.stopping && !s.compacting { s.status = tr(s, "Lecture : $done / $total jetons", "Reading: $done / $total tokens") }
+        return "progress"
+    }
+    if kind == "cancelled" {
+        mark_turn_interrupted(mut s)
+        finish_turn(mut s, "")
+        return "cancelled"
+    }
+    if kind == "delta" {
+        let part = wire_text(evt, "text")
+        if part.is_empty() { return "invalid" }
+        if !s.stopping {
+            let phase = wire_text(evt, "phase")
+            if phase == "thinking" || phase == "reasoning" {
+                if !s.compacting { s.tasks[t].turns[n - 1].reasoning.push(part) }
+            } else if s.compacting {
+                s.compact_summary.push(part)
+            } else {
+                s.tasks[t].turns[n - 1].content.push(part)
+            }
+            s.status = ""
+            s.dirty = true
+        }
+        return "delta"
+    }
+    if kind != "complete" { return "invalid" }
+    if s.stopping {
+        mark_turn_interrupted(mut s)
+        finish_turn(mut s, "")
+        return "cancelled"
+    }
+    let .Some(stats) = evt.get_view("stats") else { return "invalid" }
+    if !(stats.get_view("generated_tokens") is .Some(tokens) && tokens.as_u64().is_some()) { return "invalid" }
+    let .Some(final_text) = evt.get_view("assistant_context") else { return "invalid" }
+    let .Some(answer) = final_text.as_str() else { return "invalid" }
+    if s.compacting {
+        // Fin de l'appel de résumé : remplace atomiquement la plage si le
+        // résumé est valide et plus court ; sinon le tour normal continue.
+        let applied = agent_compaction_apply(s.transcript.clone(), s.compact_start, s.compact_end, answer.clone())
+        s.compacting = false
+        s.compact_failed = true
+        s.compact_summary = ""
+        s.submitted = false
+        if !applied.is_empty() {
+            s.transcript = applied.clone()
+            s.tasks[t].transcript = applied
+            s.status = tr(s, "Contexte résumé.", "Context summarized.")
+            s.dirty = true
+        }
+        return "compact_complete"
+    }
+    if answer != s.tasks[t].turns[n - 1].content { return "invalid" }
+    if wire_u64_opt(stats, "context_limit") is .Some(limit) && limit > 0u64 {
+        s.context_limit = if s.model_context_limit > 0u64 && limit > s.model_context_limit { s.model_context_limit } else { limit }
+    }
+    if wire_u64_opt(stats, "context_used") is .Some(used) {
+        s.context_used = used
+        s.tasks[t].turns[n - 1].context_used = used
+        s.tasks[t].turns[n - 1].context_model = s.prefs.model.clone()
+        s.tasks[t].turns[n - 1].context_limit = s.context_limit
+    }
+    s.tasks[t].turns[n - 1].stats = wire_stats(stats)
+    s.tasks[t].turns[n - 1].metrics = std.json.encode<std.json.Value>(stats)
+    let stop = wire_text(evt, "stop_reason")
+    let limited = stop == "length" || stop == "max_tokens"
+    let muse = s.model_family == MODEL_FAMILY_MUSE && !s.project.is_empty()
+    let delivered = muse && evt.get_view("muse_tool_turn") is .Some(flag) && flag.as_bool() == .Some(true)
+    if !s.project.is_empty() && !agent_planning(s) {
+        if answer.trim().is_empty() && s.tool_round > 0u64 && !s.transcript.is_empty() {
+            // An empty Muse delivery cannot contain any actionable payload.
+            s.submitted = false
+            return "complete"
+        }
+        if limited && (!muse || delivered) && agent_cut_tool_call(answer) {
+            // Even a well-formed first call may precede an incomplete sibling.
+            s.submitted = false
+            if !muse && n >= 2u64 && s.tasks[t].turns[n - 2u64].role == "user"
+                && s.tasks[t].turns[n - 2u64].content.contains(answer.trim()) {
+                return "message"
+            }
+            return "cut_call"
+        }
+    }
+    if answer.trim().is_empty() && !s.tasks[t].turns[n - 1].reasoning.is_empty() {
+        if limited {
+            finish_turn(mut s, tr(s, "La réflexion a atteint la limite de réponse. Augmente la limite de jetons ou réduis le raisonnement.",
+                "Thinking reached the response limit. Increase the token limit or reduce reasoning."))
+            return "limited"
+        }
+    }
+    s.submitted = false
+    // A user-facing example can have exactly the spelling of an ATEM call.
+    // Only the engine sees Muse's recipient control tokens. Older engines
+    // without delivery metadata can still answer, but cannot dispatch tools.
+    if muse {
+        if !delivered || !answer.contains("<atem:function_calls>") || answer.contains("[TOOL_CALLS]") { return "message" }
+    }
+    "complete"
+}

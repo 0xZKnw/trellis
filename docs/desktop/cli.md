@@ -30,7 +30,7 @@ curl http://127.0.0.1:8000/v1/chat/completions \
 | `POST /v1/decide` | Decision models (`mlxl3 decide-serve`) |
 | `GET /health` · `GET /ready` | Liveness and readiness |
 
-A non-loopback host always requires an API key. `mlxl3 --help` lists every command, including `inspect`, `mcp` and the speculative-decoding helpers. Details are in the [engine documentation](../../native/README.md).
+A non-loopback host always requires an API key. `mlxl3 --help` lists every command, including `inspect`, `mcp` and the speculative-decoding helpers. Details are in the [engine documentation](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/native/README.md).
 
 `mlxl3 serve --mtp-head` or `--dflash-draft` adds speculative decoding to every request. Requests that arrive while one runs wait their turn.
 

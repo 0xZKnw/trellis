@@ -1,0 +1,793 @@
+/// Optimized Mul1 EXL3 projections for the Mistral Nano and Qwen4 decoders.
+///
+/// Drop-in alternative to exl3.Kernels.project for single-row 128-aligned
+/// FP32 inputs/outputs on EXL3 Mul1 matrices with K=2..6 (rate2 4..12).
+/// Numerical contract unchanged (bit-for-bit): FP32 x -> FP16, raw FP16 suh
+/// scale, normalized FP16-rounded block-128 Walsh-Hadamard into FP16 tmp_in,
+/// packed trellis qmv(x, packed), then the same block-128 output transform,
+/// FP16 svh scale and FP32 widening into y. All addition orders and FP16
+/// rounding boundaries are preserved.
+///
+/// dense-opt changes vs stock lfm3/nano_projection.blood and fast-qmv:
+/// - Coalesced 16-column QMV tile with scalar 8-state decoding, branch-free
+///   cooperative tile loads (clamped lane, no per-iteration predicate/freeze),
+///   no unused p2 term for K<=4, and unconditionally loaded wrapped p2 for
+///   K>=5 (only unused high bits of hi change for the lanes that do not need
+///   it; all eight decoded states are bit-identical).
+/// - Single-instruction extract_bits state extraction for states wholly
+///   inside lo/hi; crossing states retain the explicit funnel expression.
+/// - Mul1 lookup uses the exact 6-op byte sum (t * 0x10001) >> 16 and folds
+///   the +0x6400 half exponent bias into the same multiply-add-shift before
+///   the half2 FMA, saving integer instructions per weight while remaining
+///   exhaustive over all 65,536 states.
+/// - Prologue/epilogue H128 uses contiguous 4-values-per-lane mapping:
+///   float4/half4 vector loads/stores, local strides 1/2, lane-XOR strides
+///   4..64 in the same order 1,2,4,8,16,32,64 and FP16 rounding after stride 8.
+///   w1/readout stay a fused narrow+wide transform.
+/// - Optional packed-buffer skew (0..3 bytes) API project_skewed, same as
+///   fast-qmv: aligned view length packed_bytes + skew, last logical word
+///   byte-safe; project is the skew=0 entry point.
+///
+/// Split-K remains intentionally not used: exact-order split-K needs a
+/// rows*cols-byte FP32 partial buffer plus a second reduction dispatch, which
+/// costs much more traffic than the packed weights at K=2..6 on these shapes.
+/// The measured bottleneck is decode ALU, addressed above.
+///
+/// The raw FP32 QMV accumulator is written to tmp_out (FP32 [cols], 4*cols
+/// bytes). Normal epilogue rounds to FP16 like baseline. Overflow fallbacks
+/// for (rows,cols,K) = (768,4096,2) and (12288,3072,4) are preserved.
+/// Buffers distinct/non-overlapping; caller owns end/commit/wait.
+namespace lfm3_qwen
+
+pub struct QwenProjection {
+    in_pipe: metal.Pipeline,
+    qmv2_pipe: metal.Pipeline,
+    qmv3_pipe: metal.Pipeline,
+    qmv4_pipe: metal.Pipeline,
+    qmv5_pipe: metal.Pipeline,
+    qmv6_pipe: metal.Pipeline,
+    out_pipe: metal.Pipeline,
+    out_w1_pipe: metal.Pipeline,
+    out_readout_pipe: metal.Pipeline,
+    rate_mask: u64,
+}
+
+/// Rate mask bits for single-row Mul1 projection (EXL3 rate2 4..12/K=2..6).
+/// Qwen4/Cyber dense/shared experts use K=5 (rate2 10, bit 3) and lm_head K=6
+/// (rate2 12, bit 4): 8 | 16 = 24.
+pub const QWEN_PROJ_RATE_MASK_ALL: u64 = 31u64
+pub const QWEN_PROJ_RATE_MASK_QWEN: u64 = 24u64
+
+/// True when a QwenProjection instance compiled the QMV pipeline for rate2.
+pub fn qwen_proj_mask_supports(mask: u64, rate2: u64) -> bool {
+    if rate2 < 4u64 || rate2 > 12u64 || rate2 % 2u64 != 0u64 { false }
+    else { ((mask >> ((rate2 - 4u64) / 2u64)) & 1u64) != 0u64 }
+}
+
+pub fn QwenProjection.supports(k: QwenProjection, rate2: u64) -> bool {
+    qwen_proj_mask_supports(k.rate_mask, rate2)
+}
+
+const MOE_PROJECTION_MSL: str = """
+#include <metal_stdlib>
+using namespace metal;
+
+struct MoeShape {
+    uint rows;
+    uint cols;
+    uint skew;
+};
+
+constant float MOE_INV128 = 0.08838834764831845f;
+
+// Register-only 128-point Walsh-Hadamard transform, one warp = one 128-element
+// block. Lane l holds output indices 4*l + {0,1,2,3} as a float4, so prologue
+// loads are contiguous float4/half4 and epilogue stores are contiguous
+// float4/half4. Butterfly stages run in the exact original order 1,2,4,8,
+// 16,32,64: strides 1 and 2 are local component butterflies; strides 4..64
+// are lane XOR butterflies with lane bits 0..4. FP16 rounding happens after
+// stride 8 (and the caller rounds the final result to FP16).
+__attribute__((always_inline)) inline half4 moe_fwht128_rounded(float4 v, uint lane) {
+    float a0 = v.x + v.y;
+    float a1 = v.x - v.y;
+    float a2 = v.z + v.w;
+    float a3 = v.z - v.w;
+    v = float4(a0 + a2, a1 + a3, a0 - a2, a1 - a3);
+    #pragma unroll
+    for (uint step = 0u; step < 5u; ++step) {
+        ushort bit = ushort(1u << step);
+        float px = simd_shuffle_xor(v.x, bit);
+        float py = simd_shuffle_xor(v.y, bit);
+        float pz = simd_shuffle_xor(v.z, bit);
+        float pw = simd_shuffle_xor(v.w, bit);
+        bool hi = (lane & uint(bit)) != 0u;
+        v.x = hi ? px - v.x : v.x + px;
+        v.y = hi ? py - v.y : v.y + py;
+        v.z = hi ? pz - v.z : v.z + pz;
+        v.w = hi ? pw - v.w : v.w + pw;
+        if (step == 1u) {
+            v.x = float(half(v.x));
+            v.y = float(half(v.y));
+            v.z = float(half(v.z));
+            v.w = float(half(v.w));
+        }
+    }
+    return half4(half(v.x), half(v.y), half(v.z), half(v.w));
+}
+
+struct MoeFwhtPair {
+    half4 narrow;
+    float4 wide;
+};
+
+__attribute__((always_inline)) inline MoeFwhtPair moe_fwht128_pair(float4 n, float4 w, uint lane) {
+    float na0 = n.x + n.y;
+    float na1 = n.x - n.y;
+    float na2 = n.z + n.w;
+    float na3 = n.z - n.w;
+    n = float4(na0 + na2, na1 + na3, na0 - na2, na1 - na3);
+    float wa0 = w.x + w.y;
+    float wa1 = w.x - w.y;
+    float wa2 = w.z + w.w;
+    float wa3 = w.z - w.w;
+    w = float4(wa0 + wa2, wa1 + wa3, wa0 - wa2, wa1 - wa3);
+    #pragma unroll
+    for (uint step = 0u; step < 5u; ++step) {
+        ushort bit = ushort(1u << step);
+        float nx = simd_shuffle_xor(n.x, bit);
+        float ny = simd_shuffle_xor(n.y, bit);
+        float nz = simd_shuffle_xor(n.z, bit);
+        float nw = simd_shuffle_xor(n.w, bit);
+        float wx = simd_shuffle_xor(w.x, bit);
+        float wy = simd_shuffle_xor(w.y, bit);
+        float wz = simd_shuffle_xor(w.z, bit);
+        float ww = simd_shuffle_xor(w.w, bit);
+        bool hi = (lane & uint(bit)) != 0u;
+        n.x = hi ? nx - n.x : n.x + nx;
+        n.y = hi ? ny - n.y : n.y + ny;
+        n.z = hi ? nz - n.z : n.z + nz;
+        n.w = hi ? nw - n.w : n.w + nw;
+        w.x = hi ? wx - w.x : w.x + wx;
+        w.y = hi ? wy - w.y : w.y + wy;
+        w.z = hi ? wz - w.z : w.z + wz;
+        w.w = hi ? ww - w.w : w.w + ww;
+        if (step == 1u) {
+            n.x = float(half(n.x));
+            n.y = float(half(n.y));
+            n.z = float(half(n.z));
+            n.w = float(half(n.w));
+        }
+    }
+    MoeFwhtPair out;
+    out.narrow = half4(half(n.x), half(n.y), half(n.z), half(n.w));
+    out.wide = w;
+    return out;
+}
+
+__attribute__((always_inline)) inline float4 moe_load_f4(device const float* p, uint c) {
+    return *reinterpret_cast<device const float4*>(p + c);
+}
+__attribute__((always_inline)) inline half4 moe_load_h4(device const half* p, uint c) {
+    return *reinterpret_cast<device const half4*>(p + c);
+}
+__attribute__((always_inline)) inline void moe_store_f4(device float* p, uint c, float4 v) {
+    *reinterpret_cast<device float4*>(p + c) = v;
+}
+__attribute__((always_inline)) inline void moe_store_h4(device half* p, uint c, half4 v) {
+    *reinterpret_cast<device half4*>(p + c) = v;
+}
+
+// Input projection: FP32 x -> FP16 scale -> normalized rounded H128 -> FP16 tmp.
+// Four independent 128-element blocks per 128-thread group (one warp each).
+kernel void moe_project_in(device const float* x [[buffer(0)]],
+                           device const half* suh [[buffer(1)]],
+                           device half* tmp [[buffer(2)]],
+                           constant MoeShape& m [[buffer(3)]],
+                           uint lane [[thread_index_in_simdgroup]],
+                           uint warp [[simdgroup_index_in_threadgroup]],
+                           uint group [[threadgroup_position_in_grid]]) {
+    uint block = group * 4u + warp;
+    uint blocks = m.rows / 128u;
+    if (block >= blocks) return;
+    uint col = block * 128u + lane * 4u;
+    float4 xv = moe_load_f4(x, col);
+    half4 su = moe_load_h4(suh, col);
+    half s0 = half(xv.x) * su.x;
+    half s1 = half(xv.y) * su.y;
+    half s2 = half(xv.z) * su.z;
+    half s3 = half(xv.w) * su.w;
+    float4 v = float4(float(s0), float(s1), float(s2), float(s3));
+    half4 r = moe_fwht128_rounded(v, lane);
+    half4 out = half4(half(float(r.x) * MOE_INV128),
+                      half(float(r.y) * MOE_INV128),
+                      half(float(r.z) * MOE_INV128),
+                      half(float(r.w) * MOE_INV128));
+    moe_store_h4(tmp, col, out);
+}
+
+// EXL3 Mul1 codebook lookup, bit-identical to exl3 lookup(ushort, 2).
+// The integer sum is (t * 0x10001) >> 16 for
+// t = (v & 0x00ff00ff) + ((v >> 8) & 0x00ff00ff), and adding 0x6400<<16
+// before the shift fuses the +0x6400 exponent bias without changing any bit.
+__attribute__((always_inline)) inline uint moe_mul1_half_bits(uint s) {
+    uint v = s * 0x83dcd12du;
+    uint t = (v & 0x00ff00ffu) + ((v >> 8u) & 0x00ff00ffu);
+    return (t * 0x00010001u + 0x64000000u) >> 16u;
+}
+
+__attribute__((always_inline)) inline float2 moe_mul1_lookup2(uint s0, uint s1) {
+    uint h0 = moe_mul1_half_bits(s0);
+    uint h1 = moe_mul1_half_bits(s1);
+    half2 h = as_type<half2>(h0 | (h1 << 16u));
+    half2 w = fma(h, as_type<half2>(0x1eee1eeeu), as_type<half2>(0xc931c931u));
+    return float2(w);
+}
+
+struct MoeW8 {
+    float4 lo;
+    float4 hi;
+};
+
+// Eight 16-bit states from the 32-bit funnel words lo/hi, then eight Mul1
+// lookup values. Early states use single extract_bits operations; crossing
+// states use the explicit funnel expression.
+template<uint K>
+__attribute__((always_inline)) inline MoeW8 moe_weights8(uint lo, uint hi) {
+    uint s0, s1, s2, s3, s4, s5, s6, s7;
+    if (K == 2u) {
+        s0 = extract_bits(lo, 16u, 16u);
+        s1 = extract_bits(lo, 14u, 16u);
+        s2 = extract_bits(lo, 12u, 16u);
+        s3 = extract_bits(lo, 10u, 16u);
+        s4 = extract_bits(lo, 8u, 16u);
+        s5 = extract_bits(lo, 6u, 16u);
+        s6 = extract_bits(lo, 4u, 16u);
+        s7 = extract_bits(lo, 2u, 16u);
+    } else if (K == 3u) {
+        s0 = extract_bits(lo, 16u, 16u);
+        s1 = extract_bits(lo, 13u, 16u);
+        s2 = extract_bits(lo, 10u, 16u);
+        s3 = extract_bits(lo, 7u, 16u);
+        s4 = extract_bits(lo, 4u, 16u);
+        s5 = extract_bits(lo, 1u, 16u);
+        s6 = ((lo << 2u) | (hi >> 30u)) & 0xffffu;
+        s7 = ((lo << 5u) | (hi >> 27u)) & 0xffffu;
+    } else if (K == 4u) {
+        s0 = extract_bits(lo, 16u, 16u);
+        s1 = extract_bits(lo, 12u, 16u);
+        s2 = extract_bits(lo, 8u, 16u);
+        s3 = extract_bits(lo, 4u, 16u);
+        s4 = extract_bits(lo, 0u, 16u);
+        s5 = ((lo << 4u) | (hi >> 28u)) & 0xffffu;
+        s6 = ((lo << 8u) | (hi >> 24u)) & 0xffffu;
+        s7 = ((lo << 12u) | (hi >> 20u)) & 0xffffu;
+    } else if (K == 5u) {
+        s0 = extract_bits(lo, 16u, 16u);
+        s1 = extract_bits(lo, 11u, 16u);
+        s2 = extract_bits(lo, 6u, 16u);
+        s3 = extract_bits(lo, 1u, 16u);
+        s4 = ((lo << 4u) | (hi >> 28u)) & 0xffffu;
+        s5 = ((lo << 9u) | (hi >> 23u)) & 0xffffu;
+        s6 = ((lo << 14u) | (hi >> 18u)) & 0xffffu;
+        s7 = extract_bits(hi, 13u, 16u);
+    } else {
+        s0 = extract_bits(lo, 16u, 16u);
+        s1 = extract_bits(lo, 10u, 16u);
+        s2 = extract_bits(lo, 4u, 16u);
+        s3 = ((lo << 2u) | (hi >> 30u)) & 0xffffu;
+        s4 = ((lo << 8u) | (hi >> 24u)) & 0xffffu;
+        s5 = ((lo << 14u) | (hi >> 18u)) & 0xffffu;
+        s6 = extract_bits(hi, 12u, 16u);
+        s7 = extract_bits(hi, 6u, 16u);
+    }
+    float2 p0 = moe_mul1_lookup2(s0, s1);
+    float2 p1 = moe_mul1_lookup2(s2, s3);
+    float2 p2 = moe_mul1_lookup2(s4, s5);
+    float2 p3 = moe_mul1_lookup2(s6, s7);
+    MoeW8 out;
+    out.lo = float4(p0.x, p0.y, p1.x, p1.y);
+    out.hi = float4(p2.x, p2.y, p3.x, p3.y);
+    return out;
+}
+
+// Logical word i starts at byte 4*i + skew inside the 4-byte aligned packed
+// view. Interior words use an aligned-word funnel; the final logical word of
+// the matrix reads only its skew valid tail bytes.
+__attribute__((always_inline)) inline uint moe_tail_word_skewed(device const uint* last, uint skew) {
+    uint shift = skew << 3u;
+    device const uchar* tail = reinterpret_cast<device const uchar*>(last + 1u);
+    uint hi = 0u;
+    for (uint i = 0u; i < skew; ++i) {
+        hi |= uint(tail[i]) << (i << 3u);
+    }
+    return (last[0] >> shift) | (hi << (32u - shift));
+}
+
+template<bool Skewed>
+__attribute__((always_inline)) inline uint moe_tile_word(device const uint* w, uint idx, uint skew,
+                          bool last_tile, uint tile_words) {
+    if (!Skewed) return w[idx];
+    if (last_tile && idx == tile_words - 1u) {
+        return moe_tail_word_skewed(w + idx, skew);
+    }
+    uint shift = skew << 3u;
+    return (w[idx] >> shift) | (w[idx + 1u] << (32u - shift));
+}
+
+// Coalesced 16-column QMV tile: one 256-thread group (8 SIMD groups) per
+// 16-column tile. Fixed K specialization with scalar state extraction,
+// fused Mul1 lookup, branch-free tile loads and the exact per-lane
+// accumulation order and 32-lane simd_sum reduction.
+template<uint K, bool Skewed>
+__attribute__((always_inline)) inline void moe_qmv_mul1_body(device const uint* packed, device const half2* x,
+                              device float* y, constant MoeShape& m,
+                              uint col_tile, uint simd, uint lane,
+                              threadgroup float* partials, uint skew) {
+    uint r = lane & 3u;
+    uint c = lane >> 2u;
+    uint t0 = simd;
+    const uint tile_words = 8u * K;
+    uint base = 32u * c + 8u * r;
+    uint offset = ((8u * r + 1u) * K - 16u) & 31u;
+    uint start = (base + 1u) * K + (base == 0u ? tile_words * 32u : 0u) - 16u;
+    uint i0 = start >> 5u;
+    uint i1 = i0 + 1u;
+    if (i1 == tile_words) i1 = 0u;
+    uint i2 = i1 + 1u;
+    if (i2 == tile_words) i2 = 0u;
+    uint col_tiles = m.cols / 16u;
+    uint rows16 = m.rows / 16u;
+    uint iterations = m.rows / 128u;
+    uint stride = 64u * K * col_tiles;
+    device const uint* w = packed + (t0 * col_tiles + col_tile) * tile_words;
+    device const half2* xp = x + t0 * 8u + r;
+    uint nxt = (K == 4u) ? lane : min(lane, tile_words - 1u);
+    bool last_col = col_tile == col_tiles - 1u;
+    float2 acc = float2(0.0f, 0.0f);
+    for (uint it = 0u; it < iterations; ++it) {
+        uint p0, p1, p2 = 0u;
+        if (Skewed) {
+            bool last_tile = last_col && (t0 + 8u * it == rows16 - 1u);
+            p0 = moe_tile_word<true>(w, i0, skew, last_tile, tile_words);
+            p1 = moe_tile_word<true>(w, i1, skew, last_tile, tile_words);
+            if (K >= 5u) {
+                p2 = moe_tile_word<true>(w, i2, skew, last_tile, tile_words);
+            }
+        } else if (K <= 4u) {
+            uint owned = w[nxt];
+            p0 = simd_shuffle(owned, ushort(i0));
+            p1 = simd_shuffle(owned, ushort(i1));
+        } else {
+            p0 = w[i0];
+            p1 = w[i1];
+            p2 = w[i2];
+        }
+        uint lo = (p0 << offset) | (p1 >> (32u - offset));
+        uint hi;
+        if (K <= 4u) {
+            hi = p1 << offset;
+        } else {
+            hi = (p1 << offset) | (p2 >> (32u - offset));
+        }
+        float4 a = float4(half4(xp[0], xp[4]));
+        MoeW8 ww = moe_weights8<K>(lo, hi);
+        acc.x += dot(a, ww.lo);
+        acc.y += dot(a, ww.hi);
+        w += stride;
+        xp += 64u;
+    }
+    uint l_old = 4u * t0 + r;
+    partials[c * 32u + l_old] = acc.x;
+    partials[(c + 8u) * 32u + l_old] = acc.y;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint slot = simd * 2u;
+    for (uint u = 0u; u < 2u; ++u) {
+        uint s = slot + u;
+        float total = simd_sum(partials[s * 32u + lane]);
+        if (lane == 0u) {
+            uint local_c = s & 7u;
+            uint col = col_tile * 16u + local_c + (s >= 8u ? 8u : 0u);
+            y[col] = total;
+        }
+    }
+}
+
+template<uint K>
+__attribute__((always_inline)) inline void moe_qmv_mul1(device const uint* packed, device const half2* x,
+                         device float* y, constant MoeShape& m,
+                         uint col_tile, uint simd, uint lane,
+                         threadgroup float* partials) {
+    if (m.skew == 0u) {
+        moe_qmv_mul1_body<K, false>(packed, x, y, m, col_tile, simd, lane, partials, 0u);
+    } else {
+        moe_qmv_mul1_body<K, true>(packed, x, y, m, col_tile, simd, lane, partials, m.skew);
+    }
+}
+
+// LFM3_QWEN_PROJ_K56_ONLY keeps only the K=5 (rate2 10) and K=6 (rate2 12)
+// QMV kernels plus the narrow epilogue for Qwen4/Cyber (in, qmv5, qmv6, out).
+#ifndef LFM3_QWEN_PROJ_K56_ONLY
+kernel void moe_qmv_mul1_k2(device const uint* packed [[buffer(0)]],
+                            device const half2* x [[buffer(1)]],
+                            device float* y [[buffer(2)]],
+                            constant MoeShape& m [[buffer(3)]],
+                            uint col_tile [[threadgroup_position_in_grid]],
+                            uint simd [[simdgroup_index_in_threadgroup]],
+                            uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float partials[512];
+    moe_qmv_mul1<2u>(packed, x, y, m, col_tile, simd, lane, partials);
+}
+
+kernel void moe_qmv_mul1_k3(device const uint* packed [[buffer(0)]],
+                            device const half2* x [[buffer(1)]],
+                            device float* y [[buffer(2)]],
+                            constant MoeShape& m [[buffer(3)]],
+                            uint col_tile [[threadgroup_position_in_grid]],
+                            uint simd [[simdgroup_index_in_threadgroup]],
+                            uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float partials[512];
+    moe_qmv_mul1<3u>(packed, x, y, m, col_tile, simd, lane, partials);
+}
+
+kernel void moe_qmv_mul1_k4(device const uint* packed [[buffer(0)]],
+                            device const half2* x [[buffer(1)]],
+                            device float* y [[buffer(2)]],
+                            constant MoeShape& m [[buffer(3)]],
+                            uint col_tile [[threadgroup_position_in_grid]],
+                            uint simd [[simdgroup_index_in_threadgroup]],
+                            uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float partials[512];
+    moe_qmv_mul1<4u>(packed, x, y, m, col_tile, simd, lane, partials);
+}
+
+#endif
+kernel void moe_qmv_mul1_k5(device const uint* packed [[buffer(0)]],
+                            device const half2* x [[buffer(1)]],
+                            device float* y [[buffer(2)]],
+                            constant MoeShape& m [[buffer(3)]],
+                            uint col_tile [[threadgroup_position_in_grid]],
+                            uint simd [[simdgroup_index_in_threadgroup]],
+                            uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float partials[512];
+    moe_qmv_mul1<5u>(packed, x, y, m, col_tile, simd, lane, partials);
+}
+
+kernel void moe_qmv_mul1_k6(device const uint* packed [[buffer(0)]],
+                            device const half2* x [[buffer(1)]],
+                            device float* y [[buffer(2)]],
+                            constant MoeShape& m [[buffer(3)]],
+                            uint col_tile [[threadgroup_position_in_grid]],
+                            uint simd [[simdgroup_index_in_threadgroup]],
+                            uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float partials[512];
+    moe_qmv_mul1<6u>(packed, x, y, m, col_tile, simd, lane, partials);
+}
+
+// Narrow epilogue: identical to exl3 project_out fed by half(raw QMV).
+kernel void moe_project_out(device const float* raw [[buffer(0)]],
+                            device const half* svh [[buffer(1)]],
+                            device float* y [[buffer(2)]],
+                            constant MoeShape& m [[buffer(3)]],
+                            uint lane [[thread_index_in_simdgroup]],
+                            uint warp [[simdgroup_index_in_threadgroup]],
+                            uint group [[threadgroup_position_in_grid]]) {
+    uint block = group * 4u + warp;
+    uint blocks = m.cols / 128u;
+    if (block >= blocks) return;
+    uint col = block * 128u + lane * 4u;
+    float4 raw4 = moe_load_f4(raw, col);
+    float4 v = float4(float(half(raw4.x)), float(half(raw4.y)),
+                      float(half(raw4.z)), float(half(raw4.w)));
+    half4 r = moe_fwht128_rounded(v, lane);
+    half4 sv = moe_load_h4(svh, col);
+    half rot0 = half(float(r.x) * MOE_INV128);
+    half rot1 = half(float(r.y) * MOE_INV128);
+    half rot2 = half(float(r.z) * MOE_INV128);
+    half rot3 = half(float(r.w) * MOE_INV128);
+    moe_store_f4(y, col, float4(float(rot0 * sv.x), float(rot1 * sv.y),
+                                float(rot2 * sv.z), float(rot3 * sv.w)));
+}
+
+__attribute__((always_inline)) inline float moe_out_w1_value(half rounded, float wide, half sv) {
+    half rotated = half(float(rounded) * MOE_INV128);
+    half scaled = rotated * sv;
+    if ((as_type<ushort>(scaled) & 0x7c00u) == 0x7c00u) {
+        half fallback = half((wide * MOE_INV128) * float(sv));
+        return float(fallback);
+    }
+    return float(scaled);
+}
+
+__attribute__((always_inline)) inline float moe_out_readout_value(half rounded, float wide, half sv) {
+    half rotated = half(float(rounded) * MOE_INV128);
+    half scaled = rotated * sv;
+    if ((as_type<ushort>(scaled) & 0x7c00u) == 0x7c00u) {
+        return (wide * MOE_INV128) * float(sv);
+    }
+    return float(scaled);
+}
+
+#ifndef LFM3_QWEN_PROJ_K56_ONLY
+// Routed expert W1 epilogue: normal path bit-identical to exl3 project_out;
+// where the narrow half result is non-finite, use the FP32 Hadamard result
+// rounded to half (nemo_w1_output).
+kernel void moe_project_out_w1(device const float* raw [[buffer(0)]],
+                               device const half* svh [[buffer(1)]],
+                               device float* y [[buffer(2)]],
+                               constant MoeShape& m [[buffer(3)]],
+                               uint lane [[thread_index_in_simdgroup]],
+                               uint warp [[simdgroup_index_in_threadgroup]],
+                               uint group [[threadgroup_position_in_grid]]) {
+    uint block = group * 4u + warp;
+    uint blocks = m.cols / 128u;
+    if (block >= blocks) return;
+    uint col = block * 128u + lane * 4u;
+    float4 raw4 = moe_load_f4(raw, col);
+    float4 narrow_in = float4(float(half(raw4.x)), float(half(raw4.y)),
+                              float(half(raw4.z)), float(half(raw4.w)));
+    MoeFwhtPair p = moe_fwht128_pair(narrow_in, raw4, lane);
+    half4 sv = moe_load_h4(svh, col);
+    moe_store_f4(y, col, float4(
+        moe_out_w1_value(p.narrow.x, p.wide.x, sv.x),
+        moe_out_w1_value(p.narrow.y, p.wide.y, sv.y),
+        moe_out_w1_value(p.narrow.z, p.wide.z, sv.z),
+        moe_out_w1_value(p.narrow.w, p.wide.w, sv.w)));
+}
+
+// Dense FFN readout W2 epilogue: normal path bit-identical to exl3
+// project_out; where the narrow half result is non-finite, keep the wide
+// FP32 Hadamard/scale result unrounded (nemo_readout_retry Wide).
+kernel void moe_project_out_readout(device const float* raw [[buffer(0)]],
+                                    device const half* svh [[buffer(1)]],
+                                    device float* y [[buffer(2)]],
+                                    constant MoeShape& m [[buffer(3)]],
+                                    uint lane [[thread_index_in_simdgroup]],
+                                    uint warp [[simdgroup_index_in_threadgroup]],
+                                    uint group [[threadgroup_position_in_grid]]) {
+    uint block = group * 4u + warp;
+    uint blocks = m.cols / 128u;
+    if (block >= blocks) return;
+    uint col = block * 128u + lane * 4u;
+    float4 raw4 = moe_load_f4(raw, col);
+    float4 narrow_in = float4(float(half(raw4.x)), float(half(raw4.y)),
+                              float(half(raw4.z)), float(half(raw4.w)));
+    MoeFwhtPair p = moe_fwht128_pair(narrow_in, raw4, lane);
+    half4 sv = moe_load_h4(svh, col);
+    moe_store_f4(y, col, float4(
+        moe_out_readout_value(p.narrow.x, p.wide.x, sv.x),
+        moe_out_readout_value(p.narrow.y, p.wide.y, sv.y),
+        moe_out_readout_value(p.narrow.z, p.wide.z, sv.z),
+        moe_out_readout_value(p.narrow.w, p.wide.w, sv.w)));
+}
+#endif
+"""
+
+priv fn moe_projection_pipeline(dev: metal.Device, lib: metal.Library, name: str, min_threads: u64) -> metal.Pipeline needs { metal.MetalSys } fails { metal.Error } {
+    let f = lib.new_function(name)?
+    defer f.close()
+    let p = dev.new_pipeline(f)?
+    if p.max_threads() < min_threads || p.thread_execution_width() != 32u64 {
+        p.close()
+        fail metal.Error { message: "lfm3: QwenProjection requires 32-lane SIMD and $min_threads threads per group" }
+    }
+    p
+}
+
+/// Compile all Mul1 projection pipelines once per device, fast math disabled.
+pub fn QwenProjection.empty() -> QwenProjection {
+    QwenProjection {
+        in_pipe: metal.Pipeline.empty(),
+        qmv2_pipe: metal.Pipeline.empty(),
+        qmv3_pipe: metal.Pipeline.empty(),
+        qmv4_pipe: metal.Pipeline.empty(),
+        qmv5_pipe: metal.Pipeline.empty(),
+        qmv6_pipe: metal.Pipeline.empty(),
+        out_pipe: metal.Pipeline.empty(),
+        out_w1_pipe: metal.Pipeline.empty(),
+        out_readout_pipe: metal.Pipeline.empty(),
+        rate_mask: 0u64,
+    }
+}
+
+pub fn QwenProjection.new(dev: metal.Device) -> QwenProjection needs { metal.MetalSys } fails { metal.Error } {
+    let opts = metal.CompileOptions.new()
+    defer opts.close()
+    opts.set_fast_math(false)
+    let lib = dev.new_library_with_options(MOE_PROJECTION_MSL, opts)?
+    defer lib.close()
+    let in_pipe = moe_projection_pipeline(dev, lib, "moe_project_in", 128u64)?
+    errdefer in_pipe.close()
+    let qmv2_pipe = moe_projection_pipeline(dev, lib, "moe_qmv_mul1_k2", 256u64)?
+    errdefer qmv2_pipe.close()
+    let qmv3_pipe = moe_projection_pipeline(dev, lib, "moe_qmv_mul1_k3", 256u64)?
+    errdefer qmv3_pipe.close()
+    let qmv4_pipe = moe_projection_pipeline(dev, lib, "moe_qmv_mul1_k4", 256u64)?
+    errdefer qmv4_pipe.close()
+    let qmv5_pipe = moe_projection_pipeline(dev, lib, "moe_qmv_mul1_k5", 256u64)?
+    errdefer qmv5_pipe.close()
+    let qmv6_pipe = moe_projection_pipeline(dev, lib, "moe_qmv_mul1_k6", 256u64)?
+    errdefer qmv6_pipe.close()
+    let out_pipe = moe_projection_pipeline(dev, lib, "moe_project_out", 128u64)?
+    errdefer out_pipe.close()
+    let out_w1_pipe = moe_projection_pipeline(dev, lib, "moe_project_out_w1", 128u64)?
+    errdefer out_w1_pipe.close()
+    let out_readout_pipe = moe_projection_pipeline(dev, lib, "moe_project_out_readout", 128u64)?
+    errdefer out_readout_pipe.close()
+    QwenProjection {
+        in_pipe,
+        qmv2_pipe,
+        qmv3_pipe,
+        qmv4_pipe,
+        qmv5_pipe,
+        qmv6_pipe,
+        out_pipe,
+        out_w1_pipe,
+        out_readout_pipe,
+        rate_mask: QWEN_PROJ_RATE_MASK_ALL,
+    }
+}
+
+/// Qwen4/Cyber selective instance (load-opt): compiles only the in prologue,
+/// the K=5 and K=6 QMV kernels (shared experts / dense linears, lm_head) and
+/// the narrow output epilogue: 4 pipelines instead of 9. The MSL source is
+/// trimmed with LFM3_QWEN_PROJ_K56_ONLY. Unsupported rates report false from
+/// supports(); the full QwenProjection.new stays unchanged for Nano/LFM3.
+pub fn QwenProjection.new_qwen(dev: metal.Device) -> QwenProjection needs { metal.MetalSys } fails { metal.Error } {
+    let opts = metal.CompileOptions.new()
+    defer opts.close()
+    opts.set_fast_math(false)
+    let source = std.text.concat("#define LFM3_QWEN_PROJ_K56_ONLY 1\n", MOE_PROJECTION_MSL)
+    let lib = dev.new_library_with_options(source, opts)?
+    defer lib.close()
+    let in_pipe = moe_projection_pipeline(dev, lib, "moe_project_in", 128u64)?
+    errdefer in_pipe.close()
+    let qmv5_pipe = moe_projection_pipeline(dev, lib, "moe_qmv_mul1_k5", 256u64)?
+    errdefer qmv5_pipe.close()
+    let qmv6_pipe = moe_projection_pipeline(dev, lib, "moe_qmv_mul1_k6", 256u64)?
+    errdefer qmv6_pipe.close()
+    let out_pipe = moe_projection_pipeline(dev, lib, "moe_project_out", 128u64)?
+    errdefer out_pipe.close()
+    QwenProjection {
+        in_pipe,
+        qmv2_pipe: metal.Pipeline.empty(),
+        qmv3_pipe: metal.Pipeline.empty(),
+        qmv4_pipe: metal.Pipeline.empty(),
+        qmv5_pipe,
+        qmv6_pipe,
+        out_pipe,
+        out_w1_pipe: metal.Pipeline.empty(),
+        out_readout_pipe: metal.Pipeline.empty(),
+        rate_mask: QWEN_PROJ_RATE_MASK_QWEN,
+    }
+}
+
+/// Release all compiled pipelines. Close only after queued work has drained.
+pub fn QwenProjection.close(move k: QwenProjection) needs { metal.MetalSys } {
+    k.out_readout_pipe.close()
+    k.out_w1_pipe.close()
+    k.out_pipe.close()
+    k.qmv6_pipe.close()
+    k.qmv5_pipe.close()
+    k.qmv4_pipe.close()
+    k.qmv3_pipe.close()
+    k.qmv2_pipe.close()
+    k.in_pipe.close()
+}
+
+/// Single-row Mul1 projection y = hadamard(svh * qmv(hadamard(suh * x)))
+/// keeping the exl3 block-128 prologue/epilogue. Buffers must be distinct
+/// and non-overlapping; tmp_in is FP16 [rows], tmp_out is FP32 [cols].
+/// This is the skew=0 convenience entry point; see `project_skewed` for mmap
+/// buffers whose packed stream starts at a non-zero 4-byte alignment residue.
+pub fn QwenProjection.project(
+    k: QwenProjection,
+    enc: metal.Encoder,
+    m: exl3.Matrix,
+    packed: metal.Buffer,
+    suh: metal.Buffer,
+    svh: metal.Buffer,
+    x: metal.Buffer,
+    y: metal.Buffer,
+    tmp_in: metal.Buffer,
+    tmp_out: metal.Buffer,
+) needs { metal.MetalSys } fails { metal.Error } {
+    k.project_skewed(enc, m, packed, suh, svh, x, y, tmp_in, tmp_out, 0u32)?
+}
+
+/// Skew-aware projection: `packed` must start at a 4-byte aligned address;
+/// the logical `I16` packed stream begins `skew` bytes (0..3) after that base.
+/// Required `packed.length()` is `m.packed_bytes()` for skew=0 and
+/// `m.packed_bytes() + skew` for skew=1..3 (the aligned mmap subview size:
+/// prefix skew bytes + payload). Interior logical words use two aligned word
+/// loads; the final word uses byte-safe tail reads, so the view is never
+/// over-read. suh/svh/x/y/tmp_in/tmp_out contracts and the returned
+/// projection are identical to `project`. Typical mmap call site: replace
+/// `b.kernels.project(...)` in `nano_bank.blood::MoeBank.project` with
+/// `b.kernels.project_skewed(..., skew)` where skew is
+/// `MoeBank.weight_skew(b, "$key.trellis")` cast to u32 (or the value returned
+/// by `map_view_skew` / `MappedProjection.skew_packed`).
+pub fn QwenProjection.project_skewed(
+    k: QwenProjection,
+    enc: metal.Encoder,
+    m: exl3.Matrix,
+    packed: metal.Buffer,
+    suh: metal.Buffer,
+    svh: metal.Buffer,
+    x: metal.Buffer,
+    y: metal.Buffer,
+    tmp_in: metal.Buffer,
+    tmp_out: metal.Buffer,
+    skew: u32,
+) needs { metal.MetalSys } fails { metal.Error } {
+    if m.rows == 0u64 || m.cols == 0u64 || m.rows % 128u64 != 0u64 || m.cols % 128u64 != 0u64 {
+        fail metal.Error { message: "lfm3: QwenProjection requires positive 128-aligned rows and cols" }
+    }
+    if m.book != 2u32 {
+        fail metal.Error { message: "lfm3: QwenProjection requires an EXL3 Mul1 matrix" }
+    }
+    let rate2 = m.rate2
+    if rate2 != 4u64 && rate2 != 6u64 && rate2 != 8u64 && rate2 != 10u64 && rate2 != 12u64 {
+        fail metal.Error { message: "lfm3: QwenProjection supports Mul1 K=2..6 (rate2 4, 6, 8, 10, 12)" }
+    }
+    if !qwen_proj_mask_supports(k.rate_mask, rate2) {
+        fail metal.Error { message: "lfm3: QwenProjection rate not compiled in this instance" }
+    }
+    if skew > 3u32 {
+        fail metal.Error { message: "lfm3: QwenProjection packed skew must be 0..3 bytes" }
+    }
+    let packed_need = m.packed_bytes() + skew.to_u64()
+    if packed.length() < packed_need
+        || suh.length() < m.rows * 2u64
+        || svh.length() < m.cols * 2u64
+        || x.length() < m.rows * 4u64
+        || y.length() < m.cols * 4u64
+        || tmp_in.length() < m.rows * 2u64
+        || tmp_out.length() < m.cols * 4u64 {
+        fail metal.Error { message: "lfm3: QwenProjection project buffer too small (packed view needs packed_bytes + skew)" }
+    }
+
+    let shape: [u32; 3] = [m.rows.to_u32(), m.cols.to_u32(), skew]
+    let blocks = m.rows / 128u64
+    enc.set_pipeline(k.in_pipe)?
+    enc.set_buffer(0u64, x, 0u64)?
+    enc.set_buffer(1u64, suh, 0u64)?
+    enc.set_buffer(2u64, tmp_in, 0u64)?
+    enc.set_u32s(3u64, shape)?
+    enc.dispatch((blocks + 3u64) / 4u64, 1u64, 1u64, 128u64, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+
+    let qmv = if rate2 == 4u64 {
+        k.qmv2_pipe
+    } else if rate2 == 6u64 {
+        k.qmv3_pipe
+    } else if rate2 == 8u64 {
+        k.qmv4_pipe
+    } else if rate2 == 10u64 {
+        k.qmv5_pipe
+    } else {
+        k.qmv6_pipe
+    }
+    enc.set_pipeline(qmv)?
+    enc.set_buffer(0u64, packed, 0u64)?
+    enc.set_buffer(1u64, tmp_in, 0u64)?
+    enc.set_buffer(2u64, tmp_out, 0u64)?
+    enc.set_u32s(3u64, shape)?
+    enc.dispatch(m.cols / 16u64, 1u64, 1u64, 256u64, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+
+    let out = if m.rows == 768u64 && m.cols == 4096u64 && rate2 == 4u64 {
+        k.out_w1_pipe
+    } else if m.rows == 12288u64 && m.cols == 3072u64 && rate2 == 8u64 {
+        k.out_readout_pipe
+    } else {
+        k.out_pipe
+    }
+    let out_blocks = m.cols / 128u64
+    enc.set_pipeline(out)?
+    enc.set_buffer(0u64, tmp_out, 0u64)?
+    enc.set_buffer(1u64, svh, 0u64)?
+    enc.set_buffer(2u64, y, 0u64)?
+    enc.set_u32s(3u64, shape)?
+    enc.dispatch((out_blocks + 3u64) / 4u64, 1u64, 1u64, 128u64, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+}

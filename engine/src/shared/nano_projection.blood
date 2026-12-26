@@ -1,0 +1,1350 @@
+/// Mul1 EXL3 projections for the Mistral Nano and Qwen4 decoders.
+///
+/// This is a drop-in alternative to `exl3.Kernels.project` for single-row
+/// 128-aligned FP32 inputs and outputs on EXL3 Mul1 matrices with K=2..6
+/// (rate2 4, 6, 8, 10 or 12). It keeps the exact EXL3 block-128 projection
+/// contract: FP32 x -> FP16, raw FP16 suh scale, normalized FP16-rounded
+/// block-128 Walsh-Hadamard transform into FP16 tmp_in, packed trellis
+/// qmv(x, packed), then the same block-128 output transform, FP16 svh scale
+/// and FP32 widening into y.
+///
+/// The inner QMV uses a Mul1/K specialization of the coalesced tile layout
+/// (16x16 trellis tiles in the same [row_tile, col_tile, 4*rate2] word order
+/// and the same per-column accumulation and SIMD reduction order as
+/// `exl3.qmv`). Optimizations kept bit-exact against the reference:
+/// - register-only 128-point FWHT (one 32-lane warp holds four values per
+///   lane; zero threadgroup barriers) for the prologue and all epilogues
+///   (narrow, W1 wide fallback and readout Wide fallback);
+/// - Mul1 lookup via the exact half bits 0x6400+sum and paired half2 FMA
+///   (one fma.v2f16 + one v2f16->v2f32 conversion per two weights);
+/// - 32-bit packed-stream state windows (no 64-bit shifts);
+/// - paired 2-column-tile QMV (32 columns per 256-thread group, cols >= 512)
+///   with shared x loads/conversion and one-tile software lookahead; small
+///   column counts keep a single-tile kernel with the same pair lookup;
+/// - batched K=6 attention projections (`project_batch_k6`: 1..4 same-row
+///   matrices per prologue/QMV/epilogue dispatch, two barriers total);
+/// - XOR-swizzled QMV partial layout (section*32 + (l_old ^ (section_low3*4)))
+///   removing the 8-way bank conflict on the 32-lane partial store;
+/// - fused Nano tails: `project_relu2` (shared clamped-squared ReLU inside
+///   the prologue) and `project_add_write_from_prologue` (up_proj K=6 QMV +
+///   epilogue fused with y+routed and the FFN stream writer).
+/// The single-matrix project() API remains unchanged.
+///
+/// The raw FP32 QMV accumulator is written to `tmp_out` (FP32 [cols]
+/// elements, 4*cols bytes). The normal epilogue first rounds it to FP16
+/// exactly like the baseline project and is bit-for-bit identical to
+/// `exl3.Kernels.project` whenever every narrow output is finite. For the
+/// two Nano overflow-sensitive shapes it also evaluates the wide FP32
+/// block-128 Hadamard path from the raw accumulator and substitutes it per
+/// element where the narrow half result is non-finite (inf or NaN):
+/// - (rows, cols, K) = (768, 4096, 2): routed expert W1, matching
+///   `nemo_expert_w1` / `nemo_w1_output` (wide result rounded to FP16).
+/// - (rows, cols, K) = (12288, 3072, 4): dense FFN readout W2, matching
+///   `nemo_readout_retry` / `VectorOutput::Wide` (wide result kept FP32).
+///
+/// Other Mul1 K=2..6 shapes use the narrow epilogue only. Buffers must be
+/// distinct and non-overlapping; the caller owns the encoder's
+/// end/commit/wait lifecycle. tmp_in is FP16 with at least rows elements
+/// (rows <= 12288 fits the Nano/Qwen4 scratch), tmp_out is FP32 with at
+/// least cols elements (4*cols bytes).
+namespace lfm3
+
+pub struct MoeProjection {
+    in_pipe: metal.Pipeline,
+    in_relu2_pipe: metal.Pipeline,
+    qmv2_pipe: metal.Pipeline,
+    qmv3_pipe: metal.Pipeline,
+    qmv4_pipe: metal.Pipeline,
+    qmv5_pipe: metal.Pipeline,
+    qmv6_pipe: metal.Pipeline,
+    qmv2s_pipe: metal.Pipeline,
+    qmv3s_pipe: metal.Pipeline,
+    qmv4s_pipe: metal.Pipeline,
+    qmv5s_pipe: metal.Pipeline,
+    qmv6s_pipe: metal.Pipeline,
+    in_batch_pipe: metal.Pipeline,
+    qmv_batch_pipe: metal.Pipeline,
+    out_batch_pipe: metal.Pipeline,
+    out_pipe: metal.Pipeline,
+    out_w1_pipe: metal.Pipeline,
+    out_readout_pipe: metal.Pipeline,
+    out_add_write_pipe: metal.Pipeline,
+}
+
+const MOE_PROJECTION_MSL: str = """
+#include <metal_stdlib>
+using namespace metal;
+
+struct MoeShape {
+    uint rows;
+    uint cols;
+};
+
+constant float MOE_INV128 = 0.08838834764831845f;
+
+// Register-only 128-point Walsh-Hadamard transform: one 32-lane SIMD group
+// holds one 128-element block as four values per lane (lane + 32*j). The
+// butterfly order, stride-8 and final FP16 roundings are identical to the
+// former threadgroup implementation.
+inline half4 moe_fwht128_rounded(float4 v, uint lane) {
+    #pragma unroll
+    for (uint step = 0u; step < 5u; ++step) {
+        ushort bit = ushort(1u << step);
+        float px = simd_shuffle_xor(v.x, bit);
+        float py = simd_shuffle_xor(v.y, bit);
+        float pz = simd_shuffle_xor(v.z, bit);
+        float pw = simd_shuffle_xor(v.w, bit);
+        bool hi = (lane & uint(bit)) != 0u;
+        v.x = hi ? px - v.x : v.x + px;
+        v.y = hi ? py - v.y : v.y + py;
+        v.z = hi ? pz - v.z : v.z + pz;
+        v.w = hi ? pw - v.w : v.w + pw;
+        if (step == 3u) {
+            v.x = float(half(v.x));
+            v.y = float(half(v.y));
+            v.z = float(half(v.z));
+            v.w = float(half(v.w));
+        }
+    }
+    float a0 = v.x + v.y;
+    float a1 = v.x - v.y;
+    float a2 = v.z + v.w;
+    float a3 = v.z - v.w;
+    return half4(half(a0 + a2), half(a1 + a3), half(a0 - a2), half(a1 - a3));
+}
+
+// Wide FP32 variant of the same butterfly tree with no intermediate or final
+// FP16 rounding.
+inline float4 moe_fwht128_fp32(float4 v, uint lane) {
+    #pragma unroll
+    for (uint step = 0u; step < 5u; ++step) {
+        ushort bit = ushort(1u << step);
+        float px = simd_shuffle_xor(v.x, bit);
+        float py = simd_shuffle_xor(v.y, bit);
+        float pz = simd_shuffle_xor(v.z, bit);
+        float pw = simd_shuffle_xor(v.w, bit);
+        bool hi = (lane & uint(bit)) != 0u;
+        v.x = hi ? px - v.x : v.x + px;
+        v.y = hi ? py - v.y : v.y + py;
+        v.z = hi ? pz - v.z : v.z + pz;
+        v.w = hi ? pw - v.w : v.w + pw;
+    }
+    float a0 = v.x + v.y;
+    float a1 = v.x - v.y;
+    float a2 = v.z + v.w;
+    float a3 = v.z - v.w;
+    return float4(a0 + a2, a1 + a3, a0 - a2, a1 - a3);
+}
+
+struct MoeFwhtPair {
+    half4 narrow;
+    float4 wide;
+};
+
+// Narrow (FP16-rounded at stride 8 and at the end) and wide (pure FP32)
+// transforms evaluated together for the W1 overflow epilogue.
+inline MoeFwhtPair moe_fwht128_pair(float4 n, float4 w, uint lane) {
+    #pragma unroll
+    for (uint step = 0u; step < 5u; ++step) {
+        ushort bit = ushort(1u << step);
+        float nx = simd_shuffle_xor(n.x, bit);
+        float ny = simd_shuffle_xor(n.y, bit);
+        float nz = simd_shuffle_xor(n.z, bit);
+        float nw = simd_shuffle_xor(n.w, bit);
+        float wx = simd_shuffle_xor(w.x, bit);
+        float wy = simd_shuffle_xor(w.y, bit);
+        float wz = simd_shuffle_xor(w.z, bit);
+        float ww = simd_shuffle_xor(w.w, bit);
+        bool hi = (lane & uint(bit)) != 0u;
+        n.x = hi ? nx - n.x : n.x + nx;
+        n.y = hi ? ny - n.y : n.y + ny;
+        n.z = hi ? nz - n.z : n.z + nz;
+        n.w = hi ? nw - n.w : n.w + nw;
+        w.x = hi ? wx - w.x : w.x + wx;
+        w.y = hi ? wy - w.y : w.y + wy;
+        w.z = hi ? wz - w.z : w.z + wz;
+        w.w = hi ? ww - w.w : w.w + ww;
+        if (step == 3u) {
+            n.x = float(half(n.x));
+            n.y = float(half(n.y));
+            n.z = float(half(n.z));
+            n.w = float(half(n.w));
+        }
+    }
+    float na0 = n.x + n.y;
+    float na1 = n.x - n.y;
+    float na2 = n.z + n.w;
+    float na3 = n.z - n.w;
+    float wa0 = w.x + w.y;
+    float wa1 = w.x - w.y;
+    float wa2 = w.z + w.w;
+    float wa3 = w.z - w.w;
+    MoeFwhtPair out;
+    out.narrow = half4(half(na0 + na2), half(na1 + na3), half(na0 - na2), half(na1 - na3));
+    out.wide = float4(wa0 + wa2, wa1 + wa3, wa0 - wa2, wa1 - wa3);
+    return out;
+}
+
+// Shared FFN clamped-squared ReLU value: byte-for-byte the scalar expression
+// of nano_ops' nano_relu2_shared kernel, kept here for the fused prologue.
+inline float moe_relu2_shared_value(float x) {
+    const float v = tanh(x * 0.0625f) * 16.0f;
+    const float p = fmax(v, 0.0f);
+    return p * p;
+}
+
+// Identical to exl3 project_in, four 128-element blocks per threadgroup, one
+// warp per block: no threadgroup memory and no barriers.
+kernel void moe_project_in(device const float* x [[buffer(0)]],
+                           device const half* suh [[buffer(1)]],
+                           device half* tmp [[buffer(2)]],
+                           constant MoeShape& m [[buffer(3)]],
+                           uint group [[threadgroup_position_in_grid]],
+                           uint warp [[simdgroup_index_in_threadgroup]],
+                           uint lane [[thread_index_in_simdgroup]]) {
+    uint block = group * 4u + warp;
+    if (block >= m.rows / 128u) return;
+    uint col = block * 128u + lane;
+    float4 xv = float4(x[col], x[col + 32u], x[col + 64u], x[col + 96u]);
+    half4 su = half4(suh[col], suh[col + 32u], suh[col + 64u], suh[col + 96u]);
+    half s0 = half(xv.x) * su.x;
+    half s1 = half(xv.y) * su.y;
+    half s2 = half(xv.z) * su.z;
+    half s3 = half(xv.w) * su.w;
+    half4 r = moe_fwht128_rounded(float4(float(s0), float(s1), float(s2), float(s3)), lane);
+    device half* tp = tmp + col;
+    tp[0] = half(float(r.x) * MOE_INV128);
+    tp[32] = half(float(r.y) * MOE_INV128);
+    tp[64] = half(float(r.z) * MOE_INV128);
+    tp[96] = half(float(r.w) * MOE_INV128);
+}
+
+// Fused shared-FFN prologue: applies moe_relu2_shared_value to each FP32 input
+// before the exact same FP16 scale + 128-point rounded FWHT as moe_project_in.
+// Replaces relu2_shared + barrier + project_in without changing any rounding.
+kernel void moe_project_in_relu2(device const float* x [[buffer(0)]],
+                                 device const half* suh [[buffer(1)]],
+                                 device half* tmp [[buffer(2)]],
+                                 constant MoeShape& m [[buffer(3)]],
+                                 uint group [[threadgroup_position_in_grid]],
+                                 uint warp [[simdgroup_index_in_threadgroup]],
+                                 uint lane [[thread_index_in_simdgroup]]) {
+    uint block = group * 4u + warp;
+    if (block >= m.rows / 128u) return;
+    uint col = block * 128u + lane;
+    const float ax = moe_relu2_shared_value(x[col]);
+    const float ay = moe_relu2_shared_value(x[col + 32u]);
+    const float az = moe_relu2_shared_value(x[col + 64u]);
+    const float aw = moe_relu2_shared_value(x[col + 96u]);
+    float4 xv = float4(ax, ay, az, aw);
+    half4 su = half4(suh[col], suh[col + 32u], suh[col + 64u], suh[col + 96u]);
+    half s0 = half(xv.x) * su.x;
+    half s1 = half(xv.y) * su.y;
+    half s2 = half(xv.z) * su.z;
+    half s3 = half(xv.w) * su.w;
+    half4 r = moe_fwht128_rounded(float4(float(s0), float(s1), float(s2), float(s3)), lane);
+    device half* tp = tmp + col;
+    tp[0] = half(float(r.x) * MOE_INV128);
+    tp[32] = half(float(r.y) * MOE_INV128);
+    tp[64] = half(float(r.z) * MOE_INV128);
+    tp[96] = half(float(r.w) * MOE_INV128);
+}
+
+// EXL3 Mul1 codebook lookup, bit-identical to exl3 lookup(ushort, 2).
+// For every 16-bit state the integer sum is in [1024, 2044], exactly the
+// half exponent 10 range, so as_type<half>(0x6400 + sum) is bit-identical to
+// half(1024 + sum) without an int-to-half conversion.
+inline uint moe_mul1_half_bits(ushort s) {
+    uint v = uint(s) * 0x83dcd12du;
+    uint sums = (v & 0x00ff00ffu) + ((v >> 8u) & 0x00ff00ffu);
+    return 0x6400u + (sums & 65535u) + (sums >> 16u);
+}
+
+// Two independent scalar half FMAs (fma(h, 0x1eee, 0xc931)) packed as one
+// half2 FMA; lane-wise identical rounding and conversion to float2.
+inline float2 moe_mul1_lookup2(ushort s0, ushort s1) {
+    uint h0 = moe_mul1_half_bits(s0);
+    uint h1 = moe_mul1_half_bits(s1);
+    half2 h = as_type<half2>(h0 | (h1 << 16u));
+    half2 w = fma(h, as_type<half2>(0x1eee1eeeu), as_type<half2>(0xc931c931u));
+    return float2(w);
+}
+
+struct MoeFastWindow {
+    uint offset, i0, i1, i2;
+    bool third;
+};
+
+template<uint K>
+inline MoeFastWindow moe_fast_window(uint c, uint r) {
+    const uint tile_words = 8u * K;
+    uint base = 32u * c + 8u * r;
+    uint start = (base + 1u) * K + (base == 0u ? tile_words * 32u : 0u) - 16u;
+    MoeFastWindow fw;
+    fw.offset = ((8u * r + 1u) * K - 16u) & 31u;
+    fw.i0 = start >> 5u;
+    fw.i1 = fw.i0 + 1u;
+    if (fw.i1 == tile_words) fw.i1 = 0u;
+    fw.i2 = fw.i1 + 1u;
+    if (fw.i2 == tile_words) fw.i2 = 0u;
+    fw.third = K != 4u && fw.offset + 16u + 7u * K > 64u;
+    return fw;
+}
+
+struct MoeState8 {
+    ushort4 a;
+    ushort4 b;
+};
+
+// 16-bit window at bit shift s of the packed stream (0..48). The branch is
+// constant-folded for each template K call, keeping all shifts 32-bit.
+inline ushort moe_stream_window(uint lo, uint hi, uint s) {
+    if (s >= 32u) return ushort(lo >> (s - 32u));
+    if (s <= 16u) return ushort(hi >> s);
+    return ushort((lo << (32u - s)) | (hi >> s));
+}
+
+// Eight consecutive 16-bit states from a 64-bit packed stream window. State j
+// is the 16-bit window ending at symbol (base + j), spaced K bits apart.
+template<uint K>
+inline MoeState8 moe_decode_state(uint lo, uint hi) {
+    MoeState8 st;
+    st.a = ushort4(
+        moe_stream_window(lo, hi, 48u),
+        moe_stream_window(lo, hi, 48u - K),
+        moe_stream_window(lo, hi, 48u - 2u * K),
+        moe_stream_window(lo, hi, 48u - 3u * K));
+    st.b = ushort4(
+        moe_stream_window(lo, hi, 48u - 4u * K),
+        moe_stream_window(lo, hi, 48u - 5u * K),
+        moe_stream_window(lo, hi, 48u - 6u * K),
+        moe_stream_window(lo, hi, 48u - 7u * K));
+    return st;
+}
+
+struct MoeW8 {
+    float4 lo;
+    float4 hi;
+};
+
+inline MoeW8 moe_mul1_weights(MoeState8 st) {
+    float2 p01 = moe_mul1_lookup2(st.a.x, st.a.y);
+    float2 p23 = moe_mul1_lookup2(st.a.z, st.a.w);
+    float2 p45 = moe_mul1_lookup2(st.b.x, st.b.y);
+    float2 p67 = moe_mul1_lookup2(st.b.z, st.b.w);
+    MoeW8 out;
+    out.lo = float4(p01.x, p01.y, p23.x, p23.y);
+    out.hi = float4(p45.x, p45.y, p67.x, p67.y);
+    return out;
+}
+
+template<uint K>
+inline MoeW8 moe_weights_words(uint p0, uint p1, uint p2, uint offset) {
+    uint lo = (p0 << offset) | (p1 >> (32u - offset));
+    uint hi = (p1 << offset) | (p2 >> (32u - offset));
+    return moe_mul1_weights(moe_decode_state<K>(lo, hi));
+}
+
+// Single-tile QMV for small column counts: one 256-thread group (8 SIMD
+// groups) per 16-column tile, same per-lane accumulation and 32-partial
+// SIMD reduction as exl3 qmv.
+template<uint K>
+inline void moe_qmv_mul1_single(device const uint* packed, device const half2* x,
+                                device float* y, constant MoeShape& m,
+                                uint col_tile, uint simd, uint lane,
+                                threadgroup float* partials) {
+    uint r = lane & 3u;
+    uint c = lane >> 2u;
+    uint t0 = simd;
+    MoeFastWindow fw = moe_fast_window<K>(c, r);
+    uint col_tiles = m.cols / 16u;
+    uint rows16 = m.rows / 16u;
+    uint t = t0;
+    device const uint* w = packed + (t * col_tiles + col_tile) * (8u * K);
+    device const half2* xp = x + t * 8u + r;
+    uint stride = 64u * K * col_tiles;
+    float2 acc = float2(0.0f, 0.0f);
+    for (; t < rows16; t += 8u, w += stride, xp += 64u) {
+        float4 a = float4(half4(xp[0], xp[4]));
+        uint p0 = w[fw.i0];
+        uint p1 = w[fw.i1];
+        uint p2 = fw.third ? w[fw.i2] : 0u;
+        MoeW8 ww = moe_weights_words<K>(p0, p1, p2, fw.offset);
+        acc.x += dot(a, ww.lo);
+        acc.y += dot(a, ww.hi);
+    }
+    uint l_old = 4u * t0 + r;
+    // XOR-swizzle the section index so both the 32-lane store and the
+    // reduction read touch 32 distinct banks (was an 8-way bank conflict).
+    uint idx = l_old ^ (4u * c);
+    partials[c * 32u + idx] = acc.x;
+    partials[(c + 8u) * 32u + idx] = acc.y;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint slot = simd * 2u;
+    for (uint u = 0u; u < 2u; ++u) {
+        uint s = slot + u;
+        uint ridx = lane ^ ((s & 7u) * 4u);
+        float total = simd_sum(partials[s * 32u + ridx]);
+        if (lane == 0u) {
+            uint local_c = s & 7u;
+            uint col = col_tile * 16u + local_c + (s >= 8u ? 8u : 0u);
+            y[col] = total;
+        }
+    }
+}
+
+// Paired QMV: one 256-thread group handles two adjacent 16-column tiles
+// (32 columns) to share the x loads/conversion and loop control; every
+// column keeps the exact reference per-lane accumulation and 32-partial
+// reduction. One-tile software lookahead issues the next tile's packed words
+// and x before decoding the current tile.
+template<uint K>
+inline void moe_qmv_mul1_pair(device const uint* packed, device const half2* x,
+                              device float* y, uint rows, uint cols,
+                              uint col_pair, uint simd, uint lane,
+                              threadgroup float* partials) {
+    const uint tile_words = 8u * K;
+    uint r = lane & 3u;
+    uint c = lane >> 2u;
+    uint t0 = simd;
+    MoeFastWindow fw = moe_fast_window<K>(c, r);
+    uint col_tiles = cols / 16u;
+    uint col_tile = col_pair * 2u;
+    uint iters = rows / 128u;
+    uint stride = 64u * K * col_tiles;
+    device const uint* w = packed + (t0 * col_tiles + col_tile) * tile_words;
+    device const half2* xp = x + t0 * 8u + r;
+    uint a0 = w[fw.i0];
+    uint a1 = w[fw.i1];
+    uint a2 = fw.third ? w[fw.i2] : 0u;
+    uint b0 = w[tile_words + fw.i0];
+    uint b1 = w[tile_words + fw.i1];
+    uint b2 = fw.third ? w[tile_words + fw.i2] : 0u;
+    half2 x0 = xp[0];
+    half2 x1 = xp[4];
+    float2 acc_a = float2(0.0f, 0.0f);
+    float2 acc_b = float2(0.0f, 0.0f);
+    for (uint it = 1u; it < iters; ++it) {
+        w += stride;
+        xp += 64u;
+        uint na0 = w[fw.i0];
+        uint na1 = w[fw.i1];
+        uint na2 = fw.third ? w[fw.i2] : 0u;
+        uint nb0 = w[tile_words + fw.i0];
+        uint nb1 = w[tile_words + fw.i1];
+        uint nb2 = fw.third ? w[tile_words + fw.i2] : 0u;
+        half2 nx0 = xp[0];
+        half2 nx1 = xp[4];
+        float4 xf = float4(half4(x0, x1));
+        MoeW8 wa = moe_weights_words<K>(a0, a1, a2, fw.offset);
+        MoeW8 wb = moe_weights_words<K>(b0, b1, b2, fw.offset);
+        acc_a.x += dot(xf, wa.lo);
+        acc_a.y += dot(xf, wa.hi);
+        acc_b.x += dot(xf, wb.lo);
+        acc_b.y += dot(xf, wb.hi);
+        a0 = na0;
+        a1 = na1;
+        a2 = na2;
+        b0 = nb0;
+        b1 = nb1;
+        b2 = nb2;
+        x0 = nx0;
+        x1 = nx1;
+    }
+    float4 xf = float4(half4(x0, x1));
+    MoeW8 wa = moe_weights_words<K>(a0, a1, a2, fw.offset);
+    MoeW8 wb = moe_weights_words<K>(b0, b1, b2, fw.offset);
+    acc_a.x += dot(xf, wa.lo);
+    acc_a.y += dot(xf, wa.hi);
+    acc_b.x += dot(xf, wb.lo);
+    acc_b.y += dot(xf, wb.hi);
+    uint l_old = 4u * t0 + r;
+    // XOR-swizzle (section*32 + (l_old ^ (section_low3 * 4))) eliminates the
+    // 8-way bank conflict of the old linear store without changing which
+    // partial belongs to which (section, l_old) slot.
+    uint idx = l_old ^ (4u * c);
+    partials[c * 32u + idx] = acc_a.x;
+    partials[(c + 8u) * 32u + idx] = acc_a.y;
+    partials[512u + c * 32u + idx] = acc_b.x;
+    partials[512u + (c + 8u) * 32u + idx] = acc_b.y;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint slot = simd * 2u;
+    for (uint u = 0u; u < 2u; ++u) {
+        uint s = slot + u;
+        uint ridx = lane ^ ((s & 7u) * 4u);
+        float total_a = simd_sum(partials[s * 32u + ridx]);
+        float total_b = simd_sum(partials[512u + s * 32u + ridx]);
+        if (lane == 0u) {
+            uint local_c = s & 7u;
+            uint col = col_tile * 16u + local_c + (s >= 8u ? 8u : 0u);
+            y[col] = total_a;
+            y[col + 16u] = total_b;
+        }
+    }
+}
+
+kernel void moe_qmv_mul1_k2(device const uint* packed [[buffer(0)]],
+                     device const half2* x [[buffer(1)]],
+                     device float* y [[buffer(2)]],
+                     constant MoeShape& m [[buffer(3)]],
+                     uint col_pair [[threadgroup_position_in_grid]],
+                     uint simd [[simdgroup_index_in_threadgroup]],
+                     uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float partials[1024];
+    moe_qmv_mul1_pair<2u>(packed, x, y, m.rows, m.cols, col_pair, simd, lane, partials);
+}
+
+kernel void moe_qmv_mul1_k3(device const uint* packed [[buffer(0)]],
+                     device const half2* x [[buffer(1)]],
+                     device float* y [[buffer(2)]],
+                     constant MoeShape& m [[buffer(3)]],
+                     uint col_pair [[threadgroup_position_in_grid]],
+                     uint simd [[simdgroup_index_in_threadgroup]],
+                     uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float partials[1024];
+    moe_qmv_mul1_pair<3u>(packed, x, y, m.rows, m.cols, col_pair, simd, lane, partials);
+}
+
+kernel void moe_qmv_mul1_k4(device const uint* packed [[buffer(0)]],
+                     device const half2* x [[buffer(1)]],
+                     device float* y [[buffer(2)]],
+                     constant MoeShape& m [[buffer(3)]],
+                     uint col_pair [[threadgroup_position_in_grid]],
+                     uint simd [[simdgroup_index_in_threadgroup]],
+                     uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float partials[1024];
+    moe_qmv_mul1_pair<4u>(packed, x, y, m.rows, m.cols, col_pair, simd, lane, partials);
+}
+
+kernel void moe_qmv_mul1_k5(device const uint* packed [[buffer(0)]],
+                     device const half2* x [[buffer(1)]],
+                     device float* y [[buffer(2)]],
+                     constant MoeShape& m [[buffer(3)]],
+                     uint col_pair [[threadgroup_position_in_grid]],
+                     uint simd [[simdgroup_index_in_threadgroup]],
+                     uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float partials[1024];
+    moe_qmv_mul1_pair<5u>(packed, x, y, m.rows, m.cols, col_pair, simd, lane, partials);
+}
+
+kernel void moe_qmv_mul1_k6(device const uint* packed [[buffer(0)]],
+                     device const half2* x [[buffer(1)]],
+                     device float* y [[buffer(2)]],
+                     constant MoeShape& m [[buffer(3)]],
+                     uint col_pair [[threadgroup_position_in_grid]],
+                     uint simd [[simdgroup_index_in_threadgroup]],
+                     uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float partials[1024];
+    moe_qmv_mul1_pair<6u>(packed, x, y, m.rows, m.cols, col_pair, simd, lane, partials);
+}
+
+kernel void moe_qmv_mul1_k2_single(device const uint* packed [[buffer(0)]],
+                       device const half2* x [[buffer(1)]],
+                       device float* y [[buffer(2)]],
+                       constant MoeShape& m [[buffer(3)]],
+                       uint col_tile [[threadgroup_position_in_grid]],
+                       uint simd [[simdgroup_index_in_threadgroup]],
+                       uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float partials[512];
+    moe_qmv_mul1_single<2u>(packed, x, y, m, col_tile, simd, lane, partials);
+}
+
+kernel void moe_qmv_mul1_k3_single(device const uint* packed [[buffer(0)]],
+                       device const half2* x [[buffer(1)]],
+                       device float* y [[buffer(2)]],
+                       constant MoeShape& m [[buffer(3)]],
+                       uint col_tile [[threadgroup_position_in_grid]],
+                       uint simd [[simdgroup_index_in_threadgroup]],
+                       uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float partials[512];
+    moe_qmv_mul1_single<3u>(packed, x, y, m, col_tile, simd, lane, partials);
+}
+
+kernel void moe_qmv_mul1_k4_single(device const uint* packed [[buffer(0)]],
+                       device const half2* x [[buffer(1)]],
+                       device float* y [[buffer(2)]],
+                       constant MoeShape& m [[buffer(3)]],
+                       uint col_tile [[threadgroup_position_in_grid]],
+                       uint simd [[simdgroup_index_in_threadgroup]],
+                       uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float partials[512];
+    moe_qmv_mul1_single<4u>(packed, x, y, m, col_tile, simd, lane, partials);
+}
+
+kernel void moe_qmv_mul1_k5_single(device const uint* packed [[buffer(0)]],
+                       device const half2* x [[buffer(1)]],
+                       device float* y [[buffer(2)]],
+                       constant MoeShape& m [[buffer(3)]],
+                       uint col_tile [[threadgroup_position_in_grid]],
+                       uint simd [[simdgroup_index_in_threadgroup]],
+                       uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float partials[512];
+    moe_qmv_mul1_single<5u>(packed, x, y, m, col_tile, simd, lane, partials);
+}
+
+kernel void moe_qmv_mul1_k6_single(device const uint* packed [[buffer(0)]],
+                       device const half2* x [[buffer(1)]],
+                       device float* y [[buffer(2)]],
+                       constant MoeShape& m [[buffer(3)]],
+                       uint col_tile [[threadgroup_position_in_grid]],
+                       uint simd [[simdgroup_index_in_threadgroup]],
+                       uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float partials[512];
+    moe_qmv_mul1_single<6u>(packed, x, y, m, col_tile, simd, lane, partials);
+}
+
+inline void moe_out_narrow_col(device const float* rp, device const half* sp,
+                               device float* yp, uint lane) {
+    float4 rv = float4(rp[0], rp[32], rp[64], rp[96]);
+    float4 v = float4(float(half(rv.x)), float(half(rv.y)),
+                      float(half(rv.z)), float(half(rv.w)));
+    half4 r = moe_fwht128_rounded(v, lane);
+    half4 sv = half4(sp[0], sp[32], sp[64], sp[96]);
+    half rot0 = half(float(r.x) * MOE_INV128);
+    half rot1 = half(float(r.y) * MOE_INV128);
+    half rot2 = half(float(r.z) * MOE_INV128);
+    half rot3 = half(float(r.w) * MOE_INV128);
+    yp[0] = float(rot0 * sv.x);
+    yp[32] = float(rot1 * sv.y);
+    yp[64] = float(rot2 * sv.z);
+    yp[96] = float(rot3 * sv.w);
+}
+
+// Narrow epilogue: identical to exl3 project_out fed by half(raw QMV); one
+// warp per 128-column block, four blocks per threadgroup, no barriers.
+kernel void moe_project_out(device const float* raw [[buffer(0)]],
+                            device const half* svh [[buffer(1)]],
+                            device float* y [[buffer(2)]],
+                            constant MoeShape& m [[buffer(3)]],
+                            uint group [[threadgroup_position_in_grid]],
+                            uint warp [[simdgroup_index_in_threadgroup]],
+                            uint lane [[thread_index_in_simdgroup]]) {
+    uint block = group * 4u + warp;
+    if (block >= m.cols / 128u) return;
+    uint col = block * 128u + lane;
+    moe_out_narrow_col(raw + col, svh + col, y + col, lane);
+}
+
+inline float moe_out_w1_value(half rounded, float wide, half sv) {
+    half rotated = half(float(rounded) * MOE_INV128);
+    half scaled = rotated * sv;
+    if ((as_type<ushort>(scaled) & 0x7c00u) == 0x7c00u) {
+        half fallback = half((wide * MOE_INV128) * float(sv));
+        return float(fallback);
+    }
+    return float(scaled);
+}
+
+inline float moe_out_readout_value(half rounded, float wide, half sv) {
+    half rotated = half(float(rounded) * MOE_INV128);
+    half scaled = rotated * sv;
+    if ((as_type<ushort>(scaled) & 0x7c00u) == 0x7c00u) {
+        return (wide * MOE_INV128) * float(sv);
+    }
+    return float(scaled);
+}
+
+struct MoeBatchShape {
+    uint rows;
+    uint nmat;
+    uint cols[4];
+    uint row_off[4];
+    uint col_off[4];
+};
+
+// Batched attention prologue for 1..4 same-row K=6 matrices: four 128-element
+// blocks per threadgroup, one warp per block, matrix picked per warp from the
+// flattened block index.
+kernel void moe_project_in_batch(device const float* x [[buffer(0)]],
+                                 device const half* suh0 [[buffer(1)]],
+                                 device const half* suh1 [[buffer(2)]],
+                                 device const half* suh2 [[buffer(3)]],
+                                 device const half* suh3 [[buffer(4)]],
+                                 device half* tmp [[buffer(5)]],
+                                 constant MoeBatchShape& mb [[buffer(6)]],
+                                 uint group [[threadgroup_position_in_grid]],
+                                 uint warp [[simdgroup_index_in_threadgroup]],
+                                 uint lane [[thread_index_in_simdgroup]]) {
+    uint blocks_per = mb.rows / 128u;
+    uint total = blocks_per * mb.nmat;
+    uint gb = group * 4u + warp;
+    if (gb >= total) return;
+    uint mat = gb / blocks_per;
+    uint block = gb - mat * blocks_per;
+    uint col = block * 128u + lane;
+    device const half* suh = mat == 0u ? suh0 : (mat == 1u ? suh1 : (mat == 2u ? suh2 : suh3));
+    float4 xv = float4(x[col], x[col + 32u], x[col + 64u], x[col + 96u]);
+    half4 su = half4(suh[col], suh[col + 32u], suh[col + 64u], suh[col + 96u]);
+    half s0 = half(xv.x) * su.x;
+    half s1 = half(xv.y) * su.y;
+    half s2 = half(xv.z) * su.z;
+    half s3 = half(xv.w) * su.w;
+    half4 r = moe_fwht128_rounded(float4(float(s0), float(s1), float(s2), float(s3)), lane);
+    device half* tp = tmp + mb.row_off[mat] + col;
+    tp[0] = half(float(r.x) * MOE_INV128);
+    tp[32] = half(float(r.y) * MOE_INV128);
+    tp[64] = half(float(r.z) * MOE_INV128);
+    tp[96] = half(float(r.w) * MOE_INV128);
+}
+
+// Batched K=6 paired QMV: one grid over the column-pair ranges of up to four
+// matrices. Each group maps its linear group index to (matrix, local pair)
+// and runs the same two-tile helper on that matrix's buffer slices.
+kernel void moe_qmv_mul1_batch(device const uint* p0 [[buffer(0)]],
+                               device const uint* p1 [[buffer(1)]],
+                               device const uint* p2 [[buffer(2)]],
+                               device const uint* p3 [[buffer(3)]],
+                               device const half2* x [[buffer(4)]],
+                               device float* y [[buffer(5)]],
+                               constant MoeBatchShape& mb [[buffer(6)]],
+                               uint group [[threadgroup_position_in_grid]],
+                               uint simd [[simdgroup_index_in_threadgroup]],
+                               uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float partials[1024];
+    uint q0 = mb.cols[0] / 32u;
+    uint q1 = mb.cols[1] / 32u;
+    uint q2 = mb.cols[2] / 32u;
+    uint mat = 0u;
+    uint local = group;
+    if (group >= q0) {
+        local = group - q0;
+        mat = 1u;
+        if (local >= q1) {
+            local -= q1;
+            mat = 2u;
+            if (local >= q2) {
+                local -= q2;
+                mat = 3u;
+            }
+        }
+    }
+    if (mat >= mb.nmat) return;
+    uint cols = mb.cols[mat];
+    device const uint* packed = mat == 0u ? p0 : (mat == 1u ? p1 : (mat == 2u ? p2 : p3));
+    device const half2* xi = x + (mb.row_off[mat] >> 1u);
+    device float* yi = y + mb.col_off[mat];
+    moe_qmv_mul1_pair<6u>(packed, xi, yi, mb.rows, cols, local, simd, lane, partials);
+}
+
+// Batched narrow epilogue for up to four matrices: one warp per 128-column
+// block over the concatenated block ranges.
+kernel void moe_project_out_batch(device const float* raw [[buffer(0)]],
+                                  device const half* svh0 [[buffer(1)]],
+                                  device const half* svh1 [[buffer(2)]],
+                                  device const half* svh2 [[buffer(3)]],
+                                  device const half* svh3 [[buffer(4)]],
+                                  device float* y0 [[buffer(5)]],
+                                  device float* y1 [[buffer(6)]],
+                                  device float* y2 [[buffer(7)]],
+                                  device float* y3 [[buffer(8)]],
+                                  constant MoeBatchShape& mb [[buffer(9)]],
+                                  uint group [[threadgroup_position_in_grid]],
+                                  uint warp [[simdgroup_index_in_threadgroup]],
+                                  uint lane [[thread_index_in_simdgroup]]) {
+    uint b0 = mb.cols[0] / 128u;
+    uint b1 = mb.cols[1] / 128u;
+    uint b2 = mb.cols[2] / 128u;
+    uint b3 = mb.cols[3] / 128u;
+    uint total = b0 + b1 + b2 + b3;
+    uint gb = group * 4u + warp;
+    if (gb >= total) return;
+    uint mat = 0u;
+    uint block = gb;
+    if (gb >= b0) {
+        block = gb - b0;
+        mat = 1u;
+        if (block >= b1) {
+            block -= b1;
+            mat = 2u;
+            if (block >= b2) {
+                block -= b2;
+                mat = 3u;
+            }
+        }
+    }
+    if (mat >= mb.nmat) return;
+    uint col = block * 128u + lane;
+    device const float* rp = raw + mb.col_off[mat] + col;
+    device const half* sp = (mat == 0u ? svh0 : (mat == 1u ? svh1 : (mat == 2u ? svh2 : svh3))) + col;
+    device float* yp = (mat == 0u ? y0 : (mat == 1u ? y1 : (mat == 2u ? y2 : y3))) + col;
+    moe_out_narrow_col(rp, sp, yp, lane);
+}
+
+// Routed expert W1 epilogue: normal path bit-identical to exl3 project_out;
+// where the narrow half result is non-finite, use the FP32 Hadamard result
+// rounded to half (nemo_w1_output).
+kernel void moe_project_out_w1(device const float* raw [[buffer(0)]],
+                               device const half* svh [[buffer(1)]],
+                               device float* y [[buffer(2)]],
+                               constant MoeShape& m [[buffer(3)]],
+                               uint group [[threadgroup_position_in_grid]],
+                               uint warp [[simdgroup_index_in_threadgroup]],
+                               uint lane [[thread_index_in_simdgroup]]) {
+    uint block = group * 4u + warp;
+    if (block >= m.cols / 128u) return;
+    uint col = block * 128u + lane;
+    float4 rv = float4(raw[col], raw[col + 32u], raw[col + 64u], raw[col + 96u]);
+    float4 narrow_in = float4(float(half(rv.x)), float(half(rv.y)),
+                              float(half(rv.z)), float(half(rv.w)));
+    MoeFwhtPair p = moe_fwht128_pair(narrow_in, rv, lane);
+    half4 sv = half4(svh[col], svh[col + 32u], svh[col + 64u], svh[col + 96u]);
+    device float* yp = y + col;
+    yp[0] = moe_out_w1_value(p.narrow.x, p.wide.x, sv.x);
+    yp[32] = moe_out_w1_value(p.narrow.y, p.wide.y, sv.y);
+    yp[64] = moe_out_w1_value(p.narrow.z, p.wide.z, sv.z);
+    yp[96] = moe_out_w1_value(p.narrow.w, p.wide.w, sv.w);
+}
+
+// Dense FFN readout W2 epilogue: normal path bit-identical to exl3
+// project_out; where the narrow half result is non-finite, keep the wide
+// FP32 Hadamard/scale result unrounded (nemo_readout_retry Wide).
+kernel void moe_project_out_readout(device const float* raw [[buffer(0)]],
+                                    device const half* svh [[buffer(1)]],
+                                    device float* y [[buffer(2)]],
+                                    constant MoeShape& m [[buffer(3)]],
+                                    uint group [[threadgroup_position_in_grid]],
+                                    uint warp [[simdgroup_index_in_threadgroup]],
+                                    uint lane [[thread_index_in_simdgroup]]) {
+    uint block = group * 4u + warp;
+    if (block >= m.cols / 128u) return;
+    uint col = block * 128u + lane;
+    float4 rv = float4(raw[col], raw[col + 32u], raw[col + 64u], raw[col + 96u]);
+    float4 narrow_in = float4(float(half(rv.x)), float(half(rv.y)),
+                              float(half(rv.z)), float(half(rv.w)));
+    MoeFwhtPair p = moe_fwht128_pair(narrow_in, rv, lane);
+    half4 sv = half4(svh[col], svh[col + 32u], svh[col + 64u], svh[col + 96u]);
+    device float* yp = y + col;
+    yp[0] = moe_out_readout_value(p.narrow.x, p.wide.x, sv.x);
+    yp[32] = moe_out_readout_value(p.narrow.y, p.wide.y, sv.y);
+    yp[64] = moe_out_readout_value(p.narrow.z, p.wide.z, sv.z);
+    yp[96] = moe_out_readout_value(p.narrow.w, p.wide.w, sv.w);
+}
+
+inline float moe_bf16_bits(ushort bits) {
+    return as_type<float>(uint(bits) << 16);
+}
+
+inline float moe_write_sigmoid(float x) {
+    return 1.0f / (1.0f + precise::exp(-x));
+}
+
+// Nano routed-up_proj epilogue fused with the final residual add and FFN
+// stream write. Computes the exact narrow moe_project_out value, forms
+// v = y + routed (the old nano_add result), then for each of the three stream
+// rows applies the exact nano_write formula:
+//   streams[row, col] = (streams * keep) + (gain * v)
+// with keep/gain evaluated from retention/write logits exactly as nano_write.
+// Used only for rows=768, cols=3072 (three fixed 3072-wide stream rows).
+kernel void moe_project_out_add_write(device const float* raw [[buffer(0)]],
+                                      device const half* svh [[buffer(1)]],
+                                      device const ushort* retention_logit [[buffer(2)]],
+                                      device const ushort* write_logit [[buffer(3)]],
+                                      device const float* y [[buffer(4)]],
+                                      device float* streams [[buffer(5)]],
+                                      constant MoeShape& m [[buffer(6)]],
+                                      uint group [[threadgroup_position_in_grid]],
+                                      uint warp [[simdgroup_index_in_threadgroup]],
+                                      uint lane [[thread_index_in_simdgroup]]) {
+    uint block = group * 4u + warp;
+    if (block >= m.cols / 128u) return;
+    uint col = block * 128u + lane;
+    device const float* rp = raw + col;
+    device const half* sp = svh + col;
+    float4 rv = float4(rp[0], rp[32], rp[64], rp[96]);
+    float4 v = float4(float(half(rv.x)), float(half(rv.y)),
+                      float(half(rv.z)), float(half(rv.w)));
+    half4 r = moe_fwht128_rounded(v, lane);
+    half4 sv = half4(sp[0], sp[32], sp[64], sp[96]);
+    half rot0 = half(float(r.x) * MOE_INV128);
+    half rot1 = half(float(r.y) * MOE_INV128);
+    half rot2 = half(float(r.z) * MOE_INV128);
+    half rot3 = half(float(r.w) * MOE_INV128);
+    const float rout0 = float(rot0 * sv.x);
+    const float rout1 = float(rot1 * sv.y);
+    const float rout2 = float(rot2 * sv.z);
+    const float rout3 = float(rot3 * sv.w);
+    const float v0 = y[col] + rout0;
+    const float v1 = y[col + 32u] + rout1;
+    const float v2 = y[col + 64u] + rout2;
+    const float v3 = y[col + 96u] + rout3;
+    for (uint row = 0u; row < 3u; ++row) {
+        const float rawlog = moe_bf16_bits(lane == 0u ? retention_logit[row] : write_logit[row]);
+        const float sig = moe_write_sigmoid(lane == 0u ? -rawlog : rawlog);
+        const float keep = (simd_shuffle(sig, ushort(0u)) * -0.1f) + 1.0f;
+        const float gain = simd_shuffle(sig, ushort(1u)) * 2.0f;
+        const ulong base = ulong(row) * ulong(m.cols) + ulong(col);
+        const float s0 = streams[base];
+        const float s1 = streams[base + 32ul];
+        const float s2 = streams[base + 64ul];
+        const float s3 = streams[base + 96ul];
+        const float k0 = s0 * keep;
+        const float k1 = s1 * keep;
+        const float k2 = s2 * keep;
+        const float k3 = s3 * keep;
+        const float a0 = gain * v0;
+        const float a1 = gain * v1;
+        const float a2 = gain * v2;
+        const float a3 = gain * v3;
+        streams[base] = k0 + a0;
+        streams[base + 32ul] = k1 + a1;
+        streams[base + 64ul] = k2 + a2;
+        streams[base + 96ul] = k3 + a3;
+    }
+}
+"""
+
+priv fn moe_projection_pipeline(dev: metal.Device, lib: metal.Library, name: str, min_threads: u64) -> metal.Pipeline needs { metal.MetalSys } fails { metal.Error } {
+    let f = lib.new_function(name)?
+    defer f.close()
+    let p = dev.new_pipeline(f)?
+    if p.max_threads() < min_threads || p.thread_execution_width() != 32u64 {
+        p.close()
+        fail metal.Error { message: "lfm3: MoeProjection requires 32-lane SIMD and $min_threads threads per group" }
+    }
+    p
+}
+
+/// Compile all Mul1 projection pipelines once per device, fast math disabled.
+pub fn MoeProjection.empty() -> MoeProjection {
+    MoeProjection {
+        in_pipe: metal.Pipeline.empty(),
+        in_relu2_pipe: metal.Pipeline.empty(),
+        qmv2_pipe: metal.Pipeline.empty(),
+        qmv3_pipe: metal.Pipeline.empty(),
+        qmv4_pipe: metal.Pipeline.empty(),
+        qmv5_pipe: metal.Pipeline.empty(),
+        qmv6_pipe: metal.Pipeline.empty(),
+        qmv2s_pipe: metal.Pipeline.empty(),
+        qmv3s_pipe: metal.Pipeline.empty(),
+        qmv4s_pipe: metal.Pipeline.empty(),
+        qmv5s_pipe: metal.Pipeline.empty(),
+        qmv6s_pipe: metal.Pipeline.empty(),
+        in_batch_pipe: metal.Pipeline.empty(),
+        qmv_batch_pipe: metal.Pipeline.empty(),
+        out_batch_pipe: metal.Pipeline.empty(),
+        out_pipe: metal.Pipeline.empty(),
+        out_w1_pipe: metal.Pipeline.empty(),
+        out_readout_pipe: metal.Pipeline.empty(),
+        out_add_write_pipe: metal.Pipeline.empty(),
+    }
+}
+
+pub fn MoeProjection.new(dev: metal.Device) -> MoeProjection needs { metal.MetalSys } fails { metal.Error } {
+    let opts = metal.CompileOptions.new()
+    defer opts.close()
+    opts.set_fast_math(false)
+    let lib = dev.new_library_with_options(MOE_PROJECTION_MSL, opts)?
+    defer lib.close()
+    let in_pipe = moe_projection_pipeline(dev, lib, "moe_project_in", 128u64)?
+    errdefer in_pipe.close()
+    let in_relu2_pipe = moe_projection_pipeline(dev, lib, "moe_project_in_relu2", 128u64)?
+    errdefer in_relu2_pipe.close()
+    let qmv2_pipe = moe_projection_pipeline(dev, lib, "moe_qmv_mul1_k2", 256u64)?
+    errdefer qmv2_pipe.close()
+    let qmv3_pipe = moe_projection_pipeline(dev, lib, "moe_qmv_mul1_k3", 256u64)?
+    errdefer qmv3_pipe.close()
+    let qmv4_pipe = moe_projection_pipeline(dev, lib, "moe_qmv_mul1_k4", 256u64)?
+    errdefer qmv4_pipe.close()
+    let qmv5_pipe = moe_projection_pipeline(dev, lib, "moe_qmv_mul1_k5", 256u64)?
+    errdefer qmv5_pipe.close()
+    let qmv6_pipe = moe_projection_pipeline(dev, lib, "moe_qmv_mul1_k6", 256u64)?
+    errdefer qmv6_pipe.close()
+    let qmv2s_pipe = moe_projection_pipeline(dev, lib, "moe_qmv_mul1_k2_single", 256u64)?
+    errdefer qmv2s_pipe.close()
+    let qmv3s_pipe = moe_projection_pipeline(dev, lib, "moe_qmv_mul1_k3_single", 256u64)?
+    errdefer qmv3s_pipe.close()
+    let qmv4s_pipe = moe_projection_pipeline(dev, lib, "moe_qmv_mul1_k4_single", 256u64)?
+    errdefer qmv4s_pipe.close()
+    let qmv5s_pipe = moe_projection_pipeline(dev, lib, "moe_qmv_mul1_k5_single", 256u64)?
+    errdefer qmv5s_pipe.close()
+    let qmv6s_pipe = moe_projection_pipeline(dev, lib, "moe_qmv_mul1_k6_single", 256u64)?
+    errdefer qmv6s_pipe.close()
+    let in_batch_pipe = moe_projection_pipeline(dev, lib, "moe_project_in_batch", 128u64)?
+    errdefer in_batch_pipe.close()
+    let qmv_batch_pipe = moe_projection_pipeline(dev, lib, "moe_qmv_mul1_batch", 256u64)?
+    errdefer qmv_batch_pipe.close()
+    let out_batch_pipe = moe_projection_pipeline(dev, lib, "moe_project_out_batch", 128u64)?
+    errdefer out_batch_pipe.close()
+    let out_pipe = moe_projection_pipeline(dev, lib, "moe_project_out", 128u64)?
+    errdefer out_pipe.close()
+    let out_w1_pipe = moe_projection_pipeline(dev, lib, "moe_project_out_w1", 128u64)?
+    errdefer out_w1_pipe.close()
+    let out_readout_pipe = moe_projection_pipeline(dev, lib, "moe_project_out_readout", 128u64)?
+    errdefer out_readout_pipe.close()
+    let out_add_write_pipe = moe_projection_pipeline(dev, lib, "moe_project_out_add_write", 128u64)?
+    errdefer out_add_write_pipe.close()
+    MoeProjection {
+        in_pipe,
+        in_relu2_pipe,
+        qmv2_pipe,
+        qmv3_pipe,
+        qmv4_pipe,
+        qmv5_pipe,
+        qmv6_pipe,
+        qmv2s_pipe,
+        qmv3s_pipe,
+        qmv4s_pipe,
+        qmv5s_pipe,
+        qmv6s_pipe,
+        in_batch_pipe,
+        qmv_batch_pipe,
+        out_batch_pipe,
+        out_pipe,
+        out_w1_pipe,
+        out_readout_pipe,
+        out_add_write_pipe,
+    }
+}
+
+/// Release all compiled pipelines. Close only after queued work has drained.
+pub fn MoeProjection.close(move k: MoeProjection) needs { metal.MetalSys } {
+    k.out_add_write_pipe.close()
+    k.out_readout_pipe.close()
+    k.out_w1_pipe.close()
+    k.out_batch_pipe.close()
+    k.qmv_batch_pipe.close()
+    k.in_batch_pipe.close()
+    k.out_pipe.close()
+    k.qmv6_pipe.close()
+    k.qmv6s_pipe.close()
+    k.qmv5_pipe.close()
+    k.qmv5s_pipe.close()
+    k.qmv4s_pipe.close()
+    k.qmv3s_pipe.close()
+    k.qmv2s_pipe.close()
+    k.qmv4_pipe.close()
+    k.qmv3_pipe.close()
+    k.qmv2_pipe.close()
+    k.in_relu2_pipe.close()
+    k.in_pipe.close()
+}
+
+/// Single-row Mul1 projection y = hadamard(svh * qmv(hadamard(suh * x)))
+/// keeping the exl3 block-128 prologue/epilogue. Buffers must be distinct
+/// and non-overlapping; tmp_in is FP16 [rows], tmp_out is FP32 [cols].
+pub fn MoeProjection.project(
+    k: MoeProjection,
+    enc: metal.Encoder,
+    m: exl3.Matrix,
+    packed: metal.Buffer,
+    suh: metal.Buffer,
+    svh: metal.Buffer,
+    x: metal.Buffer,
+    y: metal.Buffer,
+    tmp_in: metal.Buffer,
+    tmp_out: metal.Buffer,
+) needs { metal.MetalSys } fails { metal.Error } {
+    if m.rows == 0u64 || m.cols == 0u64 || m.rows % 128u64 != 0u64 || m.cols % 128u64 != 0u64 {
+        fail metal.Error { message: "lfm3: MoeProjection requires positive 128-aligned rows and cols" }
+    }
+    if m.book != 2u32 {
+        fail metal.Error { message: "lfm3: MoeProjection requires an EXL3 Mul1 matrix" }
+    }
+    let rate2 = m.rate2
+    if rate2 != 4u64 && rate2 != 6u64 && rate2 != 8u64 && rate2 != 10u64 && rate2 != 12u64 {
+        fail metal.Error { message: "lfm3: MoeProjection supports Mul1 K=2..6 (rate2 4, 6, 8, 10, 12)" }
+    }
+    if packed.length() < m.packed_bytes()
+        || suh.length() < m.rows * 2u64
+        || svh.length() < m.cols * 2u64
+        || x.length() < m.rows * 4u64
+        || y.length() < m.cols * 4u64
+        || tmp_in.length() < m.rows * 2u64
+        || tmp_out.length() < m.cols * 4u64 {
+        fail metal.Error { message: "lfm3: MoeProjection project buffer too small" }
+    }
+
+    let shape: [u32; 2] = [m.rows.to_u32(), m.cols.to_u32()]
+    enc.set_pipeline(k.in_pipe)?
+    enc.set_buffer(0u64, x, 0u64)?
+    enc.set_buffer(1u64, suh, 0u64)?
+    enc.set_buffer(2u64, tmp_in, 0u64)?
+    enc.set_u32s(3u64, shape)?
+    enc.dispatch((m.rows / 128u64 + 3u64) / 4u64, 1u64, 1u64, 128u64, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+
+    let pair = m.cols >= 512u64
+    let qmv = if rate2 == 4u64 {
+        if pair { k.qmv2_pipe } else { k.qmv2s_pipe }
+    } else if rate2 == 6u64 {
+        if pair { k.qmv3_pipe } else { k.qmv3s_pipe }
+    } else if rate2 == 8u64 {
+        if pair { k.qmv4_pipe } else { k.qmv4s_pipe }
+    } else if rate2 == 10u64 {
+        if pair { k.qmv5_pipe } else { k.qmv5s_pipe }
+    } else {
+        if pair { k.qmv6_pipe } else { k.qmv6s_pipe }
+    }
+    enc.set_pipeline(qmv)?
+    enc.set_buffer(0u64, packed, 0u64)?
+    enc.set_buffer(1u64, tmp_in, 0u64)?
+    enc.set_buffer(2u64, tmp_out, 0u64)?
+    enc.set_u32s(3u64, shape)?
+    if pair {
+        enc.dispatch(m.cols / 32u64, 1u64, 1u64, 256u64, 1u64, 1u64)?
+    } else {
+        enc.dispatch(m.cols / 16u64, 1u64, 1u64, 256u64, 1u64, 1u64)?
+    }
+    enc.memory_barrier(.Buffers)?
+
+    let out = if m.rows == 768u64 && m.cols == 4096u64 && rate2 == 4u64 {
+        k.out_w1_pipe
+    } else if m.rows == 12288u64 && m.cols == 3072u64 && rate2 == 8u64 {
+        k.out_readout_pipe
+    } else {
+        k.out_pipe
+    }
+    enc.set_pipeline(out)?
+    enc.set_buffer(0u64, tmp_out, 0u64)?
+    enc.set_buffer(1u64, svh, 0u64)?
+    enc.set_buffer(2u64, y, 0u64)?
+    enc.set_u32s(3u64, shape)?
+    enc.dispatch((m.cols / 128u64 + 3u64) / 4u64, 1u64, 1u64, 128u64, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+}
+
+/// Shared-FFN Mul1 projection with the input clamped-squared ReLU fused into
+/// the prologue: y = hadamard(svh * qmv(hadamard(suh * half(relu2_shared(x))))).
+/// This is exactly relu2_shared(x) -> barrier -> project(x -> y), with the
+/// same epilogue fallback selection, but 3 dispatches / 3 barriers instead of
+/// 4 / 4 and no FP32 activation round-trip. x holds the pre-activation values
+/// and is not modified; buffers must be distinct as for project().
+pub fn MoeProjection.project_relu2(
+    k: MoeProjection,
+    enc: metal.Encoder,
+    m: exl3.Matrix,
+    packed: metal.Buffer,
+    suh: metal.Buffer,
+    svh: metal.Buffer,
+    x: metal.Buffer,
+    y: metal.Buffer,
+    tmp_in: metal.Buffer,
+    tmp_out: metal.Buffer,
+) needs { metal.MetalSys } fails { metal.Error } {
+    if m.rows == 0u64 || m.cols == 0u64 || m.rows % 128u64 != 0u64 || m.cols % 128u64 != 0u64 {
+        fail metal.Error { message: "lfm3: MoeProjection requires positive 128-aligned rows and cols" }
+    }
+    if m.book != 2u32 {
+        fail metal.Error { message: "lfm3: MoeProjection requires an EXL3 Mul1 matrix" }
+    }
+    let rate2 = m.rate2
+    if rate2 != 4u64 && rate2 != 6u64 && rate2 != 8u64 && rate2 != 10u64 && rate2 != 12u64 {
+        fail metal.Error { message: "lfm3: MoeProjection supports Mul1 K=2..6 (rate2 4, 6, 8, 10, 12)" }
+    }
+    if packed.length() < m.packed_bytes()
+        || suh.length() < m.rows * 2u64
+        || svh.length() < m.cols * 2u64
+        || x.length() < m.rows * 4u64
+        || y.length() < m.cols * 4u64
+        || tmp_in.length() < m.rows * 2u64
+        || tmp_out.length() < m.cols * 4u64 {
+        fail metal.Error { message: "lfm3: MoeProjection project buffer too small" }
+    }
+
+    let shape: [u32; 2] = [m.rows.to_u32(), m.cols.to_u32()]
+    enc.set_pipeline(k.in_relu2_pipe)?
+    enc.set_buffer(0u64, x, 0u64)?
+    enc.set_buffer(1u64, suh, 0u64)?
+    enc.set_buffer(2u64, tmp_in, 0u64)?
+    enc.set_u32s(3u64, shape)?
+    enc.dispatch((m.rows / 128u64 + 3u64) / 4u64, 1u64, 1u64, 128u64, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+
+    let pair = m.cols >= 512u64
+    let qmv = if rate2 == 4u64 {
+        if pair { k.qmv2_pipe } else { k.qmv2s_pipe }
+    } else if rate2 == 6u64 {
+        if pair { k.qmv3_pipe } else { k.qmv3s_pipe }
+    } else if rate2 == 8u64 {
+        if pair { k.qmv4_pipe } else { k.qmv4s_pipe }
+    } else if rate2 == 10u64 {
+        if pair { k.qmv5_pipe } else { k.qmv5s_pipe }
+    } else {
+        if pair { k.qmv6_pipe } else { k.qmv6s_pipe }
+    }
+    enc.set_pipeline(qmv)?
+    enc.set_buffer(0u64, packed, 0u64)?
+    enc.set_buffer(1u64, tmp_in, 0u64)?
+    enc.set_buffer(2u64, tmp_out, 0u64)?
+    enc.set_u32s(3u64, shape)?
+    if pair {
+        enc.dispatch(m.cols / 32u64, 1u64, 1u64, 256u64, 1u64, 1u64)?
+    } else {
+        enc.dispatch(m.cols / 16u64, 1u64, 1u64, 256u64, 1u64, 1u64)?
+    }
+    enc.memory_barrier(.Buffers)?
+
+    let out = if m.rows == 768u64 && m.cols == 4096u64 && rate2 == 4u64 {
+        k.out_w1_pipe
+    } else if m.rows == 12288u64 && m.cols == 3072u64 && rate2 == 8u64 {
+        k.out_readout_pipe
+    } else {
+        k.out_pipe
+    }
+    enc.set_pipeline(out)?
+    enc.set_buffer(0u64, tmp_out, 0u64)?
+    enc.set_buffer(1u64, svh, 0u64)?
+    enc.set_buffer(2u64, y, 0u64)?
+    enc.set_u32s(3u64, shape)?
+    enc.dispatch((m.cols / 128u64 + 3u64) / 4u64, 1u64, 1u64, 128u64, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+}
+
+/// Nano routed up_proj tail from an already prepared prologue vector:
+/// tmp_in = moe_project_in(nano_combine_pre_norm(x)) (written by
+/// NanoOps.combine_prologue), then K=6 paired QMV + the fused narrow epilogue
+/// of moe_project_out_add_write. Replaces the up_proj prologue dispatch plus
+/// the separate nano_add_write dispatch: 2 dispatches / 2 barriers instead of
+/// 4 / 4. Fixed geometry: rows=768, cols=3072, rate2=12, book=2.
+/// streams [3, 3072] FP32 is updated in place; y is only read.
+pub fn MoeProjection.project_add_write_from_prologue(
+    k: MoeProjection,
+    enc: metal.Encoder,
+    m: exl3.Matrix,
+    packed: metal.Buffer,
+    svh: metal.Buffer,
+    tmp_in: metal.Buffer,
+    tmp_out: metal.Buffer,
+    streams: metal.Buffer,
+    retention_logit: metal.Buffer,
+    write_logit: metal.Buffer,
+    y: metal.Buffer,
+) needs { metal.MetalSys } fails { metal.Error } {
+    if m.book != 2u32 || m.rows != 768u64 || m.cols != 3072u64 || m.rate2 != 12u64 {
+        fail metal.Error { message: "lfm3: project_add_write_from_prologue requires the 768x3072 K=6 up_proj" }
+    }
+    if packed.length() < m.packed_bytes()
+        || svh.length() < m.cols * 2u64
+        || tmp_in.length() < m.rows * 2u64
+        || tmp_out.length() < m.cols * 4u64
+        || streams.length() < 3u64 * m.cols * 4u64
+        || retention_logit.length() < 3u64 * 2u64
+        || write_logit.length() < 3u64 * 2u64
+        || y.length() < m.cols * 4u64 {
+        fail metal.Error { message: "lfm3: project_add_write_from_prologue buffer too small" }
+    }
+    let shape: [u32; 2] = [m.rows.to_u32(), m.cols.to_u32()]
+    enc.set_pipeline(k.qmv6_pipe)?
+    enc.set_buffer(0u64, packed, 0u64)?
+    enc.set_buffer(1u64, tmp_in, 0u64)?
+    enc.set_buffer(2u64, tmp_out, 0u64)?
+    enc.set_u32s(3u64, shape)?
+    enc.dispatch(m.cols / 32u64, 1u64, 1u64, 256u64, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+
+    enc.set_pipeline(k.out_add_write_pipe)?
+    enc.set_buffer(0u64, tmp_out, 0u64)?
+    enc.set_buffer(1u64, svh, 0u64)?
+    enc.set_buffer(2u64, retention_logit, 0u64)?
+    enc.set_buffer(3u64, write_logit, 0u64)?
+    enc.set_buffer(4u64, y, 0u64)?
+    enc.set_buffer(5u64, streams, 0u64)?
+    enc.set_u32s(6u64, shape)?
+    enc.dispatch((m.cols / 128u64 + 3u64) / 4u64, 1u64, 1u64, 128u64, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+}
+
+/// Batched K=6 attention projections of 1..4 same-row matrices sharing x:
+/// one prologue dispatch, one paired-QMV dispatch and one narrow epilogue
+/// dispatch with two buffer barriers total, instead of three dispatches and
+/// two barriers per matrix. Each matrix's output is bit-identical to
+/// `MoeProjection.project` with rate2 = 12 (rows and all cols 128-aligned,
+/// cols[i] > 0 for i < count, cols[3] may be 0 when count < 4). Buffer slices:
+/// tmp_in holds count * rows FP16 elements, tmp_out holds sum(cols) FP32
+/// elements; packed/suh/svh/ys arrays are indexed by matrix order and unused
+/// tail slots must still be valid buffers (they are bound but never read).
+pub fn MoeProjection.project_batch_k6(
+    k: MoeProjection,
+    enc: metal.Encoder,
+    count: u64,
+    rows: u64,
+    cols: [u64; 4],
+    packed: [metal.Buffer; 4],
+    suh: [metal.Buffer; 4],
+    svh: [metal.Buffer; 4],
+    x: metal.Buffer,
+    ys: [metal.Buffer; 4],
+    tmp_in: metal.Buffer,
+    tmp_out: metal.Buffer,
+) needs { metal.MetalSys } fails { metal.Error } {
+    if count == 0u64 || count > 4u64 || rows == 0u64 || rows % 128u64 != 0u64 || rows % 2u64 != 0u64 {
+        fail metal.Error { message: "lfm3: MoeProjection batch requires 1..4 matrices and 128-aligned rows" }
+    }
+    if x.length() < rows * 4u64 {
+        fail metal.Error { message: "lfm3: MoeProjection batch x too small" }
+    }
+    let sum_cols = 0u64
+    let shape: [u32; 14] = [0u32; 14]
+    shape[0] = rows.to_u32()
+    shape[1] = count.to_u32()
+    for i in 0..4u64 {
+        let c = cols[i]
+        if i < count {
+            if c == 0u64 || c % 128u64 != 0u64 {
+                fail metal.Error { message: "lfm3: MoeProjection batch columns must be positive 128-multiples" }
+            }
+            if packed[i].length() < rows * c / 4u64 * 3u64
+                || suh[i].length() < rows * 2u64
+                || svh[i].length() < c * 2u64
+                || ys[i].length() < c * 4u64 {
+                fail metal.Error { message: "lfm3: MoeProjection batch matrix buffer too small" }
+            }
+            sum_cols += c
+        }
+        shape[2u64 + i] = c.to_u32()
+        shape[6u64 + i] = (i * rows).to_u32()
+        shape[10u64 + i] = 0u32
+    }
+    if sum_cols == 0u64 || sum_cols > 4294967295u64 || rows * 4u64 > 4294967295u64 {
+        fail metal.Error { message: "lfm3: MoeProjection batch shape too large" }
+    }
+    if tmp_in.length() < count * rows * 2u64 || tmp_out.length() < sum_cols * 4u64 {
+        fail metal.Error { message: "lfm3: MoeProjection batch scratch too small" }
+    }
+    let accum_cols = 0u64
+    for i in 0..4u64 {
+        shape[10u64 + i] = accum_cols.to_u32()
+        if i < count { accum_cols += cols[i] }
+        // row_off beyond count is harmless (never selected)
+        shape[6u64 + i] = (i * rows).to_u32()
+    }
+
+    let in_groups = ((rows / 128u64) * count + 3u64) / 4u64
+    enc.set_pipeline(k.in_batch_pipe)?
+    enc.set_buffer(0u64, x, 0u64)?
+    enc.set_buffer(1u64, suh[0].clone(), 0u64)?
+    enc.set_buffer(2u64, suh[1].clone(), 0u64)?
+    enc.set_buffer(3u64, suh[2].clone(), 0u64)?
+    enc.set_buffer(4u64, suh[3].clone(), 0u64)?
+    enc.set_buffer(5u64, tmp_in, 0u64)?
+    enc.set_u32s(6u64, shape)?
+    enc.dispatch(in_groups, 1u64, 1u64, 128u64, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+
+    let total_pairs = sum_cols / 32u64
+    enc.set_pipeline(k.qmv_batch_pipe)?
+    enc.set_buffer(0u64, packed[0].clone(), 0u64)?
+    enc.set_buffer(1u64, packed[1].clone(), 0u64)?
+    enc.set_buffer(2u64, packed[2].clone(), 0u64)?
+    enc.set_buffer(3u64, packed[3].clone(), 0u64)?
+    enc.set_buffer(4u64, tmp_in, 0u64)?
+    enc.set_buffer(5u64, tmp_out, 0u64)?
+    enc.set_u32s(6u64, shape)?
+    enc.dispatch(total_pairs, 1u64, 1u64, 256u64, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+
+    let out_groups = (sum_cols / 128u64 + 3u64) / 4u64
+    enc.set_pipeline(k.out_batch_pipe)?
+    enc.set_buffer(0u64, tmp_out, 0u64)?
+    enc.set_buffer(1u64, svh[0].clone(), 0u64)?
+    enc.set_buffer(2u64, svh[1].clone(), 0u64)?
+    enc.set_buffer(3u64, svh[2].clone(), 0u64)?
+    enc.set_buffer(4u64, svh[3].clone(), 0u64)?
+    enc.set_buffer(5u64, ys[0].clone(), 0u64)?
+    enc.set_buffer(6u64, ys[1].clone(), 0u64)?
+    enc.set_buffer(7u64, ys[2].clone(), 0u64)?
+    enc.set_buffer(8u64, ys[3].clone(), 0u64)?
+    enc.set_u32s(9u64, shape)?
+    enc.dispatch(out_groups, 1u64, 1u64, 128u64, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+}

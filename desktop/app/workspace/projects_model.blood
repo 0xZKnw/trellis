@@ -1,0 +1,681 @@
+/// Projects workspace model: project notes/instructions, saved profiles, document
+/// library with local passage search, and memories. Pure CPU (file import helper
+/// uses std.sys.Fs only when called from the desktop reducer).
+namespace trellis
+
+pub const PROJECT_MAX_PROFILES: u64 = 128u64
+pub const PROJECT_MAX_DOCUMENTS: u64 = 128u64
+pub const PROJECT_MAX_LIBRARY_BYTES: u64 = 16_777_216u64
+pub const PROJECT_MAX_DOC_FILE: u64 = 4_194_304u64
+pub const PROJECT_META_MAX: u64 = 32_768u64
+pub const PROJECT_NAME_MAX_GRAPHEMES: u64 = 100u64
+
+@derive(std.Json)
+pub struct ProjectMeta {
+    pub path: str = ""
+    pub instructions: str = ""
+    pub notes: str = ""
+    pub profile_id: str = ""
+}
+
+@derive(std.Json)
+pub struct Profile {
+    pub id: str = ""
+    pub name: str = ""
+    pub model: str = ""
+    pub system_prompt: str = ""
+    pub temperature: f64 = 0.2
+    pub top_k: u64 = 80u64
+    pub top_p: f64 = 1.0
+    pub repetition: f64 = 1.05
+    pub presence: f64 = 0.0
+    pub context: u64 = 8192u64
+}
+
+@derive(std.Json)
+pub struct LibraryDoc {
+    pub id: str = ""
+    pub project: str = ""
+    pub file_name: str = ""
+    pub original_path: str = ""
+    pub text: str = ""
+}
+
+pub struct DocHit {
+    pub doc_id: str = ""
+    pub doc_ix: u64 = 0u64
+    pub project: str = ""
+    pub title: str = ""
+    pub detail: str = ""
+    pub text: str = ""
+    pub score: u64 = 0u64
+    pub page: Option<u64> = .None
+}
+
+pub struct MemoryItem {
+    pub id: str = ""
+    pub text: str = ""
+}
+
+struct NoteRank {
+    score: u64 = 0u64
+    text: str = ""
+}
+
+// ---------------------------------------------------------------------------
+// Names and words
+// ---------------------------------------------------------------------------
+
+pub fn projects_valid_name(name: str) -> bool {
+    let t = name.trim()
+    if t.is_empty() { return false }
+    std.text.grapheme_count(t) <= PROJECT_NAME_MAX_GRAPHEMES
+}
+
+fn projects_stop(w: str) -> bool {
+    w == "les" || w == "des" || w == "une" || w == "avec" || w == "pour"
+        || w == "dans" || w == "sur" || w == "que" || w == "est"
+        || w == "the" || w == "and" || w == "for" || w == "with"
+        || w == "this" || w == "that"
+}
+
+pub fn projects_words(text: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    if text.is_empty() { return out }
+    let folded = popup_fold(text)
+    let cur = ""
+    for c in folded.chars() {
+        let word = (c >= 48u32 && c <= 57u32) || (c >= 97u32 && c <= 122u32) || c >= 128u32
+        if word {
+            cur.push_scalar(c)
+        } else {
+            if cur.len() >= 3u64 && !projects_stop(cur) && !out.contains(cur.clone()) {
+                out.push(cur.clone())
+            }
+            cur.clear()
+        }
+    }
+    if cur.len() >= 3u64 && !projects_stop(cur) && !out.contains(cur.clone()) {
+        out.push(cur.clone())
+    }
+    out
+}
+
+/// Only user-written notes, never guesses. Up to three matching lines are
+/// appended to the project prompt context (same contract as Rune relatedNotes).
+pub fn projects_related_notes(notes: str, question: str) -> str {
+    let q = projects_words(question)
+    if q.is_empty() { return "".clone() }
+    let ranked = Vec.new<NoteRank>()
+    for raw in notes.lines() {
+        let note = raw.trim()
+        if note.is_empty() || note.len() > 1024u64 { continue }
+        let words = projects_words(note)
+        let score = 0u64
+        for w in words {
+            if q.contains(w) { score += 1u64 }
+        }
+        if score == 0u64 { continue }
+        let seen = false
+        for r in ranked { if r.text == note { seen = true } }
+        if seen { continue }
+        let item = NoteRank { score, text: note.clone() }
+        let next = Vec.new<NoteRank>()
+        let inserted = false
+        for r in ranked {
+            if !inserted && item.score > r.score {
+                next.push(item.clone())
+                inserted = true
+            }
+            next.push(r.clone())
+        }
+        if !inserted { next.push(item.clone()) }
+        ranked = next
+        if ranked.len() > 3u64 {
+            let trimmed = Vec.new<NoteRank>()
+            for i in 0..3u64 { trimmed.push(ranked[i].clone()) }
+            ranked = trimmed
+        }
+    }
+    if ranked.len() == 0u64 { return "".clone() }
+    let out = "\n\nProject notes relevant to this request:\n"
+    for i in 0..ranked.len() {
+        out.push(if i == 0u64 { "- " } else { "\n- " })
+        out.push(ranked[i].text.clone())
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Project metadata
+// ---------------------------------------------------------------------------
+
+pub fn projects_meta_ix(s: App, path: str) -> Option<u64> {
+    let clean = ws_clean_path(path)
+    for i in 0..s.project_metas.len() {
+        if ws_clean_path(s.project_metas[i].path) == clean { return .Some(i) }
+    }
+    .None
+}
+
+pub fn projects_meta_for(s: App, path: str) -> ProjectMeta {
+    if projects_meta_ix(s, path) is .Some(i) {
+        let m = s.project_metas[i]
+        return ProjectMeta {
+            path: ws_clean_path(m.path)
+            instructions: m.instructions.clone()
+            notes: m.notes.clone()
+            profile_id: m.profile_id.clone()
+        }
+    }
+    ProjectMeta { path: ws_clean_path(path) }
+}
+
+pub fn projects_set_meta(mut s: App, path: str, key: str, value: str) -> bool {
+    if s.busy || s.readonly { return false }
+    let clean = ws_clean_path(path)
+    if clean.is_empty() && path.trim().is_empty() { return false }
+    if key == "instructions" || key == "notes" {
+        if value.len() > PROJECT_META_MAX { return false }
+    } else if key == "profile_id" {
+        if value.len() > 256u64 { return false }
+    } else {
+        return false
+    }
+    s.dirty = true
+    if projects_meta_ix(s, clean) is .Some(i) {
+        if key == "instructions" { s.project_metas[i].instructions = value.clone() }
+        else if key == "notes" { s.project_metas[i].notes = value.clone() }
+        else { s.project_metas[i].profile_id = value.clone() }
+        return true
+    }
+    let m = ProjectMeta { path: clean }
+    if key == "instructions" { m.instructions = value.clone() }
+    else if key == "notes" { m.notes = value.clone() }
+    else { m.profile_id = value.clone() }
+    s.project_metas.push(m)
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Documents and passage search
+// ---------------------------------------------------------------------------
+
+pub fn projects_docs_for(s: App, project: str) -> Vec<LibraryDoc> {
+    let out = Vec.new<LibraryDoc>()
+    let clean = ws_clean_path(project)
+    for d in s.documents {
+        if ws_clean_path(d.project) == clean { out.push(d.clone()) }
+    }
+    out
+}
+
+pub fn projects_library_bytes(s: App) -> u64 {
+    let total = 0u64
+    for d in s.documents { total += d.text.len() }
+    total
+}
+
+fn projects_next_id(prefix: str, existing: Vec<str>) -> str {
+    let n = 1u64
+    while true {
+        let candidate = "${prefix}-${n}"
+        if !existing.contains(candidate.clone()) { return candidate }
+        n += 1u64
+    }
+    "".clone()
+}
+
+/// Adds a document to the active project. Refuses empty project, empty/oversized
+/// text, the 128-document cap and duplicate text within the same project.
+pub fn projects_add_document(mut s: App, file_name: str, original_path: str, text: str) -> bool {
+    if s.readonly || s.busy { return false }
+    let project = ws_clean_path(s.project)
+    if project.is_empty() { return false }
+    if s.documents.len() >= PROJECT_MAX_DOCUMENTS { return false }
+    if text.is_empty() || text.len() > PROJECT_MAX_DOC_FILE { return false }
+    if projects_library_bytes(s) + text.len() > PROJECT_MAX_LIBRARY_BYTES { return false }
+    for d in s.documents {
+        if ws_clean_path(d.project) == project && d.text == text { return false }
+    }
+    let ids = Vec.new<str>()
+    for d in s.documents { ids.push(d.id.clone()) }
+    let id = projects_next_id("doc", ids)
+    let name = if file_name.trim().is_empty() { "document.txt".clone() } else { file_name.trim().clone() }
+    let path = if original_path.trim().is_empty() { name.clone() } else { original_path.clone() }
+    s.dirty = true
+    s.documents.push(LibraryDoc {
+        id
+        project
+        file_name: name
+        original_path: path
+        text: text.clone()
+    })
+    true
+}
+
+pub fn projects_remove_document(mut s: App, id: str) {
+    if s.busy { return }
+    let kept = Vec.new<LibraryDoc>()
+    for d in s.documents {
+        if d.id != id { kept.push(d.clone()) }
+    }
+    if kept.len() != s.documents.len() { s.dirty = true }
+    s.documents = kept
+    if s.doc_open == id { s.doc_open = "".clone() }
+}
+
+pub fn projects_doc_by_id(s: App, id: str) -> Option<LibraryDoc> {
+    for d in s.documents {
+        if d.id == id { return .Some(d.clone()) }
+    }
+    .None
+}
+
+fn projects_basename(path: str) -> str {
+    let end = path.len()
+    while end > 0u64 && path.byte(end - 1u64) == 47u8 { end -= 1u64 }
+    let start = end
+    while start > 0u64 && path.byte(start - 1u64) != 47u8 { start -= 1u64 }
+    if end > start { path[start..end].clone() } else { path.clone() }
+}
+
+fn projects_plain_text(text: str) -> bool {
+    for c in text.chars() {
+        if ((c < 32u32) && (c != 9u32) && (c != 10u32) && (c != 13u32)) || c == 127u32 { return false }
+    }
+    true
+}
+
+/// Reads one regular UTF-8 file (bounded, no symlink) into the active project's
+/// document library. Sets s.error on refusal.
+fn projects_import_text(mut s: App, path: str) needs { std.sys.Fs } {
+    if s.busy { return }
+    let target = path.trim()
+    if target.is_empty() || s.project.trim().is_empty() { return }
+    let bytes = try { std.sys.Fs.read_regular_bounded_nofollow(target.clone(), PROJECT_MAX_DOC_FILE)? } catch {
+        std.sys.IoError { .. } => {
+            s.error = tr(s, "Lecture du document impossible.", "Could not read the document.")
+            return
+        }
+    }
+    let text = try { bytes.to_str()? } catch {
+        std.Malformed { .. } => {
+            s.error = tr(s, "Ce fichier n’est pas un texte UTF-8 valide.", "This file is not valid UTF-8 text.")
+            return
+        }
+    }
+    if !projects_plain_text(text) {
+        s.error = tr(s, "Ce fichier contient des caractères de contrôle binaires.", "This file contains binary control characters.")
+        return
+    }
+    let name = projects_basename(target)
+    if !projects_add_document(mut s, name, target.clone(), text) {
+        s.error = tr(s, "Document refusé (doublon, limite ou projet manquant).", "Document refused (duplicate, limit or missing project).")
+        return
+    }
+    s.doc_path_input = "".clone()
+    s.error = ""
+}
+
+/// Splits document text into passages of at most 1200 UTF-8 bytes on scalar
+/// boundaries, separated by blank lines.
+pub fn projects_passages(text: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    for raw in text.split("\n\n") {
+        let p = raw.trim()
+        if p.is_empty() { continue }
+        let n = p.len()
+        if n <= 1200u64 {
+            out.push(p.clone())
+            continue
+        }
+        let start = 0u64
+        while start < n {
+            let end_raw = start + 1200u64
+            let end = if end_raw >= n { n } else { end_raw }
+            let cut = if end == n { end } else {
+                let e = end
+                while e > start && (p.byte(e) & 192u8) == 128u8 { e -= 1u64 }
+                e
+            }
+            let piece = p[start..cut].trim()
+            if !piece.is_empty() { out.push(piece.clone()) }
+            if cut <= start { break }
+            start = cut
+        }
+    }
+    out
+}
+
+fn projects_score_passage(passage: str, query_words: Vec<str>) -> u64 {
+    let words = projects_words(passage)
+    let score = 0u64
+    for q in query_words {
+        if words.contains(q) { score += 1u64 }
+    }
+    score
+}
+
+/// Local keyword search; returns up to limit passages ranked by shared word
+/// count (stable insertion keeps document/passage order on ties).
+pub fn projects_search_docs(docs: Vec<LibraryDoc>, query: str, limit: u64) -> Vec<DocHit> {
+    let out = Vec.new<DocHit>()
+    let q = projects_words(query)
+    if q.is_empty() || limit == 0u64 { return out }
+    let ix = 0u64
+    for d in docs {
+        for piece in project_document_passages(d) {
+            let passage = piece.0
+            let page = piece.1
+            let score = projects_score_passage(passage, q.clone())
+            if score == 0u64 { continue }
+            let hit = DocHit {
+                doc_id: d.id.clone()
+                doc_ix: ix
+                project: d.project.clone()
+                title: d.file_name.clone()
+                detail: popup_clip(passage.clone(), 160u64)
+                text: passage.clone()
+                score
+                page
+            }
+            if out.len() < limit {
+                let next = Vec.new<DocHit>()
+                let inserted = false
+                for old in out {
+                    if !inserted && hit.score > old.score {
+                        next.push(hit.clone())
+                        inserted = true
+                    }
+                    next.push(old.clone())
+                }
+                if !inserted { next.push(hit.clone()) }
+                out = next
+            } else {
+                let last = out[out.len() - 1u64].score
+                if hit.score > last {
+                    let next = Vec.new<DocHit>()
+                    let inserted = false
+                    for i in 0..out.len() - 1u64 {
+                        let old = out[i]
+                        if !inserted && hit.score > old.score {
+                            next.push(hit.clone())
+                            inserted = true
+                        }
+                        next.push(old.clone())
+                    }
+                    if !inserted { next.push(hit.clone()) }
+                    out = next
+                }
+            }
+        }
+        ix += 1u64
+    }
+    out
+}
+
+pub fn projects_search_current(s: App, query: str, limit: u64) -> Vec<DocHit> {
+    projects_search_docs(projects_docs_for(s, s.project), query, limit)
+}
+
+// ---------------------------------------------------------------------------
+// Profiles
+// ---------------------------------------------------------------------------
+
+pub fn projects_profile_ix(s: App, id: str) -> Option<u64> {
+    for i in 0..s.profiles.len() {
+        if std.text.eq_ignore_ascii_case(s.profiles[i].id, id) { return .Some(i) }
+    }
+    .None
+}
+
+pub fn projects_profile_by_id(s: App, id: str) -> Option<Profile> {
+    if projects_profile_ix(s, id) is .Some(i) { return .Some(s.profiles[i].clone()) }
+    .None
+}
+
+fn projects_profile_valid(p: Profile) -> bool {
+    std.f64.is_finite(p.temperature) && p.temperature >= 0.0 && p.temperature <= 2.0
+        && p.top_k <= 128_000u64
+        && std.f64.is_finite(p.top_p) && p.top_p > 0.0 && p.top_p <= 1.0
+        && std.f64.is_finite(p.repetition) && p.repetition >= 1.0 && p.repetition <= 2.0
+        && std.f64.is_finite(p.presence) && p.presence >= -2.0 && p.presence <= 2.0
+        && p.context >= 2048u64 && p.context <= MUSE_CONTEXT_MAX
+        && p.system_prompt.len() <= 16_384u64
+}
+
+pub fn projects_save_profile(mut s: App, name: str) -> bool {
+    if s.readonly || s.busy || s.serving { return false }
+    let clean = name.trim()
+    if !projects_valid_name(clean) || s.profiles.len() >= PROJECT_MAX_PROFILES { return false }
+    let ids = Vec.new<str>()
+    for p in s.profiles { ids.push(p.id.clone()) }
+    let id = projects_next_id("profile", ids)
+    let saved = Profile {
+        id
+        name: clean.clone()
+        model: s.prefs.model.clone()
+        system_prompt: s.prefs.system_prompt.clone()
+        temperature: s.prefs.temperature
+        top_k: s.prefs.top_k
+        top_p: s.prefs.top_p
+        repetition: s.prefs.repetition
+        presence: s.prefs.presence
+        context: s.prefs.context
+    }
+    if !projects_profile_valid(saved) { return false }
+    s.profiles.push(saved)
+    s.dirty = true
+    true
+}
+
+/// Applies a saved profile when its values are in range and no generation or
+/// local server holds the model. Returns true when applied.
+pub fn projects_apply_profile(mut s: App, id: str) -> bool {
+    if s.busy || s.serving { return false }
+    let .Some(ix) = projects_profile_ix(s, id) else {
+        s.error = tr(s, "Profil introuvable.", "Profile not found.")
+        return false
+    }
+    let p = s.profiles[ix].clone()
+    if !projects_profile_valid(p) {
+        s.error = tr(s, "Profil invalide ou génération en cours.", "Invalid profile or generation in progress.")
+        return false
+    }
+    if !p.model.is_empty() && !s.models.contains(p.model) {
+        s.error = tr(s, "Modèle du profil introuvable.", "Profile model not found.")
+        return false
+    }
+    let same = p.model.is_empty() || p.model == s.prefs.model
+    let family = if same { s.model_family.clone() } else { model_list_family(s, p.model) }
+    if (same && p.context > context_ceiling(s)) || (family != MODEL_FAMILY_MUSE && p.context > MODEL_CONTEXT_MAX) {
+        s.error = tr(s, "Le profil dépasse le contexte maximal de ce modèle.", "Profile exceeds this model's maximum context.")
+        return false
+    }
+    if !p.model.is_empty() && s.prefs.model != p.model {
+        select_catalog_model(mut s, p.model)
+    }
+    s.prefs.system_prompt = p.system_prompt.clone()
+    s.prefs.temperature = p.temperature
+    s.prefs.top_k = p.top_k
+    s.prefs.top_p = p.top_p
+    s.prefs.repetition = p.repetition
+    s.prefs.presence = p.presence
+    s.prefs.context = p.context
+    remember_model_tuning(mut s)
+    s.error = ""
+    s.dirty = true
+    true
+}
+
+pub fn projects_delete_profile(mut s: App, id: str) {
+    if s.busy || s.serving { return }
+    let kept = Vec.new<Profile>()
+    for p in s.profiles {
+        if !std.text.eq_ignore_ascii_case(p.id, id) { kept.push(p.clone()) }
+    }
+    if kept.len() != s.profiles.len() { s.dirty = true }
+    s.profiles = kept
+    for i in 0..s.project_metas.len() {
+        if std.text.eq_ignore_ascii_case(s.project_metas[i].profile_id, id) {
+            s.project_metas[i].profile_id = "".clone()
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reducer keys
+// ---------------------------------------------------------------------------
+
+/// Applies Projects/Documents/Profiles/Memory keys owned by this module.
+/// Returns true when the key belongs here (even if the value was refused).
+pub fn projects_apply_set(mut s: App, key: str, value: str) -> bool {
+    if key == "project_source" {
+        s.open_source = if s.open_source == value { "".clone() } else { value.clone() }
+        return true
+    }
+    if key == "projects_tab" {
+        let tab = std.num.parse_u64(value) ?? 999u64
+        if tab <= 2u64 {
+            s.projects_tab = tab
+            s.doc_open = "".clone()
+        }
+        return true
+    }
+    if key == "doc_query" {
+        if value.len() <= 1024u64 { s.doc_query = value.clone() }
+        return true
+    }
+    if key == "doc_path_input" {
+        if value.len() <= 1024u64 { s.doc_path_input = value.clone() }
+        return true
+    }
+    if key == "doc_open" {
+        s.doc_open = value.clone()
+        return true
+    }
+    if key == "doc_remove" {
+        projects_remove_document(mut s, value)
+        return true
+    }
+    if key == "doc_add" { return true }
+    if key == "profile_name_input" {
+        if value.len() <= 1024u64 { s.profile_name_input = value.clone() }
+        return true
+    }
+    if key == "profile_save" {
+        if projects_save_profile(mut s, s.profile_name_input.clone()) {
+            s.profile_name_input = "".clone()
+        }
+        return true
+    }
+    if key == "profile_apply" {
+        projects_apply_profile(mut s, value)
+        return true
+    }
+    if key == "profile_delete" {
+        projects_delete_profile(mut s, value)
+        return true
+    }
+    if key.starts_with("project_instructions:") || key.starts_with("project_notes:") {
+        if s.readonly || s.busy || s.project.is_empty() { return true }
+        let parts = key.split(":")
+        let m = projects_meta_for(s, s.project)
+        let notes = parts[0] == "project_notes"
+        let lines = if notes { m.notes.split("\n") } else { m.instructions.split("\n") }
+        if lines.is_empty() { lines.push("") }
+        if parts[1] == "add" {
+            if lines.len() >= 128u64 { return true }
+            lines.push("")
+        } else if parts.len() == 3u64 && parts[1] == "remove" {
+            let at = std.num.parse_u64(parts[2]) ?? lines.len()
+            if at >= lines.len() { return true }
+            let _ = try { lines.remove(at)? } catch { std.NotFound { .. } => "".clone() }
+        } else {
+            let at = std.num.parse_u64(parts[1]) ?? lines.len()
+            if at >= lines.len() { return true }
+            if notes && value.len() > 1024u64 {
+                s.error = tr(s, "Une note est limitée à 1 024 octets.", "Each note is limited to 1,024 bytes.")
+                return true
+            }
+            lines[at] = value.clone()
+        }
+        let out = ""
+        for i in 0..lines.len() {
+            if i > 0u64 { out.push("\n") }
+            out.push(lines[i])
+        }
+        if !projects_set_meta(mut s, s.project.clone(), if notes { "notes" } else { "instructions" }, out) {
+            s.error = tr(s, "Le texte dépasse 32 Kio.", "Text exceeds 32 KiB.")
+        } else { s.error = "" }
+        return true
+    }
+    if key == "project_instructions" {
+        projects_set_meta(mut s, s.project.clone(), "instructions", value)
+        return true
+    }
+    if key == "project_notes" {
+        projects_set_meta(mut s, s.project.clone(), "notes", value)
+        return true
+    }
+    if key == "project_profile" {
+        projects_set_meta(mut s, s.project.clone(), "profile_id", value)
+        return true
+    }
+    if key.starts_with("projects_") || key.starts_with("project_") || key.starts_with("profile_")
+        || key.starts_with("doc_") {
+        return true
+    }
+    false
+}
+
+/// Memories are scoped to the initial selection for this task, with live
+/// edits/deletions. Document excerpts belong to the question, not the system.
+fn project_system_prompt(s: App) -> str {
+    let out = s.prefs.system_prompt.clone()
+    if has_task(s) && s.prefs.memories {
+        let block = mem_block(s.memories, s.tasks[s.active.to_u64()].memory_ids)
+        if !block.is_empty() {
+            if !out.is_empty() { out.push("\n\n") }
+            out.push(block)
+        }
+    }
+    if !has_task(s) || s.project.is_empty() || !s.projects.contains(s.project) { return out }
+    let ti = s.active.to_u64()
+    if s.tasks[ti].project != s.project { return out }
+    let meta = projects_meta_for(s, s.project)
+    if !meta.instructions.trim().is_empty() {
+        if !out.is_empty() { out.push("\n\n") }
+        out.push(meta.instructions.trim())
+    }
+    if !meta.notes.trim().is_empty() {
+        let n = s.tasks[ti].turns.len()
+        let last = agent_last_user_turn(s, n)
+        if last < n {
+            let question = s.tasks[ti].turns[last].content
+            out.push(projects_related_notes(meta.notes, chrome_fit(question, 4096u64)))
+        }
+    }
+    out
+}
+
+fn projects_valid_store(meta: Vec<ProjectMeta>, profiles: Vec<Profile>, docs: Vec<LibraryDoc>) -> bool {
+    if profiles.len() > PROJECT_MAX_PROFILES || docs.len() > PROJECT_MAX_DOCUMENTS { return false }
+    for m in meta {
+        if m.path.is_empty() || m.instructions.len() > PROJECT_META_MAX || m.notes.len() > PROJECT_META_MAX || m.profile_id.len() > 256u64 { return false }
+    }
+    let ids = Vec.new<str>()
+    for p in profiles {
+        if !projects_profile_valid(p) || p.id.is_empty() || p.id.len() > 256u64 || ids.contains(p.id) || !projects_valid_name(p.name) { return false }
+        ids.push(p.id.clone())
+    }
+    let total = 0u64
+    let doc_ids = Vec.new<str>()
+    for d in docs {
+        if d.project.is_empty() || d.id.is_empty() || doc_ids.contains(d.id) || d.text.is_empty() || d.text.len() > PROJECT_MAX_DOC_FILE { return false }
+        doc_ids.push(d.id.clone())
+        total += d.text.len()
+    }
+    total <= PROJECT_MAX_LIBRARY_BYTES
+}

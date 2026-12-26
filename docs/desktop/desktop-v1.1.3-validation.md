@@ -89,7 +89,7 @@ no reachable obligation failed and cover goals were satisfied.
 
 ## Performance protocol and evidence
 
-The synthetic fixture is [benchmark.swift](../measurements/desktop-v1.1.3/benchmark.swift).
+The synthetic fixture is [benchmark.swift](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/docs/measurements/desktop-v1.1.3/benchmark.swift).
 It compiles against actual production Swift sources with `swiftc -O`, presents
 `MessagesView` in a private offscreen native window (900 × 700), streams one
 line per 50 ms interval, and measures `append` plus `layoutSubtreeIfNeeded`.

@@ -120,7 +120,7 @@ pas de l'étape 2 : T04 doit notamment passer aussi le vrai helper down F16/F32 
 T17 les entrées out/états ; T18a le lecteur réel, les erreurs et les leases.
 
 Après qualification numérique/intégration seulement, le harnais
-[`scripts/benchmark-flash-bridge.py`](../../../scripts/benchmark-flash-bridge.py) accepte
+[`scripts/benchmark-flash-bridge.py`](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/scripts/benchmark-flash-bridge.py) accepte
 réellement `--tokens`, `--repeats`, `--prompt`, `--mtp`, `--dflash-draft` et
 `--dflash-mode`. Exemple de **pilote T17**, avec environnement/baseline/candidat déjà
 définis, un dossier neuf par bras et les autres options de candidats à zéro :

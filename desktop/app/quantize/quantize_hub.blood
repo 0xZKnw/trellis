@@ -1,0 +1,392 @@
+/// Hugging Face handles transport only. Quantization and checkpoint validation
+/// are delegated to the bundled Blood engine with a token-free environment.
+namespace trellis
+
+priv struct QHubError { text: str }
+priv struct QHub {
+    hf: str,
+    engine: str,
+    token: str,
+    cache: str,
+}
+
+priv fn qh_repo(repo: str) -> bool {
+    if !mac_hf_repo_valid(repo) || repo.contains("--") || repo.contains("..") || repo.ends_with(".git") { return false }
+    for part in repo.split("/") {
+        if part.len() > 96 || part.starts_with("-") || part.starts_with(".") || part.ends_with("-") || part.ends_with(".") { return false }
+    }
+    true
+}
+
+/// Only the Hub helper and hf need these cache settings. The local inference
+/// and conversion engines keep the standard filtered transport environment.
+fn qh_environment(mut env: Vec<str>) needs { std.sys.Env } {
+    for name in ["HF_HOME", "HF_HUB_CACHE"] {
+        if std.sys.Env.var(name) is .Some(path) && path.starts_with("/") {
+            env.push("$name=$path")
+        }
+    }
+}
+
+priv fn qh_setup(engine: str) -> QHub needs { std.sys.Fs, std.sys.Env } fails { QHubError } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let hf = std.sys.which("hf", .AllowScripts) ?? ""
+    if hf.is_empty() {
+        for path in ["$home/.local/bin/hf", "/opt/homebrew/bin/hf", "/usr/local/bin/hf"] {
+            if std.sys.which(path, .AllowScripts) is .Some(found) { hf = found.clone(); break }
+        }
+    }
+    if !hf.starts_with("/") { fail QHubError { text: "Install the Hugging Face CLI (hf) to use the Hub." } }
+    let base = std.sys.Env.var("HF_HOME") ?? "$home/.cache/huggingface"
+    let cache = std.sys.Env.var("HF_HUB_CACHE") ?? "$base/hub"
+    if !cache.starts_with("/") { fail QHubError { text: "Invalid Hugging Face cache directory." } }
+    QHub { hf, engine: engine.clone(), token: std.sys.Env.var("HF_TOKEN") ?? "", cache }
+}
+
+priv fn qh_json(data: str) -> std.json.Value fails { QHubError } {
+    if !data.is_empty() && data.len() <= 8388608u64 {
+        let v = try { std.json.Value.parse(data)? } catch { std.json.Bad { .. } => fail QHubError { text: "Invalid Hub JSON." } }
+        if v.is_object() { return v }
+    }
+    fail QHubError { text: "Expected a JSON object." }
+}
+
+priv fn qh_event(kind: str, message: str) -> u8 needs { std.sys.Stdio } {
+    let obj = std.json.object()
+    obj.push("type", wire_str(kind))
+    obj.push("phase", wire_str("Hub"))
+    obj.push("text", wire_str(message))
+    cli_emit(obj.finish())
+}
+
+priv fn qh_result(payload: std.json.Value) -> u8 needs { std.sys.Stdio } {
+    let obj = std.json.object()
+    obj.push("type", wire_str("result"))
+    obj.push("result", payload)
+    cli_emit(obj.finish())
+}
+
+/// Share the desktop worker's process group so cancellation also stops the
+/// network transfer or the engine. Child stderr can contain signed URLs.
+priv fn qh_child(cmd: std.sys.Command, input: str, stream: bool) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: if input.is_empty() { .Null } else { .Pipe },
+        stdout: if stream { .Inherit } else { .Capture },
+        stderr: .Null,
+        own_group: false, reset_sigpipe: true,
+    })?
+    if !input.is_empty() {
+        try { child.write_all(std.bytes.of_str("$input\n").view_of())? } catch {
+            std.sys.IoError { kind, path } => { child.abort(); fail std.sys.IoError { kind, path } }
+        }
+    }
+    child.close()?
+}
+
+priv fn qh_run(h: QHub, args: Vec<str>, transfer: bool) -> str needs { std.sys.Host, std.sys.ProcSys } fails { QHubError, std.sys.IoError } {
+    let cmd = std.sys.command(h.hf)
+    let env = transport_environment("", "", false)
+    qh_environment(mut env)
+    env.push("HF_HUB_DISABLE_TELEMETRY=1")
+    env.push("HF_HUB_DISABLE_PROGRESS_BARS=1")
+    env.push("HF_ENDPOINT=https://huggingface.co")
+    if !h.token.is_empty() { env.push("HF_TOKEN=${h.token}") }
+    else { env.push("HF_HUB_DISABLE_IMPLICIT_TOKEN=1") }
+    cmd.env = .Some(env)
+    cmd.args = args.clone()
+    cmd.timeout_ns = if transfer { 86400000000000u64 } else { 60000000000u64 }
+    let result = qh_child(cmd, "", false)?
+    if result.status != (std.sys.Exit.Code { code: 0u8 }) {
+        fail QHubError { text: "Hugging Face request failed. Check hf, the repository and access permissions." }
+    }
+    result.stdout
+}
+
+priv fn qh_info(h: QHub, repo: str, fields: str, rev: str) -> std.json.Value needs { std.sys.Host, std.sys.ProcSys } fails { QHubError, std.sys.IoError } {
+    if !qh_repo(repo) { fail QHubError { text: "Expected a Hugging Face owner/model repository." } }
+    let args: Vec<str> = ["models", "info", repo.clone(), "--expand", fields.clone(), "--format", "json"]
+    if !rev.is_empty() { args.push("--revision"); args.push(rev.clone()) }
+    let meta = qh_json(qh_run(h, args, false)?)?
+    if wire_text(meta, "id") != repo || (!rev.is_empty() && wire_text(meta, "sha") != rev) {
+        fail QHubError { text: "Unexpected Hub repository or revision." }
+    }
+    meta
+}
+
+priv fn qh_files(meta: std.json.Value) -> Vec<str> fails { QHubError } {
+    let .Some(siblings) = meta.get_view("siblings") else { fail QHubError { text: "Missing Hub file list." } }
+    if !siblings.is_array() { fail QHubError { text: "Invalid Hub file list." } }
+    let files: Vec<str> = []
+    for i in 0..siblings.len() {
+        let .Some(item) = siblings.at_view(i) else { fail QHubError { text: "Invalid Hub file entry." } }
+        let name = wire_text(item, "rfilename")
+        if name.is_empty() { fail QHubError { text: "Missing Hub filename." } }
+        files.push(name)
+    }
+    files
+}
+
+priv struct QHWeights {
+    size: u64 = 0u64
+    digest: str = ""
+}
+
+/// Query the pinned tree for the on-disk size, including the header. The
+/// parameter count alone excludes it. Never inspect a moving branch twice.
+priv fn qh_weights(h: QHub, meta: std.json.Value) -> QHWeights needs { std.sys.Host, std.sys.ProcSys } fails { QHubError, std.sys.IoError } {
+    let sha = wire_text(meta, "sha")
+    if !img_is_lower_hex(sha, 40u64) { fail QHubError { text: "Missing Hub commit." } }
+    let names = qh_files(meta)?
+    if !names.contains("model.safetensors") { return QHWeights {} }
+    let args: Vec<str> = ["models", "list", wire_text(meta, "id"), "--revision", sha, "--format", "json"]
+    let raw = qh_run(h, args, false)?
+    let list = try { std.json.Value.parse(raw)? } catch { std.json.Bad { .. } => fail QHubError { text: "Invalid Hub file metadata." } }
+    if list.is_array() {
+        for i in 0..list.len() {
+            if list.at_view(i) is .Some(entry) && wire_text(entry, "path") == "model.safetensors"
+                && entry.get_view("lfs") is .Some(lfs) {
+                let size = wire_u64_opt(entry, "size") ?? 0u64
+                let digest = wire_text(lfs, "sha256")
+                if size > 0 && wire_u64_opt(lfs, "size") == .Some(size) && img_is_lower_hex(digest, 64u64) {
+                    return QHWeights { size, digest }
+                }
+            }
+        }
+    }
+    fail QHubError { text: "The pinned model file has no verifiable size and digest." }
+}
+
+/// The lightweight remote probe is advisory. Only the local parser can
+/// validate the Safetensors header after downloading the exact commit.
+priv fn qh_probe(meta: std.json.Value, weights: QHWeights) -> std.json.Value fails { QHubError } {
+    let rev = wire_text(meta, "sha")
+    if !img_is_lower_hex(rev, 40u64) { fail QHubError { text: "Missing Hub commit." } }
+    let files = qh_files(meta)?
+    let family = if meta.get_view("config") is .Some(c) { wire_text(c, "model_type") } else { "" }
+    let count = 0u64
+    let bf16 = 0u64
+    if meta.get_view("safetensors") is .Some(spec) {
+        count = wire_u64_opt(spec, "total") ?? 0u64
+        if spec.get_view("parameters") is .Some(types) { bf16 = wire_u64_opt(types, "BF16") ?? 0u64 }
+    }
+    // Inference describes the engine architecture, independently of whether
+    // this particular source can enter the dense BF16 conversion path.
+    let inference = family == "lfm3" || family == "nemochonk" || family == "qwen4_moe" || family == "muse_glimmer"
+    let supported = family == "lfm3" && count == 1728801536u64 && bf16 == count
+        && files.contains("model.safetensors") && files.contains("config.json") && files.contains("tokenizer.json")
+        && !files.contains("model.safetensors.index.json") && !files.contains("quantization_config.json")
+    let o = std.json.object()
+    o.push("source", wire_str(wire_text(meta, "id")))
+    o.push("revision", wire_str(rev))
+    o.push("fingerprint", wire_str(rev))
+    o.push("model_type", wire_str(family))
+    o.push("source_bytes", std.json.Value.from_u64(weights.size))
+    o.push("parameters", std.json.Value.from_u64(count))
+    o.push("modules", list_value([]))
+    o.push("header_checked", .Bool { value: false })
+    o.push("inference_supported", .Bool { value: inference })
+    o.push("conversion_supported", .Bool { value: supported })
+    o.push("tied_head", .Bool { value: supported })
+    o.push("reason", wire_str(if supported { "Native EXL3 converter available" }
+        else { "Expected an unquantized LFM3-1.7B BF16 repository with a single model.safetensors." }))
+    o.finish()
+}
+
+priv const QH_ASSETS: [str; 7] = ["config.json", "generation_config.json", "tokenizer.json", "tokenizer_config.json",
+    "special_tokens_map.json", "chat_template.jinja", "LICENSE"]
+priv const QH_FIELDS: str = "sha,config,siblings,safetensors"
+
+priv fn qh_scratch(base: str) -> str needs { std.os.Libc } fails { QHubError } {
+    try { std.os.temp_dir(base, "trellis-hub")? }
+    catch { std.os.Errno { .. } => fail QHubError { text: "Cannot create a private Hub staging directory." } }
+}
+
+priv fn qh_cleanup(path: str) needs { std.os.Libc, std.sys.Stdio } {
+    try { std.os.remove_all(path)? } catch { std.os.Errno { .. } => std.sys.Stdio.eprintln("Could not remove the temporary Hub directory.") }
+}
+
+/// Only fixed asset names reach cp or hf. Copy-on-write on APFS leaves
+/// the shared Hub cache intact and gives the engine regular files.
+priv fn qh_copy(src: str, dest: str) needs { std.sys.Host, std.sys.ProcSys } fails { QHubError, std.sys.IoError } {
+    let st = std.sys.Fs.lstat(src)?
+    if !(st.kind is .File) || st.len == 0 { fail QHubError { text: "Expected a regular model file." } }
+    let cmd = std.sys.command("/bin/cp")
+    cmd.args = ["-c", src.clone(), dest.clone()]
+    cmd.env = .Some(transport_environment("", "", false))
+    let copy = qh_child(cmd, "", false)?
+    if copy.status != (std.sys.Exit.Code { code: 0u8 }) || mac_hf_file_part_size(dest) != st.len {
+        fail QHubError { text: "Could not stage model files. Check free disk space." }
+    }
+}
+
+priv fn qh_download(h: QHub, meta: std.json.Value, weights: QHWeights, dest: str) needs { MacSys, std.sys.Host, std.sys.ProcSys } fails { QHubError, std.sys.IoError } {
+    let repo = wire_text(meta, "id")
+    let rev = wire_text(meta, "sha")
+    let files = qh_files(meta)?
+    let wanted: Vec<str> = ["model.safetensors"]
+    for file in QH_ASSETS { if files.contains(file) { wanted.push(file.clone()) } }
+    let args: Vec<str> = ["download", repo.clone(), "--revision", rev.clone(), "--cache-dir", h.cache.clone(), "--format", "quiet"]
+    for file in wanted { args.push("--include"); args.push(file.clone()) }
+    let _ = qh_event("progress", "Downloading $repo at $rev")
+    let _ = qh_run(h, args, true)?
+    let cache = std.sys.Fs.resolve(h.cache)?
+    let key = repo.replace("/", "--")
+    let dir = "$cache/models--$key"
+    let snapshot = "$dir/snapshots/$rev"
+    for file in wanted {
+        let path = "$snapshot/$file"
+        let src = std.sys.Fs.resolve(path)?
+        if src != path && !src.starts_with("$dir/blobs/") {
+            fail QHubError { text: "A model file points outside its Hugging Face cache." }
+        }
+        qh_copy(src, "$dest/$file")?
+    }
+    if !mac_hf_verify_file("$dest/model.safetensors", weights.size, weights.digest) {
+        fail QHubError { text: "The cached checkpoint does not match the pinned Hub size and SHA-256." }
+    }
+}
+
+priv fn qh_engine(engine: str, request: std.json.Value, stream: bool) -> std.sys.Output needs { std.sys.Host, std.sys.ProcSys } fails { std.sys.IoError } {
+    let cmd = std.sys.command(engine)
+    cmd.args = ["quantize"]
+    cmd.env = .Some(transport_environment("", "", false))
+    cmd.timeout_ns = if stream { 0u64 } else { 120000000000u64 }
+    qh_child(cmd, std.json.encode<std.json.Value>(request), stream)?
+}
+
+priv fn qh_local_probe(engine: str, path: str) -> std.json.Value needs { std.sys.Host, std.sys.ProcSys } fails { QHubError, std.sys.IoError } {
+    let req = std.json.object()
+    req.push("operation", wire_str("probe"))
+    req.push("source", wire_str(path))
+    let result = qh_engine(engine, req.finish(), false)?
+    if result.status == (std.sys.Exit.Code { code: 0u8 }) {
+        for line in result.stdout.split("\n") {
+            if line.trim().is_empty() { continue }
+            let event = qh_json(line)?
+            if wire_text(event, "type") == "result" && event.get_view("result") is .Some(item)
+                && wire_text(item, "source") == path && wire_text(item, "revision") == "local"
+                && !wire_text(item, "fingerprint").is_empty()
+                && item.get_view("conversion_supported") is .Some(ok) && ok.as_bool() == .Some(true)
+                && item.get_view("header_checked") is .Some(checked) && checked.as_bool() == .Some(true) {
+                return item.to_owned()
+            }
+        }
+    }
+    fail QHubError { text: "The downloaded checkpoint did not pass the local engine's header check." }
+}
+
+priv fn qh_convert(h: QHub, req: std.json.Value) -> u8 needs { MacSys, std.sys.Host, std.os.Libc, std.sys.ProcSys } fails { QHubError, std.sys.IoError } {
+    let jobs = wire_text(req, "jobs")
+    let output = wire_text(req, "output")
+    let .Some(src) = req.get_view("source") else { fail QHubError { text: "Missing Hub source." } }
+    let repo = wire_text(src, "source")
+    let rev = wire_text(src, "revision")
+    if !img_is_lower_hex(rev, 40u64) || rev != wire_text(src, "fingerprint")
+        || !jobs.starts_with("/") || !output.starts_with("/") || registry_exists(output)
+        || !(req.get_view("settings") is .Some(settings) && settings.is_object()) {
+        fail QHubError { text: "Check the pinned revision and conversion paths." }
+    }
+    let meta = qh_info(h, repo, QH_FIELDS, rev)?
+    let weights = qh_weights(h, meta)?
+    let probe = qh_probe(meta, weights)?
+    if !(probe.get_view("conversion_supported") is .Some(ok) && ok.as_bool() == .Some(true)) {
+        fail QHubError { text: "The selected revision is not a supported BF16 checkpoint." }
+    }
+    std.sys.Fs.make_dir_all(jobs)?
+    let dir = qh_scratch(std.sys.Fs.resolve(jobs)?)?
+    defer qh_cleanup(dir)
+    qh_download(h, meta, weights, dir)?
+    let _ = qh_event("progress", "Validating the local checkpoint")
+    let local = qh_local_probe(h.engine, dir)?
+    let .Some(pairs) = object_of(req) else { fail QHubError { text: "Invalid conversion request." } }
+    let request = object_value(set_pair(pairs, "source", local))
+    let out = qh_engine(h.engine, request, true)?
+    if out.status == (std.sys.Exit.Code { code: 0u8 }) { 0u8 } else { 1u8 }
+}
+
+priv fn qh_prepare_upload(req: std.json.Value, dir: str) needs { std.sys.Host, std.sys.ProcSys } fails { QHubError, std.sys.IoError } {
+    let folder = wire_text(req, "output")
+    let job = wire_text(req, "job")
+    if !folder.starts_with("/") || !job.starts_with("/") || !job.ends_with("/job.json")
+        || !(std.sys.Fs.lstat(folder)?.kind is .Dir) || !(std.sys.Fs.lstat(job)?.kind is .File) {
+        fail QHubError { text: "Choose the output of a completed conversion." }
+    }
+    let .Some(record) = registry_sidecar(job) else { fail QHubError { text: "Invalid conversion job." } }
+    if wire_text(record, "status") != "complete" || wire_text(record, "output") != folder {
+        fail QHubError { text: "The job did not complete in the selected output directory." }
+    }
+    let .Some(bits) = registry_lfm3_conversion_bits(folder) else { fail QHubError { text: "Incomplete EXL3 MCG conversion." } }
+    for file in ["model-00001-of-00001.safetensors", "model.safetensors.index.json", "quantization_config.json", "README.md"] {
+        qh_copy("$folder/$file", "$dir/$file")?
+    }
+    for file in QH_ASSETS {
+        if file == "config.json" || file == "tokenizer.json" || registry_exists("$folder/$file") {
+            qh_copy("$folder/$file", "$dir/$file")?
+        }
+    }
+    // Preserve the loader contract without uploading job paths, datasets,
+    // prompts, raw logs or arbitrary additions to the conversion directory.
+    let card = std.json.object()
+    card.push("schema", std.json.Value.from_u64(1))
+    card.push("family", wire_str("lfm3"))
+    card.push("status", wire_str("complete"))
+    card.push("bits", std.json.Value.from_f64(bits))
+    card.push("codebook", std.json.Value.from_u64(1))
+    card.push("shards", list_value([wire_str("model-00001-of-00001.safetensors")]))
+    std.sys.write_text("$dir/mlxl3_convert_report.json", std.json.encode<std.json.Value>(card.finish()))?
+}
+
+priv fn qh_publish(h: QHub, req: std.json.Value) -> u8 needs { std.sys.Host, std.os.Libc, std.sys.ProcSys } fails { QHubError, std.sys.IoError } {
+    let repo = wire_text(req, "repo")
+    if !qh_repo(repo) || h.token.is_empty() || !(req.get_view("confirm") is .Some(yes) && yes.as_bool() == .Some(true)) {
+        fail QHubError { text: "Sign in and confirm the exact publication repository first." }
+    }
+    let .Some(field) = req.get_view("private") else { fail QHubError { text: "Missing repository visibility." } }
+    let .Some(hidden) = field.as_bool() else { fail QHubError { text: "Invalid repository visibility." } }
+    let dir = qh_scratch(std.sys.temp_dir())?
+    defer qh_cleanup(dir)
+    qh_prepare_upload(req, dir)?
+    let _ = qh_event("progress", "Checking $repo")
+    let visibility = if hidden { "--private" } else { "--public" }
+    let _ = qh_run(h, ["repos", "create", repo.clone(), visibility, "--exist-ok", "--format", "quiet"], false)?
+    let meta = qh_info(h, repo, "private,siblings", "")?
+    if !(meta.get_view("private") is .Some(v) && v.as_bool() == .Some(hidden)) {
+        fail QHubError { text: "The repository visibility differs from the confirmed setting." }
+    }
+    for name in qh_files(meta)? {
+        if name != ".gitattributes" { fail QHubError { text: "Choose a new or empty model repository." } }
+    }
+    let _ = qh_event("progress", "Uploading the verified EXL3 conversion")
+    let _ = qh_run(h, ["upload", repo.clone(), dir.clone(), ".", if hidden { "--private" } else { "--no-private" },
+        "--commit-message", "Upload EXL3 conversion from Trellis Blood", "--format", "quiet"], true)?
+    let result = std.json.object()
+    result.push("status", wire_str("published"))
+    result.push("url", wire_str("https://huggingface.co/$repo"))
+    result.push("repo", wire_str(repo))
+    result.push("private", .Bool { value: hidden })
+    qh_result(result.finish())
+}
+
+priv fn qh_dispatch(h: QHub, req: std.json.Value) -> u8 needs { MacSys, std.sys.Host, std.os.Libc, std.sys.ProcSys } fails { QHubError, std.sys.IoError } {
+    match wire_text(req, "operation") {
+        "probe" => {
+            let meta = qh_info(h, wire_text(req, "source"), QH_FIELDS, "")?
+            qh_result(qh_probe(meta, qh_weights(h, meta)?)?)
+        }
+        "convert" => qh_convert(h, req)?,
+        "publish" => qh_publish(h, req)?,
+        _ => fail QHubError { text: "Unknown Hub operation." },
+    }
+}
+
+fn quant_hub_main(engine: str) -> u8 needs { MacSys, std.sys.Host, std.os.Libc, std.sys.ProcSys } {
+    try {
+        let raw = std.sys.Stdio.read_all_bytes(1048576u64)?
+        let req = qh_json(std.bytes.Bytes.to_str(raw)?)?
+        qh_dispatch(qh_setup(engine)?, req)?
+    } catch {
+        std.Malformed { .. } => { let _ = qh_event("error", "Expected a UTF-8 request."); 1u8 },
+        std.sys.IoError { .. } => { let _ = qh_event("error", "Hub operation failed. Check file permissions, hf and free space."); 1u8 },
+        QHubError { text } => { let _ = qh_event("error", text); 1u8 },
+    }
+}

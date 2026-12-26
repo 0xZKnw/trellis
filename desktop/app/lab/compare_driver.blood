@@ -1,0 +1,212 @@
+/// One fresh process per model. Never submit to the Agent session or reuse
+/// conversation history, attachments, cache, draft or tools.
+namespace trellis
+
+/// Keep the engine transcript intact for validation. Some no-thinking LFM3
+/// replies repeat the same text on both sides of a closing control token.
+fn comparison_visible(text: str, lfm: bool) -> str {
+    if !lfm || !text.contains(AGENT_PROTO_THINK_CLOSE) { return text.clone() }
+    let parts = text.split(AGENT_PROTO_THINK_CLOSE)
+    if parts.len() == 2 && !parts[1].trim().is_empty() && parts[0].trim() == parts[1].trim() {
+        return parts[1].clone()
+    }
+    text.clone()
+}
+
+fn comparison_family(family: str) -> bool {
+    family == MODEL_FAMILY_LFM3 || family == MODEL_FAMILY_NANO || family == MODEL_FAMILY_QWEN4 || family == MODEL_FAMILY_MUSE
+}
+
+fn comparison_path(s: App, choice: str) -> str {
+    let name = choice.trim()
+    if name.is_empty() { return "" }
+    let found = ""
+    for path in s.models {
+        if path != name && compare_model_label(path) != name { continue }
+        let family = model_list_family(s, path)
+        if !comparison_family(family) { continue }
+        if path == name { return path.clone() }
+        if !found.is_empty() { return "" }
+        found = path.clone()
+    }
+    found
+}
+
+fn compare_has_effort(family: str) -> bool {
+    family == MODEL_FAMILY_QWEN4 || family == MODEL_FAMILY_NANO || family == MODEL_FAMILY_MUSE
+}
+
+/// The installed bridges expose categorical reasoning controls. Never
+/// advertise a token budget or pass Qwen a rejected "medium" setting.
+fn comparison_effort(family: str, target: str) -> str {
+    if !compare_has_effort(family) { return "" }
+    if target == COMPARE_TARGET_BRIEF { return "low" }
+    if target == COMPARE_TARGET_BALANCED { return if family == MODEL_FAMILY_MUSE { "medium" } else { "high" } }
+    if target == COMPARE_TARGET_EXTENDED {
+        if family == MODEL_FAMILY_QWEN4 { return "xhigh" }
+        if family == MODEL_FAMILY_NANO { return "max" }
+        return "high"
+    }
+    ""
+}
+
+fn comparison_request(cs: CompareState) -> str {
+    let items = std.buf.new<std.json.Value>()
+    items.push(wire_message("user", cs.prompt))
+    let req = std.json.object()
+    req.push("type", wire_str("generate"))
+    req.push("request_id", wire_str(cs.rid))
+    req.push("messages", std.json.Value.List { items })
+    req.push("temperature", std.json.Value.from_f64(0.0))
+    req.push("top_p", std.json.Value.from_f64(1.0))
+    req.push("top_k", std.json.Value.from_u64(0u64))
+    req.push("repetition_penalty", std.json.Value.from_f64(1.0))
+    req.push("presence_penalty", std.json.Value.from_f64(0.0))
+    req.push("max_tokens", std.json.Value.from_i64(cs.budget))
+    req.push("prefill_progress", std.json.Value.Bool { value: true })
+    req.push("reuse_prompt_cache", std.json.Value.Bool { value: false })
+    req.push("dflash2", std.json.Value.Bool { value: false })
+    if cs.compare_thinking && cs.current < cs.runs.len() {
+        let eff = cs.runs[cs.current].effort
+        if !eff.is_empty() {
+            req.push("reasoning_effort", wire_str(eff))
+        }
+    }
+    std.json.encode<std.json.Value>(req.finish())
+}
+
+/// Only the current request may supply text and metrics. The caller closes
+/// the process after a terminal event before advancing to the next model.
+fn comparison_event(mut cs: CompareState, line: str, now: u64) -> str {
+    let ix = cs.current
+    if !compare_run_active(cs, ix) { return "stale" }
+    let v = try { std.json.decode_value_bytes(line, 32)? } catch { std.json.Bad { .. } => return "invalid" }
+    let kind = wire_text(v, "type")
+    let rid = wire_text(v, "request_id")
+    if !rid.is_empty() && rid != cs.rid { return "stale" }
+    if kind == "error" {
+        cs.runs[ix].error = wire_text(v, "message")
+        return "error"
+    }
+    if cs.runs[ix].phase == COMPARE_PHASE_LOADING {
+        if kind == "loading" { return "loading" }
+        if kind != "ready" || wire_text(v, "backend") != "metal" || wire_u64_opt(v, "bridge_protocol") != .Some(1u64) { return "invalid" }
+        if !(v.get_view("metal_enabled") is .Some(metal) && metal.as_bool() == .Some(true)) { return "invalid" }
+        if !(v.get_view("mlx_enabled") is .Some(mlx) && mlx.as_bool() == .Some(false)) { return "invalid" }
+        if !(v.get_view("dflash_active") is .Some(df) && df.as_bool() == .Some(false)) { return "invalid" }
+        let .Some(limit) = wire_u64_opt(v, "context_limit") else { return "invalid" }
+        if limit == 0u64 { return "invalid" }
+        cs.runs[ix].capacity = limit
+        cs.runs[ix].engine_version = wire_text(v, "runtime_version")
+        cs.runs[ix].phase = COMPARE_PHASE_GENERATING
+        cs.started_ns = now
+        return "send"
+    }
+    if rid.is_empty() { return "invalid" }
+    if kind == "context_usage" || kind == "generation_status" { return "progress" }
+    if kind == "delta" {
+        let phase = wire_text(v, "phase")
+        if phase == "thinking" {
+            cs.runs[ix].is_thinking = true
+            return "progress"
+        }
+        if phase != "answer" { return "invalid" }
+        let .Some(delta) = v.get_view("text") else { return "invalid" }
+        let .Some(text) = delta.as_str() else { return "invalid" }
+        if cs.runs[ix].answer.len() + text.len() > 8_000_000u64 { return "invalid" }
+        if cs.runs[ix].first_text_s < 0.0 && !text.trim().is_empty() {
+            cs.runs[ix].first_text_s = (now - cs.started_ns).to_f64() / 1e9
+        }
+        let _ = compare_append_delta(mut cs, ix, text)
+        return "delta"
+    }
+    if kind != "complete" { return "invalid" }
+    let .Some(answer) = v.get_view("assistant_context") else { return "invalid" }
+    if answer.as_str() != .Some(cs.runs[ix].answer.clone()) { return "invalid" }
+    let .Some(stats) = v.get_view("stats") else { return "invalid" }
+    let .Some(n) = wire_u64_opt(stats, "generated_tokens") else { return "invalid" }
+    let .Some(prompt) = wire_u64_opt(stats, "prompt_tokens") else { return "invalid" }
+    if prompt == 0u64 || prompt > 327680u64 || n > 327680u64 || (cs.budget > 0i64 && n > cs.budget.to_u64()) { return "invalid" }
+    if prompt + n > cs.runs[ix].capacity { return "invalid" }
+    let stop = wire_text(v, "stop_reason")
+    if stop != "stop" && stop != "eos" && stop != "length" { return "invalid" }
+    cs.runs[ix].generated_tokens = n.to_i64()
+    cs.runs[ix].prompt_tokens = prompt.to_i64()
+    cs.runs[ix].stop_reason = if stop == "length" && prompt + n == cs.runs[ix].capacity { "context_full" } else if stop == "length" { "output_limit" } else { "eos" }
+    if n > 1u64 { cs.runs[ix].decode_tps = ws_json_f64(stats, "decode_tps") ?? -1.0 }
+    cs.runs[ix].prefill_tps = ws_json_f64(stats, "prefill_tps") ?? -1.0
+    cs.runs[ix].total_s = (now - cs.started_ns).to_f64() / 1e9
+    "complete"
+}
+
+fn comparison_abort(mut s: App, mut t: Transport) needs { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+    if !s.compare.running { return }
+    compare_cancel(mut s.compare)
+    transport_cancel(mut t)
+    transport_close(mut t)
+}
+
+fn comparison_launch(mut s: App, mut t: Transport) needs { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+    while s.compare.running {
+        let i = s.compare.current
+        let now = std.perf.now_ns()
+        s.compare.rid = "comparison-$now-$i"
+        s.compare.started_ns = now
+        s.compare.last_ns = now
+        let path = comparison_path(s, s.compare.runs[i].model)
+        if !path.is_empty() && transport_open(mut t, s.engine_path, path, "", effective_context(s)) { return }
+        let reason = if t.error.is_empty() { tr(s, "Modèle local indisponible.", "Local model unavailable.") } else { t.error.clone() }
+        transport_close(mut t)
+        let _ = compare_fail_run(mut s.compare, i, reason)
+    }
+}
+
+fn comparison_begin(mut s: App, mut t: Transport) needs { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+    if s.page != "lab" || s.lab_tab != LAB_TAB_COMPARE || !compare_start(mut s) { return }
+    unload(mut s, mut t)
+    s.error = ""
+    comparison_launch(mut s, mut t)
+}
+
+fn comparison_pump(mut s: App, mut t: Transport) needs { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+    if !s.compare.running { return }
+    let i = s.compare.current
+    let done = false
+    let error = ""
+    for _ in 0..128 {
+        let .Some(line) = transport_poll(mut t) else { break }
+        let now = std.perf.now_ns()
+        let action = comparison_event(mut s.compare, line, now)
+        if action == "stale" { continue }
+        s.compare.last_ns = now
+        if action == "send" {
+            let request = comparison_request(s.compare)
+            s.compare.started_ns = std.perf.now_ns()
+            if !transport_send(mut t, request) {
+                error = tr(s, "Échec de l’envoi au moteur.", "Could not send request to engine.")
+                break
+            }
+        }
+        if action == "invalid" || action == "error" {
+            error = s.compare.runs[i].error.clone()
+            if error.is_empty() { error = tr(s, "Réponse du moteur invalide.", "Invalid engine response.") }
+            break
+        }
+        if action == "complete" { done = true; break }
+    }
+    if !done && error.is_empty() {
+        let loading = s.compare.runs[i].phase == COMPARE_PHASE_LOADING
+        let timeout = if loading { BRIDGE_LIMITED_LOAD_TIMEOUT_NS } else { BRIDGE_TURN_TIMEOUT_NS }
+        if !t.running || !t.error.is_empty() {
+            error = if t.error.is_empty() { tr(s, "Le moteur s’est arrêté.", "The engine stopped.") } else { t.error.clone() }
+        } else if std.perf.now_ns() - s.compare.last_ns > timeout {
+            error = tr(s, "Le moteur ne répond plus.", "The engine is not responding.")
+            s.compare.runs[i].stop_reason = "timed_out"
+        } else { return }
+    }
+    if !done { transport_cancel(mut t) }
+    transport_close(mut t)
+    if done { let _ = compare_complete_run(mut s.compare, i) }
+    else { let _ = compare_fail_run(mut s.compare, i, error) }
+    comparison_launch(mut s, mut t)
+}

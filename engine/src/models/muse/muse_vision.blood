@@ -1,0 +1,1047 @@
+/// Native Metal vision encoder for Muse-Glimmer 1.5 30B
+/// (`model.vision_tower.*` + `model.vision_adapter.*` + `model.vision_projection`).
+///
+/// Verified against local Muse-Glimmer-1.5-30B-exl3-3.0bpw checkpoint and
+/// `references/llama.cpp/tools/mtmd/models/muse-glimmer.cpp` + `clip.cpp`:
+///   - `patch_embedding.weight`: F16 [1536, 1176] ([T=2, C=3, H=14, W=14], corr=0.9646 at stride 588)
+///   - `position_embedding_table.weight`: BF16 [1024, 1536] (32x32 bilinear)
+///   - `ln_pre`, `ln_post`, `norm1`, `norm2`: F16 LayerNorm (eps=1e-5) with bias
+///   - 50 EXL3 Mul1 layers (rate2=12, K=6, trellis last dim 96) with F16 bias:
+///       q/k/v/proj [1536, 1536] (16 heads, head_dim=96), mlp.fc1 [1536, 8960], fc2 [8960, 1536]
+///       Every 4th layer (3,7,...,47) + final layer (49) are global; others use 32x32 windows.
+///       2D RoPE (theta=10000, adjacent pairs, 1-indexed pos_w/pos_h or ij pos_h/pos_w)
+///       Exact GELU (erf) on MLP fc1.
+///   - Channel-major 2x2 pixel-shuffle -> `vision_adapter.fc1` [6144, 4096] -> exact GELU ->
+///     `vision_adapter.fc2` [4096, 4096] -> exact GELU -> `vision_projection` [4096, 6656]
+///   - Scaleless RMSNorm (eps=1e-5) applied when injecting rows into `MuseModel` FP32 `state`.
+///
+/// Layers stream one at a time through a reusable ~28 MB GPU slot beside the 14.6 GiB LM.
+namespace lfm3
+
+pub const MV_PATCH: u64 = 14u64
+pub const MV_MERGE: u64 = 2u64
+pub const MV_PATCH_GROUP: u64 = 28u64
+pub const MV_PATCH_DIM: u64 = 1176u64 // 2 * 3 * 14 * 14
+pub const MV_POS_SIDE: u64 = 32u64
+pub const MV_POS_COUNT: u64 = 1024u64
+pub const MV_HIDDEN: u64 = 1536u64
+pub const MV_INTERMEDIATE: u64 = 8960u64
+pub const MV_HEADS: u64 = 16u64
+pub const MV_HEAD_DIM: u64 = 96u64
+pub const MV_MERGED_DIM: u64 = 6144u64 // 1536 * 4
+pub const MV_ADAPTER_DIM: u64 = 4096u64
+pub const MV_OUT_DIM: u64 = 6656u64
+pub const MV_DEPTH: u64 = 50u64
+pub const MV_RATE2: u64 = 12u64
+pub const MV_IMAGE_TOKEN_ID: u32 = 200_092u32 // <|patch|>
+pub const MV_WINDOW: u64 = 32u64
+pub const MV_LONGEST_EDGE: u64 = 896u64
+
+const MV_MSL: str = """
+#include <metal_stdlib>
+#include <metal_simdgroup_matrix>
+using namespace metal;
+
+static inline float mv_bf16(ushort bits) {
+    return as_type<float>(uint(bits) << 16u);
+}
+
+static inline float mv_erf(float x) {
+    float ax = fabs(x);
+    float t = 1.0f / (1.0f + 0.3275911f * ax);
+    float poly = (((((1.061405429f * t - 1.453152027f) * t) + 1.421413741f) * t - 0.284496736f) * t + 0.254829592f) * t;
+    float e = 1.0f - poly * exp(-ax * ax);
+    return x < 0.0f ? -e : e;
+}
+
+static inline float mv_gelu_erf(float x) {
+    return 0.5f * x * (1.0f + mv_erf(x * 0.7071067811865475f));
+}
+
+// Bounds-checked 32x32 tiled GEMM: Y[M, N] = X[M, K] * W[N, K]^T (no bias). W is F16.
+kernel void mv_gemm_f16(
+    device const float* x [[buffer(0)]],
+    device const half* w [[buffer(1)]],
+    device float* y [[buffer(2)]],
+    constant uint4& cfg [[buffer(3)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint2 g [[threadgroup_position_in_grid]]) {
+    uint M = cfg.x, K = cfg.y, N = cfg.z;
+    uint m0 = g.y * 32u, n0 = g.x * 32u;
+    uint sgm = (sg >> 1u) * 16u;
+    uint sgn = (sg & 1u) * 16u;
+
+    threadgroup float As[32][16];
+    threadgroup float Bs[32][16];
+    threadgroup float Cs[32][32];
+
+    simdgroup_float8x8 acc00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    for (uint k0 = 0u; k0 < K; k0 += 16u) {
+        for (uint idx = tid; idx < 512u; idx += 128u) {
+            uint r = idx >> 4u;
+            uint c = idx & 15u;
+            uint gk = k0 + c;
+            uint gr = m0 + r;
+            uint gn = n0 + r;
+            As[r][c] = (gr < M && gk < K) ? x[ulong(gr) * K + gk] : 0.0f;
+            Bs[r][c] = (gn < N && gk < K) ? float(w[ulong(gn) * K + gk]) : 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        simdgroup_float8x8 a0, a1, b0, b1;
+        simdgroup_load(a0, &As[sgm][0], 16);
+        simdgroup_load(a1, &As[sgm + 8u][0], 16);
+        simdgroup_load(b0, &Bs[sgn][0], 16, ulong2(0, 0), true);
+        simdgroup_load(b1, &Bs[sgn + 8u][0], 16, ulong2(0, 0), true);
+        simdgroup_multiply_accumulate(acc00, a0, b0, acc00);
+        simdgroup_multiply_accumulate(acc01, a0, b1, acc01);
+        simdgroup_multiply_accumulate(acc10, a1, b0, acc10);
+        simdgroup_multiply_accumulate(acc11, a1, b1, acc11);
+
+        simdgroup_load(a0, &As[sgm][8], 16);
+        simdgroup_load(a1, &As[sgm + 8u][8], 16);
+        simdgroup_load(b0, &Bs[sgn][8], 16, ulong2(0, 0), true);
+        simdgroup_load(b1, &Bs[sgn + 8u][8], 16, ulong2(0, 0), true);
+        simdgroup_multiply_accumulate(acc00, a0, b0, acc00);
+        simdgroup_multiply_accumulate(acc01, a0, b1, acc01);
+        simdgroup_multiply_accumulate(acc10, a1, b0, acc10);
+        simdgroup_multiply_accumulate(acc11, a1, b1, acc11);
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    simdgroup_store(acc00, &Cs[sgm][sgn], 32);
+    simdgroup_store(acc01, &Cs[sgm][sgn + 8u], 32);
+    simdgroup_store(acc10, &Cs[sgm + 8u][sgn], 32);
+    simdgroup_store(acc11, &Cs[sgm + 8u][sgn + 8u], 32);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint idx = tid; idx < 1024u; idx += 128u) {
+        uint r = idx >> 5u;
+        uint c = idx & 31u;
+        uint gr = m0 + r;
+        uint gc = n0 + c;
+        if (gr >= M || gc >= N) continue;
+        y[ulong(gr) * N + gc] = Cs[r][c];
+    }
+}
+
+// Add bilinearly interpolated 32x32 BF16 position_embedding_table [1024, 1536] to x [n, 1536].
+kernel void mv_pos_add(
+    device float* x [[buffer(0)]],
+    device const ushort* pos_emb [[buffer(1)]],
+    device const uint* taps [[buffer(2)]],
+    device const float* weights [[buffer(3)]],
+    constant uint2& cfg [[buffer(4)]], // [n, hidden]
+    uint2 gid [[thread_position_in_grid]]) {
+    uint row = gid.y;
+    uint col = gid.x;
+    if (row >= cfg.x || col >= cfg.y) return;
+    uint base = row * 4u;
+    float acc = 0.0f;
+    for (uint k = 0u; k < 4u; ++k) {
+        acc += weights[base + k] * mv_bf16(pos_emb[ulong(taps[base + k]) * cfg.y + col]);
+    }
+    x[ulong(row) * cfg.y + col] += acc;
+}
+
+// LayerNorm (eps = 1e-5) with F16 weight/bias. Grid: (rows) of 256 threads.
+kernel void mv_layernorm_f16(
+    device const float* x [[buffer(0)]],
+    device const half* w [[buffer(1)]],
+    device const half* b [[buffer(2)]],
+    device float* y [[buffer(3)]],
+    constant uint& dim [[buffer(4)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float scratch[8];
+    device const float* xr = x + ulong(row) * dim;
+    device float* yr = y + ulong(row) * dim;
+    float sum = 0.0f;
+    for (uint i = tid; i < dim; i += 256u) sum += xr[i];
+    sum = simd_sum(sum);
+    if (lane == 0u) scratch[sg] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float tot = 0.0f;
+        for (uint s = 0u; s < 8u; ++s) tot += scratch[s];
+        scratch[0] = tot / float(dim);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float mean = scratch[0];
+
+    float var = 0.0f;
+    for (uint i = tid; i < dim; i += 256u) {
+        float d = xr[i] - mean;
+        var += d * d;
+    }
+    var = simd_sum(var);
+    if (lane == 0u) scratch[sg] = var;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float tot = 0.0f;
+        for (uint s = 0u; s < 8u; ++s) tot += scratch[s];
+        scratch[0] = precise::rsqrt(tot / float(dim) + 1.0e-5f);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv = scratch[0];
+    for (uint i = tid; i < dim; i += 256u) {
+        yr[i] = (xr[i] - mean) * inv * float(w[i]) + float(b[i]);
+    }
+}
+
+// Power-of-2 per-row scaling around FP16-internal EXL3 FWHT.
+kernel void mv_row_scale_in(
+    device const float* x [[buffer(0)]],
+    device float* x_scaled [[buffer(1)]],
+    device float* scales [[buffer(2)]],
+    constant uint& dim [[buffer(3)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float scratch[8];
+    device const float* xr = x + ulong(row) * dim;
+    device float* yr = x_scaled + ulong(row) * dim;
+    float mx = 0.0f;
+    for (uint i = tid; i < dim; i += 256u) mx = max(mx, fabs(xr[i]));
+    mx = simd_max(mx);
+    if (lane == 0u) scratch[sg] = mx;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float tot = 0.0f;
+        for (uint s = 0u; s < 8u; ++s) tot = max(tot, scratch[s]);
+        float ratio = tot * (1.0f / 64.0f);
+        float sc = 1.0f;
+        if (ratio > 1.0f) sc = exp2(ceil(log2(ratio)));
+        scales[row] = sc;
+        scratch[0] = 1.0f / sc;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv = scratch[0];
+    for (uint i = tid; i < dim; i += 256u) yr[i] = xr[i] * inv;
+}
+
+// Unscale + optional F16 bias + optional residual or exact GELU.
+// mode: 0 = scale*y + bias, 1 = scale*y + bias + dst, 2 = gelu_erf(scale*y + bias), 3 = scale*y (no bias), 4 = gelu_erf(scale*y) (no bias).
+kernel void mv_row_epilogue(
+    device const float* y_in [[buffer(0)]],
+    device const float* scales [[buffer(1)]],
+    device const half* bias [[buffer(2)]],
+    device float* dst [[buffer(3)]],
+    constant uint4& cfg [[buffer(4)]], // [rows, cols, mode, 0]
+    uint2 gid [[thread_position_in_grid]]) {
+    uint row = gid.y;
+    uint col = gid.x;
+    if (row >= cfg.x || col >= cfg.y) return;
+    ulong at = ulong(row) * cfg.y + col;
+    float v = y_in[at] * scales[row];
+    uint mode = cfg.z;
+    if (mode <= 2u) v += float(bias[col]);
+    if (mode == 1u) v += dst[at];
+    else if (mode == 2u || mode == 4u) v = mv_gelu_erf(v);
+    dst[at] = v;
+}
+
+// 2D RoPE with global split-half rotate_half matching Muse-Glimmer 1.5
+// (dims [0, 24) and [48, 72) rotate with pos_w; [24, 48) and [72, 96) with pos_h).
+// Verified live on M5 against red_circle_blue_bg.png and non-square test_rgba.png.
+// Grid: (n, heads) of 48 threads.
+kernel void mv_rope_2d(
+    device float* q [[buffer(0)]],
+    device float* k [[buffer(1)]],
+    device const float* angles [[buffer(2)]],
+    constant uint3& cfg [[buffer(3)]], // [n, heads, head_dim=96]
+    uint2 gid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    uint n = cfg.x, heads = cfg.y, hd = cfg.z;
+    uint half_d = hd >> 1u;
+    uint row = gid.x, h = gid.y;
+    if (row >= n || h >= heads || tid >= half_d) return;
+    float ang = angles[ulong(row) * half_d + tid];
+    float cs = precise::cos(ang);
+    float sn = precise::sin(ang);
+    ulong base = (ulong(row) * heads + h) * hd;
+    uint i0 = tid;
+    uint i1 = tid + 48u;
+
+    float qa = q[base + i0];
+    float qb = q[base + i1];
+    q[base + i0] = qa * cs - qb * sn;
+    q[base + i1] = qb * cs + qa * sn;
+
+    float ka = k[base + i0];
+    float kb = k[base + i1];
+    k[base + i0] = ka * cs - kb * sn;
+    k[base + i1] = kb * cs + ka * sn;
+}
+
+// Bidirectional multi-head attention (global or 32x32 window) with FP32 online softmax.
+// head_dim = 96 => 3 floats/lane across 32 lanes. Grid: (n, heads) of 32 threads.
+kernel void mv_attn(
+    device const float* q [[buffer(0)]],
+    device const float* k [[buffer(1)]],
+    device const float* v [[buffer(2)]],
+    device float* out [[buffer(3)]],
+    constant uint4& cfg [[buffer(4)]], // [n, heads, ph, pw]
+    constant uint& is_global [[buffer(5)]],
+    uint2 gid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    uint n = cfg.x, heads = cfg.y, pw = cfg.w;
+    uint qi = gid.x, h = gid.y;
+    if (qi >= n || h >= heads) return;
+    const uint hd = 96u;
+    const float scale = precise::rsqrt(96.0f);
+    uint qr = qi / pw;
+    uint qc = qi - qr * pw;
+    uint qwy = qr >> 5u;
+    uint qwx = qc >> 5u;
+
+    ulong qoff = (ulong(qi) * heads + h) * hd;
+    float q0 = q[qoff + lane];
+    float q1 = q[qoff + lane + 32u];
+    float q2 = q[qoff + lane + 64u];
+
+    float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f;
+    float m = -INFINITY;
+    float l = 0.0f;
+    ulong stride = ulong(heads) * hd;
+    device const float* kp = k + ulong(h) * hd;
+    device const float* vp = v + ulong(h) * hd;
+
+    for (uint ki = 0u; ki < n; ++ki) {
+        if (is_global == 0u) {
+            uint kr = ki / pw;
+            uint kc = ki - kr * pw;
+            if ((kr >> 5u) != qwy || (kc >> 5u) != qwx) continue;
+        }
+        ulong off = ulong(ki) * stride;
+        float dot = q0 * kp[off + lane]
+                  + q1 * kp[off + lane + 32u]
+                  + q2 * kp[off + lane + 64u];
+        float score = simd_sum(dot) * scale;
+        float new_m = max(m, score);
+        float alpha = (m == -INFINITY) ? 0.0f : exp(m - new_m);
+        float p = exp(score - new_m);
+        m = new_m;
+        l = l * alpha + p;
+        o0 = o0 * alpha + p * vp[off + lane];
+        o1 = o1 * alpha + p * vp[off + lane + 32u];
+        o2 = o2 * alpha + p * vp[off + lane + 64u];
+    }
+    float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+    ulong d_off = (ulong(qi) * heads + h) * hd;
+    out[d_off + lane] = o0 * inv_l;
+    out[d_off + lane + 32u] = o1 * inv_l;
+    out[d_off + lane + 64u] = o2 * inv_l;
+}
+
+// Channel-major 2x2 pixel-shuffle matching muse-glimmer.cpp: out[c*4 + dy*2 + dx].
+kernel void mv_pixel_shuffle(
+    device const float* in_x [[buffer(0)]],
+    device float* out_x [[buffer(1)]],
+    constant uint4& cfg [[buffer(2)]], // [ph, pw, dim, 0]
+    uint2 gid [[thread_position_in_grid]]) {
+    uint ph = cfg.x, pw = cfg.y, dim = cfg.z;
+    uint wm = pw >> 1u;
+    uint n_out = (ph >> 1u) * wm;
+    uint c = gid.x;
+    uint mi = gid.y;
+    if (mi >= n_out || c >= dim) return;
+    uint mr = mi / wm;
+    uint mc = mi - mr * wm;
+    uint r0 = mr * 2u;
+    uint c0 = mc * 2u;
+    ulong dst = ulong(mi) * (dim * 4u) + ulong(c) * 4u;
+    out_x[dst + 0u] = in_x[(ulong(r0) * pw + c0) * dim + c];
+    out_x[dst + 1u] = in_x[(ulong(r0) * pw + (c0 + 1u)) * dim + c];
+    out_x[dst + 2u] = in_x[(ulong(r0 + 1u) * pw + c0) * dim + c];
+    out_x[dst + 3u] = in_x[(ulong(r0 + 1u) * pw + (c0 + 1u)) * dim + c];
+}
+
+// Inject encoded Muse vision rows [total_rows, 6656] into MuseModel FP32 `state`
+// after applying scaleless RMSNorm (eps = 1e-5), matching perception_emb_norm.
+// Grid: (count) of 256 threads.
+kernel void mv_inject_state(
+    device const float* img_rows [[buffer(0)]],
+    device float* state [[buffer(1)]],
+    device const uint* dst_pos [[buffer(2)]],
+    device const uint* src_idx [[buffer(3)]],
+    constant uint& hidden [[buffer(4)]], // 6656
+    uint k [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float part[8];
+    device const float* src = img_rows + ulong(src_idx[k]) * hidden;
+    device float* dst = state + ulong(dst_pos[k]) * hidden;
+    float sum = 0.0f;
+    for (uint j = tid; j < hidden; j += 256u) {
+        float a = src[j];
+        sum += a * a;
+    }
+    sum = simd_sum(sum);
+    if (lane == 0u) part[sg] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float r = rsqrt(simd_sum(lane < 8u ? part[lane] : 0.0f) / float(hidden) + 1.0e-5f);
+    for (uint j = tid; j < hidden; j += 256u) {
+        dst[j] = src[j] * r;
+    }
+}
+"""
+
+pub struct MusePreparedImage {
+    pub height: u64, // patches (multiple of 2)
+    pub width: u64,  // patches (multiple of 2)
+    pub patches: Vec<f32>, // [height * width * 1176]
+}
+
+pub fn MusePreparedImage.token_count(img: MusePreparedImage) -> u64 {
+    (img.height / MV_MERGE) * (img.width / MV_MERGE)
+}
+
+/// True when the checkpoint carries Muse-Glimmer's vision tower + adapter + projection.
+pub fn muse_vision_present(dir: str) -> bool needs { std.sys.Fs } {
+    let idx_path = std.path.join(dir, "model.safetensors.index.json")
+    let text = try { std.sys.Fs.read_text(idx_path)? } catch {
+        std.sys.IoError { .. } => return false,
+        std.Malformed { .. } => return false,
+    }
+    std.text.contains(text.clone(), "model.vision_tower.patch_embedder.patch_embedding.weight")
+        && std.text.contains(text, "model.vision_projection.trellis")
+}
+
+pub fn mv_resized_shape(height: u64, width: u64) -> (u64, u64) fails { metal.Error } {
+    if height == 0u64 || width == 0u64 {
+        fail metal.Error { message: "lfm3: image has zero dimension" }
+    }
+    let mx = if height > width { height } else { width }
+    let mn = if height < width { height } else { width }
+    if mx.to_f64() / mn.to_f64() > 200.0f64 {
+        fail metal.Error { message: "lfm3: image aspect ratio exceeds 200:1" }
+    }
+    let h = height.to_f64()
+    let w = width.to_f64()
+    if mx > MV_LONGEST_EDGE {
+        let scale = MV_LONGEST_EDGE.to_f64() / mx.to_f64()
+        h *= scale
+        w *= scale
+    }
+    let g = MV_PATCH_GROUP.to_f64()
+    let hh = (h / g).round() * g
+    let ww = (w / g).round() * g
+    if hh < g { hh = g }
+    if ww < g { ww = g }
+    (hh.to_u64(), ww.to_u64())
+}
+
+priv fn mv_clamp_u8(x: f64) -> u8 {
+    if x <= 0.0f64 { 0u8 } else if x >= 255.0f64 { 255u8 } else { x.round().to_u8() }
+}
+
+priv fn mv_resize_rgb(sw: u64, sh: u64, src: [u8], dw: u64, dh: u64) -> Vec<u8> {
+    if sw == dw && sh == dh {
+        let copy = Vec.with_capacity<u8>(src.len())
+        for i in 0..src.len() { copy.push(src[i]) }
+        return copy
+    }
+    let x_rows = svg_aa_cubic_coefficients(sw, dw)
+    let y_rows = svg_aa_cubic_coefficients(sh, dh)
+    let mid = svg_zeros_f64(sh * dw * 3u64)
+    for y in 0..sh {
+        let srow = y * sw * 3u64
+        let mrow = y * dw * 3u64
+        for x in 0..dw {
+            let xr = x_rows[x]
+            let r = 0.0f64; let g = 0.0f64; let b = 0.0f64
+            for k in 0..xr.weights.len() {
+                let off = srow + (xr.first + k) * 3u64
+                let w = xr.weights[k]
+                r += src[off].to_f64() * w
+                g += src[off + 1u64].to_f64() * w
+                b += src[off + 2u64].to_f64() * w
+            }
+            let dst = mrow + x * 3u64
+            mid[dst] = r; mid[dst + 1u64] = g; mid[dst + 2u64] = b
+        }
+    }
+    let out = Vec.with_capacity<u8>(dh * dw * 3u64)
+    for y in 0..dh {
+        let yr = y_rows[y]
+        for x in 0..dw {
+            let r = 0.0f64; let g = 0.0f64; let b = 0.0f64
+            for k in 0..yr.weights.len() {
+                let off = ((yr.first + k) * dw + x) * 3u64
+                let w = yr.weights[k]
+                r += mid[off] * w
+                g += mid[off + 1u64] * w
+                b += mid[off + 2u64] * w
+            }
+            out.push(mv_clamp_u8(r))
+            out.push(mv_clamp_u8(g))
+            out.push(mv_clamp_u8(b))
+        }
+    }
+    out
+}
+
+/// Convert upright RGB8 into `[ph * pw, 2 * 3 * 14 * 14]` patches in `[T, C, H, W]` order,
+/// normalized with `mean=0.5, std=0.5` (`x / 127.5 - 1.0`).
+pub fn mv_preprocess_rgb(sw: u64, sh: u64, rgb: [u8]) -> MusePreparedImage fails { metal.Error } {
+    let (dh, dw) = mv_resized_shape(sh, sw)?
+    let resized = mv_resize_rgb(sw, sh, rgb, dw, dh)
+    let ph = dh / MV_PATCH
+    let pw = dw / MV_PATCH
+    let patches = Vec.with_capacity<f32>(ph * pw * MV_PATCH_DIM)
+    let inv = 1.0f32 / 127.5f32
+    for pr in 0..ph {
+        for pc in 0..pw {
+            let y0 = pr * MV_PATCH
+            let x0 = pc * MV_PATCH
+            // [T=2][C=3][py=14][px=14] (verified corr=0.9646 at stride 588)
+            for _frame in 0..2u64 {
+                for ch in 0..3u64 {
+                    for py in 0..MV_PATCH {
+                        let row_off = (y0 + py) * dw * 3u64 + ch
+                        for px in 0..MV_PATCH {
+                            patches.push(resized[row_off + (x0 + px) * 3u64].to_f32() * inv - 1.0f32)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    MusePreparedImage { height: ph, width: pw, patches }
+}
+
+pub fn mv_preprocess_file(path: str) -> MusePreparedImage needs { metal.MetalSys } fails { metal.Error } {
+    let (w, h, rgb) = metal.decode_image_rgb(path)?
+    mv_preprocess_rgb(w, h, rgb.view_of())?
+}
+
+pub fn mv_preprocess_data_url(url: str) -> MusePreparedImage needs { std.sys.Fs, metal.MetalSys } fails { metal.Error } {
+    if !url.starts_with("data:image/") {
+        fail metal.Error { message: "lfm3: image must be a base64 data:image/ URL" }
+    }
+    let marker = ";base64,"
+    let off = try { url.find(marker)? } catch {
+        std.NotFound { .. } => fail metal.Error { message: "lfm3: image data URL missing ;base64," },
+    }
+    let raw = q4v_base64_decode(url[off + marker.len()..])?
+    let tmp = "/tmp/trellis-mv-${std.perf.now_ns()}.img"
+    let ok = try {
+        std.sys.Fs.write(tmp.clone(), raw)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !ok { fail metal.Error { message: "lfm3: failed writing temporary image file" } }
+    defer { let _ = try { std.sys.Fs.remove(tmp.clone())? } catch { std.sys.IoError { .. } => () } }
+    mv_preprocess_file(tmp)?
+}
+
+priv fn mv_axis_taps(index: u64, size: u64, side: u64) -> ((u64, u64), (f32, f32)) {
+    // PyTorch interpolate(align_corners=False) matching ggml_interpolate bilinear.
+    let src = if size <= 1u64 {
+        0.0f64
+    } else {
+        let s = (index.to_f64() + 0.5f64) * side.to_f64() / size.to_f64() - 0.5f64
+        if s < 0.0f64 { 0.0f64 } else if s > (side - 1u64).to_f64() { (side - 1u64).to_f64() } else { s }
+    }
+    let fl = src.floor()
+    let frac = (src - fl).to_f32()
+    let lo = fl.to_u64()
+    let hi = if lo + 1u64 < side { lo + 1u64 } else { side - 1u64 }
+    ((lo, hi), (1.0f32 - frac, frac))
+}
+
+pub fn mv_position_taps(ph: u64, pw: u64, ij: bool) -> (Vec<u32>, Vec<f32>) {
+    let taps = Vec.with_capacity<u32>(ph * pw * 4u64)
+    let weights = Vec.with_capacity<f32>(ph * pw * 4u64)
+    for r in 0..ph {
+        let (rs, rws) = mv_axis_taps(r, ph, MV_POS_SIDE)
+        for c in 0..pw {
+            let (cs, cws) = mv_axis_taps(c, pw, MV_POS_SIDE)
+            if ij {
+                taps.push((cs.0 * MV_POS_SIDE + rs.0).to_u32()); weights.push(rws.0 * cws.0)
+                taps.push((cs.1 * MV_POS_SIDE + rs.0).to_u32()); weights.push(rws.0 * cws.1)
+                taps.push((cs.0 * MV_POS_SIDE + rs.1).to_u32()); weights.push(rws.1 * cws.0)
+                taps.push((cs.1 * MV_POS_SIDE + rs.1).to_u32()); weights.push(rws.1 * cws.1)
+            } else {
+                taps.push((rs.0 * MV_POS_SIDE + cs.0).to_u32()); weights.push(rws.0 * cws.0)
+                taps.push((rs.0 * MV_POS_SIDE + cs.1).to_u32()); weights.push(rws.0 * cws.1)
+                taps.push((rs.1 * MV_POS_SIDE + cs.0).to_u32()); weights.push(rws.1 * cws.0)
+                taps.push((rs.1 * MV_POS_SIDE + cs.1).to_u32()); weights.push(rws.1 * cws.1)
+            }
+        }
+    }
+    (taps, weights)
+}
+
+/// 2D RoPE angles [ph * pw, 48] matching clip_graph::build_rope_2d(pos_w, pos_h, 10000, false).
+/// When `ij` is true, swaps (pos_w, pos_h) -> (pos_h, pos_w) for testing use_ij_pos_encoding.
+pub fn mv_vision_angles(ph: u64, pw: u64, ij: bool) -> Vec<f32> {
+    let freqs = Vec.with_capacity<f64>(24u64)
+    for j in 0..24u64 {
+        let e = (2u64 * j).to_f64() / 48.0f64
+        freqs.push(1.0f64 / 10_000.0f64.pow(e))
+    }
+    let out = Vec.with_capacity<f32>(ph * pw * 48u64)
+    for r in 0..ph {
+        let pos_h = (r + 1u64).to_f64()
+        for c in 0..pw {
+            let pos_w = (c + 1u64).to_f64()
+            let pa = if ij { pos_h } else { pos_w }
+            let pb = if ij { pos_w } else { pos_h }
+            for j in 0..24u64 { out.push((pa * freqs[j]).to_f32()) }
+            for j in 0..24u64 { out.push((pb * freqs[j]).to_f32()) }
+        }
+    }
+    out
+}
+
+/// Expand each `<|patch|>` (200092) token into `h_m * w_m` copies and return their output indices.
+pub fn mv_expand_tokens(ids: [u32], images: [MusePreparedImage]) -> (Vec<u32>, Vec<u64>) fails { metal.Error } {
+    if images.is_empty() {
+        fail metal.Error { message: "lfm3: mv_expand_tokens called with no images" }
+    }
+    let out_ids = Vec.with_capacity<u32>(ids.len() + 256u64)
+    let vis_pos = Vec.with_capacity<u64>(256u64)
+    let img_idx = 0u64
+    for i in 0..ids.len() {
+        if ids[i] == MV_IMAGE_TOKEN_ID {
+            if img_idx >= images.len() {
+                fail metal.Error { message: "lfm3: more <|patch|> placeholders than images" }
+            }
+            let cnt = images[img_idx].token_count()
+            for _ in 0..cnt {
+                vis_pos.push(out_ids.len())
+                out_ids.push(MV_IMAGE_TOKEN_ID)
+            }
+            img_idx += 1u64
+        } else {
+            out_ids.push(ids[i])
+        }
+    }
+    if img_idx != images.len() {
+        fail metal.Error { message: "lfm3: prompt has $img_idx <|patch|> placeholders for ${images.len()} images" }
+    }
+    (out_ids, vis_pos)
+}
+
+priv struct MvExl3Mat {
+    mat: exl3.Matrix,
+    trellis: metal.Buffer,
+    suh: metal.Buffer,
+    svh: metal.Buffer,
+}
+
+priv fn mv_alloc_mat(dev: metal.Device, rows: u64, cols: u64) -> MvExl3Mat needs { metal.MetalSys } fails { metal.Error } {
+    let mat = exl3.Matrix.new(rows, cols, MV_RATE2, .Mul1)?
+    let trellis = dev.new_buffer(mat.packed_bytes())?; errdefer trellis.close()
+    let suh = dev.new_buffer(rows * 2u64)?; errdefer suh.close()
+    let svh = dev.new_buffer(cols * 2u64)?; errdefer svh.close()
+    MvExl3Mat { mat, trellis, suh, svh }
+}
+
+priv fn mv_close_mat(move m: MvExl3Mat) needs { metal.MetalSys } {
+    m.trellis.close(); m.suh.close(); m.svh.close()
+}
+
+priv fn mv_fetch_mat(mut shards: NanoShards, marker: metal.Buffer, dst: MvExl3Mat, name: str) needs { std.sys.Fs, metal.MetalSys } fails { metal.Error } {
+    let m = dst.mat
+    shards.require("$name.mul1", "I32", [])?
+    shards.require("$name.suh", "F16", [m.rows])?
+    shards.require("$name.svh", "F16", [m.cols])?
+    shards.require("$name.trellis", "I16", [m.rows / 16u64, m.cols / 16u64, m.rate2 * 8u64])?
+    shards.copy_into("$name.mul1", marker)?
+    let raw: [u8; 4] = [0; 4]
+    marker.read(0u64, mut raw)?
+    if read_u32_le(raw) != 0x83dcd12du32 {
+        fail metal.Error { message: "invalid EXL3 Mul1 marker: $name" }
+    }
+    shards.copy_into("$name.suh", dst.suh)?
+    shards.copy_into("$name.svh", dst.svh)?
+    shards.copy_into("$name.trellis", dst.trellis)?
+}
+
+priv fn mv_upload(mut shards: NanoShards, dev: metal.Device, name: str, dtype: str, shape: [u64]) -> metal.Buffer needs { std.sys.Fs, metal.MetalSys } fails { metal.Error } {
+    shards.require(name, dtype, shape)?
+    shards.upload(dev, name)?
+}
+
+priv fn mv_pipe(dev: metal.Device, lib: metal.Library, name: str) -> metal.Pipeline needs { metal.MetalSys } fails { metal.Error } {
+    let f = lib.new_function(name)?
+    defer f.close()
+    dev.new_pipeline(f)?
+}
+
+pub struct MuseVision {
+    dev: metal.Device,
+    queue: metal.Queue,
+    shards: NanoShards,
+    proj: MoeProjectionBatch,
+    gemm_f16_pipe: metal.Pipeline,
+    pos_add_pipe: metal.Pipeline,
+    ln_pipe: metal.Pipeline,
+    scale_in_pipe: metal.Pipeline,
+    epilogue_pipe: metal.Pipeline,
+    rope_pipe: metal.Pipeline,
+    attn_pipe: metal.Pipeline,
+    shuffle_pipe: metal.Pipeline,
+    inject_pipe: metal.Pipeline,
+    marker: metal.Buffer,
+    zero_bias: metal.Buffer,
+    patch_w: metal.Buffer,
+    pos_emb: metal.Buffer,
+    ln_pre_w: metal.Buffer, ln_pre_b: metal.Buffer,
+    ln_post_w: metal.Buffer, ln_post_b: metal.Buffer,
+    ad_fc1: MvExl3Mat,
+    ad_fc2: MvExl3Mat,
+    vis_proj: MvExl3Mat,
+    // Reusable single-layer streaming slot (~28 MB).
+    slot_n1_w: metal.Buffer, slot_n1_b: metal.Buffer,
+    slot_n2_w: metal.Buffer, slot_n2_b: metal.Buffer,
+    slot_q: MvExl3Mat, slot_q_b: metal.Buffer,
+    slot_k: MvExl3Mat, slot_k_b: metal.Buffer,
+    slot_v: MvExl3Mat, slot_v_b: metal.Buffer,
+    slot_o: MvExl3Mat, slot_o_b: metal.Buffer,
+    slot_fc1: MvExl3Mat, slot_fc1_b: metal.Buffer,
+    slot_fc2: MvExl3Mat, slot_fc2_b: metal.Buffer,
+    ij_pos: bool,
+    ij_rope: bool,
+}
+
+pub fn MuseVision.load(dev: metal.Device, dir: str) -> MuseVision needs { std.sys.Fs, std.sys.Env, metal.MetalSys } fails { metal.Error } {
+    let opts = metal.CompileOptions.new()
+    defer opts.close()
+    opts.set_fast_math(false)
+    let lib = dev.new_library_with_options(MV_MSL, opts)?
+    defer lib.close()
+    let gemm_f16_pipe = mv_pipe(dev, lib, "mv_gemm_f16")?; errdefer gemm_f16_pipe.close()
+    let pos_add_pipe = mv_pipe(dev, lib, "mv_pos_add")?; errdefer pos_add_pipe.close()
+    let ln_pipe = mv_pipe(dev, lib, "mv_layernorm_f16")?; errdefer ln_pipe.close()
+    let scale_in_pipe = mv_pipe(dev, lib, "mv_row_scale_in")?; errdefer scale_in_pipe.close()
+    let epilogue_pipe = mv_pipe(dev, lib, "mv_row_epilogue")?; errdefer epilogue_pipe.close()
+    let rope_pipe = mv_pipe(dev, lib, "mv_rope_2d")?; errdefer rope_pipe.close()
+    let attn_pipe = mv_pipe(dev, lib, "mv_attn")?; errdefer attn_pipe.close()
+    let shuffle_pipe = mv_pipe(dev, lib, "mv_pixel_shuffle")?; errdefer shuffle_pipe.close()
+    let inject_pipe = mv_pipe(dev, lib, "mv_inject_state")?; errdefer inject_pipe.close()
+    let queue = dev.new_queue()?; errdefer queue.close()
+    let proj = MoeProjectionBatch.new(dev)?; errdefer proj.close()
+    let shards = NanoShards.open(dir)?; errdefer shards.close()
+    let marker = dev.new_buffer(4u64)?; errdefer marker.close()
+    let zero_bias = dev.new_buffer(MV_OUT_DIM * 2u64)?; errdefer zero_bias.close()
+
+    let vt = "model.vision_tower"
+    let patch_w = mv_upload(mut shards, dev, "$vt.patch_embedder.patch_embedding.weight", "F16", [MV_HIDDEN, MV_PATCH_DIM])?; errdefer patch_w.close()
+    let pos_emb = mv_upload(mut shards, dev, "$vt.patch_embedder.position_embedding_table.weight", "BF16", [MV_POS_COUNT, MV_HIDDEN])?; errdefer pos_emb.close()
+    let ln_pre_w = mv_upload(mut shards, dev, "$vt.ln_pre.weight", "F16", [MV_HIDDEN])?; errdefer ln_pre_w.close()
+    let ln_pre_b = mv_upload(mut shards, dev, "$vt.ln_pre.bias", "F16", [MV_HIDDEN])?; errdefer ln_pre_b.close()
+    let ln_post_w = mv_upload(mut shards, dev, "$vt.ln_post.weight", "F16", [MV_HIDDEN])?; errdefer ln_post_w.close()
+    let ln_post_b = mv_upload(mut shards, dev, "$vt.ln_post.bias", "F16", [MV_HIDDEN])?; errdefer ln_post_b.close()
+
+    let ad_fc1 = mv_alloc_mat(dev, MV_MERGED_DIM, MV_ADAPTER_DIM)?; errdefer mv_close_mat(move ad_fc1)
+    let ad_fc2 = mv_alloc_mat(dev, MV_ADAPTER_DIM, MV_ADAPTER_DIM)?; errdefer mv_close_mat(move ad_fc2)
+    let vis_proj = mv_alloc_mat(dev, MV_ADAPTER_DIM, MV_OUT_DIM)?; errdefer mv_close_mat(move vis_proj)
+    mv_fetch_mat(mut shards, marker, ad_fc1, "model.vision_adapter.fc1")?
+    mv_fetch_mat(mut shards, marker, ad_fc2, "model.vision_adapter.fc2")?
+    mv_fetch_mat(mut shards, marker, vis_proj, "model.vision_projection")?
+
+    let slot_n1_w = dev.new_buffer(MV_HIDDEN * 2u64)?; errdefer slot_n1_w.close()
+    let slot_n1_b = dev.new_buffer(MV_HIDDEN * 2u64)?; errdefer slot_n1_b.close()
+    let slot_n2_w = dev.new_buffer(MV_HIDDEN * 2u64)?; errdefer slot_n2_w.close()
+    let slot_n2_b = dev.new_buffer(MV_HIDDEN * 2u64)?; errdefer slot_n2_b.close()
+    let slot_q = mv_alloc_mat(dev, MV_HIDDEN, MV_HIDDEN)?; errdefer mv_close_mat(move slot_q)
+    let slot_q_b = dev.new_buffer(MV_HIDDEN * 2u64)?; errdefer slot_q_b.close()
+    let slot_k = mv_alloc_mat(dev, MV_HIDDEN, MV_HIDDEN)?; errdefer mv_close_mat(move slot_k)
+    let slot_k_b = dev.new_buffer(MV_HIDDEN * 2u64)?; errdefer slot_k_b.close()
+    let slot_v = mv_alloc_mat(dev, MV_HIDDEN, MV_HIDDEN)?; errdefer mv_close_mat(move slot_v)
+    let slot_v_b = dev.new_buffer(MV_HIDDEN * 2u64)?; errdefer slot_v_b.close()
+    let slot_o = mv_alloc_mat(dev, MV_HIDDEN, MV_HIDDEN)?; errdefer mv_close_mat(move slot_o)
+    let slot_o_b = dev.new_buffer(MV_HIDDEN * 2u64)?; errdefer slot_o_b.close()
+    let slot_fc1 = mv_alloc_mat(dev, MV_HIDDEN, MV_INTERMEDIATE)?; errdefer mv_close_mat(move slot_fc1)
+    let slot_fc1_b = dev.new_buffer(MV_INTERMEDIATE * 2u64)?; errdefer slot_fc1_b.close()
+    let slot_fc2 = mv_alloc_mat(dev, MV_INTERMEDIATE, MV_HIDDEN)?; errdefer mv_close_mat(move slot_fc2)
+    let slot_fc2_b = dev.new_buffer(MV_HIDDEN * 2u64)?; errdefer slot_fc2_b.close()
+
+    mv_fetch_mat(mut shards, marker, slot_q, "$vt.layers.0.attn.q_proj")?
+    let ij_pos = match std.sys.Env.var("TB_MUSE_VISION_IJ_POS") {
+        .Some(v) => v != "0",
+        .None => true, // config.json use_ij_pos_encoding: true
+    }
+    let ij_rope = std.sys.Env.var("TB_MUSE_VISION_IJ_ROPE") is .Some(v) && v == "1"
+    MuseVision {
+        dev: dev.clone(), queue, shards, proj,
+        gemm_f16_pipe, pos_add_pipe, ln_pipe, scale_in_pipe, epilogue_pipe,
+        rope_pipe, attn_pipe, shuffle_pipe, inject_pipe,
+        marker, zero_bias, patch_w, pos_emb,
+        ln_pre_w, ln_pre_b, ln_post_w, ln_post_b,
+        ad_fc1, ad_fc2, vis_proj,
+        slot_n1_w, slot_n1_b, slot_n2_w, slot_n2_b,
+        slot_q, slot_q_b, slot_k, slot_k_b, slot_v, slot_v_b, slot_o, slot_o_b,
+        slot_fc1, slot_fc1_b, slot_fc2, slot_fc2_b,
+        ij_pos, ij_rope,
+    }
+}
+
+pub fn MuseVision.close(move v: MuseVision) needs { std.sys.Fs, metal.MetalSys } {
+    v.gemm_f16_pipe.close(); v.pos_add_pipe.close(); v.ln_pipe.close()
+    v.scale_in_pipe.close(); v.epilogue_pipe.close()
+    v.rope_pipe.close(); v.attn_pipe.close(); v.shuffle_pipe.close(); v.inject_pipe.close()
+    v.marker.close(); v.zero_bias.close(); v.patch_w.close(); v.pos_emb.close()
+    v.ln_pre_w.close(); v.ln_pre_b.close(); v.ln_post_w.close(); v.ln_post_b.close()
+    mv_close_mat(move v.ad_fc1); mv_close_mat(move v.ad_fc2); mv_close_mat(move v.vis_proj)
+    v.slot_n1_w.close(); v.slot_n1_b.close(); v.slot_n2_w.close(); v.slot_n2_b.close()
+    mv_close_mat(move v.slot_q); v.slot_q_b.close()
+    mv_close_mat(move v.slot_k); v.slot_k_b.close()
+    mv_close_mat(move v.slot_v); v.slot_v_b.close()
+    mv_close_mat(move v.slot_o); v.slot_o_b.close()
+    mv_close_mat(move v.slot_fc1); v.slot_fc1_b.close()
+    mv_close_mat(move v.slot_fc2); v.slot_fc2_b.close()
+    v.proj.close(); v.shards.close(); v.queue.close()
+}
+
+priv fn mv_ln(
+    v: MuseVision, enc: metal.Encoder, x: metal.Buffer, w: metal.Buffer, b: metal.Buffer, y: metal.Buffer,
+    rows: u64, dim: u64,
+) needs { metal.MetalSys } fails { metal.Error } {
+    let d: [u32; 1] = [dim.to_u32()]
+    enc.set_pipeline(v.ln_pipe)?
+    enc.set_buffer(0u64, x, 0u64)?
+    enc.set_buffer(1u64, w, 0u64)?
+    enc.set_buffer(2u64, b, 0u64)?
+    enc.set_buffer(3u64, y, 0u64)?
+    enc.set_u32s(4u64, d)?
+    enc.dispatch(rows, 1u64, 1u64, 256u64, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+}
+
+priv fn mv_proj_scaled(
+    v: MuseVision, enc: metal.Encoder, mat: MvExl3Mat, bias: metal.Buffer,
+    x: metal.Buffer, x_scaled: metal.Buffer, scales: metal.Buffer, raw_y: metal.Buffer, dst: metal.Buffer,
+    tmp_in: metal.Buffer, tmp_out: metal.Buffer, batch: u64, mode: u32,
+) needs { metal.MetalSys } fails { metal.Error } {
+    let rows = mat.mat.rows
+    let cols = mat.mat.cols
+    let dim_u: [u32; 1] = [rows.to_u32()]
+    enc.set_pipeline(v.scale_in_pipe)?
+    enc.set_buffer(0u64, x, 0u64)?
+    enc.set_buffer(1u64, x_scaled, 0u64)?
+    enc.set_buffer(2u64, scales, 0u64)?
+    enc.set_u32s(3u64, dim_u)?
+    enc.dispatch(batch, 1u64, 1u64, 256u64, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+
+    v.proj.project_batch(enc, mat.mat, mat.trellis, mat.suh, mat.svh, x_scaled, raw_y, tmp_in, tmp_out, batch)?
+
+    let cfg: [u32; 4] = [batch.to_u32(), cols.to_u32(), mode, 0u32]
+    enc.set_pipeline(v.epilogue_pipe)?
+    enc.set_buffer(0u64, raw_y, 0u64)?
+    enc.set_buffer(1u64, scales, 0u64)?
+    enc.set_buffer(2u64, bias, 0u64)?
+    enc.set_buffer(3u64, dst, 0u64)?
+    enc.set_u32s(4u64, cfg)?
+    enc.dispatch((cols + 255u64) / 256u64, batch, 1u64, 256u64, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+}
+
+priv fn mv_stream_layer(mut v: MuseVision, li: u64) needs { std.sys.Fs, metal.MetalSys } fails { metal.Error } {
+    let lp = "model.vision_tower.layers.$li"
+    v.shards.copy_into("$lp.norm1.weight", v.slot_n1_w)?
+    v.shards.copy_into("$lp.norm1.bias", v.slot_n1_b)?
+    v.shards.copy_into("$lp.norm2.weight", v.slot_n2_w)?
+    v.shards.copy_into("$lp.norm2.bias", v.slot_n2_b)?
+    mv_fetch_mat(mut v.shards, v.marker, v.slot_q, "$lp.attn.q_proj")?
+    v.shards.copy_into("$lp.attn.q_proj.bias", v.slot_q_b)?
+    mv_fetch_mat(mut v.shards, v.marker, v.slot_k, "$lp.attn.k_proj")?
+    v.shards.copy_into("$lp.attn.k_proj.bias", v.slot_k_b)?
+    mv_fetch_mat(mut v.shards, v.marker, v.slot_v, "$lp.attn.v_proj")?
+    v.shards.copy_into("$lp.attn.v_proj.bias", v.slot_v_b)?
+    mv_fetch_mat(mut v.shards, v.marker, v.slot_o, "$lp.attn.proj")?
+    v.shards.copy_into("$lp.attn.proj.bias", v.slot_o_b)?
+    mv_fetch_mat(mut v.shards, v.marker, v.slot_fc1, "$lp.mlp.fc1")?
+    v.shards.copy_into("$lp.mlp.fc1.bias", v.slot_fc1_b)?
+    mv_fetch_mat(mut v.shards, v.marker, v.slot_fc2, "$lp.mlp.fc2")?
+    v.shards.copy_into("$lp.mlp.fc2.bias", v.slot_fc2_b)?
+}
+
+/// Encode one prepared image into `[h_m * w_m, 6656]` FP32 language-model rows.
+pub fn MuseVision.encode(mut v: MuseVision, img: MusePreparedImage) -> Vec<f32> needs { std.sys.Fs, metal.MetalSys } fails { metal.Error } {
+    let n = img.height * img.width
+    let n_out = img.token_count()
+    let patch_buf = v.dev.new_buffer(n * MV_PATCH_DIM * 4u64)?; defer patch_buf.close()
+    patch_buf.write_f32(0u64, img.patches.view_of())?
+
+    let (taps, weights) = mv_position_taps(img.height, img.width, v.ij_pos)
+    let taps_buf = v.dev.new_buffer(taps.len() * 4u64)?; defer taps_buf.close()
+    let weights_buf = v.dev.new_buffer(weights.len() * 4u64)?; defer weights_buf.close()
+    let tb = std.bytes.Bytes.with_capacity(taps.len() * 4u64)
+    for tv in taps { tb.push_u32_le(tv) }
+    taps_buf.write(0u64, tb.view_of())?
+    weights_buf.write_f32(0u64, weights.view_of())?
+
+    let angles = mv_vision_angles(img.height, img.width, v.ij_rope)
+    let angles_buf = v.dev.new_buffer(angles.len() * 4u64)?; defer angles_buf.close()
+    angles_buf.write_f32(0u64, angles.view_of())?
+
+    let x_buf = v.dev.new_buffer(n * MV_HIDDEN * 4u64)?; defer x_buf.close()
+    let norm_buf = v.dev.new_buffer(n * MV_HIDDEN * 4u64)?; defer norm_buf.close()
+    let q_buf = v.dev.new_buffer(n * MV_HIDDEN * 4u64)?; defer q_buf.close()
+    let k_buf = v.dev.new_buffer(n * MV_HIDDEN * 4u64)?; defer k_buf.close()
+    let v_buf = v.dev.new_buffer(n * MV_HIDDEN * 4u64)?; defer v_buf.close()
+    let attn_buf = v.dev.new_buffer(n * MV_HIDDEN * 4u64)?; defer attn_buf.close()
+    let raw_buf = v.dev.new_buffer(n * MV_INTERMEDIATE * 4u64)?; defer raw_buf.close()
+    let mlp_buf = v.dev.new_buffer(n * MV_INTERMEDIATE * 4u64)?; defer mlp_buf.close()
+    let x_scaled = v.dev.new_buffer(n * MV_INTERMEDIATE * 4u64)?; defer x_scaled.close()
+    let scales_buf = v.dev.new_buffer(n * 4u64)?; defer scales_buf.close()
+    let tmp_in = v.dev.new_buffer(n * MV_INTERMEDIATE * 2u64)?; defer tmp_in.close()
+    let tmp_out = v.dev.new_buffer(n * MV_INTERMEDIATE * 4u64)?; defer tmp_out.close()
+
+    // Patch embedding + bilinear 32x32 pos_emb + ln_pre
+    {
+        let cb = v.queue.new_command_buffer()?; defer cb.close()
+        let enc = cb.compute_encoder()?; defer enc.close()
+        let gcfg: [u32; 4] = [n.to_u32(), MV_PATCH_DIM.to_u32(), MV_HIDDEN.to_u32(), 0u32]
+        enc.set_pipeline(v.gemm_f16_pipe)?
+        enc.set_buffer(0u64, patch_buf, 0u64)?
+        enc.set_buffer(1u64, v.patch_w, 0u64)?
+        enc.set_buffer(2u64, norm_buf, 0u64)?
+        enc.set_u32s(3u64, gcfg)?
+        enc.dispatch((MV_HIDDEN + 31u64) / 32u64, (n + 31u64) / 32u64, 1u64, 128u64, 1u64, 1u64)?
+        enc.memory_barrier(.Buffers)?
+
+        let pcfg: [u32; 2] = [n.to_u32(), MV_HIDDEN.to_u32()]
+        enc.set_pipeline(v.pos_add_pipe)?
+        enc.set_buffer(0u64, norm_buf, 0u64)?
+        enc.set_buffer(1u64, v.pos_emb, 0u64)?
+        enc.set_buffer(2u64, taps_buf, 0u64)?
+        enc.set_buffer(3u64, weights_buf, 0u64)?
+        enc.set_u32s(4u64, pcfg)?
+        enc.dispatch((MV_HIDDEN + 15u64) / 16u64, (n + 15u64) / 16u64, 1u64, 16u64, 16u64, 1u64)?
+        enc.memory_barrier(.Buffers)?
+
+        mv_ln(v, enc, norm_buf, v.ln_pre_w, v.ln_pre_b, x_buf, n, MV_HIDDEN)?
+        enc.end()?
+        cb.commit()?
+        cb.wait()?
+    }
+
+    let rcfg: [u32; 3] = [n.to_u32(), MV_HEADS.to_u32(), MV_HEAD_DIM.to_u32()]
+    let acfg: [u32; 4] = [n.to_u32(), MV_HEADS.to_u32(), img.height.to_u32(), img.width.to_u32()]
+    for li in 0..MV_DEPTH {
+        mv_stream_layer(mut v, li)?
+        let is_global: [u32; 1] = [if li == MV_DEPTH - 1u64 || (li + 1u64) % 4u64 == 0u64 { 1u32 } else { 0u32 }]
+        let cb = v.queue.new_command_buffer()?; defer cb.close()
+        let enc = cb.compute_encoder()?; defer enc.close()
+        mv_ln(v, enc, x_buf, v.slot_n1_w, v.slot_n1_b, norm_buf, n, MV_HIDDEN)?
+        mv_proj_scaled(v, enc, v.slot_q, v.slot_q_b, norm_buf, x_scaled, scales_buf, raw_buf, q_buf, tmp_in, tmp_out, n, 0u32)?
+        mv_proj_scaled(v, enc, v.slot_k, v.slot_k_b, norm_buf, x_scaled, scales_buf, raw_buf, k_buf, tmp_in, tmp_out, n, 0u32)?
+        mv_proj_scaled(v, enc, v.slot_v, v.slot_v_b, norm_buf, x_scaled, scales_buf, raw_buf, v_buf, tmp_in, tmp_out, n, 0u32)?
+
+        enc.set_pipeline(v.rope_pipe)?
+        enc.set_buffer(0u64, q_buf, 0u64)?
+        enc.set_buffer(1u64, k_buf, 0u64)?
+        enc.set_buffer(2u64, angles_buf, 0u64)?
+        enc.set_u32s(3u64, rcfg)?
+        enc.dispatch(n, MV_HEADS, 1u64, MV_HEAD_DIM / 2u64, 1u64, 1u64)?
+        enc.memory_barrier(.Buffers)?
+
+        enc.set_pipeline(v.attn_pipe)?
+        enc.set_buffer(0u64, q_buf, 0u64)?
+        enc.set_buffer(1u64, k_buf, 0u64)?
+        enc.set_buffer(2u64, v_buf, 0u64)?
+        enc.set_buffer(3u64, attn_buf, 0u64)?
+        enc.set_u32s(4u64, acfg)?
+        enc.set_u32s(5u64, is_global)?
+        enc.dispatch(n, MV_HEADS, 1u64, 32u64, 1u64, 1u64)?
+        enc.memory_barrier(.Buffers)?
+
+        mv_proj_scaled(v, enc, v.slot_o, v.slot_o_b, attn_buf, x_scaled, scales_buf, raw_buf, x_buf, tmp_in, tmp_out, n, 1u32)?
+        mv_ln(v, enc, x_buf, v.slot_n2_w, v.slot_n2_b, norm_buf, n, MV_HIDDEN)?
+        mv_proj_scaled(v, enc, v.slot_fc1, v.slot_fc1_b, norm_buf, x_scaled, scales_buf, raw_buf, mlp_buf, tmp_in, tmp_out, n, 2u32)?
+        mv_proj_scaled(v, enc, v.slot_fc2, v.slot_fc2_b, mlp_buf, x_scaled, scales_buf, raw_buf, x_buf, tmp_in, tmp_out, n, 1u32)?
+        enc.end()?
+        cb.commit()?
+        cb.wait()?
+    }
+
+    // ln_post -> channel-major 2x2 pixel-shuffle -> adapter fc1 -> gelu -> fc2 -> gelu -> vision_projection
+    let shuf_buf = v.dev.new_buffer(n_out * MV_MERGED_DIM * 4u64)?; defer shuf_buf.close()
+    let a1_buf = v.dev.new_buffer(n_out * MV_ADAPTER_DIM * 4u64)?; defer a1_buf.close()
+    let a2_buf = v.dev.new_buffer(n_out * MV_ADAPTER_DIM * 4u64)?; defer a2_buf.close()
+    let out_buf = v.dev.new_buffer(n_out * MV_OUT_DIM * 4u64)?; defer out_buf.close()
+    let p_raw = v.dev.new_buffer(n_out * MV_OUT_DIM * 4u64)?; defer p_raw.close()
+    let p_tmp_in = v.dev.new_buffer(n_out * MV_MERGED_DIM * 2u64)?; defer p_tmp_in.close()
+    let p_tmp_out = v.dev.new_buffer(n_out * MV_OUT_DIM * 4u64)?; defer p_tmp_out.close()
+    {
+        let cb = v.queue.new_command_buffer()?; defer cb.close()
+        let enc = cb.compute_encoder()?; defer enc.close()
+        mv_ln(v, enc, x_buf, v.ln_post_w, v.ln_post_b, norm_buf, n, MV_HIDDEN)?
+        let scfg: [u32; 4] = [img.height.to_u32(), img.width.to_u32(), MV_HIDDEN.to_u32(), 0u32]
+        enc.set_pipeline(v.shuffle_pipe)?
+        enc.set_buffer(0u64, norm_buf, 0u64)?
+        enc.set_buffer(1u64, shuf_buf, 0u64)?
+        enc.set_u32s(2u64, scfg)?
+        enc.dispatch((MV_HIDDEN + 255u64) / 256u64, n_out, 1u64, 256u64, 1u64, 1u64)?
+        enc.memory_barrier(.Buffers)?
+
+        mv_proj_scaled(v, enc, v.ad_fc1, v.zero_bias, shuf_buf, x_scaled, scales_buf, p_raw, a1_buf, p_tmp_in, p_tmp_out, n_out, 4u32)?
+        mv_proj_scaled(v, enc, v.ad_fc2, v.zero_bias, a1_buf, x_scaled, scales_buf, p_raw, a2_buf, p_tmp_in, p_tmp_out, n_out, 4u32)?
+        mv_proj_scaled(v, enc, v.vis_proj, v.zero_bias, a2_buf, x_scaled, scales_buf, p_raw, out_buf, p_tmp_in, p_tmp_out, n_out, 3u32)?
+        enc.end()?
+        cb.commit()?
+        cb.wait()?
+    }
+
+    let out = Vec.filled<f32>(n_out * MV_OUT_DIM, 0.0f32)
+    let dst = out.slice_mut(0u64, n_out * MV_OUT_DIM)
+    out_buf.read_f32(0u64, mut dst)?
+    out
+}
+
+pub fn mv_inject_chunk(
+    dev: metal.Device,
+    enc: metal.Encoder,
+    pipe: metal.Pipeline,
+    img_rows: metal.Buffer,
+    state: metal.Buffer,
+    vis_pos: [u64],
+    local_start: u64,
+    t: u64,
+) -> Option<(metal.Buffer, metal.Buffer)> needs { metal.MetalSys } fails { metal.Error } {
+    let chunk_end = local_start + t
+    let dst_bytes = std.bytes.Bytes.new()
+    let src_bytes = std.bytes.Bytes.new()
+    let count = 0u64
+    for k in 0..vis_pos.len() {
+        let p = vis_pos[k]
+        if p >= local_start && p < chunk_end {
+            dst_bytes.push_u32_le((p - local_start).to_u32())
+            src_bytes.push_u32_le(k.to_u32())
+            count += 1u64
+        }
+    }
+    if count == 0u64 { return .None }
+    let dst_buf = dev.new_buffer(count * 4u64)?
+    let src_buf = dev.new_buffer(count * 4u64)?
+    dst_buf.write(0u64, dst_bytes.view_of())?
+    src_buf.write(0u64, src_bytes.view_of())?
+    let h: [u32; 1] = [MV_OUT_DIM.to_u32()]
+    enc.set_pipeline(pipe)?
+    enc.set_buffer(0u64, img_rows, 0u64)?
+    enc.set_buffer(1u64, state, 0u64)?
+    enc.set_buffer(2u64, dst_buf, 0u64)?
+    enc.set_buffer(3u64, src_buf, 0u64)?
+    enc.set_u32s(4u64, h)?
+    enc.dispatch(count, 1u64, 1u64, 256u64, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+    .Some((dst_buf, src_buf))
+}

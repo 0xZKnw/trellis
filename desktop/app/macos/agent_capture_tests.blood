@@ -1,0 +1,135 @@
+namespace trellis
+
+test "Agent extensions require one explicit screenshot approval even in automatic mode" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("trellis_capture_route")?
+        defer td.close_quiet()
+        let root = std.path.resolve(td.path())?
+        std.sys.write_text("$root/index.html", "<p>Example</p>")?
+        std.sys.Fs.symlink("$root/index.html", "$root/link.html")?
+        let s = App {
+            prefs: Prefs { model: "/local" }
+            project: root.clone()
+            projects: [root.clone()]
+            model_family: MODEL_FAMILY_QWEN4
+            draft: "Vérifie la page"
+            images_supported: true
+        }
+        let t = Transport {}
+        let cmds = ui.Cmds.new<Msg>()
+        assert start_turn(mut s, false)
+        let answer = r#"[TOOL_CALLS]screenshot[ARGS]{"path":"index.html","steps":[{"press":"Enter"},{"snapshot":"done"}]}"#
+        let .Some(calls) = agent_parse_answer(answer) else { assert false; return }
+        assert calls.len() == 1u64
+        assert !driver_validate_calls(s, [calls[0].clone(), calls[0].clone()]).is_empty()
+        for family in [MODEL_FAMILY_QWEN4, MODEL_FAMILY_NANO, MODEL_FAMILY_MUSE] {
+            s.model_family = family.clone()
+            assert agent_request_prompt(s, "").contains("screenshot")
+        }
+        s.images_supported = false
+        assert !driver_validate_calls(s, calls).is_empty() && !agent_capture_available(s)
+        s.images_supported = true
+        for path in ["../other.html", "/other/page.html", "link.html", "index.txt", ".hidden.html"] {
+            let call = AgentProtoCall { name: "screenshot", args: [("path", path.clone())] }
+            assert agent_capture_request(s, call) is .None
+        }
+        s.tasks[0].turns[1].content = answer.clone()
+        handle_complete(mut s)
+        assert agent_screenshot_pending(s) && !driver_pending_auto_approve(s)
+        assert s.tasks[0].turns[1].tools.len() == 1u64 && s.tasks[0].turns[1].tools[0].name == "screenshot"
+        assert s.tasks[0].turns[1].tools[0].detail == "index.html" && s.tasks[0].turns[1].tools[0].status == "running"
+        update(mut s, mut t, .Approve { request: "stale" }, mut cmds)
+        assert s.capture.request.is_empty()
+        update(mut s, mut t, .Approve { request: s.request_id.clone() }, mut cmds)
+        assert s.capture.request.contains("index.html") && s.capture.request.contains("Enter")
+        assert capture_is_current(s) && !s.capture.launched && s.pending_call.is_empty()
+        // Do not open WebKit. Inject the native service's bounded JSON response.
+        let (report, ok) = capture_attach_result(mut s, r#"{"images":["AA==","AQ=="],"report":"<tag>"}"#)
+        assert ok && report.contains("&lt;tag&gt;") && s.last_turn_images.len() == 2u64
+        assert request_line(s, "raw").contains("data:image/png;base64,AA==")
+        assert s.tasks[0].turns[0].images.is_empty()
+        let (invalid, valid) = capture_attach_result(mut s, r#"{"images":["bad"]}"#)
+        assert !valid && invalid.contains("Invalid") && s.last_turn_images.len() == 2u64
+        update(mut s, mut t, .Stop, mut cmds)
+        assert !capture_is_current(s)
+        assert s.tasks[0].turns[1].tools[0].status == "interrupted"
+    }
+}
+
+test "Agent extensions expose selected skill metadata and read safe resources only on demand" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("trellis_skills_select")?
+        defer td.close_quiet()
+        let root = std.path.resolve(td.path())?
+        std.sys.Fs.make_dir_all("$root/abc/refs")?
+        std.sys.Fs.make_dir_all("$root/private")?
+        std.sys.Fs.make_dir_all("$root/other")?
+        std.sys.write_text("$root/private/SKILL.md", "---\nname: disabled\ndisable-model-invocation: true\n---\nprivate")?
+        std.sys.write_text("$root/other/SKILL.md", "unselected")?
+        std.sys.write_text("$root/abc/SKILL.md", "---\nname: demo\ndescription: useful\n---\nmanual")?
+        std.sys.write_text("$root/abc/refs/page.md", "<example>")?
+        std.sys.Fs.symlink("$root/private", "$root/abc/escape")?
+        let s = App { project: root.clone(), projects: [root.clone()], skills_enabled: ["demo"] }
+        s.skills_found = skills_discover_in(root)
+        assert s.skills_found.len() == 2u64
+        mac_rebuild_skills_block(mut s)
+        assert s.skills_prompt_block.contains("useful") && !s.skills_prompt_block.contains("manual")
+        assert !s.skills_prompt_block.contains("other") && !s.skills_prompt_block.contains("private")
+        assert agent_prompt(s, "").contains("read_skill")
+        let manual = AgentProtoCall { name: "read_skill", args: [("name", "demo")] }
+        assert skill_tool_result(s, manual) is .Some(doc) && doc.contains("manual")
+        let resource = manual.clone()
+        resource.args.push(("path", "refs/page.md"))
+        assert skill_tool_result(s, resource) is .Some(body) && body.contains("&lt;example&gt;")
+        assert skills_read_resource("$root/abc", "escape/SKILL.md") is .None
+        s.skills_enabled.clear()
+        assert skill_tool_result(s, manual) is .None
+    }
+}
+
+test "Preview revocation closes only the waiting turn before launch or at delivery" {
+    provide { MacSys, std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("trellis_capture_revoked")?
+        defer td.close_quiet()
+        let root = std.path.resolve(td.path())?
+        std.sys.write_text("$root/index.html", "<p>Example</p>")?
+        let call = att_call("screenshot", [("path", "index.html")])
+        for completed in [false, true] {
+            for mode in ["stale", "stopped", "readonly", "revoked"] {
+                let s = tool_fixture(root, call)
+                s.images_supported = true
+                s.model_family = MODEL_FAMILY_QWEN4
+                s.ready = true
+                let t = Transport {}
+                handle_complete(mut s)
+                approve_call(mut s, mut t)
+                assert capture_is_current(s) && !s.capture.launched
+                if mode == "stale" { next_request(mut s) }
+                if mode == "stopped" { stop_turn(mut s, mut t) }
+                if mode == "readonly" { save_error(mut s, "Stockage : indisponible.") }
+                if mode == "revoked" { s.projects.clear() }
+                // Neither branch calls WebKit. Reject even an otherwise valid reply.
+                assert !capture_is_current(s)
+                if completed {
+                    s.capture.result = r#"{"images":["AA=="]}"#
+                    driver_capture_finish(mut s, mut t)
+                } else {
+                    mac_capture_pump(mut s)
+                }
+                assert s.capture.request.is_empty() && s.last_turn_images.is_empty() && s.transcript.is_empty()
+                let turn = s.tasks[0].turns[1]
+                if mode == "stale" {
+                    assert s.busy && s.request_id == "turn-1" && turn.was_streaming && s.error.is_empty()
+                } else {
+                    assert !s.busy && !s.submitted && s.request_id.is_empty() && !turn.was_streaming
+                    if mode == "stopped" {
+                        assert turn.interrupted && turn.tools[0].status == "interrupted" && s.error.is_empty()
+                    } else {
+                        assert turn.tools[0].status == "error" && !s.error.is_empty()
+                        if mode == "readonly" { assert s.error == "Stockage : indisponible." }
+                    }
+                }
+            }
+        }
+    }
+}

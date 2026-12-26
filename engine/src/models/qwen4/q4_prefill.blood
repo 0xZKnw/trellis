@@ -1,0 +1,1247 @@
+/// Batched Qwen4/Cyber-Frost prefill: exact per-token reproduction of
+/// Q4Model.step for chunks of up to 128 prompt tokens.
+///
+/// merge-v11: every Q4Batch activation/scratch buffer and the routed pair
+/// list capacity are sized for Q4PF_MAX_T=128 (Q4PF_PAIRS=1024). The chunk
+/// threshold defaults to 128 and can be lowered with TB_QWEN_PF_CHUNK_MAX
+/// (1..128). With the merged mpp-m128 + mpp-m72 overlays, Q4Batch.new_qwen
+/// loads the legacy K=5 buckets m16/m32/m64 (batch 1..64) plus m72
+/// (65..72, BM=24 x R3S2), m96 (73..96) and m128 (97..128); when those
+/// extended pipelines are unavailable it compiles the bit-exact SIMT
+/// MoeProjectionBatch K=5 fallback (1..128).
+namespace lfm3
+
+const QWEN_PF_STRIDE: u64 = 801804u64
+const QWEN_PF_DOWN_SUH: u64 = 0u64
+const QWEN_PF_DOWN_SVH: u64 = 1024u64
+const QWEN_PF_DOWN_TRELLIS: u64 = 5124u64
+const QWEN_PF_GATE_SUH: u64 = 267268u64
+const QWEN_PF_GATE_SVH: u64 = 271364u64
+const QWEN_PF_GATE_TRELLIS: u64 = 272392u64
+const QWEN_PF_UP_SUH: u64 = 534536u64
+const QWEN_PF_UP_SVH: u64 = 538632u64
+const QWEN_PF_UP_TRELLIS: u64 = 539660u64
+pub const Q4PF_MAX_T: u64 = 128u64
+pub const Q4PF_PAIRS: u64 = Q4PF_MAX_T * 8u64
+
+/// Projection dispatch result codes for [q4pf_projection_route].
+pub const Q4PF_ROUTE_FAIL: u64 = 0u64
+pub const Q4PF_ROUTE_MPP: u64 = 1u64
+pub const Q4PF_ROUTE_SIMT: u64 = 2u64
+
+/// True when token is a valid Qwen4 vocabulary id for prefill.
+pub fn q4_prefill_token_ok(token: u32) -> bool {
+    token < Q4MD_VOCAB.to_u32()
+}
+
+/// True when total tokens fit from pos without u64 overflow.
+pub fn q4_prefill_capacity_ok(pos: u64, capacity: u64, total: u64) -> bool {
+    if pos > capacity {
+        return false
+    }
+    if total > capacity - pos {
+        return false
+    }
+    true
+}
+
+/// Number of tokens encoded in the next prefill chunk (1..=Q4PF_MAX_T),
+/// using the default maximum of 128 tokens.
+pub fn q4_prefill_chunk_len(remaining: u64) -> u64 {
+    q4_prefill_chunk_len_max(remaining, Q4PF_MAX_T)
+}
+
+/// Number of tokens encoded in the next prefill chunk with an explicit chunk
+/// threshold limit (0 or >128 clamps to Q4PF_MAX_T). A 69-token prompt yields
+/// a single 69-token chunk under the default limit.
+pub fn q4_prefill_chunk_len_max(remaining: u64, limit: u64) -> u64 {
+    if remaining == 0u64 { return 0u64 }
+    let cap = if limit == 0u64 || limit > Q4PF_MAX_T { Q4PF_MAX_T } else { limit }
+    if remaining > cap { cap } else { remaining }
+}
+
+/// Parse TB_QWEN_PF_CHUNK_MAX into a safe chunk threshold in 1..=128.
+/// Unset, empty, malformed or zero values keep the 128 default; values above
+/// 128 clamp to 128.
+pub fn q4_prefill_chunk_limit_parse(raw: Option<str>) -> u64 {
+    match raw {
+        .None => Q4PF_MAX_T,
+        .Some(text) => {
+            let parsed = std.num.parse_u64(text.trim()) ?? 0u64
+            if parsed == 0u64 {
+                Q4PF_MAX_T
+            } else if parsed >= Q4PF_MAX_T {
+                Q4PF_MAX_T
+            } else {
+                parsed
+            }
+        }
+    }
+}
+
+/// Padded M bucket selected for a Q4 prefill projection batch given which
+/// extended Mul1Mpp pipelines are loaded: legacy m16/m32/m64 for 1..64,
+/// m72 for 65..72 when m72 is loaded, m96 for 73..96 (and 65..72 when m72 is
+/// absent) when m96 is loaded, m128 for 97..128 when m128 is loaded (m128
+/// also covers any 65..96 if m72/m96 are absent). 0 means unsupported.
+pub fn q4pf_mpp_bucket(batch: u64, has_m72: bool, has_m96: bool, has_m128: bool) -> u64 {
+    exl3.mul1_mpp_plan_pad_ext(batch, has_m72, has_m96, has_m128)
+}
+
+/// True when an MPP instance with the given extended bucket flags can
+/// dispatch this batch (1..=Q4PF_MAX_T).
+pub fn q4pf_mpp_instance_ok(has_m72: bool, has_m96: bool, has_m128: bool, batch: u64) -> bool {
+    batch >= 1u64 && batch <= Q4PF_MAX_T && q4pf_mpp_bucket(batch, has_m72, has_m96, has_m128) != 0u64
+}
+
+/// Pref-aware extended bucket plan (TB_QWEN_MUL1_EXT_BUCKET): delegates to
+/// exl3.mul1_mpp_ext_bucket_pad_pref (m72/m72s4, altA m80, altB m80b, m96,
+/// m128). The native helpers above stay unchanged for default callers.
+pub fn q4pf_mpp_bucket_pref(
+    batch: u64,
+    has_m72: bool,
+    has_m72s4: bool,
+    has_m80: bool,
+    has_m80b: bool,
+    has_m96: bool,
+    has_m128: bool,
+    pref: u64,
+) -> u64 {
+    if batch >= 1u64 && batch <= 64u64 {
+        return exl3.mul1_mpp_pad(batch)
+    }
+    exl3.mul1_mpp_ext_bucket_pad_pref(
+        batch, has_m72, has_m72s4, has_m80, has_m80b, has_m96, has_m128, pref,
+    )
+}
+
+pub fn q4pf_mpp_instance_ok_pref(
+    has_m72: bool,
+    has_m72s4: bool,
+    has_m80: bool,
+    has_m80b: bool,
+    has_m96: bool,
+    has_m128: bool,
+    pref: u64,
+    batch: u64,
+) -> bool {
+    batch >= 1u64 && batch <= Q4PF_MAX_T
+        && q4pf_mpp_bucket_pref(
+            batch, has_m72, has_m72s4, has_m80, has_m80b, has_m96, has_m128, pref,
+        ) != 0u64
+}
+
+/// True when the loaded extended pipelines cover every batch 65..128 under
+/// the selected preference (so the SIMT MoeProjectionBatch fallback is not
+/// needed and 1..128 stays on MPP).
+pub fn q4pf_mpp_full_coverage(
+    has_m72: bool,
+    has_m72s4: bool,
+    has_m80: bool,
+    has_m80b: bool,
+    has_m96: bool,
+    has_m128: bool,
+    pref: u64,
+) -> bool {
+    let batch = 65u64
+    while batch <= Q4PF_MAX_T {
+        if q4pf_mpp_bucket_pref(
+            batch, has_m72, has_m72s4, has_m80, has_m80b, has_m96, has_m128, pref,
+        ) == 0u64 {
+            return false
+        }
+        batch += 1u64
+    }
+    true
+}
+
+/// Capability probe for MPP Mul1 projection batches with the merged mpp-m128
+/// + mpp-m72 overlays: legacy m16/m32/m64 cover 1..64 and extended
+/// m72/m96/m128 cover 65..128 (m72 for 65..72, m96 for 73..96, m128 for
+/// 97..128). Actual per-instance routing additionally requires
+/// q4pf_mpp_instance_ok(acc.supports_m72(), acc.supports_m96(),
+/// acc.supports_m128(), batch) so a v10-only fallback instance (1..64) never
+/// claims 65..128.
+pub fn q4pf_mpp_batch_ok(batch: u64) -> bool {
+    q4pf_mpp_instance_ok(true, true, true, batch)
+}
+
+/// Pure projection routing decision: MPP when its kernels cover the batch
+/// (mpp_rate_ok already folds rate support and per-instance bucket coverage),
+/// otherwise the bit-exact SIMT MoeProjectionBatch instance when compiled,
+/// otherwise fail clearly. A batch above 64 without extended MPP buckets
+/// needs a compiled SIMT fallback; batch 0 / >128 always fail.
+pub fn q4pf_projection_route(batch: u64, mpp_rate_ok: bool, simt_rate_ok: bool) -> u64 {
+    if batch == 0u64 || batch > Q4PF_MAX_T {
+        return Q4PF_ROUTE_FAIL
+    }
+    if mpp_rate_ok && q4pf_mpp_batch_ok(batch) {
+        return Q4PF_ROUTE_MPP
+    }
+    if simt_rate_ok {
+        return Q4PF_ROUTE_SIMT
+    }
+    Q4PF_ROUTE_FAIL
+}
+
+pub struct Q4Batch {
+    proj: MoeProjectionBatch,
+    mul1_mpp: Option<exl3.Mul1Mpp>,
+    grouped_mpp: Option<GroupedMpp>,
+    accum_write_pipe: metal.Pipeline,
+    copy_row_pipe: metal.Pipeline,
+    tokens: metal.Buffer,
+    streams: metal.Buffer,
+    mixed_attn: metal.Buffer,
+    gate_attn: metal.Buffer,
+    mixed_mlp: metal.Buffer,
+    gate_mlp: metal.Buffer,
+    branch: metal.Buffer,
+    qkv: metal.Buffer,
+    z: metal.Buffer,
+    ab_a: metal.Buffer,
+    ab_b: metal.Buffer,
+    q: metal.Buffer,
+    k: metal.Buffer,
+    v: metal.Buffer,
+    mix_y: metal.Buffer,
+    scores: metal.Buffer,
+    ids: metal.Buffer,
+    weights: metal.Buffer,
+    shared_gate: metal.Buffer,
+    e_gate: metal.Buffer,
+    e_up: metal.Buffer,
+    e_down: metal.Buffer,
+    sh_gate: metal.Buffer,
+    sh_up: metal.Buffer,
+    sh_down: metal.Buffer,
+    final_y: metal.Buffer,
+    final_last: metal.Buffer,
+    tmp_in: metal.Buffer,
+    tmp_out: metal.Buffer,
+    chunk_limit: u64,
+    ext_pref: u64,
+    vis_rows: Option<metal.Buffer>,
+    vis_spans: Vec<Q4ImageSpan>,
+    vis_inject_pipe: Option<metal.Pipeline>,
+}
+
+const Q4PF_MSL: str = """
+#include <metal_stdlib>
+using namespace metal;
+
+constant uint Q4PF_HIDDEN = 2048u;
+constant uint Q4PF_STREAMS = 4u;
+
+inline float q4pf_sigmoid(float x) {
+    return 1.0f / (1.0f + precise::exp(-x));
+}
+
+// Fused MoE accumulate + hyper-connection MLP write. Grid (T) groups of 256
+// threads; each thread owns two aligned float4 quads (8 h values) and:
+//   1. computes the weighted sum of the eight routed experts in slot order
+//      with the exact q4pf_moe_accumulate arithmetic: product = down * weight
+//      (slot 0 initialises total), then total += product for slots 1..7;
+//   2. adds shared_down * sigmoid(shared_gate[token]) (sigmoid evaluated once
+//      per token by thread 0 into threadgroup memory, same expression);
+//   3. applies the MLP write to all four streams in place with fp contract
+//      off: product = moe * gate_mlp[token, stream]; streams += product.
+// Bit-identical to q4pf_moe_accumulate -> barrier -> q4_write_batch, but
+// removes the moe_total buffer traffic (write+read) and one dispatch/barrier.
+kernel void q4pf_moe_accumulate_write(
+    device const float* down [[buffer(0)]],
+    device const float* weights [[buffer(1)]],
+    device const float* shared_gate [[buffer(2)]],
+    device const float* shared_down [[buffer(3)]],
+    device const float* gate_mlp [[buffer(4)]],
+    device float* streams [[buffer(5)]],
+    constant uint& verifying [[buffer(6)]],
+    uint token [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+#pragma clang fp contract(off)
+    threadgroup float shared_scale[1];
+    if (tid == 0u) {
+        shared_scale[0] = q4pf_sigmoid(shared_gate[token]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float scale = shared_scale[0];
+    const ulong dbase = ulong(token) * 4096ul + ulong(tid);
+    const ulong hbase = ulong(token) * 512ul + ulong(tid);
+    const ulong sbase = ulong(token) * 2048ul + ulong(tid);
+    const device float4* d4 = reinterpret_cast<device const float4*>(down);
+    const device float4* sd4 = reinterpret_cast<device const float4*>(shared_down);
+    device float4* st4 = reinterpret_cast<device float4*>(streams);
+    #pragma unroll
+    for (uint q = 0u; q < 2u; ++q) {
+        const ulong qo = ulong(q) * 256ul;
+        const float4 d0 = d4[dbase + qo];
+        float4 total = d0 * weights[token * 8u];
+        #pragma unroll
+        for (uint slot = 1u; slot < 8u; ++slot) {
+            const float4 d = d4[dbase + qo + ulong(slot) * 512ul];
+            const float4 product = d * weights[token * 8u + slot];
+            // Decode accumulates the routed slots with contraction enabled.
+            // Keep the prefill and shared-expert additions uncontracted.
+            total = verifying ? fma(d, float4(weights[token * 8u + slot]), total)
+                              : total + product;
+        }
+        const float4 sd = sd4[hbase + qo];
+        const float4 shared_product = sd * scale;
+        const float4 moe = total + shared_product;
+        #pragma unroll
+        for (uint s = 0u; s < Q4PF_STREAMS; ++s) {
+            const ulong idx = sbase + qo + ulong(s) * 512ul;
+            const float g = gate_mlp[token * 4u + s];
+            const float4 sv = st4[idx];
+            const float4 product = moe * g;
+            st4[idx] = sv + product;
+        }
+    }
+}
+
+kernel void q4pf_copy_row(device const float* src [[buffer(0)]],
+                          device float* dst [[buffer(1)]],
+                          constant uint& row [[buffer(2)]],
+                          uint block [[threadgroup_position_in_grid]],
+                          uint tid [[thread_index_in_threadgroup]]) {
+    const uint h = block * 128u + tid;
+    if (h >= Q4PF_HIDDEN) return;
+    dst[h] = src[row * Q4PF_HIDDEN + h];
+}
+"""
+
+priv fn q4pf_pipe(dev: metal.Device, lib: metal.Library, name: str) -> metal.Pipeline needs { metal.MetalSys } fails { metal.Error } {
+    let f = lib.new_function(name)?
+    defer f.close()
+    let p = dev.new_pipeline(f)?
+    if p.max_threads() < 256u64 || p.thread_execution_width() != 32u64 {
+        p.close()
+        fail metal.Error { message: "lfm3: q4_prefill pipeline $name requires 32-lane SIMD and 256 threads" }
+    }
+    p
+}
+
+pub fn Q4Batch.new(dev: metal.Device) -> Q4Batch needs { metal.MetalSys } fails { metal.Error } {
+    let opts = metal.CompileOptions.new()
+    defer opts.close()
+    opts.set_fast_math(false)
+    let lib = dev.new_library_with_options(Q4PF_MSL, opts)?
+    defer lib.close()
+    let accum_write_pipe = q4pf_pipe(dev, lib, "q4pf_moe_accumulate_write")?
+    errdefer accum_write_pipe.close()
+    let copy_row_pipe = q4pf_pipe(dev, lib, "q4pf_copy_row")?
+    errdefer copy_row_pipe.close()
+    let proj = MoeProjectionBatch.new(dev)?
+    errdefer proj.close()
+    let mul1_mpp: Option<exl3.Mul1Mpp> = exl3.Mul1Mpp.new(dev)
+    let grouped_mpp: Option<GroupedMpp> = GroupedMpp.new(dev)
+    let tokens = dev.new_buffer(Q4PF_MAX_T * 4u64)?
+    errdefer tokens.close()
+    let streams = dev.new_buffer(Q4PF_MAX_T * Q4MD_WIDTH * 4u64)?
+    errdefer streams.close()
+    let mixed_attn = dev.new_buffer(Q4PF_MAX_T * Q4MD_HIDDEN * 4u64)?
+    errdefer mixed_attn.close()
+    let gate_attn = dev.new_buffer(Q4PF_MAX_T * Q4MD_HC * 4u64)?
+    errdefer gate_attn.close()
+    let mixed_mlp = dev.new_buffer(Q4PF_MAX_T * Q4MD_HIDDEN * 4u64)?
+    errdefer mixed_mlp.close()
+    let gate_mlp = dev.new_buffer(Q4PF_MAX_T * Q4MD_HC * 4u64)?
+    errdefer gate_mlp.close()
+    let branch = dev.new_buffer(Q4PF_MAX_T * Q4MD_HIDDEN * 4u64)?
+    errdefer branch.close()
+    let qkv = dev.new_buffer(Q4PF_MAX_T * Q4MD_GDN_QKV * 4u64)?
+    errdefer qkv.close()
+    let z = dev.new_buffer(Q4PF_MAX_T * Q4MD_GDN_Z * 4u64)?
+    errdefer z.close()
+    let ab_a = dev.new_buffer(Q4PF_MAX_T * Q4MD_GDN_AB * 4u64)?
+    errdefer ab_a.close()
+    let ab_b = dev.new_buffer(Q4PF_MAX_T * Q4MD_GDN_AB * 4u64)?
+    errdefer ab_b.close()
+    let q = dev.new_buffer(Q4PF_MAX_T * Q4MD_QSA_Q * 4u64)?
+    errdefer q.close()
+    let k = dev.new_buffer(Q4PF_MAX_T * Q4MD_QSA_KV * 4u64)?
+    errdefer k.close()
+    let v = dev.new_buffer(Q4PF_MAX_T * Q4MD_QSA_KV * 4u64)?
+    errdefer v.close()
+    let mix_y = dev.new_buffer(Q4PF_MAX_T * Q4MD_QSA_OUT * 4u64)?
+    errdefer mix_y.close()
+    let scores = dev.new_buffer(Q4PF_MAX_T * Q4MD_EXPERTS * 4u64)?
+    errdefer scores.close()
+    let ids = dev.new_buffer(Q4PF_MAX_T * Q4MD_TOP * 4u64)?
+    errdefer ids.close()
+    let weights = dev.new_buffer(Q4PF_MAX_T * Q4MD_TOP * 4u64)?
+    errdefer weights.close()
+    let shared_gate = dev.new_buffer(Q4PF_MAX_T * 4u64)?
+    errdefer shared_gate.close()
+    let e_gate = dev.new_buffer(Q4PF_PAIRS * Q4MD_EXPERT_DIM * 4u64)?
+    errdefer e_gate.close()
+    let e_up = dev.new_buffer(Q4PF_PAIRS * Q4MD_EXPERT_DIM * 4u64)?
+    errdefer e_up.close()
+    let e_down = dev.new_buffer(Q4PF_PAIRS * Q4MD_HIDDEN * 4u64)?
+    errdefer e_down.close()
+    let sh_gate = dev.new_buffer(Q4PF_MAX_T * Q4MD_EXPERT_DIM * 4u64)?
+    errdefer sh_gate.close()
+    let sh_up = dev.new_buffer(Q4PF_MAX_T * Q4MD_EXPERT_DIM * 4u64)?
+    errdefer sh_up.close()
+    let sh_down = dev.new_buffer(Q4PF_MAX_T * Q4MD_HIDDEN * 4u64)?
+    errdefer sh_down.close()
+    let final_y = dev.new_buffer(Q4PF_MAX_T * Q4MD_HIDDEN * 4u64)?
+    errdefer final_y.close()
+    let final_last = dev.new_buffer(Q4MD_HIDDEN * 4u64)?
+    errdefer final_last.close()
+    let tmp_in = dev.new_buffer(Q4PF_MAX_T * 4096u64 * 2u64)?
+    errdefer tmp_in.close()
+    let tmp_out = dev.new_buffer(Q4PF_MAX_T * Q4MD_QSA_Q * 4u64)?
+    errdefer tmp_out.close()
+    Q4Batch {
+        proj, mul1_mpp, grouped_mpp, accum_write_pipe, copy_row_pipe,
+        tokens,
+        streams,
+        mixed_attn,
+        gate_attn,
+        mixed_mlp,
+        gate_mlp,
+        branch,
+        qkv,
+        z,
+        ab_a,
+        ab_b,
+        q,
+        k,
+        v,
+        mix_y,
+        scores,
+        ids,
+        weights,
+        shared_gate,
+        e_gate,
+        e_up,
+        e_down,
+        sh_gate,
+        sh_up,
+        sh_down,
+        final_y,
+        final_last,
+        tmp_in,
+        tmp_out,
+        chunk_limit: Q4PF_MAX_T,
+        ext_pref: exl3.MUL1_MPP_PREF_DEFAULT,
+        vis_rows: .None,
+        vis_spans: [],
+        vis_inject_pipe: .None,
+    }
+}
+
+/// Qwen4/Cyber selective batch set (load-opt + mpp-m128 + mpp-m72): compiles
+/// the two Q4PF kernels, Mul1Mpp.new_qwen_v11 (K=5 only: legacy m16/m32/m64
+/// for batches 1..64 plus extended m72 for 65..72, m96 for 73..96 and m128
+/// for 97..128, 8 QMV + 2 FWHT pipelines) and GroupedMpp (1 pipeline).
+/// MoeProjectionBatch stays empty when all extended buckets loaded; otherwise
+/// MoeProjectionBatch.new_qwen
+/// (bit-exact SIMT K=5, 3 pipelines, dynamic batch 1..128) is compiled so
+/// non-M5 devices or an extended-pipeline creation failure still cover every
+/// chunk up to 128 through SIMT. Q4Batch.new keeps the full 29-pipeline set
+/// for compatibility.
+pub fn Q4Batch.new_qwen(dev: metal.Device) -> Q4Batch needs { std.sys.Env, metal.MetalSys } fails { metal.Error } {
+    let opts = metal.CompileOptions.new()
+    defer opts.close()
+    opts.set_fast_math(false)
+    let lib = dev.new_library_with_options(Q4PF_MSL, opts)?
+    defer lib.close()
+    let accum_write_pipe = q4pf_pipe(dev, lib, "q4pf_moe_accumulate_write")?
+    errdefer accum_write_pipe.close()
+    let copy_row_pipe = q4pf_pipe(dev, lib, "q4pf_copy_row")?
+    errdefer copy_row_pipe.close()
+    // v11 constructor: legacy m16/m32/m64 (batch 1..64); extended batches
+    // default to the runtime-validated bit-identical altB M16xR5 m80b bucket
+    // for 65..80 (TB_QWEN_MUL1_EXT_BUCKET unset), then m96 for 81..96 and m128
+    // for 97..128. Setting the env var restores explicit 72/72s4/80/80b/96/128.
+    let ext_pref = match std.sys.Env.var("TB_QWEN_MUL1_EXT_BUCKET") {
+        .None => exl3.MUL1_MPP_PREF_M80B,
+        .Some(raw) => exl3.mul1_mpp_ext_pref_parse(.Some(raw)),
+    }
+    let mul1_mpp: Option<exl3.Mul1Mpp> = if ext_pref == exl3.MUL1_MPP_PREF_DEFAULT {
+        exl3.Mul1Mpp.new_qwen_v11(dev)
+    } else {
+        exl3.Mul1Mpp.new_qwen_v11_pref(dev, ext_pref)
+    }
+    let mpp_full = match mul1_mpp {
+        .Some(accelerator) => q4pf_mpp_full_coverage(
+            accelerator.supports_m72(), accelerator.supports_m72s4(),
+            accelerator.supports_m80(), accelerator.supports_m80b(),
+            accelerator.supports_m96(), accelerator.supports_m128(),
+            accelerator.ext_bucket_pref(),
+        ),
+        .None => false,
+    }
+    // Exact SIMT K=5 fallback (dynamic batch 1..128) whenever the full MPP
+    // bucket set is absent: non-M5, TensorOps failure or a v10-only fallback.
+    let proj = if mpp_full {
+        MoeProjectionBatch.empty()
+    } else {
+        MoeProjectionBatch.new_qwen(dev)?
+    }
+    errdefer proj.close()
+    let grouped_opt = grouped_qmv_mul1_k2_mpp_opt_enabled(std.sys.Env.var("TB_QWEN_GROUPED_OPT"))
+    let grouped_mpp: Option<GroupedMpp> = GroupedMpp.new_qwen_opt(dev, grouped_opt)
+    let tokens = dev.new_buffer(Q4PF_MAX_T * 4u64)?
+    errdefer tokens.close()
+    let streams = dev.new_buffer(Q4PF_MAX_T * Q4MD_WIDTH * 4u64)?
+    errdefer streams.close()
+    let mixed_attn = dev.new_buffer(Q4PF_MAX_T * Q4MD_HIDDEN * 4u64)?
+    errdefer mixed_attn.close()
+    let gate_attn = dev.new_buffer(Q4PF_MAX_T * Q4MD_HC * 4u64)?
+    errdefer gate_attn.close()
+    let mixed_mlp = dev.new_buffer(Q4PF_MAX_T * Q4MD_HIDDEN * 4u64)?
+    errdefer mixed_mlp.close()
+    let gate_mlp = dev.new_buffer(Q4PF_MAX_T * Q4MD_HC * 4u64)?
+    errdefer gate_mlp.close()
+    let branch = dev.new_buffer(Q4PF_MAX_T * Q4MD_HIDDEN * 4u64)?
+    errdefer branch.close()
+    let qkv = dev.new_buffer(Q4PF_MAX_T * Q4MD_GDN_QKV * 4u64)?
+    errdefer qkv.close()
+    let z = dev.new_buffer(Q4PF_MAX_T * Q4MD_GDN_Z * 4u64)?
+    errdefer z.close()
+    let ab_a = dev.new_buffer(Q4PF_MAX_T * Q4MD_GDN_AB * 4u64)?
+    errdefer ab_a.close()
+    let ab_b = dev.new_buffer(Q4PF_MAX_T * Q4MD_GDN_AB * 4u64)?
+    errdefer ab_b.close()
+    let q = dev.new_buffer(Q4PF_MAX_T * Q4MD_QSA_Q * 4u64)?
+    errdefer q.close()
+    let k = dev.new_buffer(Q4PF_MAX_T * Q4MD_QSA_KV * 4u64)?
+    errdefer k.close()
+    let v = dev.new_buffer(Q4PF_MAX_T * Q4MD_QSA_KV * 4u64)?
+    errdefer v.close()
+    let mix_y = dev.new_buffer(Q4PF_MAX_T * Q4MD_QSA_OUT * 4u64)?
+    errdefer mix_y.close()
+    let scores = dev.new_buffer(Q4PF_MAX_T * Q4MD_EXPERTS * 4u64)?
+    errdefer scores.close()
+    let ids = dev.new_buffer(Q4PF_MAX_T * Q4MD_TOP * 4u64)?
+    errdefer ids.close()
+    let weights = dev.new_buffer(Q4PF_MAX_T * Q4MD_TOP * 4u64)?
+    errdefer weights.close()
+    let shared_gate = dev.new_buffer(Q4PF_MAX_T * 4u64)?
+    errdefer shared_gate.close()
+    let e_gate = dev.new_buffer(Q4PF_PAIRS * Q4MD_EXPERT_DIM * 4u64)?
+    errdefer e_gate.close()
+    let e_up = dev.new_buffer(Q4PF_PAIRS * Q4MD_EXPERT_DIM * 4u64)?
+    errdefer e_up.close()
+    let e_down = dev.new_buffer(Q4PF_PAIRS * Q4MD_HIDDEN * 4u64)?
+    errdefer e_down.close()
+    let sh_gate = dev.new_buffer(Q4PF_MAX_T * Q4MD_EXPERT_DIM * 4u64)?
+    errdefer sh_gate.close()
+    let sh_up = dev.new_buffer(Q4PF_MAX_T * Q4MD_EXPERT_DIM * 4u64)?
+    errdefer sh_up.close()
+    let sh_down = dev.new_buffer(Q4PF_MAX_T * Q4MD_HIDDEN * 4u64)?
+    errdefer sh_down.close()
+    let final_y = dev.new_buffer(Q4PF_MAX_T * Q4MD_HIDDEN * 4u64)?
+    errdefer final_y.close()
+    let final_last = dev.new_buffer(Q4MD_HIDDEN * 4u64)?
+    errdefer final_last.close()
+    let tmp_in = dev.new_buffer(Q4PF_MAX_T * 4096u64 * 2u64)?
+    errdefer tmp_in.close()
+    let tmp_out = dev.new_buffer(Q4PF_MAX_T * Q4MD_QSA_Q * 4u64)?
+    errdefer tmp_out.close()
+    Q4Batch {
+        proj, mul1_mpp, grouped_mpp, accum_write_pipe, copy_row_pipe,
+        tokens, streams, mixed_attn, gate_attn, mixed_mlp, gate_mlp, branch,
+        qkv, z, ab_a, ab_b, q, k, v, mix_y, scores, ids, weights, shared_gate,
+        e_gate, e_up, e_down, sh_gate, sh_up, sh_down,
+        final_y, final_last, tmp_in, tmp_out,
+        chunk_limit: Q4PF_MAX_T,
+        ext_pref,
+        vis_rows: .None,
+        vis_spans: [],
+        vis_inject_pipe: .None,
+    }
+}
+
+/// Set the prefill chunk threshold (1..=Q4PF_MAX_T; 0 or larger clamps to
+/// Q4PF_MAX_T). Buffers stay sized for 128 regardless.
+pub fn Q4Batch.set_chunk_max(mut pf: Q4Batch, limit: u64) -> () {
+    pf.chunk_limit = if limit == 0u64 || limit > Q4PF_MAX_T { Q4PF_MAX_T } else { limit }
+}
+
+/// Effective prefill chunk threshold in 1..=Q4PF_MAX_T.
+pub fn Q4Batch.chunk_max_limit(pf: Q4Batch) -> u64 {
+    if pf.chunk_limit == 0u64 || pf.chunk_limit > Q4PF_MAX_T { Q4PF_MAX_T } else { pf.chunk_limit }
+}
+
+/// True when q4pf_project can encode a batch of this size for rate2 on this
+/// device: MPP handles the batch bucket (legacy 1..64 or extended 65..128
+/// when loaded), or the SIMT MoeProjectionBatch fallback was compiled.
+pub fn Q4Batch.supports_batch(pf: Q4Batch, rate2: u64, batch: u64) -> bool {
+    let mpp_rate_ok = match pf.mul1_mpp {
+        .Some(accelerator) => accelerator.supports(rate2)
+            && q4pf_mpp_instance_ok_pref(
+                accelerator.supports_m72(), accelerator.supports_m72s4(),
+                accelerator.supports_m80(), accelerator.supports_m80b(),
+                accelerator.supports_m96(), accelerator.supports_m128(),
+                accelerator.ext_bucket_pref(), batch),
+        .None => false,
+    }
+    let route = q4pf_projection_route(batch, mpp_rate_ok, pf.proj.supports(rate2))
+    route != Q4PF_ROUTE_FAIL
+}
+
+/// True when the active Mul1Mpp instance compiled a QMV pipeline for rate2.
+pub fn Q4Batch.mpp_supports(pf: Q4Batch, rate2: u64) -> bool {
+    match pf.mul1_mpp {
+        .Some(mpp) => mpp.supports(rate2),
+        .None => false,
+    }
+}
+
+/// True when the routed-expert batch fallback (SIMT qmv batch kernel) must be
+/// compiled because GroupedMpp is unavailable.
+pub fn Q4Batch.needs_simt_grouped(pf: Q4Batch) -> bool {
+    match pf.grouped_mpp {
+        .Some(_) => false,
+        .None => true,
+    }
+}
+
+pub fn Q4Batch.close(move m: Q4Batch) needs { metal.MetalSys } {
+    m.tokens.close()
+    m.streams.close()
+    m.mixed_attn.close()
+    m.gate_attn.close()
+    m.mixed_mlp.close()
+    m.gate_mlp.close()
+    m.branch.close()
+    m.qkv.close()
+    m.z.close()
+    m.ab_a.close()
+    m.ab_b.close()
+    m.q.close()
+    m.k.close()
+    m.v.close()
+    m.mix_y.close()
+    m.scores.close()
+    m.ids.close()
+    m.weights.close()
+    m.shared_gate.close()
+    m.e_gate.close()
+    m.e_up.close()
+    m.e_down.close()
+    m.sh_gate.close()
+    m.sh_up.close()
+    m.sh_down.close()
+    m.final_y.close()
+    m.final_last.close()
+    m.tmp_in.close()
+    m.tmp_out.close()
+    m.copy_row_pipe.close()
+    m.accum_write_pipe.close()
+    match move m.mul1_mpp {
+        .Some(accelerator) => accelerator.close(),
+        .None => {}
+    }
+    match move m.grouped_mpp {
+        .Some(accelerator) => accelerator.close(),
+        .None => {}
+    }
+    m.proj.close()
+}
+
+priv fn q4pf_project(
+    b: MoeBank, pf: Q4Batch, enc: metal.Encoder, key: str,
+    x: metal.Buffer, y: metal.Buffer, batch: u64,
+    proj: MoeProjectionBatch, mode: Q4BatchMode,
+) needs { metal.MetalSys } fails { metal.Error } {
+    let m = b.weights.matrix(key)?
+    let rate = m.rate2
+    if batch == 0u64 || batch > Q4PF_MAX_T {
+        fail metal.Error { message: "lfm3: Q4 prefill projection batch $batch must be in 1..=128" }
+    }
+    // A tensor-core tile and one-token decode use different dot products.
+    // Reuse the verifier's SIMT pipelines and the batch scratch allocations.
+    let mpp_rate_ok = match pf.mul1_mpp {
+        .Some(accelerator) => accelerator.supports(rate)
+            && q4pf_mpp_instance_ok_pref(
+                accelerator.supports_m72(), accelerator.supports_m72s4(),
+                accelerator.supports_m80(), accelerator.supports_m80b(),
+                accelerator.supports_m96(), accelerator.supports_m128(),
+                accelerator.ext_bucket_pref(), batch),
+        .None => false,
+    }
+    let route = q4pf_projection_route(batch, mode == .Prefill && mpp_rate_ok, proj.supports(rate))
+    if route == Q4PF_ROUTE_MPP {
+        let accelerator = match pf.mul1_mpp {
+            .Some(v) => v,
+            .None => fail metal.Error { message: "lfm3: Q4 prefill unreachable MPP route without instance" },
+        }
+        accelerator.project_batch(enc, m,
+            b.get("$key.trellis")?, b.get("$key.suh")?, b.get("$key.svh")?,
+            x, y, pf.tmp_in, pf.tmp_out, batch)?
+        return
+    }
+    if route == Q4PF_ROUTE_SIMT {
+        proj.project_batch(enc, m,
+            b.get("$key.trellis")?, b.get("$key.suh")?, b.get("$key.svh")?,
+            x, y, pf.tmp_in, pf.tmp_out, batch)?
+        return
+    }
+    if batch > 64u64 {
+        fail metal.Error { message: "lfm3: Q4 prefill projection batch $batch has no loaded MPP 65..128 bucket and no SIMT fallback; use TB_QWEN_PF_CHUNK_MAX<=64" }
+    }
+    fail metal.Error { message: "lfm3: Q4 prefill projection rate2 $rate not compiled for batch $batch" }
+}
+
+priv fn q4pf_project_indexer(
+    b: MoeBank, pf: Q4Batch, enc: metal.Encoder, key: str,
+    x: metal.Buffer, y: metal.Buffer, batch: u64, proj: MoeProjectionBatch,
+) needs { metal.MetalSys } fails { metal.Error } {
+    let m = b.weights.matrix(key)?
+    if batch == 0u64 || batch > Q4PF_MAX_T {
+        fail metal.Error { message: "lfm3: Q4 prefill indexer projection batch $batch must be in 1..=128" }
+    }
+    // Indexer index_qk_proj is EXL3 Mul1 rate2 12 (K=6); the Qwen K=5-only
+    // MPP/SIMT prefill subset does not compile rate2 12, so long prefill uses
+    // the full SIMT MoeProjectionBatch instance carried by QwenLong.
+    proj.project_batch(enc, m,
+        b.get("$key.trellis")?, b.get("$key.suh")?, b.get("$key.svh")?,
+        x, y, pf.tmp_in, pf.tmp_out, batch)?
+}
+
+priv fn q4pf_layer(
+    b: MoeBank, o: Q4Ops, mixer: Q4Mix, g: Grouped, pf: Q4Batch,
+    enc: metal.Encoder, layer: u64, base_pos: u64, t: u64,
+    long: Option<QwenLong>,
+) needs { metal.MetalSys } fails { metal.Error } {
+    q4pf_route(b, o, mixer, pf, enc, layer, base_pos, t, long)?
+    q4pf_experts(b, o, g, pf, enc, layer, layer, t, pf.proj, .Prefill)?
+}
+
+priv fn q4pf_route(
+    b: MoeBank, o: Q4Ops, mixer: Q4Mix, pf: Q4Batch,
+    enc: metal.Encoder, layer: u64, base_pos: u64, t: u64,
+    long: Option<QwenLong>,
+) needs { metal.MetalSys } fails { metal.Error } {
+    let p = "model.language_model.layers.$layer"
+    if layer == 0u64 {
+        o.embed_batch(enc, b.get("model.language_model.embed_tokens.weight")?, pf.streams, pf.tokens, t)?
+        if pf.vis_rows is .Some(vbuf) && pf.vis_inject_pipe is .Some(ipipe) && !pf.vis_spans.is_empty() {
+            let chunk_end = base_pos + t
+            for si in 0..pf.vis_spans.len() {
+                let sp = pf.vis_spans[si]
+                let s_end = sp.first + sp.tokens()
+                let lo = if sp.first > base_pos { sp.first } else { base_pos }
+                let hi = if s_end < chunk_end { s_end } else { chunk_end }
+                if hi <= lo { continue }
+                let count = hi - lo
+                let dst_start = lo - base_pos
+                let src_off = sp.row_offset + (lo - sp.first)
+                let cfg: [u32; 4] = [dst_start.to_u32(), count.to_u32(), src_off.to_u32(), Q4V_OUT_HIDDEN.to_u32()]
+                enc.set_pipeline(ipipe)?
+                enc.set_buffer(0, vbuf, 0)?
+                enc.set_buffer(1, pf.streams, 0)?
+                enc.set_u32s(2u64, cfg)?
+                enc.dispatch((Q4V_OUT_HIDDEN + 255u64) / 256u64, count, 1u64, 256u64, 1u64, 1u64)?
+                enc.memory_barrier(.Buffers)?
+            }
+        }
+    }
+    let ha = "$p.attn_hyper_connection"
+    let hm = "$p.mlp_hyper_connection"
+    o.read_batch(enc, pf.streams,
+        b.get("$ha.hc_norm.weight")?,
+        b.get("$ha.input_mix_weight_down.weight")?,
+        b.get("$ha.input_mix_weight_up.weight")?,
+        b.get("$ha.block_inject_weight.weight")?,
+        pf.gate_attn, pf.mixed_attn, false, t, .Prefill)?
+    if q4md_gdn_layer(layer) {
+        let a = "$p.linear_attn"
+        q4pf_project(b, pf, enc, "$a.in_proj_qkv", pf.mixed_attn, pf.qkv, t, pf.proj, .Prefill)?
+        q4pf_project(b, pf, enc, "$a.in_proj_z", pf.mixed_attn, pf.z, t, pf.proj, .Prefill)?
+        o.dense_batch(enc, pf.mixed_attn, b.get("$a.in_proj_a.weight")?, pf.ab_a, Q4MD_GDN_AB, t)?
+        o.dense_batch(enc, pf.mixed_attn, b.get("$a.in_proj_b.weight")?, pf.ab_b, Q4MD_GDN_AB, t)?
+        mixer.gdn_batch(enc, pf.qkv, pf.z, pf.ab_a, pf.ab_b,
+            b.get("$a.conv1d.weight")?, b.get("$a.A_log")?, b.get("$a.dt_bias")?,
+            b.get("$a.norm.weight")?, b.get("q4.l$layer.history")?, b.get("q4.l$layer.state")?,
+            pf.mix_y, t)?
+        q4pf_project(b, pf, enc, "$a.out_proj", pf.mix_y, pf.branch, t, pf.proj, .Prefill)?
+    } else {
+        let a = "$p.self_attn"
+        q4pf_project(b, pf, enc, "$a.q_proj", pf.mixed_attn, pf.q, t, pf.proj, .Prefill)?
+        q4pf_project(b, pf, enc, "$a.k_proj", pf.mixed_attn, pf.k, t, pf.proj, .Prefill)?
+        q4pf_project(b, pf, enc, "$a.v_proj", pf.mixed_attn, pf.v, t, pf.proj, .Prefill)?
+        match long {
+            .Some(ql) => {
+                q4pf_project_indexer(b, pf, enc, "$a.indexer.index_qk_proj", pf.mixed_attn, ql.idx, t, ql.index_proj)?
+                mixer.attn_batch_long(enc, pf.q, pf.k, pf.v,
+                    b.get("$a.q_norm.weight")?, b.get("$a.k_norm.weight")?,
+                    ql.idx, b.get("$a.indexer.q_layernorm.weight")?, b.get("$a.indexer.k_layernorm.weight")?,
+                    b.get("q4.l$layer.kcache")?, b.get("q4.l$layer.vcache")?,
+                    b.get("q4.l$layer.blocks")?, b.get("q4.l$layer.itail")?,
+                    ql, pf.mix_y, base_pos, t)?
+            }
+            .None => {
+                mixer.attn_batch(enc, pf.q, pf.k, pf.v,
+                    b.get("$a.q_norm.weight")?, b.get("$a.k_norm.weight")?,
+                    b.get("q4.l$layer.kcache")?, b.get("q4.l$layer.vcache")?,
+                    pf.mix_y, base_pos, t)?
+            }
+        }
+        q4pf_project(b, pf, enc, "$a.o_proj", pf.mix_y, pf.branch, t, pf.proj, .Prefill)?
+    }
+    o.read_batch_write(enc, pf.streams, pf.gate_attn, pf.branch,
+        b.get("$hm.hc_norm.weight")?,
+        b.get("$hm.input_mix_weight_down.weight")?,
+        b.get("$hm.input_mix_weight_up.weight")?,
+        b.get("$hm.block_inject_weight.weight")?,
+        pf.gate_mlp, pf.mixed_mlp, false, t, .Prefill)?
+    let f = "$p.mlp"
+    o.dense_router_batch(enc, pf.mixed_mlp, b.get("$f.gate.weight")?,
+        b.get("$f.shared_expert_gate.weight")?, pf.scores, pf.shared_gate, t)?
+    o.route_batch(enc, pf.scores, pf.ids, pf.weights, t)?
+
+}
+
+priv fn q4pf_experts(
+    b: MoeBank, o: Q4Ops, g: Grouped, pf: Q4Batch, enc: metal.Encoder,
+    layer: u64, pool: u64, t: u64,
+    proj: MoeProjectionBatch, mode: Q4BatchMode,
+) needs { metal.MetalSys } fails { metal.Error } {
+    let f = "model.language_model.layers.$layer.mlp"
+    let pairs = t * Q4MD_TOP
+    let records = b.get("pool.$pool.records")?
+    let slot_map = b.get("pool.$pool.slots")?
+    let verifying = mode == .Verify
+    if !verifying { g.prepare_records_batch_lists(enc, pairs, pf.ids)? }
+    let use_gmpp = match pf.grouped_mpp {
+        .Some(_) => true,
+        .None => false,
+    }
+    if use_gmpp && !verifying {
+        let gm = match pf.grouped_mpp { .Some(v) => v, .None => fail metal.Error { message: "unreachable" } }
+        g.project_records_batch_mpp_prepared(gm, enc, Q4MD_HIDDEN, Q4MD_EXPERT_DIM, pairs,
+            records, QWEN_PF_STRIDE, QWEN_PF_GATE_SUH, QWEN_PF_GATE_SVH, QWEN_PF_GATE_TRELLIS,
+            slot_map, pf.ids, pf.mixed_mlp, pf.e_gate, 8u64)?
+        g.project_records_batch_mpp_prepared(gm, enc, Q4MD_HIDDEN, Q4MD_EXPERT_DIM, pairs,
+            records, QWEN_PF_STRIDE, QWEN_PF_UP_SUH, QWEN_PF_UP_SVH, QWEN_PF_UP_TRELLIS,
+            slot_map, pf.ids, pf.mixed_mlp, pf.e_up, 8u64)?
+        o.swiglu_batch(enc, pf.e_gate, pf.e_up, t)?
+        g.project_records_batch_mpp_prepared(gm, enc, Q4MD_EXPERT_DIM, Q4MD_HIDDEN, pairs,
+            records, QWEN_PF_STRIDE, QWEN_PF_DOWN_SUH, QWEN_PF_DOWN_SVH, QWEN_PF_DOWN_TRELLIS,
+            slot_map, pf.ids, pf.e_gate, pf.e_down, 1u64)?
+    } else {
+        g.project_records_batch_prepared(enc, Q4MD_HIDDEN, Q4MD_EXPERT_DIM, pairs,
+            records, QWEN_PF_STRIDE, QWEN_PF_GATE_SUH, QWEN_PF_GATE_SVH, QWEN_PF_GATE_TRELLIS,
+            slot_map, pf.ids, pf.mixed_mlp, pf.e_gate, 8u64, verifying)?
+        g.project_records_batch_prepared(enc, Q4MD_HIDDEN, Q4MD_EXPERT_DIM, pairs,
+            records, QWEN_PF_STRIDE, QWEN_PF_UP_SUH, QWEN_PF_UP_SVH, QWEN_PF_UP_TRELLIS,
+            slot_map, pf.ids, pf.mixed_mlp, pf.e_up, 8u64, verifying)?
+        o.swiglu_batch(enc, pf.e_gate, pf.e_up, t)?
+        g.project_records_batch_prepared(enc, Q4MD_EXPERT_DIM, Q4MD_HIDDEN, pairs,
+            records, QWEN_PF_STRIDE, QWEN_PF_DOWN_SUH, QWEN_PF_DOWN_SVH, QWEN_PF_DOWN_TRELLIS,
+            slot_map, pf.ids, pf.e_gate, pf.e_down, 1u64, verifying)?
+    }
+
+    let se = "$f.shared_expert"
+    q4pf_project(b, pf, enc, "$se.gate_proj", pf.mixed_mlp, pf.sh_gate, t, proj, mode)?
+    q4pf_project(b, pf, enc, "$se.up_proj", pf.mixed_mlp, pf.sh_up, t, proj, mode)?
+    o.swiglu_flat(enc, pf.sh_gate, pf.sh_up, t * Q4MD_EXPERT_DIM)?
+    q4pf_project(b, pf, enc, "$se.down_proj", pf.sh_gate, pf.sh_down, t, proj, mode)?
+
+    enc.set_pipeline(pf.accum_write_pipe)?
+    enc.set_buffer(0u64, pf.e_down, 0u64)?
+    enc.set_buffer(1u64, pf.weights, 0u64)?
+    enc.set_buffer(2u64, pf.shared_gate, 0u64)?
+    enc.set_buffer(3u64, pf.sh_down, 0u64)?
+    enc.set_buffer(4u64, pf.gate_mlp, 0u64)?
+    enc.set_buffer(5u64, pf.streams, 0u64)?
+    enc.set_u32s(6u64, [if verifying { 1u32 } else { 0u32 }])?
+    enc.dispatch(t, 1u64, 1u64, 256u64, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+}
+
+priv fn q4pf_chunk(
+    mut m: Q4Model, pf: Q4Batch, ids: [u32], base_pos: u64, want_logits: bool, last_chunk: bool,
+) needs { std.os.Libc, metal.MetalSys } fails { metal.Error } {
+    let t = ids.len()
+    if t == 0u64 || t > Q4PF_MAX_T {
+        fail metal.Error { message: "lfm3: Q4 prefill chunk must be in 1..=128 tokens" }
+    }
+    // Host PLE decode/validation happens before any GPU work of this chunk.
+    m.ple.prepare_batch(ids)?
+    let tok_bytes = std.bytes.Bytes.with_capacity(t * 4u64)
+    for i in 0..t { tok_bytes.push_u32_le(ids[i]) }
+    pf.tokens.write(0u64, tok_bytes.view_of())?
+
+    let cb0 = m.bank.queue.new_command_buffer()?
+    defer cb0.close()
+    let enc0 = cb0.compute_encoder()?
+    defer enc0.close()
+    q4pf_layer(m.bank, m.ops, m.mixer, m.grouped, pf, enc0, 0u64, base_pos, t, m.long)?
+    enc0.end()?
+    cb0.commit()?
+    m.ple.forward_batch_prepared(m.bank.queue, pf.streams, t)?
+    cb0.wait()?
+
+    let first = 1u64
+    for layer in m.resident..Q4MD_LAYERS {
+        let part = m.bank.queue.new_command_buffer()?
+        defer part.close()
+        let route = part.compute_encoder()?
+        defer route.close()
+        if layer == m.resident {
+            for i in 1..m.resident {
+                q4pf_layer(m.bank, m.ops, m.mixer, m.grouped, pf, route, i, base_pos, t, m.long)?
+            }
+        } else {
+            q4pf_experts(m.bank, m.ops, m.grouped, pf, route, layer - 1u64, m.resident, t, pf.proj, .Prefill)?
+        }
+        q4pf_route(m.bank, m.ops, m.mixer, pf, route, layer, base_pos, t, m.long)?
+        route.end()?
+        part.commit()?
+        part.wait()?
+        qwen_stage_routes(m.bank, m.resident, layer, pf.ids, t)?
+        first = layer + 1u64
+    }
+    let cb = m.bank.queue.new_command_buffer()?
+    defer cb.close()
+    let enc = cb.compute_encoder()?
+    defer enc.close()
+    if first == Q4MD_LAYERS {
+        q4pf_experts(m.bank, m.ops, m.grouped, pf, enc, Q4MD_LAYERS - 1u64, m.resident, t, pf.proj, .Prefill)?
+    }
+    let layer = first
+    while layer < Q4MD_LAYERS {
+        q4pf_layer(m.bank, m.ops, m.mixer, m.grouped, pf, enc, layer, base_pos, t, m.long)?
+        layer += 1u64
+    }
+    if want_logits && last_chunk {
+        let root = Q4MD_MIXER_ROOT
+        m.ops.read_batch(enc, pf.streams,
+            m.bank.get("$root.hc_norm.weight")?,
+            m.bank.get("$root.input_mix_weight_down.weight")?,
+            m.bank.get("$root.input_mix_weight_up.weight")?,
+            pf.gate_attn, pf.gate_mlp, pf.final_y, true, t, .Prefill)?
+        let row = t - 1u64
+        enc.set_pipeline(pf.copy_row_pipe)?
+        enc.set_buffer(0u64, pf.final_y, 0u64)?
+        enc.set_buffer(1u64, pf.final_last, 0u64)?
+        enc.set_u32s(2u64, [row.to_u32()])?
+        enc.dispatch(16u64, 1u64, 1u64, 128u64, 1u64, 1u64)?
+        enc.memory_barrier(.Buffers)?
+        m.bank.project(enc, "lm_head", pf.final_last, m.bank.get("q4.logits")?)?
+    }
+    enc.end()?
+    cb.commit()?
+    cb.wait()?
+    m.pos = base_pos + t
+}
+
+priv fn q4pf_preflight(m: Q4Model, ids: [u32]) -> u64 fails { metal.Error } {
+    let total = ids.len()
+    if total == 0u64 { fail metal.Error { message: "lfm3: Q4 prefill needs at least one token" } }
+    if !q4_prefill_capacity_ok(m.pos, m.capacity, total) {
+        let cap = m.capacity
+        fail metal.Error { message: "lfm3: Q4 prefill exceeds context capacity $cap" }
+    }
+    for i in 0..total {
+        if !q4_prefill_token_ok(ids[i]) {
+            fail metal.Error { message: "lfm3: Q4 token outside vocabulary" }
+        }
+    }
+    let pf = m.batch
+    let limit = Q4Batch.chunk_max_limit(pf)
+    let rate = Q4MD_RATE2
+    // Preflight every planned chunk before touching PLE or GPU state.
+    let check_start = 0u64
+    while check_start < total {
+        let cht = q4_prefill_chunk_len_max(total - check_start, limit)
+        if !Q4Batch.supports_batch(pf, rate, cht) {
+            if cht > 64u64 {
+                fail metal.Error { message: "lfm3: Q4 prefill chunk $cht > 64 has no loaded MPP 65..128 bucket and no SIMT fallback; use TB_QWEN_PF_CHUNK_MAX=64" }
+            }
+            fail metal.Error { message: "lfm3: Q4 prefill projection rate2 $rate not compiled for chunk $cht" }
+        }
+        check_start += cht
+    }
+    limit
+}
+
+/// Prefill prompt ids (1.. capacity) in chunks of up to 128 tokens (or the
+/// configured TB_QWEN_PF_CHUNK_MAX threshold), updating all caches/positions
+/// identically to per-token step calls. A 69-token prompt is one 69-token
+/// chunk under the default limit (routed to the m72 MPP bucket on M5, or to
+/// the SIMT K=5 fallback on non-M5 / when extended pipelines failed). Every
+/// chunk is preflighted against the projection routing before any cache/PLE/
+/// pos mutation; set TB_QWEN_PF_CHUNK_MAX=64 on a device that must avoid
+/// extended buckets altogether.
+/// Returns logits for the last token when want_logits is true, else empty.
+pub const Q4PF_SUPER_MAX: u64 = 2048u64
+
+/// Layer-major super-chunk prefill for streamed Qwen4 layers (capacity > 61440):
+/// runs all resident layers (0..m.resident) across up to 2048 tokens, then loads
+/// each streamed layer's 205 MB expert slab ONCE via bulk sequential pread and
+/// processes all sub-chunks for that layer before moving on (16x less disk I/O).
+/// Mathematically identical to per-chunk q4pf_chunk.
+priv fn q4pf_superchunk(
+    mut m: Q4Model, pf: Q4Batch, ids: [u32], base_pos: u64, limit: u64, want_logits: bool, last_super: bool,
+) needs { std.os.Libc, metal.MetalSys } fails { metal.Error } {
+    let total = ids.len()
+    let streams_super = m.bank.dev.new_buffer(total * Q4MD_WIDTH * 4u64)?
+    defer streams_super.close()
+
+    // Phase 1: resident layers 0..m.resident across every sub-chunk.
+    let s_off = 0u64
+    while s_off < total {
+        let t = q4_prefill_chunk_len_max(total - s_off, limit)
+        let sub = ids[s_off..s_off + t]
+        let pos_s = base_pos + s_off
+        m.ple.prepare_batch(sub)?
+        let tok_bytes = std.bytes.Bytes.with_capacity(t * 4u64)
+        for i in 0..t { tok_bytes.push_u32_le(sub[i]) }
+        pf.tokens.write(0u64, tok_bytes.view_of())?
+
+        let cb0 = m.bank.queue.new_command_buffer()?
+        defer cb0.close()
+        let enc0 = cb0.compute_encoder()?
+        defer enc0.close()
+        q4pf_layer(m.bank, m.ops, m.mixer, m.grouped, pf, enc0, 0u64, pos_s, t, m.long)?
+        enc0.end()?
+        cb0.commit()?
+        m.ple.forward_batch_prepared(m.bank.queue, pf.streams, t)?
+        cb0.wait()?
+
+        let cb = m.bank.queue.new_command_buffer()?
+        defer cb.close()
+        if m.resident > 1u64 {
+            let enc = cb.compute_encoder()?
+            defer enc.close()
+            for layer in 1..m.resident {
+                q4pf_layer(m.bank, m.ops, m.mixer, m.grouped, pf, enc, layer, pos_s, t, m.long)?
+            }
+            enc.end()?
+        }
+        let blit = cb.blit_encoder()?
+        defer blit.close()
+        blit.copy_buffer(pf.streams, 0u64, streams_super, s_off * Q4MD_WIDTH * 4u64, t * Q4MD_WIDTH * 4u64)?
+        blit.end()?
+        cb.commit()?
+        cb.wait()?
+        s_off += t
+    }
+
+    // Phase 2: streamed layers m.resident..40, one bulk expert load per layer.
+    for layer in m.resident..Q4MD_LAYERS {
+        pool_preload_qwen_into(mut m.bank, m.resident, "$Q4MD_LAYER_ROOT.$layer.mlp.experts", 256u64)?
+        let c_off = 0u64
+        while c_off < total {
+            let t = q4_prefill_chunk_len_max(total - c_off, limit)
+            let pos_s = base_pos + c_off
+            let is_final_logits = want_logits && last_super && layer + 1u64 == Q4MD_LAYERS && c_off + t == total
+
+            let cb_in = m.bank.queue.new_command_buffer()?
+            defer cb_in.close()
+            let bl_in = cb_in.blit_encoder()?
+            defer bl_in.close()
+            bl_in.copy_buffer(streams_super, c_off * Q4MD_WIDTH * 4u64, pf.streams, 0u64, t * Q4MD_WIDTH * 4u64)?
+            bl_in.end()?
+            let enc = cb_in.compute_encoder()?
+            defer enc.close()
+            q4pf_route(m.bank, m.ops, m.mixer, pf, enc, layer, pos_s, t, m.long)?
+            q4pf_experts(m.bank, m.ops, m.grouped, pf, enc, layer, m.resident, t, pf.proj, .Prefill)?
+            if is_final_logits {
+                let root = Q4MD_MIXER_ROOT
+                m.ops.read_batch(enc, pf.streams,
+                    m.bank.get("$root.hc_norm.weight")?,
+                    m.bank.get("$root.input_mix_weight_down.weight")?,
+                    m.bank.get("$root.input_mix_weight_up.weight")?,
+                    pf.gate_attn, pf.gate_mlp, pf.final_y, true, t, .Prefill)?
+                let row = t - 1u64
+                enc.set_pipeline(pf.copy_row_pipe)?
+                enc.set_buffer(0u64, pf.final_y, 0u64)?
+                enc.set_buffer(1u64, pf.final_last, 0u64)?
+                enc.set_u32s(2u64, [row.to_u32()])?
+                enc.dispatch(16u64, 1u64, 1u64, 128u64, 1u64, 1u64)?
+                enc.memory_barrier(.Buffers)?
+                m.bank.project(enc, "lm_head", pf.final_last, m.bank.get("q4.logits")?)?
+            }
+            enc.end()?
+            if layer + 1u64 < Q4MD_LAYERS {
+                let bl_out = cb_in.blit_encoder()?
+                defer bl_out.close()
+                bl_out.copy_buffer(pf.streams, 0u64, streams_super, c_off * Q4MD_WIDTH * 4u64, t * Q4MD_WIDTH * 4u64)?
+                bl_out.end()?
+            }
+            cb_in.commit()?
+            cb_in.wait()?
+            c_off += t
+        }
+    }
+    m.pos = base_pos + total
+}
+
+pub fn Q4Model.prefill(mut m: Q4Model, ids: [u32], want_logits: bool) -> Vec<f32>
+    needs { std.os.Libc, metal.MetalSys } fails { metal.Error } {
+    let limit = q4pf_preflight(m, ids)?
+    let total = ids.len()
+    let start_pos = m.pos
+    let pf = m.batch
+    if m.resident < Q4MD_LAYERS && total > limit {
+        let s_start = 0u64
+        while s_start < total {
+            let rem = total - s_start
+            let span = if rem > Q4PF_SUPER_MAX { Q4PF_SUPER_MAX } else { rem }
+            let last_super = s_start + span == total
+            q4pf_superchunk(mut m, pf, ids[s_start..s_start + span], start_pos + s_start, limit, want_logits, last_super)?
+            s_start += span
+        }
+    } else {
+        let chunk_start = 0u64
+        while chunk_start < total {
+            let t = q4_prefill_chunk_len_max(total - chunk_start, limit)
+            let chunk = ids[chunk_start..chunk_start + t]
+            let base_pos = start_pos + chunk_start
+            let last_chunk = chunk_start + t == total
+            q4pf_chunk(mut m, pf, chunk, base_pos, want_logits, last_chunk)?
+            chunk_start += t
+        }
+    }
+    if !want_logits { return [] }
+    let out = std.Vec.filled<f32>(Q4MD_VOCAB, 0.0f32)
+    let dst: [f32] = out.slice_mut(0, Q4MD_VOCAB)
+    m.bank.get("q4.logits")?.read_f32(0, mut dst)?
+    for i in 0..Q4MD_VOCAB {
+        if !out[i].is_finite() {
+            fail metal.Error { message: "lfm3: non-finite Q4 logit at $i" }
+        }
+    }
+    out
+}
+
+/// Prefill prompt `ids` containing Qwen4 image spans, injecting encoded vision
+/// embeddings into layer 0 streams and applying interleaved M-RoPE [11, 11, 10].
+/// Trailing decode steps automatically keep `rope_shift` until `model.reset()`.
+pub fn Q4Model.prefill_vision(
+    mut m: Q4Model,
+    ids: [u32],
+    vis_rows: [f32],
+    spans: [Q4ImageSpan],
+    pos3: [i32],
+    rope_shift: i64,
+    inject_pipe: metal.Pipeline,
+    want_logits: bool,
+) -> Vec<f32> needs { std.os.Libc, metal.MetalSys } fails { metal.Error } {
+    // When all image embeddings are cached the suffix is text only. Keep
+    // using absolute M-RoPE positions, without allocating a zero-byte buffer.
+    let vbuf = m.bank.dev.new_buffer(if vis_rows.is_empty() { 4u64 } else { vis_rows.len() * 4u64 })?
+    if !vis_rows.is_empty() { vbuf.write_f32(0u64, vis_rows)? }
+    let p3bytes = std.bytes.Bytes.with_capacity(pos3.len() * 4u64)
+    for i in 0..pos3.len() { p3bytes.push_u32_le(pos3[i].to_u32()) }
+    let p3buf = m.bank.dev.new_buffer(pos3.len() * 4u64)?
+    p3buf.write(0u64, p3bytes.view_of())?
+
+    let span_vec = Vec.with_capacity<Q4ImageSpan>(spans.len())
+    for i in 0..spans.len() { span_vec.push(spans[i].clone()) }
+    m.batch.vis_rows = .Some(vbuf.clone())
+    m.batch.vis_spans = span_vec
+    m.batch.vis_inject_pipe = .Some(inject_pipe.clone())
+    m.mixer.mrope_pos3 = .Some(p3buf.clone())
+    m.mixer.mrope_shift = rope_shift
+    let res = try { m.prefill(ids, want_logits)? } catch {
+        metal.Error { message } => {
+            m.batch.vis_rows = .None
+            m.batch.vis_spans = []
+            m.batch.vis_inject_pipe = .None
+            m.mixer.mrope_pos3 = .None
+            vbuf.close()
+            p3buf.close()
+            fail metal.Error { message }
+        }
+    }
+    m.batch.vis_rows = .None
+    m.batch.vis_spans = []
+    m.batch.vis_inject_pipe = .None
+    m.mixer.mrope_pos3 = .None
+    vbuf.close()
+    p3buf.close()
+    res
+}
+/// shared-expert gate projection (Mul1 K=5, rows 2048, cols 512) at the three
+/// Mul1Mpp batch buckets and the layer-0 routed gate projection (8 pairs) on
+/// zeroed Q4Batch scratch buffers, warming the MPP / fallback pipelines,
+/// GroupedMpp and the grouped list builder without touching caches or pos.
+pub const Q4PF_WARMUP_BATCH_COUNT: u64 = 3u64
+pub const Q4PF_WARMUP_PAIRS: u64 = 8u64
+pub const Q4PF_WARMUP_LAYER: u64 = 0u64
+pub const Q4PF_WARMUP_PROJ: str = "model.language_model.layers.0.mlp.shared_expert.gate_proj"
+
+/// Batch bucket for warm-up index 0..2 (64 -> 32 -> 16).
+pub fn q4pf_warmup_batch(index: u64) -> u64 {
+    if index == 0u64 { 64u64 } else if index == 1u64 { 32u64 } else { 16u64 }
+}
+
+/// Parse TB_QWEN_LOAD_WARMUP: "0"/"off" -> 0, "2"/"deep" -> 2, anything else
+/// (including unset) -> 1 (light scratch-only warm-up).
+pub fn q4pf_warmup_level(raw: Option<str>) -> u64 {
+    match raw {
+        .Some(value) => {
+            if value == "0" || value == "off" { 0u64 }
+            else if value == "2" || value == "deep" { 2u64 }
+            else { 1u64 }
+        }
+        .None => 1u64,
+    }
+}
+
+/// Scratch-only GPU warm-up (Option B level 1): encodes real projection calls
+/// on zeroed scratch buffers in one command buffer and waits once. Weights
+/// read: layer-0 shared-expert gate_proj plus layer-0 routed gate records for
+/// experts 0..7. No position, cache, PLE state or logits are modified.
+pub fn Q4Model.warmup_scratch(mut m: Q4Model) -> () needs { metal.MetalSys } fails { metal.Error } {
+    let pf = m.batch
+    let b = m.bank
+    let zeros_x = std.bytes.Bytes.zeroed(pf.mixed_attn.length())
+    pf.mixed_attn.write(0u64, zeros_x.view_of())?
+    let zeros_mlp = std.bytes.Bytes.zeroed(pf.mixed_mlp.length())
+    pf.mixed_mlp.write(0u64, zeros_mlp.view_of())?
+    let id_bytes = std.bytes.Bytes.with_capacity(Q4PF_WARMUP_PAIRS * 4u64)
+    for id in 0..Q4PF_WARMUP_PAIRS {
+        id_bytes.push_u32_le(id.to_u32())
+    }
+    pf.ids.write(0u64, id_bytes.view_of())?
+
+    let cb = b.queue.new_command_buffer()?
+    defer cb.close()
+    let enc = cb.compute_encoder()?
+    defer enc.close()
+    for i in 0..Q4PF_WARMUP_BATCH_COUNT {
+        let t = q4pf_warmup_batch(i)
+        q4pf_project(b, pf, enc, Q4PF_WARMUP_PROJ, pf.mixed_attn, pf.branch, t, pf.proj, .Prefill)?
+        enc.memory_barrier(.Buffers)?
+    }
+    let records = b.get("pool.$Q4PF_WARMUP_LAYER.records")?
+    let slots = b.get("pool.$Q4PF_WARMUP_LAYER.slots")?
+    m.grouped.prepare_records_batch_lists(enc, Q4PF_WARMUP_PAIRS, pf.ids)?
+    match pf.grouped_mpp {
+        .Some(gm) => {
+            m.grouped.project_records_batch_mpp_prepared(gm, enc, Q4MD_HIDDEN, Q4MD_EXPERT_DIM, Q4PF_WARMUP_PAIRS,
+                records, QWEN_PF_STRIDE, QWEN_PF_GATE_SUH, QWEN_PF_GATE_SVH, QWEN_PF_GATE_TRELLIS,
+                slots, pf.ids, pf.mixed_mlp, pf.e_gate, 8u64)?
+        }
+        .None => {
+            m.grouped.project_records_batch_prepared(enc, Q4MD_HIDDEN, Q4MD_EXPERT_DIM, Q4PF_WARMUP_PAIRS,
+                records, QWEN_PF_STRIDE, QWEN_PF_GATE_SUH, QWEN_PF_GATE_SVH, QWEN_PF_GATE_TRELLIS,
+                slots, pf.ids, pf.mixed_mlp, pf.e_gate, 8u64, false)?
+        }
+    }
+    enc.end()?
+    cb.commit()?
+    cb.wait()?
+}
+
+/// Deep warm-up (Option B level 2): one 1-token prefill with logits (all
+/// batch kernels, PLE forward_batch, readout copy_row, lm_head K=6), then
+/// reset() to restore zero caches and pos 0. Costs about one cold 1-token
+/// prefill plus reset; enable with TB_QWEN_LOAD_WARMUP=2.
+pub fn Q4Model.warmup_deep(mut m: Q4Model) -> () needs { std.sys.Fs, std.os.Libc, metal.MetalSys } fails { metal.Error } {
+    let warm: Vec<u32> = Vec.with_capacity<u32>(1u64)
+    warm.push(0u32)
+    let _ = m.prefill(warm.view_of(), true)?
+    m.reset()?
+}

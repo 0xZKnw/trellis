@@ -1,0 +1,790 @@
+/// Mistral 5 Nano NemoChonk (HF-EXL3-SC) shortcut-MoE kernels on Metal.
+///
+/// Fixed model geometry: hidden 3072, three residual streams, 512 experts,
+/// top-10 routing with scale 3.16, routed latent 768, clamped-squared ReLU
+/// scale 16, RMSNorm epsilon 1e-5.
+///
+/// Activations are FP32 throughout. Weights are raw HF BF16 (upper half of an
+/// IEEE FP32 word) except dense weights, which are raw FP16, and router biases
+/// / routing weights, which are FP32. Every method validates its buffers,
+/// encodes one dispatch plus a buffer memory barrier into the caller-owned
+/// encoder, and expects the caller to end/commit/wait before CPU reads and to
+/// close buffers and [NanoOps] after all queued work has completed.
+namespace lfm3
+
+const NANO_OPS_DIM: u64 = 3072u64
+const NANO_OPS_STREAM_ELEMS: u64 = 9216u64
+const NANO_OPS_LATENT: u64 = 768u64
+const NANO_OPS_EXPERTS: u64 = 512u64
+const NANO_OPS_TOP: u64 = 10u64
+const NANO_OPS_THREADS: u64 = 256u64
+
+const NANO_OPS_MSL: str = """
+#include <metal_stdlib>
+using namespace metal;
+
+constant uint NANO_OPS_DIM = 3072u;
+constant uint NANO_OPS_STREAM_ELEMS = 9216u;
+constant uint NANO_OPS_LATENT = 768u;
+constant uint NANO_OPS_EXPERTS = 512u;
+constant uint NANO_OPS_TOP = 10u;
+constant uint NANO_OPS_THREADS = 256u;
+constant float NANO_EPS = 1.0e-5f;
+constant float NANO_ROUTE_SCALE = 3.16f;
+constant float NANO_RELU2_SCALE = 16.0f;
+constant float NANO_RELU2_INV_SCALE = 0.0625f;
+constant float NANO_KEEP_SCALE = -0.1f;
+constant float NANO_WRITE_SCALE = 2.0f;
+constant float NANO_OPS_INV128 = 0.08838834764831845f;
+
+inline float nano_bf16(ushort bits) {
+    return as_type<float>(uint(bits) << 16);
+}
+
+inline float nano_sigmoid(float x) {
+    return 1.0f / (1.0f + precise::exp(-x));
+}
+
+inline float nano_mix(device const float* streams, float c0, float c1, float c2, uint j) {
+    const float s0 = c0 * streams[j];
+    const float s1 = c1 * streams[NANO_OPS_DIM + j];
+    const float s2 = c2 * streams[2u * NANO_OPS_DIM + j];
+    return (s0 + s1) + s2;
+}
+
+// y = RMSNorm(sum_i sigmoid(read_logit[i]) * streams[i], raw BF16 norm).
+// Reads use one threadgroup of 256 threads (12 strided elements per thread).
+kernel void nano_read(device const float* streams [[buffer(0)]],
+                      device const ushort* read_logit [[buffer(1)]],
+                      device const ushort* norm [[buffer(2)]],
+                      device float* y [[buffer(3)]],
+                      uint tid [[thread_index_in_threadgroup]],
+                      uint lane [[thread_index_in_simdgroup]],
+                      uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float partial[8];
+    threadgroup float inverse[1];
+
+    // One sigmoid per lane in lanes 0..2, broadcast inside every warp. The
+    // three values are bit-identical to computing all three in every thread
+    // (same bf16 input, same precise::exp), but shorten the serial exp chain.
+    const uint sel = lane < 3u ? lane : 0u;
+    const float sig = nano_sigmoid(nano_bf16(read_logit[sel]));
+    const float c0 = simd_shuffle(sig, ushort(0u));
+    const float c1 = simd_shuffle(sig, ushort(1u));
+    const float c2 = simd_shuffle(sig, ushort(2u));
+
+    float vals[12];
+    float acc = 0.0f;
+    for (uint k = 0u; k < 12u; ++k) {
+        const uint j = tid + k * NANO_OPS_THREADS;
+        const float v = nano_mix(streams, c0, c1, c2, j);
+        vals[k] = v;
+        acc += v * v;
+    }
+    acc = simd_sum(acc);
+    if (lane == 0u) {
+        partial[sg] = acc;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        const float p = lane < 8u ? partial[lane] : 0.0f;
+        const float total = simd_sum(p);
+        if (lane == 0u) {
+            inverse[0] = precise::rsqrt(total * (1.0f / float(NANO_OPS_DIM)) + NANO_EPS);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv = inverse[0];
+    for (uint k = 0u; k < 12u; ++k) {
+        const uint j = tid + k * NANO_OPS_THREADS;
+        y[j] = nano_bf16(norm[j]) * (vals[k] * inv);
+    }
+}
+
+// streams[row] = streams[row] * keep[row] + gain[row] * y, in place over
+// [3, 3072] FP32 streams. keep = 1 - 0.1 * sigmoid(-retention_logit),
+// gain = 2 * sigmoid(write_logit).
+kernel void nano_write(device float* streams [[buffer(0)]],
+                       device const ushort* retention_logit [[buffer(1)]],
+                       device const ushort* write_logit [[buffer(2)]],
+                       device const float* y [[buffer(3)]],
+                       uint group [[threadgroup_position_in_grid]],
+                       uint tid [[thread_index_in_threadgroup]],
+                       uint lane [[thread_index_in_simdgroup]]) {
+    const uint row = group / 3u;
+    const uint chunk = group - row * 3u;
+    const uint col = chunk * 1024u + tid * 4u;
+    const uint gid = row * NANO_OPS_DIM + col;
+    // Lane 0 evaluates sigmoid(-retention), lane 1 sigmoid(write); one
+    // precise::exp chain per warp, broadcast bit-exactly by simd_shuffle.
+    const float raw = nano_bf16(lane == 0u ? retention_logit[row] : write_logit[row]);
+    const float sig = nano_sigmoid(lane == 0u ? -raw : raw);
+    const float keep = (simd_shuffle(sig, ushort(0u)) * NANO_KEEP_SCALE) + 1.0f;
+    const float gain = simd_shuffle(sig, ushort(1u)) * NANO_WRITE_SCALE;
+    const float4 s = *reinterpret_cast<device const float4*>(streams + gid);
+    const float4 v = *reinterpret_cast<device const float4*>(y + col);
+    const float4 kept = s * keep;
+    const float4 added = gain * v;
+    *reinterpret_cast<device float4*>(streams + gid) = kept + added;
+}
+
+// Fused residual add + stream write for the routed FFN tail:
+//   v = y + routed
+//   streams[row] = streams[row] * keep[row] + gain[row] * v
+// Per-element FP32 operations are exactly the old nano_add (y += routed)
+// followed by nano_write reading y, without the intermediate y store/reload.
+// y is left untouched (the caller never reads it again before overwriting).
+kernel void nano_add_write(device float* streams [[buffer(0)]],
+                           device const ushort* retention_logit [[buffer(1)]],
+                           device const ushort* write_logit [[buffer(2)]],
+                           device const float* y [[buffer(3)]],
+                           device const float* routed [[buffer(4)]],
+                           uint group [[threadgroup_position_in_grid]],
+                           uint tid [[thread_index_in_threadgroup]],
+                           uint lane [[thread_index_in_simdgroup]]) {
+    const uint row = group / 3u;
+    const uint chunk = group - row * 3u;
+    const uint col = chunk * 1024u + tid * 4u;
+    const uint gid = row * NANO_OPS_DIM + col;
+    const float raw = nano_bf16(lane == 0u ? retention_logit[row] : write_logit[row]);
+    const float sig = nano_sigmoid(lane == 0u ? -raw : raw);
+    const float keep = (simd_shuffle(sig, ushort(0u)) * NANO_KEEP_SCALE) + 1.0f;
+    const float gain = simd_shuffle(sig, ushort(1u)) * NANO_WRITE_SCALE;
+    const float4 s = *reinterpret_cast<device const float4*>(streams + gid);
+    const float4 yv = *reinterpret_cast<device const float4*>(y + col);
+    const float4 rv = *reinterpret_cast<device const float4*>(routed + col);
+    const float4 v = float4(yv.x + rv.x, yv.y + rv.y, yv.z + rv.z, yv.w + rv.w);
+    const float4 kept = s * keep;
+    const float4 added = gain * v;
+    *reinterpret_cast<device float4*>(streams + gid) = kept + added;
+}
+
+// y[row] = dot(weight[row, :], x), FP16 row-major weight [n, 3072], FP32 x/y.
+// One threadgroup per output row.
+kernel void nano_dense(device const float* x [[buffer(0)]],
+                       device const half* weight [[buffer(1)]],
+                       device float* y [[buffer(2)]],
+                       uint row [[threadgroup_position_in_grid]],
+                       uint tid [[thread_index_in_threadgroup]],
+                       uint lane [[thread_index_in_simdgroup]],
+                       uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float partial[8];
+
+    const ulong base = ulong(row) * ulong(NANO_OPS_DIM);
+    float acc = 0.0f;
+    for (uint k = tid; k < NANO_OPS_DIM; k += NANO_OPS_THREADS) {
+        acc += float(weight[base + ulong(k)]) * x[k];
+    }
+    acc = simd_sum(acc);
+    if (lane == 0u) {
+        partial[sg] = acc;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        const float p = lane < 8u ? partial[lane] : 0.0f;
+        const float total = simd_sum(p);
+        if (lane == 0u) {
+            y[row] = total;
+        }
+    }
+}
+
+// Two dense FP16-weight projections sharing x in one dispatch:
+// y0[0..n0) uses weight0 rows, y1[0..n1) uses weight1 rows. Each output row
+// executes the exact loop/reduction body of nano_dense.
+kernel void nano_dense2(device const float* x [[buffer(0)]],
+                        device const half* w0 [[buffer(1)]],
+                        device float* y0 [[buffer(2)]],
+                        device const half* w1 [[buffer(3)]],
+                        device float* y1 [[buffer(4)]],
+                        constant uint* counts [[buffer(5)]],
+                        uint gid [[threadgroup_position_in_grid]],
+                        uint tid [[thread_index_in_threadgroup]],
+                        uint lane [[thread_index_in_simdgroup]],
+                        uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float partial[8];
+    const uint n0 = counts[0];
+    const bool first = gid < n0;
+    const uint row = first ? gid : gid - n0;
+    device const half* weight = first ? w0 : w1;
+    device float* y = first ? y0 : y1;
+    const ulong base = ulong(row) * ulong(NANO_OPS_DIM);
+    float acc = 0.0f;
+    for (uint k = tid; k < NANO_OPS_DIM; k += NANO_OPS_THREADS) {
+        acc += float(weight[base + ulong(k)]) * x[k];
+    }
+    acc = simd_sum(acc);
+    if (lane == 0u) {
+        partial[sg] = acc;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        const float p = lane < 8u ? partial[lane] : 0.0f;
+        const float total = simd_sum(p);
+        if (lane == 0u) {
+            y[row] = total;
+        }
+    }
+}
+
+// Shared FFN path: relu2 clamps through tanh(x / 16) * 16, squares in FP32 and
+// keeps the result in FP32.
+kernel void nano_relu2_shared(device float* x [[buffer(0)]],
+                              constant uint& n [[buffer(1)]],
+                              uint gid [[thread_position_in_grid]]) {
+    if (gid >= n) {
+        return;
+    }
+    const float v = tanh(x[gid] * NANO_RELU2_INV_SCALE) * NANO_RELU2_SCALE;
+    const float p = fmax(v, 0.0f);
+    x[gid] = p * p;
+}
+
+// Routed expert path rounds the positive clamped value to FP16 before the
+// square, matching relu2(&h, true) on the FP16 expert output.
+kernel void nano_relu2_routed(device float* x [[buffer(0)]],
+                              constant uint& n [[buffer(1)]],
+                              uint gid [[thread_position_in_grid]]) {
+    if (gid >= n) {
+        return;
+    }
+    const float v = tanh(x[gid] * NANO_RELU2_INV_SCALE) * NANO_RELU2_SCALE;
+    const float p = fmax(v, 0.0f);
+    const float rounded = float(half(p));
+    x[gid] = rounded * rounded;
+}
+
+// Raw FP32 router logits -> sigmoid, bias added for selection only, top-10 by
+// key descending with the lower expert id winning ties. Weights are the
+// selected unbias-ed scores renormalized to sum to 3.16 in selected order.
+// One 256-thread group: 512 sigmoid/key pairs are computed in parallel; the
+// ten iterative argmax steps use a strict total order (key descending, lower
+// id on ties) so warp/threadgroup reductions pick the exact sequential
+// winner. Thread 0 keeps the original ordered sum and weight writes.
+kernel void nano_route(device const float* raw [[buffer(0)]],
+                       device const float* bias [[buffer(1)]],
+                       device uint* ids [[buffer(2)]],
+                       device float* weights [[buffer(3)]],
+                       uint tid [[thread_index_in_threadgroup]],
+                       uint lane [[thread_index_in_simdgroup]],
+                       uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float score[512u];
+    threadgroup float key[512u];
+    threadgroup uchar used[512u];
+    threadgroup uint chosen[10u];
+    threadgroup uint bad[256u];
+    threadgroup float warp_key[8u];
+    threadgroup uint warp_idx[8u];
+    threadgroup uint warp_valid[8u];
+
+    uint local_bad = 0u;
+    for (uint s = 0u; s < 2u; ++s) {
+        const uint i = tid + s * 256u;
+        const float sc = nano_sigmoid(raw[i]);
+        const float ky = sc + bias[i];
+        score[i] = sc;
+        key[i] = ky;
+        used[i] = uchar(0);
+        if (!isfinite(ky) || !isfinite(sc)) {
+            local_bad = 1u;
+        }
+    }
+    bad[tid] = local_bad;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        uint any = 0u;
+        for (uint t = 0u; t < 256u; ++t) {
+            any |= bad[t];
+        }
+        chosen[0] = any;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (chosen[0] != 0u) {
+        if (tid == 0u) {
+            ids[0] = 512u;
+        }
+        return;
+    }
+
+    for (uint k = 0u; k < NANO_OPS_TOP; ++k) {
+        uint has = 0u;
+        float bk = 0.0f;
+        uint bi = 0u;
+        for (uint s = 0u; s < 2u; ++s) {
+            const uint i = tid + s * 256u;
+            if (used[i] == uchar(0)) {
+                const float ky = key[i];
+                if (has == 0u || ky > bk || (ky == bk && i < bi)) {
+                    has = 1u;
+                    bk = ky;
+                    bi = i;
+                }
+            }
+        }
+        for (uint off = 16u; off > 0u; off >>= 1u) {
+            const float ok = simd_shuffle_down(bk, off);
+            const uint oi = simd_shuffle_down(bi, off);
+            const uint oh = simd_shuffle_down(has, off);
+            if (lane + off < 32u && oh != 0u) {
+                if (has == 0u || ok > bk || (ok == bk && oi < bi)) {
+                    has = 1u;
+                    bk = ok;
+                    bi = oi;
+                }
+            }
+        }
+        if (lane == 0u) {
+            warp_key[sg] = bk;
+            warp_idx[sg] = bi;
+            warp_valid[sg] = has;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+            uint fh = 0u;
+            float fk = 0.0f;
+            uint fi = 0u;
+            for (uint w = 0u; w < 8u; ++w) {
+                if (warp_valid[w] != 0u) {
+                    const float ok = warp_key[w];
+                    const uint oi = warp_idx[w];
+                    if (fh == 0u || ok > fk || (ok == fk && oi < fi)) {
+                        fh = 1u;
+                        fk = ok;
+                        fi = oi;
+                    }
+                }
+            }
+            const uint picked = fi;
+            used[picked] = uchar(1);
+            chosen[k] = picked;
+            ids[k] = picked;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (tid == 0u) {
+        float sum = 0.0f;
+        for (uint k = 0u; k < NANO_OPS_TOP; ++k) {
+            sum += score[chosen[k]];
+        }
+        if (!(sum > 0.0f)) {
+            ids[0] = 512u;
+        } else {
+            for (uint k = 0u; k < NANO_OPS_TOP; ++k) {
+                weights[k] = (score[chosen[k]] / sum) * NANO_ROUTE_SCALE;
+            }
+        }
+    }
+}
+
+// y = RMSNorm(sum_k weights[k] * expert_results[k], raw BF16 norm) over the
+// 768-wide routed latent. Experts are accumulated in k = 0..9 order, matching
+// weights [1, 10] @ outputs [10, 768] followed by RMSNorm eps 1e-5.
+kernel void nano_combine(device const float* expert_results [[buffer(0)]],
+                         device const float* weights [[buffer(1)]],
+                         device const ushort* norm [[buffer(2)]],
+                         device float* y [[buffer(3)]],
+                         uint tid [[thread_index_in_threadgroup]],
+                         uint lane [[thread_index_in_simdgroup]],
+                         uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float partial[8];
+    threadgroup float inverse[1];
+
+    float vals[3];
+    float acc = 0.0f;
+    for (uint kk = 0u; kk < 3u; ++kk) {
+        const uint j = tid + kk * NANO_OPS_THREADS;
+        float v = 0.0f;
+        for (uint k = 0u; k < NANO_OPS_TOP; ++k) {
+            v += weights[k] * expert_results[k * NANO_OPS_LATENT + j];
+        }
+        vals[kk] = v;
+        acc += v * v;
+    }
+    acc = simd_sum(acc);
+    if (lane == 0u) {
+        partial[sg] = acc;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        const float p = lane < 8u ? partial[lane] : 0.0f;
+        const float total = simd_sum(p);
+        if (lane == 0u) {
+            inverse[0] = precise::rsqrt(total * (1.0f / float(NANO_OPS_LATENT)) + NANO_EPS);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv = inverse[0];
+    for (uint kk = 0u; kk < 3u; ++kk) {
+        const uint j = tid + kk * NANO_OPS_THREADS;
+        y[j] = nano_bf16(norm[j]) * (vals[kk] * inv);
+    }
+}
+
+// Register-only 128-point Walsh-Hadamard transform, identical butterfly
+// order and stride-8 / final FP16 roundings to moe_fwht128_rounded and
+// grouped_fwht128_rounded. Used by the fused combine -> up_proj prologue.
+inline half4 nano_fwht128_rounded(float4 v, uint lane) {
+    #pragma unroll
+    for (uint step = 0u; step < 5u; ++step) {
+        ushort bit = ushort(1u << step);
+        float px = simd_shuffle_xor(v.x, bit);
+        float py = simd_shuffle_xor(v.y, bit);
+        float pz = simd_shuffle_xor(v.z, bit);
+        float pw = simd_shuffle_xor(v.w, bit);
+        bool hi = (lane & uint(bit)) != 0u;
+        v.x = hi ? px - v.x : v.x + px;
+        v.y = hi ? py - v.y : v.y + py;
+        v.z = hi ? pz - v.z : v.z + pz;
+        v.w = hi ? pw - v.w : v.w + pw;
+        if (step == 3u) {
+            v.x = float(half(v.x));
+            v.y = float(half(v.y));
+            v.z = float(half(v.z));
+            v.w = float(half(v.w));
+        }
+    }
+    float a0 = v.x + v.y;
+    float a1 = v.x - v.y;
+    float a2 = v.z + v.w;
+    float a3 = v.z - v.w;
+    return half4(half(a0 + a2), half(a1 + a3), half(a0 - a2), half(a1 - a3));
+}
+
+// Fused routed combine + RMSNorm + 768->up_proj prologue:
+//   1. executes exactly nano_combine (same thread/partial reduction order)
+//      and stores the 768 normalized FP32 values in threadgroup shared memory
+//      instead of global tmp;
+//   2. warps 0..5 run the exact moe_project_in block transform (half(x)*suh,
+//      rounded FWHT, * INV128, FP16) for the 6 blocks of 128 into tmp[768].
+// The old path stored tmp[768] FP32, then moe_project_in reloaded it; tmp now
+// receives the FP16 prologue vector expected by the up_proj QMV.
+kernel void nano_combine_prologue(device const float* expert_results [[buffer(0)]],
+                                  device const float* weights [[buffer(1)]],
+                                  device const ushort* norm [[buffer(2)]],
+                                  device const half* suh [[buffer(3)]],
+                                  device half* tmp [[buffer(4)]],
+                                  uint tid [[thread_index_in_threadgroup]],
+                                  uint lane [[thread_index_in_simdgroup]],
+                                  uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float partial[8];
+    threadgroup float inverse[1];
+    threadgroup float sh[768];
+
+    float vals[3];
+    float acc = 0.0f;
+    for (uint kk = 0u; kk < 3u; ++kk) {
+        const uint j = tid + kk * NANO_OPS_THREADS;
+        float v = 0.0f;
+        for (uint k = 0u; k < NANO_OPS_TOP; ++k) {
+            v += weights[k] * expert_results[k * NANO_OPS_LATENT + j];
+        }
+        vals[kk] = v;
+        acc += v * v;
+    }
+    acc = simd_sum(acc);
+    if (lane == 0u) {
+        partial[sg] = acc;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        const float p = lane < 8u ? partial[lane] : 0.0f;
+        const float total = simd_sum(p);
+        if (lane == 0u) {
+            inverse[0] = precise::rsqrt(total * (1.0f / float(NANO_OPS_LATENT)) + NANO_EPS);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv = inverse[0];
+    for (uint kk = 0u; kk < 3u; ++kk) {
+        const uint j = tid + kk * NANO_OPS_THREADS;
+        sh[j] = nano_bf16(norm[j]) * (vals[kk] * inv);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg < 6u) {
+        const uint col = sg * 128u + lane;
+        float4 xv = float4(sh[col], sh[col + 32u], sh[col + 64u], sh[col + 96u]);
+        half4 su = half4(suh[col], suh[col + 32u], suh[col + 64u], suh[col + 96u]);
+        half s0 = half(xv.x) * su.x;
+        half s1 = half(xv.y) * su.y;
+        half s2 = half(xv.z) * su.z;
+        half s3 = half(xv.w) * su.w;
+        half4 r = nano_fwht128_rounded(float4(float(s0), float(s1), float(s2), float(s3)), lane);
+        tmp[col] = half(float(r.x) * NANO_OPS_INV128);
+        tmp[col + 32u] = half(float(r.y) * NANO_OPS_INV128);
+        tmp[col + 64u] = half(float(r.z) * NANO_OPS_INV128);
+        tmp[col + 96u] = half(float(r.w) * NANO_OPS_INV128);
+    }
+}
+
+// x += y over 3072 FP32 elements.
+kernel void nano_add(device float* x [[buffer(0)]],
+                     device const float* y [[buffer(1)]],
+                     uint gid [[thread_position_in_grid]]) {
+    if (gid >= NANO_OPS_DIM) {
+        return;
+    }
+    x[gid] = x[gid] + y[gid];
+}
+"""
+
+/// Compiled Nano shortcut-MoE pipelines.
+pub struct NanoOps {
+    read_pipe: metal.Pipeline,
+    write_pipe: metal.Pipeline,
+    dense_pipe: metal.Pipeline,
+    dense2_pipe: metal.Pipeline,
+    relu2_shared_pipe: metal.Pipeline,
+    relu2_routed_pipe: metal.Pipeline,
+    route_pipe: metal.Pipeline,
+    combine_pipe: metal.Pipeline,
+    combine_prologue_pipe: metal.Pipeline,
+    add_pipe: metal.Pipeline,
+    add_write_pipe: metal.Pipeline,
+}
+
+priv fn nano_ops_pipeline(dev: metal.Device, lib: metal.Library, name: str) -> metal.Pipeline needs { metal.MetalSys } fails { metal.Error } {
+    let f = lib.new_function(name)?
+    defer f.close()
+    let p = dev.new_pipeline(f)?
+    if p.max_threads() < 256 || p.thread_execution_width() != 32 {
+        p.close()
+        fail metal.Error { message: "lfm3: nano pipelines require 32-lane SIMD and 256 threads per group" }
+    }
+    p
+}
+
+/// Compile every Nano kernel once per device with fast math disabled.
+pub fn NanoOps.new(dev: metal.Device) -> NanoOps needs { metal.MetalSys } fails { metal.Error } {
+    let opts = metal.CompileOptions.new()
+    defer opts.close()
+    opts.set_fast_math(false)
+    let lib = dev.new_library_with_options(NANO_OPS_MSL, opts)?
+    defer lib.close()
+    let read_pipe = nano_ops_pipeline(dev, lib, "nano_read")?
+    errdefer read_pipe.close()
+    let write_pipe = nano_ops_pipeline(dev, lib, "nano_write")?
+    errdefer write_pipe.close()
+    let dense_pipe = nano_ops_pipeline(dev, lib, "nano_dense")?
+    errdefer dense_pipe.close()
+    let dense2_pipe = nano_ops_pipeline(dev, lib, "nano_dense2")?
+    errdefer dense2_pipe.close()
+    let relu2_shared_pipe = nano_ops_pipeline(dev, lib, "nano_relu2_shared")?
+    errdefer relu2_shared_pipe.close()
+    let relu2_routed_pipe = nano_ops_pipeline(dev, lib, "nano_relu2_routed")?
+    errdefer relu2_routed_pipe.close()
+    let route_pipe = nano_ops_pipeline(dev, lib, "nano_route")?
+    errdefer route_pipe.close()
+    let combine_pipe = nano_ops_pipeline(dev, lib, "nano_combine")?
+    errdefer combine_pipe.close()
+    let combine_prologue_pipe = nano_ops_pipeline(dev, lib, "nano_combine_prologue")?
+    errdefer combine_prologue_pipe.close()
+    let add_pipe = nano_ops_pipeline(dev, lib, "nano_add")?
+    errdefer add_pipe.close()
+    let add_write_pipe = nano_ops_pipeline(dev, lib, "nano_add_write")?
+    errdefer add_write_pipe.close()
+    NanoOps {
+        read_pipe,
+        write_pipe,
+        dense_pipe,
+        dense2_pipe,
+        relu2_shared_pipe,
+        relu2_routed_pipe,
+        route_pipe,
+        combine_pipe,
+        combine_prologue_pipe,
+        add_pipe,
+        add_write_pipe,
+    }
+}
+
+/// Release every compiled pipeline. Close only after queued work using them
+/// has completed.
+pub fn NanoOps.close(move o: NanoOps) needs { metal.MetalSys } {
+    o.add_write_pipe.close()
+    o.add_pipe.close()
+    o.combine_prologue_pipe.close()
+    o.combine_pipe.close()
+    o.route_pipe.close()
+    o.relu2_routed_pipe.close()
+    o.relu2_shared_pipe.close()
+    o.dense2_pipe.close()
+    o.dense_pipe.close()
+    o.write_pipe.close()
+    o.read_pipe.close()
+}
+
+priv fn nano_ops_need(buf: metal.Buffer, bytes: u64, label: str) needs { metal.MetalSys } fails { metal.Error } {
+    if buf.length() < bytes {
+        fail metal.Error { message: "lfm3: nano $label buffer too small" }
+    }
+}
+
+priv fn nano_ops_count(n: u64, label: str) -> u64 fails { metal.Error } {
+    if n == 0u64 || n > 4294967295u64 {
+        fail metal.Error { message: "lfm3: nano $label count must be in 1..=4294967295" }
+    }
+    n
+}
+
+/// Shortcut read: y[3072] = RMSNorm(sum_i sigmoid(read_logit[i]) * streams[i],
+/// norm). streams is FP32 [3, 3072], read_logit raw BF16 [3], norm raw BF16
+/// [3072], y FP32 [3072] and distinct from streams. One dispatch.
+pub fn NanoOps.read(o: NanoOps, enc: metal.Encoder, streams: metal.Buffer, read_logit: metal.Buffer, norm: metal.Buffer, y: metal.Buffer) needs { metal.MetalSys } fails { metal.Error } {
+    nano_ops_need(streams, 3u64 * NANO_OPS_DIM * 4u64, "read streams")?
+    nano_ops_need(read_logit, 3u64 * 2u64, "read_logit")?
+    nano_ops_need(norm, NANO_OPS_DIM * 2u64, "read norm")?
+    nano_ops_need(y, NANO_OPS_DIM * 4u64, "read y")?
+    enc.set_pipeline(o.read_pipe)?
+    enc.set_buffers(0, [streams.at(0), read_logit.at(0), norm.at(0), y.at(0)])?
+    enc.dispatch(1u64, 1u64, 1u64, NANO_OPS_THREADS, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+}
+
+/// Stream discount/write in place: streams[i] = streams[i] * keep[i] +
+/// gain[i] * y, where keep = 1 - 0.1 * sigmoid(-retention_logit) and
+/// gain = 2 * sigmoid(write_logit). streams is FP32 [3, 3072] read and
+/// written, retention_logit and write_logit raw BF16 [3], y FP32 [3072]
+/// branch input and distinct from streams. One dispatch.
+pub fn NanoOps.write(o: NanoOps, enc: metal.Encoder, streams: metal.Buffer, retention_logit: metal.Buffer, write_logit: metal.Buffer, y: metal.Buffer) needs { metal.MetalSys } fails { metal.Error } {
+    nano_ops_need(streams, NANO_OPS_STREAM_ELEMS * 4u64, "write streams")?
+    nano_ops_need(retention_logit, 3u64 * 2u64, "write retention_logit")?
+    nano_ops_need(write_logit, 3u64 * 2u64, "write write_logit")?
+    nano_ops_need(y, NANO_OPS_DIM * 4u64, "write y")?
+    enc.set_pipeline(o.write_pipe)?
+    enc.set_buffers(0, [streams.at(0), retention_logit.at(0), write_logit.at(0), y.at(0)])?
+    enc.dispatch(9u64, 1u64, 1u64, NANO_OPS_THREADS, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+}
+
+/// Dense FP16-weight projection: y[r] = dot(weight[r, :], x) for r in 0..n.
+/// x is FP32 [3072], weight is raw FP16 [n, 3072] row-major, y is FP32 [n].
+/// Used for router gate, beta and decay projections. n must be in
+/// 1..=4294967295. One dispatch of n threadgroups.
+pub fn NanoOps.dense(o: NanoOps, enc: metal.Encoder, x: metal.Buffer, weight: metal.Buffer, y: metal.Buffer, n: u64) needs { metal.MetalSys } fails { metal.Error } {
+    let rows = nano_ops_count(n, "dense")?
+    nano_ops_need(x, NANO_OPS_DIM * 4u64, "dense x")?
+    nano_ops_need(weight, rows * NANO_OPS_DIM * 2u64, "dense weight")?
+    nano_ops_need(y, rows * 4u64, "dense y")?
+    enc.set_pipeline(o.dense_pipe)?
+    enc.set_buffers(0, [x.at(0), weight.at(0), y.at(0)])?
+    enc.dispatch(rows, 1u64, 1u64, NANO_OPS_THREADS, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+}
+
+/// Two dense FP16-weight projections sharing x in one dispatch: y0 = W0*x
+/// for n0 rows and y1 = W1*x for n1 rows. Each row is bit-identical to a
+/// separate NanoOps.dense call (same 12-term lane accumulation, simd_sum and
+/// eight-warp reduction). n0 and n1 must be in 0..=4294967295 with n0+n1>0.
+pub fn NanoOps.dense2(o: NanoOps, enc: metal.Encoder, x: metal.Buffer, w0: metal.Buffer, y0: metal.Buffer, n0: u64, w1: metal.Buffer, y1: metal.Buffer, n1: u64) needs { metal.MetalSys } fails { metal.Error } {
+    if n0 > 4294967295u64 || n1 > 4294967295u64 || n0 + n1 == 0u64 || n0 + n1 > 4294967295u64 {
+        fail metal.Error { message: "lfm3: nano dense2 row counts must sum to 1..=4294967295" }
+    }
+    nano_ops_need(x, NANO_OPS_DIM * 4u64, "dense2 x")?
+    nano_ops_need(w0, n0 * NANO_OPS_DIM * 2u64, "dense2 w0")?
+    nano_ops_need(y0, n0 * 4u64, "dense2 y0")?
+    nano_ops_need(w1, n1 * NANO_OPS_DIM * 2u64, "dense2 w1")?
+    nano_ops_need(y1, n1 * 4u64, "dense2 y1")?
+    enc.set_pipeline(o.dense2_pipe)?
+    enc.set_buffers(0, [x.at(0), w0.at(0), y0.at(0), w1.at(0), y1.at(0)])?
+    let params: [u32; 1] = [n0.to_u32()]
+    enc.set_u32s(5u64, params)?
+    enc.dispatch(n0 + n1, 1u64, 1u64, NANO_OPS_THREADS, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+}
+
+/// In-place clamped-squared ReLU over FP32 x[n]:
+/// v = tanh(x / 16) * 16, p = max(v, 0), x = p * p. When routed is true, p is
+/// rounded to FP16 before the FP32 square (the FP16 expert path); when false
+/// it stays FP32 (the shared FFN path). n must be in 1..=4294967295.
+pub fn NanoOps.relu2(o: NanoOps, enc: metal.Encoder, x: metal.Buffer, n: u64, routed: bool) needs { metal.MetalSys } fails { metal.Error } {
+    let count = nano_ops_count(n, "relu2")?
+    nano_ops_need(x, count * 4u64, "relu2 x")?
+    if routed {
+        enc.set_pipeline(o.relu2_routed_pipe)?
+    } else {
+        enc.set_pipeline(o.relu2_shared_pipe)?
+    }
+    enc.set_buffers(0, [x.at(0)])?
+    let params: [u32; 1] = [count.to_u32()]
+    enc.set_u32s(1u64, params)?
+    enc.dispatch((count + 255u64) / 256u64, 1u64, 1u64, NANO_OPS_THREADS, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+}
+
+/// Router selection from raw FP32 logits scores[512] and FP32 bias[512].
+/// Applies sigmoid, ranks by score + bias descending with lower id winning
+/// ties, writes the top-10 expert ids (u32[10]) and their unbiased sigmoid
+/// scores normalized to sum to 3.16 (f32[10]) in ranked order. One dispatch.
+/// A zero routing mass (all selected scores zero) yields non-finite weights;
+/// callers keep the reference invariant that selected sigmoid scores are
+/// positive and finite.
+pub fn NanoOps.route(o: NanoOps, enc: metal.Encoder, scores: metal.Buffer, bias: metal.Buffer, ids: metal.Buffer, weights: metal.Buffer) needs { metal.MetalSys } fails { metal.Error } {
+    nano_ops_need(scores, NANO_OPS_EXPERTS * 4u64, "route scores")?
+    nano_ops_need(bias, NANO_OPS_EXPERTS * 4u64, "route bias")?
+    nano_ops_need(ids, NANO_OPS_TOP * 4u64, "route ids")?
+    nano_ops_need(weights, NANO_OPS_TOP * 4u64, "route weights")?
+    enc.set_pipeline(o.route_pipe)?
+    enc.set_buffers(0, [scores.at(0), bias.at(0), ids.at(0), weights.at(0)])?
+    enc.dispatch(1u64, 1u64, 1u64, NANO_OPS_THREADS, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+}
+
+/// Combine routed expert outputs into the 768-wide latent:
+/// y[j] = RMSNorm(sum_k weights[k] * expert_results[k, j], norm). weights is
+/// FP32 [10] in expert-results row order, expert_results FP32 [10, 768],
+/// norm raw BF16 [768] (routed_expert_norm.weight), y FP32 [768] distinct
+/// from expert_results. One threadgroup.
+pub fn NanoOps.combine(o: NanoOps, enc: metal.Encoder, expert_results: metal.Buffer, weights: metal.Buffer, norm: metal.Buffer, y: metal.Buffer) needs { metal.MetalSys } fails { metal.Error } {
+    nano_ops_need(expert_results, NANO_OPS_TOP * NANO_OPS_LATENT * 4u64, "combine expert_results")?
+    nano_ops_need(weights, NANO_OPS_TOP * 4u64, "combine weights")?
+    nano_ops_need(norm, NANO_OPS_LATENT * 2u64, "combine norm")?
+    nano_ops_need(y, NANO_OPS_LATENT * 4u64, "combine y")?
+    enc.set_pipeline(o.combine_pipe)?
+    enc.set_buffers(0, [expert_results.at(0), weights.at(0), norm.at(0), y.at(0)])?
+    enc.dispatch(1u64, 1u64, 1u64, NANO_OPS_THREADS, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+}
+
+/// Fused routed combine + RMSNorm + 768-row Mul1 prologue: replaces
+/// NanoOps.combine(experts, weights, norm -> tmp_fp32) followed by the
+/// prologue of routed_expert_up_proj(tmp_fp32 -> tmp_fp16). norm is raw BF16
+/// [768], suh is raw F16 [768] of up_proj, tmp is FP16 [768]. One dispatch;
+/// same 256-thread reduction order as combine and the same register FWHT as
+/// project_in.
+pub fn NanoOps.combine_prologue(o: NanoOps, enc: metal.Encoder, expert_results: metal.Buffer, weights: metal.Buffer, norm: metal.Buffer, suh: metal.Buffer, tmp: metal.Buffer) needs { metal.MetalSys } fails { metal.Error } {
+    nano_ops_need(expert_results, NANO_OPS_TOP * NANO_OPS_LATENT * 4u64, "combine_prologue expert_results")?
+    nano_ops_need(weights, NANO_OPS_TOP * 4u64, "combine_prologue weights")?
+    nano_ops_need(norm, NANO_OPS_LATENT * 2u64, "combine_prologue norm")?
+    nano_ops_need(suh, NANO_OPS_LATENT * 2u64, "combine_prologue suh")?
+    nano_ops_need(tmp, NANO_OPS_LATENT * 2u64, "combine_prologue tmp")?
+    enc.set_pipeline(o.combine_prologue_pipe)?
+    enc.set_buffers(0, [expert_results.at(0), weights.at(0), norm.at(0), suh.at(0), tmp.at(0)])?
+    enc.dispatch(1u64, 1u64, 1u64, NANO_OPS_THREADS, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+}
+
+/// Residual add in place: x += y over FP32 [3072]. Distinct buffers.
+pub fn NanoOps.add(o: NanoOps, enc: metal.Encoder, x: metal.Buffer, y: metal.Buffer) needs { metal.MetalSys } fails { metal.Error } {
+    nano_ops_need(x, NANO_OPS_DIM * 4u64, "add x")?
+    nano_ops_need(y, NANO_OPS_DIM * 4u64, "add y")?
+    enc.set_pipeline(o.add_pipe)?
+    enc.set_buffers(0, [x.at(0), y.at(0)])?
+    enc.dispatch(12u64, 1u64, 1u64, NANO_OPS_THREADS, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+}
+
+/// Fused y += routed then stream write: streams[row] = streams[row] * keep
+/// + gain * (y + routed). Exactly the element-wise arithmetic of NanoOps.add
+/// followed by NanoOps.write, but y is not modified (left unchanged); the
+/// caller must not read y before its next overwrite. One dispatch, 9 groups.
+pub fn NanoOps.add_write(o: NanoOps, enc: metal.Encoder, streams: metal.Buffer, retention_logit: metal.Buffer, write_logit: metal.Buffer, y: metal.Buffer, routed: metal.Buffer) needs { metal.MetalSys } fails { metal.Error } {
+    nano_ops_need(streams, NANO_OPS_STREAM_ELEMS * 4u64, "add_write streams")?
+    nano_ops_need(retention_logit, 3u64 * 2u64, "add_write retention_logit")?
+    nano_ops_need(write_logit, 3u64 * 2u64, "add_write write_logit")?
+    nano_ops_need(y, NANO_OPS_DIM * 4u64, "add_write y")?
+    nano_ops_need(routed, NANO_OPS_DIM * 4u64, "add_write routed")?
+    enc.set_pipeline(o.add_write_pipe)?
+    enc.set_buffers(0, [streams.at(0), retention_logit.at(0), write_logit.at(0), y.at(0), routed.at(0)])?
+    enc.dispatch(9u64, 1u64, 1u64, NANO_OPS_THREADS, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+}

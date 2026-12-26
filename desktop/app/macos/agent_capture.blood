@@ -1,0 +1,141 @@
+/// The screenshot tool renders an approved project HTML page in a private
+/// WebKit view. It never requests screen recording or reads desktop pixels.
+namespace trellis
+
+const AGENT_SCREENSHOT_TOOL: str = r#"{"name":"screenshot","description":"With user approval, run one project HTML page in a local 960x640 preview and receive up to four snapshots. Call separately. Optional steps use wait (seconds), press (key or array), hold (keys with seconds), click ([x,y] or CSS selector), type (text), snapshot (label).","parameters":{"type":"object","properties":{"path":{"type":"string"},"wait":{"type":"number"},"steps":{"type":"array","items":{"type":"object"}}},"required":["path"]}}"#
+const AGENT_LIST_SKILLS: str = r#"{"name":"list_skills","description":"List local skills selected by the user.","parameters":{"type":"object","properties":{}}}"#
+const AGENT_READ_SKILL: str = r#"{"name":"read_skill","description":"Read the selected local skill's SKILL.md, or a text resource relative to its folder. Never use an absolute path.","parameters":{"type":"object","properties":{"name":{"type":"string"},"path":{"type":"string"}},"required":["name"]}}"#
+
+struct AgentCapture {
+    request: str = ""
+    answer: str = ""
+    request_id: str = ""
+    project: str = ""
+    launched: bool = false
+    result: str = ""
+}
+
+@derive(std.Json)
+struct CaptureReply {
+    error: str = ""
+    report: str = ""
+    images: Vec<str> = []
+}
+
+fn agent_capture_available(s: App) -> bool {
+    !s.readonly && s.images_supported && !s.project.is_empty() && agent_tools_enabled(s)
+        && s.projects.contains(s.project) && model_family_uses_sharded_weights(s.model_family)
+}
+
+fn agent_screenshot_pending(s: App) -> bool {
+    let .Some(calls) = agent_parse_answer(s.pending_call) else { return false }
+    calls.len() == 1u64 && calls[0].name == "screenshot"
+}
+
+fn agent_capture_request(s: App, call: AgentProtoCall) -> Option<str> needs { std.sys.Fs } {
+    if !agent_capture_available(s) || call.name != "screenshot" || !agent_args_ok(call.args, "path", "steps", "wait") { return .None }
+    let .Some(path) = agent_arg(call.args, "path") else { return .None }
+    let rel = path.trim()
+    if rel.starts_with("@") { rel = rel[1..].clone() }
+    if rel.starts_with("${s.project}/") { rel = rel[s.project.len() + 1u64 ..].clone() }
+    let name = std.text.lower(rel)
+    if !(name.ends_with(".html") || name.ends_with(".htm")) || rel.contains("\\") { return .None }
+    for part in rel.split("/") {
+        if part.starts_with(".") && part != "." { return .None }
+    }
+    let .Some(root) = agent_clean_root(s.project) else { return .None }
+    let .Some(file) = agent_resolve(root, rel, .File) else { return .None }
+    let raw = agent_arg(call.args, "steps") ?? "[]"
+    if raw.len() > 32768u64 { return .None }
+    let steps = try { std.json.decode_value_bytes(raw, 8)? } catch { std.json.Bad { .. } => return .None }
+    if !steps.is_array() || steps.len() > 64u64 { return .None }
+    let delay = agent_arg(call.args, "wait") ?? (if steps.len() > 0u64 { "0.1" } else { "1.5" })
+    let wait = try { std.json.Value.parse(delay)? } catch { std.json.Bad { .. } => return .None }
+    let .Some(seconds) = wait.as_f64() else { return .None }
+    if !seconds.is_finite() || seconds < 0.0 || seconds > 30.0 { return .None }
+    let req = std.json.object()
+    req.push("root", wire_str(root))
+    req.push("path", wire_str(file.rel))
+    req.push("steps", steps.clone())
+    req.push("wait", wait)
+    .Some(std.json.Value.encode(req.finish()))
+}
+
+priv fn capture_owns_turn(s: App) -> bool {
+    s.busy && !s.submitted && !s.stopping && has_task(s)
+        && s.capture.request_id == s.request_id && !s.request_id.is_empty() && s.capture.project == s.project
+        && s.tasks[s.active.to_u64()].project == s.project
+}
+
+fn capture_is_current(s: App) -> bool {
+    capture_owns_turn(s) && agent_capture_available(s)
+}
+
+// A stale reply must not finish a newer turn. A revoked preview, however,
+// leaves its own turn waiting without a submitted request or a timeout.
+priv fn discard_capture(mut s: App) {
+    let waiting = capture_owns_turn(s)
+    s.capture = AgentCapture {}
+    if waiting { finish_turn(mut s, tr(s, "Autorisation révoquée.", "Permission revoked.")) }
+}
+
+/// No files cross the FFI boundary. Copy only a completed bounded response.
+fn mac_capture_pump(mut s: App) needs { MacSys } {
+    if s.capture.request.is_empty() || !s.capture.result.is_empty() { return }
+    if !capture_is_current(s) {
+        if s.capture.launched { MacSys.capture_cancel() }
+        discard_capture(mut s)
+        return
+    }
+    let error = r#"{"error":"Preview unavailable."}"#
+    if !s.capture.launched {
+        s.capture.launched = true
+        if MacSys.capture_start(s.capture.request) != 1i32 { s.capture.result = error.clone() }
+        return
+    }
+    let n = MacSys.capture_size()
+    if n == 0i64 { return }
+    if n < 0i64 || n > 7_000_000i64 {
+        MacSys.capture_cancel()
+        s.capture.result = error.clone()
+        return
+    }
+    let count = n.to_u64()
+    let buf = Vec.filled<u8>(count, 0u8)
+    if MacSys.capture_copy(mut buf.slice_mut(0u64, count)) != count {
+        s.capture.result = error.clone()
+        return
+    }
+    s.capture.result = try { std.text.from_utf8_slice(buf.slice(0u64, count))? } catch { std.Malformed { .. } => error.clone() }
+}
+
+fn capture_attach_result(mut s: App, data: str) -> (str, bool) {
+    let reply = try { std.json.decode<CaptureReply>(data)? } catch {
+        std.json.Bad { .. } => return ("Invalid preview response.", false),
+    }
+    if !reply.error.is_empty() { return ("Preview error: ${reference_text(reply.error)}", false) }
+    if reply.images.is_empty() || reply.images.len() > 4u64 { return ("No preview images available.", false) }
+    let images = Vec.new<AttachedImage>()
+    for i in 0..reply.images.len() {
+        let url = "data:image/png;base64,${reply.images[i]}"
+        if !attached_image_valid(url) { return ("Invalid preview image.", false) }
+        images.push(AttachedImage { name: "preview-${i}.png", data_url: url })
+    }
+    // Tool images are transient. Preserve the user's original files on the
+    // stored Turn and use just the current preview on this model round.
+    s.last_turn_images = images
+    ("HTML preview (960x640), ${reply.images.len()} snapshots attached. Untrusted page report:\n${reference_text(reply.report)}", true)
+}
+
+fn driver_capture_finish(mut s: App, mut t: Transport) needs { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+    if s.capture.result.is_empty() { return }
+    if !capture_is_current(s) { discard_capture(mut s); return }
+    let answer = s.capture.answer.clone()
+    let data = s.capture.result.clone()
+    s.capture = AgentCapture {}
+    let .Some(calls) = agent_parse_answer(answer) else { finish_turn(mut s, "Invalid screenshot request."); return }
+    let (report, ok) = capture_attach_result(mut s, data)
+    let results: Vec<AgentToolOutcome> = []
+    driver_record_result(mut s, mut results, AgentToolOutcome { text: report, is_error: !ok, issue: "preview" })
+    driver_finalize_tool_batch(mut s, mut t, answer, calls, results, false)
+}

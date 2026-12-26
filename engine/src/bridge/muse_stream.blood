@@ -1,0 +1,131 @@
+/// Muse emits a recipient header and one or more content segments per turn.
+/// Only real control token IDs switch channels. Literal text never does.
+namespace lfm3
+
+struct MuseStream {
+    header: bool,
+    route: str = "",
+    thinking: bool = false,
+    bytes: Vec<u32> = [],
+    // Only the desktop's pre-rendered project prompts need evidence of
+    // which visible segment was addressed to which function.
+    track_routes: bool = false,
+    visible: u64 = 0u64,
+    routes: Vec<(u64, str)> = [],
+}
+
+fn muse_open_route(ids: [u32]) -> bool {
+    ids.len() >= 2 && ids[ids.len()-2] == 200022u32 && ids[ids.len()-1] == 140680u32
+}
+
+fn muse_prompt_stream(req: std.json.Value, ids: [u32]) -> MuseStream {
+    let stream = MuseStream { header: muse_open_route(ids) }
+    if req.get_view("rendered_prompt") is .Some(v) && v.as_str() is .Some(raw) {
+        let prompt = raw.trim()
+        stream.header = prompt.ends_with("<|start|>assistant")
+        stream.track_routes = stream.header
+        stream.thinking = prompt.ends_with("<|start|>assistant to=self<|message|>")
+    }
+    stream
+}
+
+fn MuseStream.control(mut s: MuseStream, id: u32) -> bool {
+    if id == 200007 || id == 200022 || id == 200008 || id == 200001 {
+        s.header = true
+        s.thinking = false
+        s.route = ""
+    } else if id == 200023 {
+        if s.header {
+            let name = s.route.trim()
+            s.thinking = q4t_rfind_sub(name, "to=") is .Some(pos) && name[pos + 3..].trim() == "self"
+            if s.track_routes && !s.thinking {
+                let target = if name.starts_with("assistant to=") { name[13..].trim() }
+                    else if name.starts_with("to=") { name[3..].trim() } else { "" }
+                if s.routes.len() >= 32 || !tp_valid_tool_name(target) { s.track_routes = false }
+                else { s.routes.push((s.visible, target.clone())) }
+            }
+            s.header = false
+            s.route = ""
+        }
+    } else { return false }
+    s.bytes.clear()
+    true
+}
+
+fn MuseStream.literal(mut s: MuseStream, chunk: str) -> str fails { metal.Error } {
+    if !s.header {
+        if s.track_routes && !s.thinking { s.visible += chunk.len() }
+        return chunk.clone()
+    }
+    if s.route.len() + chunk.len() > 1024 { fail metal.Error { message: "Invalid Muse recipient header" } }
+    s.route.push(chunk)
+    ""
+}
+
+/// A tool-shaped example sent to the user is still text. Require one
+/// matching ATEM call per function segment, preceded only by commentary.
+/// Refuse to infer delivery across filtered text or malformed headers.
+fn MuseStream.tool_turn(s: MuseStream, answer: str) -> bool {
+    if !s.track_routes || s.visible != answer.len() || s.routes.is_empty() || s.routes[0].0 != 0 { return false }
+    let called = false
+    for i in 0..s.routes.len() {
+        let (at, recipient) = s.routes[i]
+        let end = if i + 1 < s.routes.len() { s.routes[i + 1].0 } else { s.visible }
+        if end < at || end > s.visible || (end < s.visible && (answer.byte(end) & 192u8) == 128u8) { return false }
+        let body = answer[at..end].trim()
+        if recipient == "commentary" && !called && !body.contains("<atem:function_calls>") { continue }
+        if recipient == "user" || recipient == "commentary" || recipient == "self" { return false }
+        if !body.starts_with("<atem:function_calls>") || !body.ends_with("</atem:function_calls>") { return false }
+        let (calls, other) = parse_muse_tool_calls(body)
+        if calls.len() != 1 || !other.is_empty() || (recipient != "tool" && calls[0].name != recipient) { return false }
+        called = true
+    }
+    called
+}
+
+/// Byte BPE can split a scalar. Accumulate until a complete string is
+/// available, then forget those IDs so decoding is linear over the response.
+fn MuseStream.piece(mut s: MuseStream, mut text: NbText, id: u32) -> str
+    needs { std.sys.Fs, metal.MetalSys } fails { metal.Error } {
+    if s.control(id) { return "" }
+    s.bytes.push(id)
+    let decoded = try { text.decode(s.bytes.view_of())? } catch {
+        metal.Error { message } => {
+            if s.bytes.len() >= 4 { fail metal.Error { message } }
+            return ""
+        }
+    }
+    s.bytes.clear()
+    s.literal(decoded)?
+}
+
+fn NbText.turn_prompt(mut text: NbText, arch: str, req: std.json.Value) -> Vec<u32>
+    needs { std.sys.Fs, std.sys.Clock, metal.MetalSys } fails { metal.Error } {
+    if arch != "muse_glimmer" || req.get_view("rendered_prompt") is .Some(_) { return text.prompt(req)? }
+    let day = std.time.format_date(std.time.utc(std.sys.Clock.wall()).date)
+    let rendered = muse_render_at(req, day)?
+    if req.get_view("response_format") is .Some(format) && format.is_object() {
+        let kind = bridge_field_str(format, "type") ?? ""
+        if kind == "json_object" || kind == "json_schema" { rendered.push(" to=user<|message|>") }
+    }
+    text.raw(rendered)?
+}
+
+fn muse_display(mut text: NbText, open: bool, generated: [u32]) -> str
+    needs { std.sys.Fs, metal.MetalSys } fails { metal.Error } {
+    let stream = MuseStream { header: open }
+    let out = ""
+    for id in generated {
+        let piece = stream.piece(mut text, id)?
+        if !stream.thinking { out.push(piece) }
+    }
+    out
+}
+
+fn muse_thinking_delta(rid: str, piece: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if piece.is_empty() { return }
+    let delta = turn_event("delta", rid)
+    delta.push("phase", js_text("thinking"))
+    delta.push("text", js_text(piece))
+    bridge_send(delta.finish())?
+}

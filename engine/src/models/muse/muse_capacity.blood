@@ -1,0 +1,80 @@
+/// The positional limit is not a request to allocate the whole KV cache.
+/// Each global row stores two KV heads of 128 FP16 keys and values.
+namespace lfm3
+
+const MUSE_ROW_BYTES: u64 = 2 * 128 * 2 * 2
+const MUSE_GLOBALS: u64 = 13
+const MUSE_INITIAL: u64 = 4096
+
+fn muse_initial_capacity(limit: u64) -> u64 {
+    if limit < MUSE_INITIAL { limit } else { MUSE_INITIAL }
+}
+
+/// Grow geometrically for short prompts. Above 32k cap speculative reservation
+/// at 32k extra rows so the final extension never doubles a large allocation.
+fn muse_growth(current: u64, needed: u64, limit: u64) -> u64 {
+    if current >= needed { return current }
+    let step = if current < 32768 { current } else { 32768u64 }
+    let target = if needed > current + step { needed } else { current + step }
+    if target < limit { target } else { limit }
+}
+
+/// The previous submissions have drained. Replace one layer at a time so
+/// peak allocation includes at most one old layer beyond the new steady state.
+fn muse_growth_fits(current: u64, target: u64, allocated: u64, budget: u64) -> bool {
+    if target <= current { return true }
+    if budget == 0 { return true }
+    let peak = ((target - current) * MUSE_GLOBALS + current) * MUSE_ROW_BYTES
+    allocated <= budget && peak <= budget - allocated
+}
+
+fn MuseModel.check_prompt(m: MuseModel, end: u64) needs { metal.MetalSys } fails { metal.Error } {
+    if end > m.limit { fail metal.Error { message: "Muse context exhausted" } }
+    if end > m.global_rows && !muse_growth_fits(m.global_rows, end, m.bank.dev.current_allocated_size(), m.bank.dev.recommended_working_set()) {
+        fail metal.Error { message: "Muse FP16 KV for $end tokens exceeds the available Metal working set. Shorten the prompt or free GPU memory." }
+    }
+}
+
+fn muse_grow_layer(mut weights: Weights, dev: metal.Device, queue: metal.Queue, key: str, retained: u64, target: u64)
+    needs { metal.MetalSys } fails { metal.Error } {
+    let .Some(index) = weights.name_index.lookup_str(key) else {
+        fail metal.Error { message: "Missing Muse KV layer: $key" }
+    }
+    let old = weights.buffers[index].clone()
+    if old.length() >= target * MUSE_ROW_BYTES { return }
+    if retained * MUSE_ROW_BYTES > old.length() { fail metal.Error { message: "Truncated Muse KV prefix" } }
+    let next = dev.new_buffer(target * MUSE_ROW_BYTES)?
+    errdefer next.close()
+    if retained > 0 {
+        let cb = queue.new_command_buffer()?
+        defer cb.close()
+        let blit = cb.blit_encoder()?
+        defer blit.close()
+        blit.copy_buffer(old, 0, next, 0, retained * MUSE_ROW_BYTES)?
+        blit.end()?
+        cb.commit()?
+        cb.wait()?
+    }
+    // Transfer ownership only after the retained prefix has been copied.
+    // Unused rows are always written by muse_qk before the first read.
+    weights.buffers[index] = next
+    old.close()
+}
+
+fn MuseModel.reserve(mut m: MuseModel, end: u64) needs { metal.MetalSys } fails { metal.Error } {
+    if end <= m.global_rows { return }
+    m.check_prompt(end)?
+    let target = muse_growth(m.global_rows, end, m.limit)
+    if !muse_growth_fits(m.global_rows, target, m.bank.dev.current_allocated_size(), m.bank.dev.recommended_working_set()) {
+        target = end
+    }
+    let dev = m.bank.dev.clone()
+    let queue = m.bank.queue.clone()
+    for layer in 0u64..MUSE_GLOBALS {
+        let i = layer * 4 + 3
+        muse_grow_layer(mut m.bank.weights, dev, queue, "$MUSE_ROOT.layers.$i.kv", m.pos, target)?
+    }
+    // On partial failure the previous lower bound is still valid, and
+    // already grown layers are safe to reuse on a subsequent request.
+    m.global_rows = target
+}

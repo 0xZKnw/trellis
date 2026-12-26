@@ -1,0 +1,224 @@
+namespace trellis
+
+// Use an actual line transport. Even a syntactically valid command is not
+// complete if the provider reports that it stopped at the token ceiling.
+priv const INCOMPLETE_WIRE: str = r#"#!/bin/sh
+set -eu
+answer() {
+    printf '{"type":"delta","request_id":"turn-%s","text":"%s"}\n' "$1" "$2"
+    printf '{"type":"complete","stop_reason":"%s","request_id":"turn-%s","assistant_context":"%s","stats":{"generated_tokens":8}}\n' "$3" "$1" "$2"
+}
+empty() {
+    printf '{"type":"complete","stop_reason":"%s","request_id":"turn-%s","assistant_context":"","stats":{"generated_tokens":0}}\n' "$2" "$1"
+}
+echo '{"type":"ready","bridge_protocol":1,"backend":"metal","mlx_enabled":false}'
+IFS= read -r line
+case "$line" in *'"request_id":"turn-1"'*) ;; *) exit 20;; esac
+answer 1 '<tool_call><function=bash><parameter=command>printf CUT >> unexpected.txt</parameter></function></tool_call>' length
+IFS= read -r line
+case "$line" in *'unexpected.txt'*) exit 21;; esac
+case "$line" in *'"request_id":"turn-2"'*'output limit'*) ;; *) exit 22;; esac
+answer 2 '<tool_call><function=read><parameter=path>missing.txt</parameter></function></tool_call>' stop
+IFS= read -r line
+case "$line" in *'"request_id":"turn-3"'*'Error (read)'*) ;; *) exit 23;; esac
+printf '{"type":"delta","phase":"thinking","request_id":"turn-3","text":"Checking."}\n'
+empty 3 max_tokens
+IFS= read -r line
+case "$line" in *'"request_id":"turn-4"'*'stopped without writing'*'Error (read)'*) ;; *) exit 24;; esac
+answer 4 '<tool_call><function=read><parameter=path>guide.txt</parameter></function></tool_call>' stop
+IFS= read -r line
+case "$line" in *'stopped without writing'*) exit 25;; esac
+case "$line" in *'"request_id":"turn-5"'*'Error (read)'*'LOT-734'*) ;; *) exit 26;; esac
+empty 5 stop
+IFS= read -r line
+case "$line" in *'"request_id":"turn-6"'*'stopped without writing'*'LOT-734'*) ;; *) exit 27;; esac
+answer 6 'LOT-734 confirmé.' stop
+while IFS= read -r line; do exit 28; done
+"#
+
+test "Agent continuation: skip a cut command, recover after an error and after a silent model without replay" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("agent-continue")?
+        defer td.close_quiet()
+        let root = std.path.resolve(td.path())?
+        let exe = "$root/bridge"
+        std.sys.write_text(exe, INCOMPLETE_WIRE)?
+        let chmod = std.sys.command("/bin/chmod")
+        chmod.args = ["700", exe.clone()]
+        chmod.timeout_ns = 2_000_000_000u64
+        let _ = std.sys.Process.run(chmod)?
+        std.sys.write_text("$root/guide.txt", "LOT-734")?
+        let s = App { engine_path: exe, store_path: "$root/workspace.json", prefs: Prefs { model: "/local" }, draft: "Vérifie le lot" }
+        let t = Transport {}
+        defer transport_close(mut t)
+        defer agent_bash_kill(mut s.bash_proc)
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut s, mut t, .Set { key: "project", value: root.clone() }, mut cmds)
+        assert agent_set_allowed_tool(mut s, "bash", true)
+        update(mut s, mut t, .Send, mut cmds)
+        assert agent_allowed_tool(s, "bash")
+        fixture_drain(mut s, mut t)
+        assert !std.sys.Fs.exists("$root/unexpected.txt")?
+        assert s.error.is_empty() && s.serial == 6u64 && !s.busy && !s.stopping
+        let turn = s.tasks[0].turns[1]
+        assert turn.content == "LOT-734 confirmé." && !turn.interrupted
+        assert turn.tools.len() == 2u64 && turn.tools[0].issue == "missing" && turn.tools[1].status == "done"
+        assert !s.transcript.contains("unexpected.txt") && att_msgs(s.transcript).len() == 4u64
+    }
+}
+
+test "Agent continuation: empty responses get one nudge per tool step, never an infinite loop" {
+    for family in [MODEL_FAMILY_LFM3, MODEL_FAMILY_QWEN4, MODEL_FAMILY_NANO, MODEL_FAMILY_MUSE] {
+        let s = window_state(family)
+        let prior = act_make([("assistant", window_read(family, "absent.txt")), ("tool", "Error (read): missing")])
+        s.transcript = prior.clone()
+        s.submitted = true
+        let first = r#"{"type":"complete","assistant_context":"","stats":{"generated_tokens":0},"request_id":"turn-1"}"#
+        assert receive_line(mut s, first) == "complete"
+        handle_complete(mut s)
+        assert s.busy && !s.submitted && s.pending_call.is_empty() && s.tool_round == 1u64 && s.request_id == "turn-2"
+        let prompt = agent_request_prompt(s, s.transcript)
+        assert prompt.contains("stopped without writing") && prompt.contains("Error (read)") && s.transcript == prior
+        s.submitted = true
+        assert receive_line(mut s, first) == "stale"
+        let second = r#"{"type":"complete","assistant_context":"","stats":{"generated_tokens":0},"request_id":"turn-2"}"#
+        assert receive_line(mut s, second) == "complete"
+        handle_complete(mut s)
+        assert !s.busy && !s.submitted && s.serial == 2u64 && !s.error.is_empty() && agent_interrupted(s)
+        assert s.transcript == prior && s.tasks[0].transcript == prior && !agent_request_prompt(s, prior).contains("stopped without writing")
+    }
+}
+
+test "Agent continuation: a limit disables tools through the final reminder and a user stop still wins" {
+    let s = window_state(MODEL_FAMILY_LFM3)
+    s.prefs.tool_rounds = 1u64
+    let read = agent_t_read("readme")
+    s.transcript = act_make([("assistant", read), ("tool", "1| verified")])
+    handle_complete(mut s)
+    assert s.busy && !agent_tools_enabled(s) && s.request_id == "turn-2"
+    let prompt = agent_request_prompt(s, s.transcript)
+    assert prompt.contains("without calling any tool") && prompt.contains("verified") && !prompt.contains("<tools>")
+    s.stopping = true
+    s.submitted = true
+    let stopped = r#"{"type":"complete","assistant_context":"","stats":{"generated_tokens":0},"request_id":"turn-2"}"#
+    assert receive_line(mut s, stopped) == "cancelled"
+    assert !s.busy && s.serial == 2u64 && s.error.is_empty() && agent_interrupted(s)
+}
+
+priv fn limited_completion(mut s: App, value: str, delivered: bool) -> str {
+    let body = std.json.encode<str>(value)
+    let field = if delivered { ",\"muse_tool_turn\":true" } else { "" }
+    s.submitted = true
+    let delta = "{\"type\":\"delta\",\"text\":$body,\"request_id\":\"${s.request_id}\"}"
+    assert receive_line(mut s, delta) == "delta"
+    let done = "{\"type\":\"complete\",\"stop_reason\":\"length\",\"assistant_context\":$body,\"stats\":{\"generated_tokens\":12},\"request_id\":\"${s.request_id}\"$field}"
+    receive_line(mut s, done)
+}
+
+test "Agent continuation: length stops block complete and partial tool payloads in all dialects" {
+    for family in [MODEL_FAMILY_LFM3, MODEL_FAMILY_QWEN4, MODEL_FAMILY_NANO, MODEL_FAMILY_MUSE] {
+        let wire = window_read(family, "notes.txt")
+        let s = window_state(family)
+        assert limited_completion(mut s, wire, true) == "cut_call"
+        driver_retry_step(mut s, .Truncated)
+        assert s.busy && !s.submitted && s.tasks[0].turns[1].content.is_empty() && s.pending_call.is_empty()
+        assert agent_request_prompt(s, "").contains("output limit")
+        let short = wire[0..wire.len() - 3u64]
+        assert limited_completion(mut s, short, true) == "cut_call"
+        driver_retry_step(mut s, .Truncated)
+        assert !s.busy && agent_interrupted(s) && !s.error.is_empty() && s.serial == 2u64
+        assert s.pending_call.is_empty() && s.tasks[0].turns[1].tools.is_empty()
+    }
+}
+
+test "Agent continuation: preserve quoted examples, Muse user messages and explicit limits in Plan and Chat" {
+    let read = agent_t_read("readme")
+    for example in ["Ordinary text", "> $read", "`$read`", "```xml\n$read\n```"] {
+        let s = window_state(MODEL_FAMILY_LFM3)
+        assert limited_completion(mut s, example, false) == "complete"
+        handle_complete(mut s)
+        assert !s.busy && s.tasks[0].turns[1].content == example && s.serial == 1u64 && s.error.is_empty()
+    }
+    let copied = window_state(MODEL_FAMILY_LFM3)
+    copied.tasks[0].turns[0].content = "Recopie l’exemple $read"
+    assert limited_completion(mut copied, read, false) == "message"
+    assert copied.tasks[0].turns[1].content == read && copied.pending_call.is_empty()
+    let muse = window_state(MODEL_FAMILY_MUSE)
+    let wire = window_read(MODEL_FAMILY_MUSE, "notes.txt")
+    assert limited_completion(mut muse, wire, false) == "message"
+    assert muse.tasks[0].turns[1].content == wire && muse.pending_call.is_empty()
+    for plan in [false, true] {
+        let s = window_state(MODEL_FAMILY_LFM3)
+        s.tasks[0].turns[0].plan = plan
+        if !plan { s.project = "" }
+        s.transcript = act_make([("assistant", read.clone()), ("tool", "1| readme")])
+        handle_complete(mut s)
+        assert !s.busy && s.serial == 1u64 && s.pending_call.is_empty()
+    }
+}
+
+test "Agent continuation: mixed retry causes cannot re-enable tools or generate unbounded requests" {
+    let read = agent_t_read("readme")
+    for mode in ["limit", "repeat", "silent", "read-only"] {
+        let s = window_state(MODEL_FAMILY_LFM3)
+        s.transcript = act_make([("assistant", read.clone()), ("tool", "1| guide")])
+        if mode == "limit" { s.prefs.tool_rounds = 1u64 }
+        if mode == "repeat" { s.repeat_tripped = true; s.repeat_count = AGENT_REPEAT_LIMIT }
+        if mode == "read-only" {
+            s.readonly = true
+            s.error = "Stockage en lecture seule"
+            handle_complete(mut s)
+            assert !s.busy && s.serial == 1u64 && s.error == "Stockage en lecture seule"
+            continue
+        }
+        handle_complete(mut s)
+        assert s.busy && s.serial == 2u64 && s.pending_call.is_empty()
+        if mode != "silent" {
+            assert !agent_tools_enabled(s)
+            let prompt = agent_request_prompt(s, s.transcript)
+            assert prompt.contains("Give a short final answer") && !prompt.contains("<tools>")
+        }
+        s.tasks[0].turns[1].content = MALFORMED_TOOL
+        handle_complete(mut s)
+        assert !s.busy && s.serial == 2u64 && !s.error.is_empty() && s.pending_call.is_empty()
+        assert s.tasks[0].turns[1].tools.is_empty() && att_msgs(s.transcript).len() == 2u64
+    }
+}
+
+test "Agent continuation: repair undeclared tools or malformed arguments without running a partial batch" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("agent-unknown")?
+        defer td.close_quiet()
+        let root = std.path.resolve(td.path())?
+        let write = att_call("write", [("path", "never.txt"), ("content", "never")])
+        let unknown = att_call("read_file", [("path", "notes.txt")])
+        let bad = att_call("bash", [("command", "printf X >> never.txt"), ("timeout", "0")])
+        let read = att_call("read", [("path", "notes.txt")])
+        for answer in ["$write\n$unknown", bad.clone()] {
+            let s = tool_fixture(root, answer)
+            assert agent_set_allowed_tool(mut s, "write", true)
+            let t = Transport {}
+            handle_complete(mut s)
+            if driver_pending_auto_approve(s) { approve_call(mut s, mut t) }
+            assert s.busy && !s.submitted && s.pending_call.is_empty() && s.tool_round == 0u64 && s.error.is_empty()
+            let prompt = agent_request_prompt(s, s.transcript)
+            assert prompt.contains("Invalid tool call") && !prompt.contains("never.txt") && !prompt.contains("read_file")
+            assert !std.sys.Fs.exists("$root/never.txt")? && !s.bash_proc.active
+            assert s.tasks[0].turns[1].tools.is_empty()
+            s.tasks[0].turns[1].content = read.clone()
+            handle_complete(mut s)
+            assert s.pending_call == read
+            approve_call(mut s, mut t)
+            assert s.busy && s.tool_round == 1u64 && s.tasks[0].turns[1].tools.len() == 1u64
+            assert !std.sys.Fs.exists("$root/never.txt")?
+            s.tasks[0].turns[1].content = unknown.clone()
+            handle_complete(mut s)
+            assert !s.busy && !s.error.is_empty() && !s.bash_proc.active && s.pending_call.is_empty()
+            assert s.serial == 2u64
+        }
+        let denied = tool_fixture(root, bad)
+        assert agent_set_allowed_tool(mut denied, "bash", false)
+        handle_complete(mut denied)
+        assert !denied.busy && !denied.error.is_empty() && denied.serial == 0u64 && denied.pending_call.is_empty()
+    }
+}

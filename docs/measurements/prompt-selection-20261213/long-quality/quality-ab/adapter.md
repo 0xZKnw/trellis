@@ -19,7 +19,7 @@ OUT=$(mktemp -d)
 python -m benchmarks.import_photon_hfp "$MODEL" "$HFP" "$OUT/nefon-v3.safetensors"
 ```
 
-[Importeur](../../../../../benchmarks/import_photon_hfp.py). Fichier source HFP5 v2, 117 909 628 octets. L’importeur relit les 207 tenseurs du SafeTensors, vérifie leurs formes et types, puis recompose l’empreinte du fichier source à partir des 44 octets d’en-tête et des tenseurs dans l’ordre du format. Le SHA-256 obtenu est identique à celui [publié](https://huggingface.co/catonooka/Qwen4-35B-A3B-Heretic-EXL3-4bpw-HyperFold). [Empreintes locales](hfp.sha256) et [inspection des paramètres](hfp.txt). Les matrices de pondération et de raffinement du regroupement sont nulles dans cette version. Les réseaux de correction des couches d’attention contiennent des poids non nuls.
+[Importeur](https://github.com/0xZKnw/trellis/blob/bc0dff5bab2745eb86b1b15cdc264600f15041ba/benchmarks/import_photon_hfp.py). Fichier source HFP5 v2, 117 909 628 octets. L’importeur relit les 207 tenseurs du SafeTensors, vérifie leurs formes et types, puis recompose l’empreinte du fichier source à partir des 44 octets d’en-tête et des tenseurs dans l’ordre du format. Le SHA-256 obtenu est identique à celui [publié](https://huggingface.co/catonooka/Qwen4-35B-A3B-Heretic-EXL3-4bpw-HyperFold). [Empreintes locales](hfp.sha256) et [inspection des paramètres](hfp.txt). Les matrices de pondération et de raffinement du regroupement sont nulles dans cette version. Les réseaux de correction des couches d’attention contiennent des poids non nuls.
 
 ## Contrôle numérique sur M5
 

@@ -1,0 +1,153 @@
+namespace lfm3
+
+test "Muse KV capacity separates the longest chunk from its visible prefix" {
+    let rows = MUSE_SLIDING_WINDOW - 1 + MUSE_BATCH
+    for limit in 1u64..(MUSE_LIMIT + 1) {
+        let initial = if limit <= 4096 { limit } else { 4096u64 }
+        assert muse_kv_capacity(limit, false) == initial
+        let expected = if limit <= rows { limit } else { rows }
+        assert muse_kv_capacity(limit, true) == expected
+    }
+}
+
+// Keys and queries are zero, so every visible position has equal weight.
+// The prefix has zero values, the new chunk has ones and gate(0) = 1/2.
+// Writing later rows of a chunk must not evict the oldest visible prefix.
+test "Muse sliding attention reads no future rows when a chunk wraps" {
+    provide { std.sys.Host, metal.MetalSys } {
+        if std.sys.Env.var("TB_METAL_RECOVERY") != .Some("1") { return }
+        let dev = metal.Device.system_default()?
+        defer dev.close()
+        let lib = muse_library(dev)?
+        defer lib.close()
+        let qk = q4_ops_pipeline(dev, lib, "muse_qk", 32)?
+        defer qk.close()
+        let attn = q4_ops_pipeline(dev, lib, "muse_attention", 256)?
+        defer attn.close()
+        let queue = dev.new_queue()?
+        defer queue.close()
+        let q = dev.new_buffer(MUSE_BATCH * 4096 * 4)?
+        defer q.close()
+        let k = dev.new_buffer(MUSE_BATCH * 256 * 4)?
+        defer k.close()
+        let v = dev.new_buffer(MUSE_BATCH * 256 * 4)?
+        defer v.close()
+        let gate = dev.new_buffer(MUSE_BATCH * 4096 * 4)?
+        defer gate.close()
+        let out = dev.new_buffer(MUSE_BATCH * 4096 * 4)?
+        defer out.close()
+        let kv = dev.new_buffer(muse_kv_capacity(MUSE_LIMIT, true) * 1024)?
+        defer kv.close()
+        let zero = Vec.filled<f32>(MUSE_BATCH * 4096, 0.0f32)
+        k.write_f32(0, zero.view_of()[0..MUSE_BATCH * 256])?
+        v.write_f32(0, Vec.filled<f32>(MUSE_BATCH * 256, 1.0f32).view_of())?
+        gate.write_f32(0, zero.view_of())?
+        for base in [2047u64, 2048u64, 2111u64, 4095u64, MUSE_LIMIT - MUSE_BATCH] {
+            for size in [1u64, 2u64, 31u64, MUSE_BATCH] {
+                q.write_f32(0, zero.view_of())?
+                let cb = queue.new_command_buffer()?
+                defer cb.close()
+                let blit = cb.blit_encoder()?
+                defer blit.close()
+                blit.fill_buffer(kv, 0, kv.length(), 0u8)?
+                blit.end()?
+                let e = cb.compute_encoder()?
+                defer e.close()
+                let args: [u32; 2] = [base.to_u32(), 1u32]
+                e.set_pipeline(qk)?
+                e.set_buffer(0, q, 0)?
+                e.set_buffer(1, k, 0)?
+                e.set_buffer(2, v, 0)?
+                e.set_buffer(3, kv, 0)?
+                e.set_u32s(4, args)?
+                e.dispatch(34, size, 1, 32, 1, 1)?
+                e.memory_barrier(.Buffers)?
+                e.set_pipeline(attn)?
+                e.set_buffer(0, q, 0)?
+                e.set_buffer(1, kv, 0)?
+                e.set_buffer(2, gate, 0)?
+                e.set_buffer(3, out, 0)?
+                e.set_u32s(4, args)?
+                e.dispatch(32, size, 1, 256, 1, 1)?
+                e.end()?
+                cb.commit()?
+                cb.wait()?
+                let actual = Vec.filled<f32>(size * 4096, 0.0f32)
+                let dst = actual.slice_mut(0, size * 4096)
+                out.read_f32(0, mut dst)?
+                for row in 0u64..size {
+                    let expected = (row + 1).to_f32() / 4096.0f32
+                    for j in 0u64..4096 { assert actual[row * 4096 + j] == expected }
+                }
+            }
+        }
+    }
+}
+
+test "Muse global capacity follows every request to the model limit without eager reservation" {
+    let rows = muse_initial_capacity(MUSE_LIMIT)
+    assert rows * MUSE_ROW_BYTES * MUSE_GLOBALS == 52 * 1024 * 1024
+    let extensions = 0u64
+    for end in 1u64..(MUSE_LIMIT + 1) {
+        let next = muse_growth(rows, end, MUSE_LIMIT)
+        assert next >= rows && next >= end && next <= MUSE_LIMIT
+        if next > rows {
+            assert next - rows <= 32768
+            extensions += 1
+        }
+        rows = next
+    }
+    assert extensions == 34 && rows == MUSE_LIMIT
+    assert muse_growth(4096, 4097, 4097) == 4097
+    assert muse_growth(32768, 32769, 65535) == 65535
+    assert muse_growth(4096, 89000, 1048576) == 89000
+    let old = 4096u64
+    let budget = 12000000000u64
+    let peak = 14u64 * 4096 * MUSE_ROW_BYTES
+    assert muse_growth_fits(old, 8192, budget - peak, budget)
+    assert !muse_growth_fits(old, 8192, budget - peak + 1, budget)
+    assert !muse_growth_fits(old, 8192, budget + 1, budget)
+    assert !muse_growth_fits(old, MUSE_LIMIT, 0, budget)
+    assert muse_growth_fits(old, MUSE_LIMIT, 0, 0)
+    assert muse_growth_fits(old, old, budget + 1, budget)
+}
+
+test "Muse global KV growth preserves FP16 bytes beyond 32k and permits a retry" {
+    provide { std.sys.Host, metal.MetalSys } {
+        if std.sys.Env.var("TB_METAL_RECOVERY") != .Some("1") { return }
+        let dev = metal.Device.system_default()?
+        defer dev.close()
+        let queue = dev.new_queue()?
+        defer queue.close()
+        let w = Weights {
+            name_index: std.Map.with_capacity<str, u64>(1),
+            buffers: Vec.with_capacity<metal.Buffer>(1),
+            matrix_index: std.Map.with_capacity<str, u64>(1),
+            matrices: Vec.with_capacity<exl3.Matrix>(1),
+        }
+        defer w.close()
+        w.name_index.insert("kv", 0)
+        w.buffers.push(dev.new_buffer(4096 * MUSE_ROW_BYTES)?)
+        let signal = Vec.filled<u16>(512, 0u16)
+        for i in 0u64..512 { signal[i] = (i * 13 + 77).to_u16() }
+        let failed = try {
+            muse_grow_layer(mut w, dev, queue, "kv", 4097, 8192)?
+            false
+        } catch { metal.Error { .. } => true }
+        assert failed && w.get("kv")?.length() == 4096 * MUSE_ROW_BYTES
+        let rows = 4096u64
+        for next in [8192u64, 16384u64, 32768u64, 65536u64] {
+            w.get("kv")?.write_u16((rows-1) * 512, signal.view_of())?
+            muse_grow_layer(mut w, dev, queue, "kv", rows, next)?
+            muse_grow_layer(mut w, dev, queue, "kv", rows, next)?
+            assert w.get("kv")?.length() == next * MUSE_ROW_BYTES
+            for probe in [4095u64, rows-1] {
+                let read = Vec.filled<u16>(512, 0u16)
+                let dst = read.slice_mut(0, 512)
+                w.get("kv")?.read_u16(probe * 512, mut dst)?
+                assert read.view_of() == signal.view_of()
+            }
+            rows = next
+        }
+    }
+}

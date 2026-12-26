@@ -1,0 +1,367 @@
+/// Agent context policies — parité Rune 3.0.9 (lots L3) :
+/// - budget de sortie d'outil token-aware min(8192, contexte/8) borné à 256 ;
+/// - élagage 70/45/20 sur une copie du transcript (3 niveaux, échange le plus récent protégé) ;
+/// - compaction 75/20 : sélection d'une plage d'anciens échanges, requête de résumé et
+///   remplacement atomique par un résumé court ;
+/// - RepeatGuard : comptage des appels strictement identiques (outil, arguments, résultat).
+///
+/// Toutes les fonctions de ce fichier sont pures (hors estimation de tokens
+/// `context_token_estimate` de state.blood) et ne touchent jamais au disque.
+namespace trellis
+
+pub const AGENT_OUTPUT_TOKENS_MAX: u64 = 8192u64
+pub const AGENT_OUTPUT_TOKENS_MIN: u64 = 256u64
+pub const AGENT_PRUNE_TRIGGER_PERCENT: u64 = 70u64
+pub const AGENT_PRUNE_TARGET_PERCENT: u64 = 45u64
+pub const AGENT_PRUNE_PROTECT_PERCENT: u64 = 20u64
+pub const AGENT_PRUNE_HEAD_CHARS: u64 = 200u64
+pub const AGENT_PRUNE_TAIL_CHARS: u64 = 400u64
+pub const AGENT_LONG_ARGUMENT_CHARS: u64 = 2000u64
+pub const AGENT_KEPT_ARGUMENT_CHARS: u64 = 500u64
+pub const AGENT_COMPACT_TRIGGER_PERCENT: u64 = 75u64
+pub const AGENT_COMPACT_KEEP_PERCENT: u64 = 20u64
+pub const AGENT_SUMMARY_MAX_TOKENS: u64 = 3072u64
+pub const AGENT_REPEAT_LIMIT: u64 = 3u64
+
+pub const AGENT_PRUNED_OUTPUT_PREFIX: str = "[Earlier tool output removed to free context"
+pub const AGENT_SHORTENED_OUTPUT_MARKER: str = "characters of this earlier tool output removed to free context"
+pub const AGENT_SUMMARY_MARKER: str = "[Summary of the earlier steps of this task, written by you to free context:]"
+
+/// Demande de résumé (sections fixes, sans outil) envoyée au modèle au seuil 75 %.
+pub const AGENT_SUMMARY_REQUEST: str = "[The context is almost full: your steps above will be removed. Write a summary of them that lets you finish the task without them. Do not call any tool. Use these headings, each with a few short bullets (\"none\" if empty): Progress; Files and code (paths, functions, what you changed, exact names); Commands and results (what you ran, statuses, key output); Errors and fixes; Remaining work; Next step. Keep exact paths, commands, identifiers, numbers and error messages. If an earlier summary is above, merge it instead of repeating it. Write only the summary.]"
+
+/// Budget de sortie d'un outil en tokens : min(8192, contexte/8), plancher 256,
+/// calculé sur le contexte réellement négocié avec le moteur.
+pub fn agent_tool_output_budget(context_limit: u64) -> u64 {
+    let eighth = context_limit / 8u64
+    let floored = if eighth < AGENT_OUTPUT_TOKENS_MIN { AGENT_OUTPUT_TOKENS_MIN } else { eighth }
+    if floored > AGENT_OUTPUT_TOKENS_MAX { AGENT_OUTPUT_TOKENS_MAX } else { floored }
+}
+
+/// Même budget pour une App : cohérent avec negotiated_context_limit(s).
+pub fn agent_output_budget(s: App) -> u64 {
+    agent_tool_output_budget(negotiated_context_limit(s))
+}
+
+/// Note ajoutée après `count` appels identiques consécutifs (RepeatGuard).
+pub fn agent_repeated_call_note(count: u64) -> str {
+    "[This exact call returned the same result ${count} times in a row, so tools are off for the rest of this turn: answer now from what you have.]"
+}
+
+/// Note de dernier tour sans outil lorsque la limite `tool_rounds` est atteinte.
+pub fn agent_round_limit_note(rounds: u64) -> str {
+    "[Tool round limit reached (${rounds} rounds): answer now from the results above without calling any tool.]"
+}
+
+/// Note de relance après une réponse vide consécutive à un outil.
+pub fn agent_empty_step_nudge() -> str {
+    "[You stopped without writing a reply. Continue the task: call the tool for the next step, or write your final answer.]"
+}
+
+/// Ligne de statut compacte (étape, tours, contexte).
+pub fn agent_status_line(step: u64, rounds: u64, used: u64, limit: u64) -> str {
+    let denom = if limit == 0u64 { 1u64 } else { limit }
+    let percent = (used * 100u64) / denom
+    "[Status: step ${step} of ${rounds} · context ${used} of ${limit} tokens (${percent}%)]"
+}
+
+// ------------------------------------------------------------- transcript ---
+
+priv fn ctx_char_len(s: str) -> u64 {
+    let count = 0u64
+    for _c in s.chars() { count += 1u64 }
+    count
+}
+
+priv fn ctx_utf8_width(b: u8) -> u64 {
+    if b < 128u8 { 1u64 } else if (b & 224u8) == 192u8 { 2u64 } else if (b & 240u8) == 224u8 { 3u64 } else { 4u64 }
+}
+
+/// Byte offset after at most `want` Unicode scalar values.
+priv fn ctx_take_chars(s: str, want: u64) -> str {
+    let i = 0u64
+    let taken = 0u64
+    while i < s.len() && taken < want {
+        i += ctx_utf8_width(s.byte(i))
+        taken += 1u64
+    }
+    if i > s.len() { i = s.len() }
+    s[0..i].clone()
+}
+
+/// Byte offset where the last `want` Unicode scalar values start.
+priv fn ctx_tail_start(s: str, want: u64) -> u64 {
+    let total = ctx_char_len(s)
+    let skip = if total > want { total - want } else { 0u64 }
+    let i = 0u64
+    let seen = 0u64
+    while i < s.len() && seen < skip {
+        i += ctx_utf8_width(s.byte(i))
+        seen += 1u64
+    }
+    if i > s.len() { s.len() } else { i }
+}
+
+pub struct AgentPrune {
+    pub transcript: str = ""
+    pub outputs: u64 = 0u64
+    pub arguments: u64 = 0u64
+    pub freed: u64 = 0u64
+}
+
+priv fn ctx_prunable_tokens(m: AgentProtoMsg) -> u64 {
+    if m.role == "tool" || m.role == "assistant" {
+        return context_token_estimate(m.content.clone())
+    }
+    0u64
+}
+
+priv fn ctx_over(prompt_tokens: u64, freed: u64, target: u64) -> bool {
+    let left = if prompt_tokens > freed { prompt_tokens - freed } else { 0u64 }
+    left > target
+}
+
+/// Élagage 70/45/20 sur une copie du transcript. Ne modifie jamais le
+/// transcript d'origine ; renvoie le transcript élagué et les compteurs.
+/// - déclenche seulement au-dessus de 70 % du contexte ;
+/// - cible 45 % du contexte ;
+/// - protège l'échange le plus récent et les sorties récentes dans 20 % du contexte ;
+/// - niveau 1 : anciennes sorties d'outil tête 200 + queue 400 caractères ;
+/// - niveau 2 : anciens arguments d'appel > 2000 caractères réduits à 500 ;
+/// - niveau 3 : anciennes sorties remplacées par un avis court.
+pub fn agent_prune_context(transcript: str, prompt_tokens: u64, context_limit: u64) -> AgentPrune {
+    let none = AgentPrune { transcript: transcript.clone(), outputs: 0u64, arguments: 0u64, freed: 0u64 }
+    if transcript.is_empty() || context_limit == 0u64 { return none }
+    if prompt_tokens * 100u64 <= context_limit * AGENT_PRUNE_TRIGGER_PERCENT { return none }
+    let .Some(msgs) = agent_transcript_decode(transcript) else { return none }
+    let n = msgs.len()
+    if n == 0u64 { return none }
+    let target = context_limit * AGENT_PRUNE_TARGET_PERCENT / 100u64
+    let protect = context_limit * AGENT_PRUNE_PROTECT_PERCENT / 100u64
+    let kept_from = n
+    let recent = 0u64
+    let newest_kept = false
+    let idx = n
+    while idx > 0u64 {
+        idx -= 1u64
+        let calls = msgs[idx].role == "assistant"
+        let tokens = ctx_prunable_tokens(msgs[idx])
+        if newest_kept && recent + tokens > protect { break }
+        recent += tokens
+        kept_from = idx
+        if calls { newest_kept = true }
+    }
+    let touched: Vec<bool> = []
+    for _ in 0..kept_from { touched.push(false) }
+    let freed = 0u64
+    let outputs = 0u64
+    let arguments = 0u64
+    // (1) tête + queue des anciennes sorties d'outil.
+    for i in 0..kept_from {
+        if !ctx_over(prompt_tokens, freed, target) { break }
+        if msgs[i].role != "tool" { continue }
+        let text = msgs[i].content.clone()
+        if text.starts_with(AGENT_PRUNED_OUTPUT_PREFIX) || std.text.contains(text, AGENT_SHORTENED_OUTPUT_MARKER)
+            || text.starts_with(AGENT_SUMMARY_MARKER) { continue }
+        let chars = ctx_char_len(text)
+        if chars <= AGENT_PRUNE_HEAD_CHARS + AGENT_PRUNE_TAIL_CHARS { continue }
+        let head = ctx_take_chars(text.clone(), AGENT_PRUNE_HEAD_CHARS)
+        let tail_at = ctx_tail_start(text.clone(), AGENT_PRUNE_TAIL_CHARS)
+        let tail = text[tail_at..text.len()].clone()
+        let removed = chars - AGENT_PRUNE_HEAD_CHARS - AGENT_PRUNE_TAIL_CHARS
+        let shortened = "${head}\n[... ${removed} ${AGENT_SHORTENED_OUTPUT_MARKER}, earlier output omitted ...]\n${tail}"
+        let before = context_token_estimate(text)
+        let after = context_token_estimate(shortened.clone())
+        if after >= before { continue }
+        msgs[i].content = shortened
+        touched[i] = true
+        outputs += 1u64
+        freed += before - after
+    }
+    // (2) anciens appels d'outil aux arguments très longs.
+    for i in 0..kept_from {
+        if !ctx_over(prompt_tokens, freed, target) { break }
+        if msgs[i].role != "assistant" { continue }
+        let text = msgs[i].content.clone()
+        if text.starts_with(AGENT_SUMMARY_MARKER) { continue }
+        let chars = ctx_char_len(text)
+        if chars <= AGENT_LONG_ARGUMENT_CHARS { continue }
+        let head = ctx_take_chars(text.clone(), AGENT_KEPT_ARGUMENT_CHARS)
+        let removed = chars - AGENT_KEPT_ARGUMENT_CHARS
+        let shortened = "${head}\n[... ${removed} characters of this earlier call removed to free context ...]"
+        let before = context_token_estimate(text)
+        let after = context_token_estimate(shortened.clone())
+        if after >= before { continue }
+        msgs[i].content = shortened
+        touched[i] = true
+        arguments += 1u64
+        freed += before - after
+    }
+    // (3) dernier recours : avis court à la place des sorties anciennes.
+    for i in 0..kept_from {
+        if !ctx_over(prompt_tokens, freed, target) { break }
+        if msgs[i].role != "tool" { continue }
+        let text = msgs[i].content.clone()
+        if text.starts_with(AGENT_PRUNED_OUTPUT_PREFIX) || text.starts_with(AGENT_SUMMARY_MARKER) { continue }
+        let before = context_token_estimate(text)
+        let notice = "${AGENT_PRUNED_OUTPUT_PREFIX} (${before} tokens). Run the call again if you still need it.]"
+        let after = context_token_estimate(notice.clone())
+        if after >= before { continue }
+        msgs[i].content = notice
+        if !touched[i] { touched[i] = true; outputs += 1u64 }
+        freed += before - after
+    }
+    if freed == 0u64 { return none }
+    let out = agent_transcript_encode(msgs)
+    AgentPrune { transcript: out, outputs, arguments, freed }
+}
+
+// -------------------------------------------------------------- compaction ---
+
+/// Plage d'anciens échanges à résumer au seuil 75 % (garde 20 % récents en
+/// entier, toujours l'échange le plus récent). None si rien de résumable.
+pub fn agent_compaction_range(transcript: str, context_limit: u64) -> Option<(u64, u64)> {
+    if transcript.is_empty() || context_limit == 0u64 { return .None }
+    let .Some(msgs) = agent_transcript_decode(transcript) else { return .None }
+    let n = msgs.len()
+    let starts: Vec<u64> = []
+    for i in 0..n {
+        if msgs[i].role == "assistant" { starts.push(i) }
+    }
+    if starts.len() < 2u64 { return .None }
+    let first = starts[0]
+    let newest = starts[starts.len() - 1u64]
+    if first != 0u64 { return .None }
+    let keep = context_limit * AGENT_COMPACT_KEEP_PERCENT / 100u64
+    let cut = newest
+    let kept = 0u64
+    for i in newest..n {
+        kept += context_token_estimate(msgs[i].content.clone()) + 4u64
+    }
+    let si = starts.len()
+    while si > 1u64 {
+        si -= 1u64
+        if si == 0u64 { break }
+        let older = starts[si - 1u64]
+        let newer = starts[si]
+        if newer != cut || older == first { break }
+        let tokens = 0u64
+        for i in older..newer {
+            tokens += context_token_estimate(msgs[i].content.clone()) + 4u64
+        }
+        if kept + tokens > keep { break }
+        kept += tokens
+        cut = older
+    }
+    if cut <= 0u64 { return .None }
+    let carried = false
+    for i in cut..n {
+        if msgs[i].role != "assistant" && !msgs[i].content.is_empty() { carried = true }
+    }
+    if !carried { return .None }
+    .Some((0u64, cut))
+}
+
+/// Vrai si `summary` est un résumé exploitable : non vide, sans appel d'outil,
+/// sous 3072 tokens, et plus court que le texte remplacé.
+pub fn agent_compaction_summary_valid(summary: str, replaced_tokens: u64) -> bool {
+    let text = summary.trim()
+    if text.is_empty() { return false }
+    if std.text.contains(text, "<tool_call>") || std.text.contains(text, "[TOOL_CALLS]") { return false }
+    if agent_is_call(text.clone()) { return false }
+    let tokens = context_token_estimate(text.clone())
+    if tokens == 0u64 || tokens > AGENT_SUMMARY_MAX_TOKENS { return false }
+    tokens < replaced_tokens
+}
+
+pub fn agent_compaction_replaced_tokens(transcript: str, start: u64, end: u64) -> u64 {
+    let .Some(msgs) = agent_transcript_decode(transcript) else { return 0u64 }
+    if start >= end || end > msgs.len() { return 0u64 }
+    let total = 0u64
+    for i in start..end {
+        total += context_token_estimate(msgs[i].content.clone()) + 4u64
+    }
+    total
+}
+
+/// Remplace [start..end) par `summary`, écrit au début de la première sortie
+/// conservée (aucun message supplémentaire : compatible avec les 3 templates).
+/// Renvoie "" si la plage ou le résumé est invalide.
+pub fn agent_compaction_apply(transcript: str, start: u64, end: u64, summary: str) -> str {
+    let .Some(msgs) = agent_transcript_decode(transcript) else { return "".clone() }
+    let n = msgs.len()
+    if start >= end || end > n || msgs[start].role != "assistant" { return "".clone() }
+    let replaced = agent_compaction_replaced_tokens(transcript.clone(), start, end)
+    if !agent_compaction_summary_valid(summary.clone(), replaced) { return "".clone() }
+    let carrier: u64 = n
+    for i in end..n {
+        if msgs[i].role != "assistant" && !msgs[i].content.is_empty() { carrier = i; break }
+    }
+    if carrier >= n { return "".clone() }
+    let original = msgs[carrier].content.clone()
+    let trimmed = summary.trim()
+    msgs[carrier].content = "${AGENT_SUMMARY_MARKER}\n${trimmed}\n[End of the summary. Result of the call above:]\n\n${original}"
+    let kept: Vec<AgentProtoMsg> = []
+    for i in 0..n {
+        if i >= start && i < end { continue }
+        kept.push(AgentProtoMsg { role: msgs[i].role.clone(), content: msgs[i].content.clone() })
+    }
+    if kept.len() > AGENT_PROTO_MESSAGES_MAX { return "".clone() }
+    let out = agent_transcript_encode(kept)
+    if out.len() > AGENT_PROTO_TRANSCRIPT_MAX { return "".clone() }
+    out
+}
+
+// ------------------------------------------------------------ RepeatGuard ---
+
+/// Empreinte FNV-1a 64 bits de (nom, arguments, résultat, erreur).
+pub fn agent_repeat_hash(name: str, arguments: str, result: str, is_error: bool) -> u64 {
+    let joined = name.clone()
+    joined.push_scalar(31u32)
+    joined.push(arguments.clone())
+    joined.push_scalar(31u32)
+    joined.push(result.clone())
+    joined.push_scalar(31u32)
+    joined.push(if is_error { "1" } else { "0" })
+    let bytes = std.bytes.of_str(joined)
+    std.hash.xxh64(bytes.view_of(), 0u64)
+}
+
+/// Met à jour le compteur d'appels identiques consécutifs : (empreinte, compte).
+pub fn agent_repeat_observe(last_hash: u64, last_count: u64, hash: u64) -> (u64, u64) {
+    if last_count > 0u64 && last_hash == hash {
+        return (last_hash, last_count + 1u64)
+    }
+    (hash, 1u64)
+}
+
+/// Ajoute une note à la fin du dernier résultat d'outil d'un transcript
+/// valide (RepeatGuard, note de dernier tour). Renvoie "" si invalide.
+pub fn agent_transcript_append_note(transcript: str, note: str) -> str {
+    let .Some(msgs) = agent_transcript_decode(transcript) else { return "".clone() }
+    let n = msgs.len()
+    if n == 0u64 || msgs[n - 1u64].role != "tool" { return "".clone() }
+    let cur = msgs[n - 1u64].content.clone()
+    msgs[n - 1u64].content = "${cur}\n\n${note}"
+    let out = agent_transcript_encode(msgs)
+    if out.len() > AGENT_PROTO_TRANSCRIPT_MAX { return "".clone() }
+    out
+}
+
+/// Contenu du dernier résultat d'outil (ou "").
+pub fn agent_transcript_last_tool(transcript: str) -> str {
+    let .Some(msgs) = agent_transcript_decode(transcript) else { return "".clone() }
+    let n = msgs.len()
+    if n == 0u64 || msgs[n - 1u64].role != "tool" { return "".clone() }
+    msgs[n - 1u64].content.clone()
+}
+
+/// Préfixe valide d'un transcript : premiers `end` messages (borné). Sert à
+/// construire le prompt de résumé jusqu'à la fin de la plage à compacter.
+pub fn agent_transcript_prefix(transcript: str, end: u64) -> str {
+    let .Some(msgs) = agent_transcript_decode(transcript) else { return "".clone() }
+    if end == 0u64 || end > msgs.len() { return transcript.clone() }
+    let kept: Vec<AgentProtoMsg> = []
+    for i in 0..end { kept.push(AgentProtoMsg { role: msgs[i].role.clone(), content: msgs[i].content.clone() }) }
+    agent_transcript_encode(kept)
+}

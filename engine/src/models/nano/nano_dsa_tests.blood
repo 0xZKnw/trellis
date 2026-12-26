@@ -1,0 +1,365 @@
+namespace lfm3
+
+// Additional CPU oracles for the DSA Nano overlay: FP16/FP8 exhaustive
+// round-trips, E4M3 idempotence, paging sums, snapshot disjointness and
+// static audit of the long-only kernels. No GPU or model weights required.
+
+test "nano-dsa-oracle: FP16 exhaustive non-NaN round-trip" {
+    let checked = 0u64
+    for raw in 0..65536u64 {
+        let bits = raw.to_u16()
+        let exp = (bits >> 10u16) & 0x1fu16
+        let mant = bits & 0x3ffu16
+        if exp == 31u16 && mant != 0u16 { continue }
+        let value = nano_dsa_f16_to_f32(bits)
+        assert nano_dsa_f32_to_f16(value) == bits
+        checked += 1u64
+    }
+    assert checked == 65536u64 - 1023u64 * 2u64
+    // Additional binary32 values outside finite half range saturate to inf.
+    assert nano_dsa_f32_to_f16(1.0e30f32) == 0x7c00u16
+    assert nano_dsa_f32_to_f16(-1.0e30f32) == 0xfc00u16
+    assert nano_dsa_f32_to_f16(6.0e-8f32) == 0x0001u16
+    assert nano_dsa_f32_to_f16(-6.0e-8f32) == 0x8001u16
+    assert nano_dsa_f32_to_f16(5.960464477539063e-08f32) == 0x0001u16
+    assert nano_dsa_f32_to_f16(2.9802322387695312e-08f32) == 0x0000u16
+    assert nano_dsa_f32_to_f16(-2.9802322387695312e-08f32) == 0x8000u16
+}
+
+test "nano-dsa-oracle: E4M3 code/decode idempotence for all finite codes" {
+    // Under peak = 448 (scale 1), every finite E4M3 code decodes to an exact
+    // FP16 value and re-encodes to the same code, both signs.
+    for mag in 0..127u64 {
+        let code = mag.to_u8()
+        let value = nano_dsa_fp8_decode(code, 1.0f32)
+        let h = nano_dsa_f32_to_f16(value)
+        let back = nano_dsa_fp8_code(h, 448.0f32)
+        assert back == code
+        let neg_code = (mag + 128u64).to_u8()
+        let neg_value = nano_dsa_fp8_decode(neg_code, 1.0f32)
+        assert std.f32.to_bits(neg_value) == (std.f32.to_bits(value) | 0x80000000u32)
+        assert nano_dsa_fp8_code(nano_dsa_f32_to_f16(neg_value), 448.0f32) == neg_code
+    }
+    // 448 clamps to 126; decode(126)=448; E4M3 has no NaN/inf codes here.
+    assert nano_dsa_fp8_decode(126u8, 1.0f32) == 448.0f32
+    assert nano_dsa_fp8_decode(254u8, 1.0f32) == -448.0f32
+}
+
+test "nano-dsa-oracle: 128-element block quantize/dequantize error bounds" {
+    let values: [u16; 128] = [0u16; 128]
+    // Deterministic ramp spanning subnormal, normal and peak values.
+    for i in 0..128u64 {
+        let signed = if i % 3u64 == 0u64 { -1.0f32 } else { 1.0f32 }
+        let magnitude = 0.01f32 * i.to_f32() + 0.001f32
+        values[i] = nano_dsa_f32_to_f16(signed * magnitude)
+    }
+    let peak = nano_dsa_fp8_group_peak(values, 0u64, 128u64)
+    let peak_ref = nano_dsa_fp8_group_peak(values, 0u64, 128u64)
+    assert peak == peak_ref
+    assert peak > 1.2f32 && peak < 1.3f32
+    let scale_bits = nano_dsa_fp8_scale_bits(peak)
+    let scale = std.f32.from_bits(scale_bits)
+    assert scale > 0.0f32
+    let max_round = 126u8
+    let saw_large = false
+    for i in 0..128u64 {
+        let h = values[i]
+        let code = nano_dsa_fp8_code(h, peak)
+        let decoded = nano_dsa_fp8_decode(code, scale)
+        let src = nano_dsa_f16_to_f32(h)
+        let tol = peak * 0.07f32 + 1.0e-5f32
+        assert std.f32.abs(decoded - src) <= tol
+        if (code & 127u8).to_u64() >= 100u64 { saw_large = true }
+    }
+    assert saw_large
+    // All-zero block encodes to signed zero codes and decodes to zero.
+    for i in 0..128u64 { values[i] = 0x8000u16 }
+    let zpeak = nano_dsa_fp8_group_peak(values, 0u64, 128u64)
+    assert zpeak == 0.0f32
+    assert nano_dsa_fp8_scale_bits(zpeak) == 0u32
+    assert nano_dsa_fp8_code(0x8000u16, zpeak) == 0x80u8
+    assert nano_dsa_fp8_decode(0x80u8, 0.0f32) == -0.0f32
+}
+
+test "nano-dsa-oracle: page widths sum to end for boundaries and long spans" {
+    let ends: [u64; 10] = [2048u64, 2049u64, 2080u64, 20480u64, 20481u64, 40960u64, 131072u64, 300000u64, 327679u64, 327680u64]
+    for k in 0..10u64 {
+        let end = ends[k]
+        let pages = nano_ref_dsa_pages_used(end)
+        assert pages >= 1u64 && pages <= 16u64
+        let sum = 0u64
+        for p in 0..pages {
+            let width = nano_dsa_page_width(p, end)
+            assert width <= 20480u64
+            assert width > 0u64
+            sum += width
+        }
+        assert sum == end
+        let before = nano_dsa_page_width(pages, end)
+        assert before == 0u64
+    }
+    for end in [1u64, 17u64, 1024u64, 2047u64, 2048u64, 50000u64] {
+        let pages = nano_ref_dsa_pages_used(end)
+        let sum = 0u64
+        for p in 0..pages { sum += nano_dsa_page_width(p, end) }
+        assert sum == end
+    }
+}
+
+test "nano-dsa-oracle: rows, planes and snapshot slots never overlap" {
+    // Row offsets are strictly packed at 660 bytes per token.
+    for token in [0u64, 1u64, 2u64, 20479u64, 20480u64, 327678u64] {
+        assert nano_ref_dsa_row_offset(token + 1u64) - nano_ref_dsa_row_offset(token) == 660u64
+        assert nano_dsa_snapshot_kv_offset(0u64, 327680u64) == 0u64
+        let kv_end = 327680u64 * 528u64
+        let keys_start = nano_dsa_snapshot_keys_offset(0u64, 327680u64)
+        let keys_end = keys_start + 327680u64 * 128u64
+        let scales_start = nano_dsa_snapshot_scales_offset(0u64, 327680u64)
+        let scales_end = scales_start + 327680u64 * 4u64
+        assert kv_end == keys_start
+        assert keys_end == scales_start
+        assert scales_end == 327680u64 * 660u64
+    }
+    let max_rows = 4096u64
+    for ord in 0..7u64 {
+        let a_end = nano_dsa_snapshot_layer_base(ord, max_rows) + max_rows * 660u64
+        let b_start = nano_dsa_snapshot_layer_base(ord + 1u64, max_rows)
+        assert a_end == b_start
+        assert nano_dsa_snapshot_kv_offset(ord, max_rows) < nano_dsa_snapshot_keys_offset(ord, max_rows)
+        assert nano_dsa_snapshot_keys_offset(ord, max_rows) < nano_dsa_snapshot_scales_offset(ord, max_rows)
+        assert nano_dsa_snapshot_scales_offset(ord, max_rows) + max_rows * 4u64
+            == nano_dsa_snapshot_kv_offset(ord + 1u64, max_rows)
+    }
+    assert nano_dsa_snapshot_layer_base(8u64, max_rows) == 8u64 * max_rows * 660u64
+    // Anchor snapshot capacity matches the 2048-row slot layout.
+    assert NANO_DSA_ANCHOR_BYTES == 8u64 * 2048u64 * 660u64
+    assert nano_dsa_snapshot_scales_offset(7u64, 2048u64) + 2048u64 * 4u64 == NANO_DSA_ANCHOR_BYTES
+    // Latest snapshot max rows = capacity; anchor max rows = 2048.
+    assert nano_dsa_snapshot_bytes(4096u64) == 8u64 * 4096u64 * 660u64
+    assert nano_dsa_snapshot_bytes(4096u64) > NANO_DSA_ANCHOR_BYTES
+    // Live page allocation is whole 20,480-row pages for each capacity decade.
+    for k in 1..17u64 {
+        let cap = k * 20480u64
+        assert nano_dsa_live_rows(cap) == cap
+        assert nano_dsa_live_rows(cap - 1u64) == cap
+        assert nano_dsa_layer_bytes(cap) == cap * 660u64
+        assert nano_dsa_kv_bytes(cap) + nano_dsa_keys_bytes(cap) + nano_dsa_scales_bytes(cap) == cap * 660u64
+    }
+}
+
+test "nano-dsa-oracle: selection end, causal masks and selected validation sweep" {
+    for first in [2048u64, 2049u64, 2079u64, 4096u64, 100000u64, 327648u64] {
+        for n in [1u64, 2u64, 16u64, 31u64, 32u64] {
+            if first + n > 327680u64 { continue }
+            let end = nano_dsa_index_end(first, n)
+            let used = first + n
+            assert end == if used > 2048u64 { used } else { 2048u64 }
+            assert end <= 327680u64
+            assert end >= used
+            let finite = 0u64
+            for col in 0..end {
+                if nano_ref_dsa_causal(first, 0u64, col) { finite += 1u64 }
+            }
+            assert finite == first + 1u64
+            assert finite <= end
+            assert end - finite == n - 1u64
+        }
+    }
+    // Any 2048 causal ids (with repeats) are valid; a single future id invalid.
+    let base: [u32; 2048] = [0u32; 2048]
+    for i in 0..2048u64 { base[i] = (i * 7u64 % 2000u64).to_u32() }
+    assert nano_ref_dsa_selected_valid(base, 2047u64, 0u64)
+    assert nano_ref_dsa_selected_valid(base, 327678u64, 1u64)
+    let bad: [u32; 2048] = [0u32; 2048]
+    bad[2047] = 2048u32
+    assert !nano_ref_dsa_selected_valid(bad, 2047u64, 0u64)
+    assert nano_ref_dsa_selected_valid(bad, 2048u64, 0u64)
+    bad[0] = 327680u32
+    assert !nano_ref_dsa_selected_valid(bad, 327678u64, 1u64)
+}
+
+test "nano-dsa-oracle: anchor and latest reuse conflict matrix" {
+    // Simulate prompt ids and matching policies exactly like the model:
+    // latest first, then anchor fallback only when latest fails entirely.
+    let ids: [u32; 16] = [0u32, 1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 8u32, 9u32, 10u32, 11u32, 12u32, 13u32, 14u32, 15u32]
+    let latest_ids: [u32; 4] = [0u32, 1u32, 2u32, 3u32]
+    let anchor_ids: [u32; 8] = [0u32, 1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32]
+    // Capacity 16 is short: no reuse policies fire even with matching buffers.
+    assert !nano_long_reuse_allowed(16u64, 0u64, 4u64, 16u64)
+    assert !nano_dsa_anchor_reuse_allowed(16u64, 0u64, 8u64, 16u64)
+    // Long capacity: matching latest wins; diverging latest falls to anchor.
+    assert nano_long_reuse_allowed(4096u64, 0u64, 128u64, 4096u64)
+    assert nano_long_prefix_ids_match(latest_ids, ids, 4u64)
+    let branch: [u32; 8] = [0u32, 1u32, 2u32, 9u32, 4u32, 5u32, 6u32, 7u32]
+    assert !nano_long_prefix_ids_match(latest_ids, branch, 4u64)
+    assert !nano_long_prefix_ids_match(anchor_ids, branch, 4u64)
+    assert nano_long_prefix_ids_match(anchor_ids, branch, 3u64)
+    assert !nano_long_prefix_ids_match(anchor_ids, branch, 5u64)
+    // Anchor only matches at exactly 2048 cached positions.
+    assert !nano_dsa_anchor_reuse_allowed(4096u64, 0u64, 1024u64, 4096u64)
+    assert nano_dsa_anchor_reuse_allowed(4096u64, 0u64, 2048u64, 4096u64)
+    // Anchor capture boundary table from Rust nano_prefix(block=128,tail=8).
+    let totals: [u64; 8] = [2048u64, 2049u64, 2176u64, 2177u64, 2304u64, 2320u64, 4096u64, 327680u64]
+    let expected: [bool; 8] = [false, false, false, false, true, true, true, true]
+    for k in 0..8u64 {
+        let total = totals[k]
+        let prefix = nano_long_block_prefix(total, 128u64, 8u64)
+        let boundary = nano_long_checkpoint_end(prefix, 128u64)
+        assert nano_dsa_anchor_capture(4096u64, 0u64, total, 2048u64) == expected[k]
+        assert nano_long_save_anchor(true, boundary, 2048u64) == (boundary > 2048u64)
+    }
+}
+
+test "nano-dsa-oracle: memory totals and short-mode zero allocations" {
+    assert nano_dsa_all_bytes(2048u64) == 0u64
+    assert nano_dsa_snapshot_bytes(2048u64) == 0u64
+    assert nano_dsa_total_extra_bytes(2048u64) == 0u64
+    assert nano_dsa_all_bytes(1u64) == 0u64
+    let previous = 0u64
+    for cap in [2049u64, 20480u64, 20481u64, 40960u64, 40961u64, 131072u64, 327680u64] {
+        let total = nano_dsa_total_extra_bytes(cap)
+        assert total >= previous
+        assert nano_dsa_all_bytes(cap) == 8u64 * nano_dsa_live_rows(cap) * 660u64
+        assert nano_dsa_snapshot_bytes(cap) == 8u64 * cap * 660u64
+        assert total == nano_dsa_all_bytes(cap) + nano_dsa_snapshot_bytes(cap) + NANO_DSA_ANCHOR_BYTES + NANO_LONG_STATE_CACHE_BYTES
+        previous = total
+    }
+    assert nano_dsa_total_extra_bytes(327680u64) == 3536322560u64
+    // At max context, dense FP32 KV would be ~5.37 GB per K/V pair total;
+    // paged FP8 DSA + snapshots remains bounded at the exact reference layout.
+    assert nano_ref_dsa_payload_bytes(327680u64) == 1730150400u64
+    assert NANO_DSA_FULL_ALL_BYTES == nano_ref_dsa_payload_bytes(327680u64)
+    assert nano_dsa_all_bytes(327680u64) == NANO_DSA_FULL_ALL_BYTES
+}
+
+test "nano-dsa-oracle: static DSA shader parity markers" {
+    provide { std.sys.Host } {
+        let dsa = nl_dsa_test_source("lfm3/nano_dsa.blood")?
+        assert nl_dsa_test_has(dsa, "constant uint ND_TOP_K = 2048u;")
+        assert nl_dsa_test_has(dsa, "constant uint ND_STRIDE = 20480u;")
+        assert nl_dsa_test_has(dsa, "constant uint ND_PAGES = 16u;")
+        assert nl_dsa_test_has(dsa, "ND_KV_WORDS = 132u")
+        assert nl_dsa_test_has(dsa, "ND_KEYS_WORDS = 32u")
+        assert nl_dsa_test_has(dsa, "uint4 bytes = (uint4(word) >> uint4(0u, 8u, 16u, 24u)) & 255u;")
+        assert nl_dsa_test_has(dsa, "((b + 0x7ffffu + ((b >> 20u) & 1u)) >> 20u) - 960u")
+        assert nl_dsa_test_has(dsa, "const uint sign = (uint(h[i]) >> 8u) & 128u;")
+        assert nl_dsa_test_has(dsa, "value += max(score, 0.0f) * weights[row * 4u + h];")
+        assert nl_dsa_test_has(dsa, "costs[ulong(row) * ulong(end) + ulong(key_id)] = -value * 0.04419417382415922f;")
+        assert nl_dsa_test_has(dsa, "if (id > first + row || id >= ND_PAGES * ND_STRIDE) continue;")
+        assert nl_dsa_test_has(dsa, "const float score = simd_sum(dot(qa, ka) + dot(qb, kb)) * 0.0625f;")
+        assert nl_dsa_test_has(dsa, "const uint out = (head * 32u + split) * 258u;")
+        assert nl_dsa_test_has(dsa, "const float denom = simd_sum(parts[part + 257u] * factor);")
+        assert nl_dsa_test_has(dsa, "threadgroup ulong winners[2048];")
+        assert nl_dsa_test_has(dsa, "uint rank = 2047u;")
+        assert nl_dsa_test_has(dsa, "if (ascending ? (a > b) : (a < b)) {")
+        assert nl_dsa_test_has(dsa, "blit.copy_buffer(snap, o_scales, scales, 0u64, scales_bytes)?")
+        assert nl_dsa_test_has(dsa, "let pages = nano_ref_dsa_pages_used(end)")
+        assert nl_dsa_test_has(dsa, "let sp: [u32; 2] = [end.to_u32(), n.to_u32()]")
+        assert nl_dsa_test_has(dsa, "let ap: [u32; 1] = [first.to_u32()]")
+    }
+}
+
+test "nano-dsa-oracle: static model short-path isolation and refusal bounds" {
+    provide { std.sys.Host } {
+        let model = nl_dsa_test_source("lfm3/nano_model.blood")?
+        assert nl_dsa_test_has(model, "priv const NANO_PATTERN: str = \"M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-\"")
+        assert nl_dsa_test_has(model, "Nano context must be in 1..327680")
+        assert nl_dsa_test_has(model, "priv fn nano_load_long(mut b: MoeBank, dev: metal.Device, capacity: u64) -> NanoDsa")
+        assert nl_dsa_test_has(model, "if nano_long_active(capacity) {")
+        assert nl_dsa_test_has(model, "let rows = nano_dsa_live_rows(capacity)")
+        assert nl_dsa_test_has(model, "b.alloc(\"$$mroot.dsa.kv\", rows * NANO_DSA_KV_ROW_BYTES)?")
+        assert nl_dsa_test_has(model, "b.alloc(\"$$mroot.dsa.keys\", rows * NANO_DSA_KEYS_ROW_BYTES)?")
+        assert nl_dsa_test_has(model, "b.alloc(\"$$mroot.dsa.scales\", rows * NANO_DSA_SCALES_ROW_BYTES)?")
+        assert nl_dsa_test_has(model, "nano_indexer_load(mut b, d, dev, \"$${idx}q_input_norm.weight\", [3072u64], NANO_DSA_INDEX_NORM)?")
+        assert nl_dsa_test_has(model, "nano_indexer_load(mut b, d, dev, \"$${idx}k_norm.bias\", [128u64], NANO_DSA_INDEX_KEY)?")
+        assert nl_dsa_test_has(model, "let raw = b.shards.upload(dev, name)?")
+        assert nl_dsa_test_has(model, "let dt = b.shards.dtype_name(name)?")
+        assert nl_dsa_test_has(model, "if dt == \"F32\" { 0u32 } else if dt == \"BF16\" { 1u32 } else if dt == \"F16\" { 2u32 }")
+        assert nl_dsa_test_has(model, "if !nano_long_capacity_valid(capacity) {")
+        assert nl_dsa_test_has(model, "m.long_cache_pos = 0u64")
+        assert nl_dsa_test_has(model, "m.anchor_pos = 0u64")
+        assert !nl_dsa_test_has(model, "mqa_window")
+        assert !nl_dsa_test_has(model, "nano_ref_dsa_selected")
+        // Only one NanoDsa.new call, inside nano_load_long (long mode gate).
+        let occurrences = nl_dsa_test_count(model, "NanoDsa.new(dev, capacity)?")
+        assert occurrences == 1u64
+        let mixer = nl_dsa_test_source("lfm3/nano_mixer.blood")?
+        assert nl_dsa_test_count(mixer, "NanoDsa") == 0u64
+        assert nl_dsa_test_count(mixer, "dsa") == 0u64
+        let pf = nl_dsa_test_source("lfm3/nano_prefill.blood")?
+        assert nl_dsa_test_count(pf, "NanoDsa") == 0u64
+        assert nl_dsa_test_count(pf, "dsa") == 0u64
+    }
+}
+
+test "nano-dsa-oracle: static bridge CLI config ceiling witnesses" {
+    provide { std.sys.Host } {
+        let bridge = nl_dsa_test_source("lfm3/nano_bridge.blood")?
+        assert nl_dsa_test_has(bridge, "let model_limit = qwen_long_arch_limit(arch, tier_env)")
+        assert nl_dsa_test_has(bridge, "std.json.Value.from_u64(model_limit)")
+        assert nl_dsa_test_has(bridge, "let limit = qwen_long_clamp_bridge_capacity(arch, capacity, tier_env)")
+        let cli = nl_dsa_test_source("lfm3/nano_cli.blood")?
+        assert nl_dsa_test_has(cli, "if generate > max_ctx - n {")
+        assert nl_dsa_test_has(cli, "let max_ctx = qwen_long_arch_limit(arch,")
+        let cfg = nl_dsa_test_source("lfm3/nano_config.blood")?
+        assert nl_dsa_test_has(cfg, "check_positions(t, NANO_LONG_TEXT_CONTEXT)?")
+        assert nl_dsa_test_has(cfg, "check_positions(t, 2048)?")
+        assert nl_dsa_test_has(cfg, "config_number(t, \"dsa_topk\", 2048.0)?")
+        let long_src = nl_dsa_test_source("lfm3/nano_long.blood")?
+        assert nl_dsa_test_has(long_src, "pub const NANO_DSA_INDEX_TENSOR_COUNT: u64 = 7u64")
+        assert nl_dsa_test_has(long_src, "pub const NANO_DSA_ANCHOR_BYTES: u64")
+        assert !nl_dsa_test_has(long_src, "mqa_window")
+    }
+}
+
+test "nano-dsa-oracle: static no window fallback remains in overlay files" {
+    provide { std.sys.Host } {
+        for i in 0..4u64 {
+            let path = if i == 0u64 { "lfm3/nano_long.blood" } else if i == 1u64 { "lfm3/nano_mixer.blood" } else if i == 2u64 { "lfm3/nano_prefill.blood" } else { "lfm3/nano_model.blood" }
+            let src = nl_dsa_test_source(path)?
+            assert !nl_dsa_test_has(src, "mqa_window")
+            assert !nl_dsa_test_has(src, "window_pipe")
+            assert !nl_dsa_test_has(src, "np_mqa_window_step")
+            assert !nl_dsa_test_has(src, "ring fallback")
+        }
+    }
+}
+
+priv fn nl_dsa_test_source(path: str) -> str needs { std.sys.Fs } fails { metal.Error } {
+    let bytes = try {
+        std.sys.Fs.read_regular_bounded(path, 4u64 * 1024u64 * 1024u64)?
+    } catch {
+        std.sys.IoError { .. } => fail metal.Error { message: "audit: cannot read $path" },
+    }
+    try {
+        std.text.from_utf8_slice(bytes.view_of())?
+    } catch {
+        std.Malformed { .. } => fail metal.Error { message: "audit: $path is not UTF-8" },
+    }
+}
+
+priv fn nl_dsa_test_has(s: str, needle: str) -> bool {
+    try {
+        let _ = std.text.find(s, needle)?
+        true
+    } catch {
+        std.NotFound { .. } => false,
+    }
+}
+
+priv fn nl_dsa_test_count(s: str, needle: str) -> u64 {
+    let pos = 0u64
+    let count = 0u64
+    loop {
+        let rest = s[pos..s.len()]
+        let hit = try {
+            std.text.find(rest, needle)?
+        } catch {
+            std.NotFound { .. } => break
+        }
+        count += 1u64
+        pos += hit + needle.len()
+        if pos >= s.len() { break }
+    }
+    count
+}

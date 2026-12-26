@@ -1,0 +1,124 @@
+namespace lfm3
+
+fn qc_default_text() -> str needs { std.sys.Process, std.sys.Fs } fails { metal.Error } {
+    let bin = storage_parent(std.sys.Process.self_path() ?? "")
+    for path in ["$bin/../Resources/calibration/wikitext2.txt", "$bin/calibration/wikitext2.txt"] {
+        if registry_exists(path) { return path.clone() }
+    }
+    fail metal.Error { message: "supply a calibration file or use the bundled WikiText-2 corpus" }
+}
+
+fn qc_clean(dir: str) needs { std.sys.Fs, std.sys.Stdio } {
+    try { std.sys.Fs.remove_tree(dir)? } catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("Could not remove the partial conversion at $dir") }
+}
+
+fn qc_check_paths(dir: str, output: str, jobs: str) needs { std.sys.Fs } fails { metal.Error, std.sys.IoError } {
+    if !jobs.starts_with("/") || !output.starts_with("/") || jobs.contains("\0") || output.contains("\0")
+        || output.ends_with("/") || registry_exists(output) {
+        fail metal.Error { message: "expected a new absolute output directory and an absolute job directory" }
+    }
+    let source = std.sys.Fs.resolve(dir)?
+    let parent = std.sys.Fs.resolve(storage_parent(output))?
+    if parent == source || parent.starts_with("$source/") || jobs == output || jobs.starts_with("$output/") {
+        fail metal.Error { message: "output must be separate from source and jobs" }
+    }
+}
+
+fn qc_convert(dir: str, output: str, jobs: str, q: QcSettings, current: std.json.Value) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, metal.MetalSys, QcInstall, QcAccel, std.mem.Arena }
+    fails { metal.Error, std.sys.IoError, std.Malformed, tokenizers.Error } {
+    qc_check_paths(dir, output, jobs)?
+    let calibration = if q.calibration.is_empty() { qc_default_text()? } else { q.calibration.clone() }
+    let tokenizer = load_tokenizer("$dir/tokenizer.json")?
+    let tokens = qc_corpus(tokenizer, calibration)?
+    let validation: Vec<u32> = []
+    if !q.validation.is_empty() {
+        let a = std.sys.Fs.stat(calibration)?
+        let b = std.sys.Fs.stat(q.validation)?
+        if a.dev == b.dev && a.inode == b.inode { fail metal.Error { message: "validation must be separate from calibration" } }
+        let held = qc_corpus(tokenizer, q.validation)?
+        if qc_same_tokens(held.view_of(), tokens.view_of()) { fail metal.Error { message: "validation duplicates the calibration text" } }
+        validation = qc_window(held.view_of())?
+    }
+    let stamp = std.perf.now_ns()
+    std.sys.Fs.make_dir_all(jobs)?
+    let job = "$jobs/conversion-$stamp"
+    std.sys.Fs.create_dir_mode(job, 0o700u32)?
+    let notice = std.json.object()
+    notice.push("type", bridge_json_str("job"))
+    notice.push("path", bridge_json_str(job))
+    bridge_send(notice.finish())?
+    let state = std.json.object()
+    state.push("status", bridge_json_str("running"))
+    state.push("source", current)
+    state.push("output", bridge_json_str(output))
+    qc_write_json("$job/job.json", state.finish())?
+    errdefer {
+        let failed = std.json.object()
+        failed.push("status", bridge_json_str("failed"))
+        failed.push("output", bridge_json_str(output))
+        try { qc_write_json("$job/job.json", failed.finish())? } catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("Could not record the failed conversion at $job") }
+    }
+    // Keep intermediate candidates on an unlinked file. Even a forced
+    // process exit during a long conversion releases the scratch space.
+    let work = std.sys.Fs.open("$job/candidates", .ReadWriteCreateNew)?
+    defer std.sys.Fs.close_quiet(move work)
+    std.sys.Fs.remove("$job/candidates")?
+    let stage = "$output.partial-$stamp"
+    let staged = false
+    errdefer { if staged { qc_clean(stage) } }
+    qc_progress("BF16", 0, q.rows, "LFM3 · ${tokens.len()} tokens")?
+    let dev = metal.Device.system_default()?
+    defer dev.close()
+    let teacher: Vec<Vec<f32>> = []
+    let report = bridge_empty_object()
+    {
+        let path = "$dir/model.safetensors"
+        let reader = try { safetensors.Reader.open(path, QC_SOURCE_MAX)? } catch {
+            safetensors.Error { message } => fail metal.Error { message }
+        }
+        defer reader.close()
+        let _ = validate_layout(mut reader, path, false, true)?
+        let capacity = if q.sequence < 257 { 257u64 } else { q.sequence }
+        let model = Model.load_mode(dev, path, capacity, .Off, q.rows)?
+        defer model.close()
+        let items = qc_items(mut reader, model, q)?
+        qc_capture(mut model, tokens.view_of(), q.rows, q.sequence)?
+        qc_progress("BF16", q.rows, q.rows, "LFM3")?
+        if !validation.is_empty() {
+            qc_progress("Validation", 0, 2, "BF16")?
+            teacher = qc_teacher(mut model, validation.view_of())?
+        }
+        qc_measure(dev, model, mut items, q, work)?
+        std.sys.Fs.create_dir_mode(stage, 0o700u32)?
+        staged = true
+        report = qc_export(mut reader, dir, stage, items.view_of(), work, q)?
+    }
+    if registry_str_field(qc_probe(dir)?, "fingerprint") != registry_str_field(current, "fingerprint") {
+        fail metal.Error { message: "source changed during conversion" }
+    }
+    cli_check_folder(stage, "lfm3")?
+    let result = std.json.object()
+    result.push("status", bridge_json_str("complete"))
+    result.push("output", bridge_json_str(output))
+    result.push("source", current)
+    result.push("conversion", report)
+    if !validation.is_empty() {
+        qc_progress("Validation", 1, 2, "EXL3")?
+        let quality = qc_quality(dev, stage, validation.view_of(), teacher.view_of())?
+        result.push("quality", quality)
+        qc_progress("Validation", 2, 2, "PPL · KL")?
+    }
+    let complete = result.finish()
+    qc_install(stage, output)?
+    staged = false
+    qc_write_json("$job/job.json", complete)?
+    complete
+}
+
+fn qc_install(stage: str, output: str) needs { QcInstall, std.mem.Arena } fails { metal.Error, std.Malformed } {
+    // Darwin RENAME_EXCL closes the race with a destination created after probe.
+    if QcInstall.install(std.ffi.CStr.from_str(stage)?, std.ffi.CStr.from_str(output)?, 4u32) != 0i32 {
+        fail metal.Error { message: "cannot publish conversion, destination may already exist" }
+    }
+}

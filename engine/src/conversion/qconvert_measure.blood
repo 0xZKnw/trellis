@@ -1,0 +1,94 @@
+/// Candidate comparison uses output error on the captured activations, not
+/// distance between packed codes. Integer requests need just one candidate.
+namespace lfm3
+
+struct QcItem {
+    key: str,
+    shape: Vec<u64>,
+    k: u64,
+    index: u64,
+    offset: u64 = 0,
+}
+
+fn qc_scales(values: [f32]) -> std.bytes.Bytes fails { metal.Error } {
+    let bytes = std.bytes.Bytes.with_capacity(values.len() * 2)
+    for v in values {
+        let h = v.to_f16()
+        if !h.to_f32().is_finite() { fail metal.Error { message: "invalid EXL3 scale" } }
+        bytes.push_u16_le(h.to_bits())
+    }
+    bytes
+}
+
+fn qc_payload(module: QcModule, rows: u64, cols: u64, k: u64) -> std.bytes.Bytes fails { metal.Error } {
+    if module.suh.len() != rows || module.svh.len() != cols || module.packed.len() != rows * cols * k / 8 {
+        fail metal.Error { message: "EXL3 payload length mismatch" }
+    }
+    let bytes = std.bytes.Bytes.with_capacity(4 + 2 * (rows + cols) + module.packed.len())
+    bytes.push_u32_le(WT_MCG_MARKER)
+    bytes.push_bytes(qc_scales(module.suh.view_of())?.view_of())
+    bytes.push_bytes(qc_scales(module.svh.view_of())?.view_of())
+    bytes.push_bytes(module.packed.view_of())
+    bytes
+}
+
+fn qc_items(mut reader: safetensors.Reader, model: Model, q: QcSettings) -> Vec<QcItem>
+    fails { metal.Error } {
+    let items: Vec<QcItem> = []
+    let index = 0u64
+    let names = reader.names()
+    for name in names {
+        let key = name[0..name.len() - 7].clone()
+        let shape = get_shape(reader, name)?
+        let quant = model.weights.matrix_index.contains_str(key) && !qc_excluded(key, q.exclude.view_of())
+        let k = if quant { q.bits.floor().to_u64() } else { 0u64 }
+        items.push(QcItem { key, shape, k, index })
+        if quant { index += 1 }
+    }
+    if index == 0 { fail metal.Error { message: "every projection is excluded" } }
+    items
+}
+
+fn qc_measure(dev: metal.Device, model: Model, mut items: Vec<QcItem>, q: QcSettings, work: std.os.Fd)
+    needs { std.sys.Fs, std.sys.Stdio, metal.MetalSys, QcAccel } fails { metal.Error, std.sys.IoError } {
+    let codec = QcCodec.new(dev)?
+    defer codec.close()
+    let fractional = q.bits - q.bits.floor() > 1.0e-9
+    let count = if fractional { 2u64 } else { 1u64 }
+    let total = 0u64
+    for item in items { if item.k != 0 { total += count } }
+    let choices: Vec<QcChoice> = []
+    let done = 0u64
+    let offsets: Vec<u64> = []
+    let next = 0u64
+    for item in items {
+        if item.k == 0 { continue }
+        let key = item.key
+        let rows = item.shape[1]
+        let cols = item.shape[0]
+        let weights = qc_unpack(model.weights.get("$key.weight")?, true)?
+        let xs = qc_unpack(model.weights.get("$key.capture")?, false)?
+        let scores: [f64; 2] = [0.0; 2]
+        for j in 0..count {
+            let k = item.k + j
+            qc_progress("EXL3", done, total, "$key · $k bpw")?
+            let result = codec.quantize(weights.view_of(), rows, cols, xs.view_of(), q.rows, k, 0)?
+            if fractional { scores[j] = qc_output_rms(result, weights.view_of(), xs.view_of(), k)? }
+            let bytes = qc_payload(result, rows, cols, k)?
+            offsets.push(next)
+            std.sys.Fs.write_all(work, bytes.view_of())?
+            next += bytes.len()
+            done += 1
+        }
+        choices.push(QcChoice { key: key.clone(), weight: rows * cols, low: scores[0], high: scores[1] })
+    }
+    let selected = if fractional { qc_upgrades(choices.view_of(), q.bits) } else { std.Vec.filled<bool>(choices.len(), false) }
+    for i in 0..items.len() {
+        if items[i].k == 0 { continue }
+        let idx = items[i].index
+        let j = if selected[idx] { 1u64 } else { 0u64 }
+        items[i].offset = offsets[idx * count + j]
+        items[i].k += j
+    }
+    qc_progress("EXL3", done, total, "MCG")?
+}

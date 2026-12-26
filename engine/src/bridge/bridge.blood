@@ -1,0 +1,621 @@
+/// JSONL bridge CLI for the LFM3 Blood/Metal runtime.
+///
+/// Speaks the MLXL3 Desktop/Rune bridge protocol (`runtime-info`, `list --json`,
+/// `hub pending`, `bridge MODEL [--context-length N]`). Requests arrive one
+/// JSON object per line on stdin; events leave one compact JSON object per line
+/// on stdout. SIGUSR1 requests cancellation and SIGUSR2 is watched only so it
+/// does not terminate the bridge.
+namespace lfm3
+
+priv const bridge_MAX_CONTEXT: u64 = MAX_CAPACITY
+priv const bridge_MAX_LINE_BYTES: u64 = 8_000_000
+priv const bridge_VERSION: str = "0.1.0"
+
+priv fn bridge_json_str(s: str) -> std.json.Value {
+    std.json.Value.Str { value: s.clone() }
+}
+
+priv fn bridge_json_bool(b: bool) -> std.json.Value {
+    std.json.Value.Bool { value: b }
+}
+
+priv fn bridge_empty_object() -> std.json.Value {
+    let o = std.json.object()
+    o.finish()
+}
+
+/// One compact JSON line on stdout, flushed by the host's `write_out`.
+priv fn bridge_send(event: std.json.Value) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let line: str = std.json.encode<std.json.Value>(event)
+    line.push("\n")
+    std.sys.Stdio.write_out(line)?
+}
+
+/// Nonblocking SIGUSR1 cancellation check. Drains queued signals: SIGUSR1
+/// reports cancellation and SIGUSR2 is ignored.
+priv fn bridge_cancelled(watcher: std.sys.SignalWatcher) -> bool needs { std.sys.Signals } fails { std.sys.IoError } {
+    let cancelled = false
+    loop {
+        match std.sys.Signals.try_recv(watcher)? {
+            .Some(signal) => {
+                if signal == std.sys.Signal.Usr1 {
+                    cancelled = true
+                }
+            }
+            .None => break,
+        }
+    }
+    cancelled
+}
+
+priv fn bridge_emit_error(
+    move request_id: Option<str>,
+    message: str,
+) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let o = std.json.object()
+    o.push("type", bridge_json_str("error"))
+    match request_id {
+        .Some(id) => o.push("request_id", std.json.Value.Str { value: id }),
+        .None => {}
+    }
+    o.push("message", bridge_json_str(message))
+    bridge_send(o.finish())?
+}
+
+priv fn bridge_token_hash(ids: [u32]) -> str {
+    let h = 14695981039346656037u64
+    for id in ids {
+        let v = id
+        for _ in 0..4 {
+            h = (h ^ (v & 255u32).to_u64()).wrapping_mul(1099511628211u64)
+            v = v >> 8u32
+        }
+    }
+    let hex = "0123456789abcdef"
+    let out = ""
+    let shift = 60u64
+    loop {
+        let nibble = ((h >> shift) & 15u64)
+        out.push(hex[nibble..nibble + 1u64].clone())
+        if shift == 0u64 { break }
+        shift -= 4u64
+    }
+    out
+}
+
+priv fn bridge_emit_pong(move request_id: Option<str>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let o = std.json.object()
+    o.push("type", bridge_json_str("pong"))
+    match request_id { .Some(id) => o.push("request_id", std.json.Value.Str { value: id }), .None => {} }
+    bridge_send(o.finish())?
+}
+
+priv fn bridge_emit_shutdown_ack(move request_id: Option<str>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let o = std.json.object()
+    o.push("type", bridge_json_str("shutdown_ack"))
+    match request_id { .Some(id) => o.push("request_id", std.json.Value.Str { value: id }), .None => {} }
+    bridge_send(o.finish())?
+}
+
+priv fn bridge_emit_mcp_catalog(move request_id: Option<str>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let o = std.json.object()
+    o.push("type", bridge_json_str("mcp_tool_catalog"))
+    match request_id { .Some(id) => o.push("request_id", std.json.Value.Str { value: id }), .None => {} }
+    o.push("tools", std.json.Value.List { items: std.buf.new<std.json.Value>() })
+    bridge_send(o.finish())?
+}
+
+priv fn bridge_emit_mcp_status(
+    move request_id: Option<str>,
+) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let o = std.json.object()
+    o.push("type", bridge_json_str("mcp_status"))
+    match request_id {
+        .Some(id) => o.push("request_id", std.json.Value.Str { value: id }),
+        .None => {}
+    }
+    o.push("mcp_servers", std.json.Value.from_u64(0))
+    o.push("mcp_tools", std.json.Value.from_u64(0))
+    o.push("mcp_errors", bridge_empty_object())
+    bridge_send(o.finish())?
+}
+
+priv fn bridge_field_str(value: std.json.Value, key: str) -> Option<str> {
+    match value.get_view(key) {
+        .Some(field) => match field.as_str() {
+            .Some(text) => .Some(text),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn bridge_model_name(path: str) -> str {
+    try {
+        std.path.file_name(path)?
+    } catch {
+        std.NotFound { .. } => path.clone(),
+    }
+}
+
+priv fn bridge_environment_model() -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var("TRELLIS_BLOOD_MODEL") {
+        .Some(path) => if path.len() > 0 { .Some(path) } else { .None },
+        .None => .None,
+    }
+}
+
+priv fn bridge_runtime_info() -> std.json.Value {
+    let o = std.json.object()
+    o.push("backend", bridge_json_str("metal"))
+    o.push("bridge_protocol", std.json.Value.from_u64(1))
+    o.push("version", bridge_json_str(bridge_VERSION))
+    o.push("runtime_version", bridge_json_str("lfm3-blood"))
+    o.push("metal_enabled", bridge_json_bool(true))
+    o.push("mlx_enabled", bridge_json_bool(false))
+    o.push("chat_enabled", bridge_json_bool(true))
+    o.push("architecture", bridge_json_str("aarch64"))
+    o.push("context_limit", std.json.Value.from_u64(bridge_MAX_CONTEXT))
+    o.push("dflash2_supported", bridge_json_bool(true))
+    o.push("dflash_sampling_supported", bridge_json_bool(true))
+    o.push("rendered_prompt_supported", bridge_json_bool(true))
+    o.push("dflash_context_limit", std.json.Value.from_u64(DRAFT_CONTEXT))
+    o.push("lfm3_max_width", std.json.Value.from_u64(MAX_DRAFT_WIDTH))
+    o.push("lfm3_fixed_width", std.json.Value.from_u64(DEFAULT_DRAFT_WIDTH))
+    o.push("model_context_limit", std.json.Value.from_u64(bridge_MAX_CONTEXT))
+    o.push("reasoning_effort_supported", bridge_json_bool(true))
+    o.push("tool_calls_supported", bridge_json_bool(true))
+    o.push("json_schema_supported", bridge_json_bool(true))
+    o.push("logit_bias_supported", bridge_json_bool(true))
+    o.push("images_supported", bridge_json_bool(false))
+    o.push("memory_saver_supported", bridge_json_bool(false))
+    o.push("agent_loop_supported", bridge_json_bool(false))
+    o.push("tool_rounds_supported", bridge_json_bool(false))
+    o.push("workspace_features", bridge_json_bool(false))
+    o.push("mcp_servers", std.json.Value.from_u64(0))
+    o.push("mcp_tools", std.json.Value.from_u64(0))
+    o.push("mcp_errors", bridge_empty_object())
+    o.finish()
+}
+
+priv fn bridge_model_entry(dir: str, info: RegistryFolderInfo) -> std.json.Value {
+    let o = std.json.object()
+    o.push("name", bridge_json_str(bridge_model_name(dir)))
+    o.push("path", bridge_json_str(dir))
+    o.push("model_type", bridge_json_str(info.model_type))
+    o.push("format", bridge_json_str(std.text.lower(info.format)))
+    o.push("bits", std.json.Value.from_f64(info.bits ?? 0.0))
+    o.push("size_bytes", std.json.Value.from_u64(info.size_bytes))
+    o.finish()
+}
+
+priv fn bridge_model_list() -> std.json.Value needs { std.sys.Fs, std.sys.Env } fails { CliError } {
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let reg = cli_registry()?
+    let scan = registry_scan(reg)
+    if !scan.valid { fail CliError { message: scan.error } }
+    let env = bridge_environment_model()
+    let found = false
+    for entry in scan.entries {
+        if env == .Some(entry.path.clone()) { found = true }
+        let obj = std.json.object()
+        obj.push("name", bridge_json_str(entry.name))
+        for pair in registry_object_entries(registry_entry_to_value_fresh(entry)) {
+            obj.push(pair.0.clone(), pair.1.clone())
+        }
+        items.push(obj.finish())
+    }
+    if !found { match env {
+        .Some(dir) => { if registry_inspect_folder(dir) is .Ok(info) { items.push(bridge_model_entry(dir, info)) } },
+        .None => {}
+    } }
+    std.json.Value.List { items }
+}
+
+priv fn bridge_ready_event(name: str, capacity: u64, load_seconds: f64, draft: bool) -> std.json.Value {
+    bridge_ready_event_w(name, capacity, load_seconds, draft, if draft { DEFAULT_DRAFT_WIDTH } else { 0u64 }, true)
+}
+
+priv fn bridge_ready_event_w(name: str, capacity: u64, load_seconds: f64, draft: bool, draft_width: u64, thinking: bool) -> std.json.Value {
+    let o = std.json.object()
+    o.push("type", bridge_json_str("ready"))
+    o.push("model", bridge_json_str(name))
+    o.push("bridge_protocol", std.json.Value.from_u64(1))
+    o.push("load_seconds", std.json.Value.from_f64(load_seconds))
+    o.push("dflash_active", bridge_json_bool(draft))
+    o.push("dflash2_supported", bridge_json_bool(draft))
+    o.push("dflash_sampling_supported", bridge_json_bool(true))
+    o.push("rendered_prompt_supported", bridge_json_bool(true))
+    o.push("dflash_context_limit", std.json.Value.from_u64(DRAFT_CONTEXT))
+    o.push("lfm3_max_width", std.json.Value.from_u64(MAX_DRAFT_WIDTH))
+    o.push("lfm3_fixed_width", std.json.Value.from_u64(if draft { draft_width } else { 0u64 }))
+    o.push("context_limit", std.json.Value.from_u64(capacity))
+    o.push("model_context_limit", std.json.Value.from_u64(bridge_MAX_CONTEXT))
+    o.push("backend", bridge_json_str("metal"))
+    o.push("runtime_version", bridge_json_str("lfm3-blood"))
+    o.push("version", bridge_json_str(bridge_VERSION))
+    o.push("metal_enabled", bridge_json_bool(true))
+    o.push("mlx_enabled", bridge_json_bool(false))
+    o.push("chat_enabled", bridge_json_bool(true))
+    o.push("architecture", bridge_json_str("aarch64"))
+    o.push("reasoning_effort_supported", bridge_json_bool(thinking))
+    o.push("tool_calls_supported", bridge_json_bool(true))
+    o.push("json_schema_supported", bridge_json_bool(true))
+    o.push("logit_bias_supported", bridge_json_bool(true))
+    o.push("images_supported", bridge_json_bool(false))
+    o.push("memory_saver_supported", bridge_json_bool(false))
+    o.push("agent_loop_supported", bridge_json_bool(false))
+    o.push("tool_rounds_supported", bridge_json_bool(false))
+    o.push("workspace_features", bridge_json_bool(false))
+    o.push("mcp_servers", std.json.Value.from_u64(0))
+    o.push("mcp_tools", std.json.Value.from_u64(0))
+    o.push("mcp_errors", bridge_empty_object())
+    o.finish()
+}
+
+/// Parse `--context-length`: zero means automatic and values above the model
+/// limit clamp to the runtime's maximum context.
+priv fn bridge_context_length(text: str) -> u64 fails { CliError } {
+    let value = try {
+        std.num.parse_u64(text)?
+    } catch {
+        std.Malformed { .. } => fail CliError { message: "--context-length expects a non-negative integer: $text" },
+        std.Overflow { .. } => bridge_MAX_CONTEXT,
+    }
+    if value == 0 || value > bridge_MAX_CONTEXT { bridge_MAX_CONTEXT } else { value }
+}
+
+/// MoE branches have architecture-specific ceilings: Nano follows the Rust
+/// reference (327680), Qwen4 follows its memory budget. Zero selects the architecture max.
+/// Kept separate so the LFM3 bridge_context_length contract stays unchanged.
+fn bridge_moe_context_length(text: str, arch: str) -> u64 fails { CliError } {
+    let limit = nano_bridge_context_limit(arch)
+    let value = try {
+        std.num.parse_u64(text)?
+    } catch {
+        std.Malformed { .. } => fail CliError { message: "--context-length expects a non-negative integer: $text" },
+        std.Overflow { .. } => limit,
+    }
+    if value == 0u64 || value > limit { limit } else { value }
+}
+
+/// A selection from `list --json` must resolve to the listed directory even
+/// when a different directory with the same basename exists in the cwd.
+priv fn bridge_resolve_model(arg: str) -> (str, str) needs { std.sys.Fs, std.sys.Env } fails { CliError } {
+    if arg.len() == 0 {
+        fail CliError { message: "bridge requires a model name or directory" }
+    }
+    let path_like = arg.contains("/") || arg == "." || arg == ".."
+    if !arg.starts_with("/") && !arg.starts_with(".") && registry_valid_name(arg) {
+        let reg = cli_registry()?
+        let scan = registry_scan(reg)
+        if !scan.valid { fail CliError { message: scan.error } }
+        for item in scan.entries {
+            if item.name == arg { return (item.path.clone(), arg.clone()) }
+        }
+    }
+    if path_like {
+        let name = bridge_model_name(arg)
+        return (arg.clone(), name)
+    }
+    if bridge_environment_model() is .Some(dir) && bridge_model_name(dir) == arg {
+        return (dir, arg.clone())
+    }
+    let is_dir = try {
+        std.sys.Fs.stat(arg)?.kind is .Dir
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if is_dir {
+        let name = bridge_model_name(arg)
+        return (arg.clone(), name)
+    }
+    fail CliError { message: "unknown model '$arg': pass its directory or set TRELLIS_BLOOD_MODEL" }
+}
+
+priv fn bridge_run_bridge(args: [str]) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, metal.MetalSys, std.sys.Signals, std.sys.ProcSys, std.sys.Process, std.sys.Clock }
+    fails { CliError, metal.Error, tokenizers.Error, std.sys.IoError, std.Malformed } {
+    if args.len() < 2 {
+        fail CliError { message: "bridge requires a model name or directory" }
+    }
+    let model_arg = args[1]
+    let capacity: u64 = bridge_MAX_CONTEXT
+    let context_arg: Option<str> = .None
+    let draft_dir = std.sys.Env.var("TRELLIS_BLOOD_DFLASH2") ?? ""
+    let width: u64 = DEFAULT_DRAFT_WIDTH
+    let has_width = false
+    let mtp_mode: u8 = 0u8
+    let mtp_depth: u64 = 0u64
+    let i: u64 = 2
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--context-length" {
+            if i + 1 >= args.len() {
+                fail CliError { message: "--context-length requires a value" }
+            }
+            capacity = bridge_context_length(args[i + 1])?
+            context_arg = .Some(args[i + 1].clone())
+            i += 2
+        } else if arg == "--dflash2" || arg == "--draft-width" {
+            if i + 1 >= args.len() || args[i + 1].len() == 0 { fail CliError { message: "$arg requires a value" } }
+            if arg == "--dflash2" { draft_dir = args[i + 1].clone() }
+            else { width = draft_width_arg(args[i + 1])?; has_width = true }
+            i += 2
+        } else if arg == "--mtp" {
+            mtp_mode = 1u8
+            i += 1
+        } else if arg == "--no-mtp" {
+            mtp_mode = 2u8
+            i += 1
+        } else if arg == "--mtp-depth" {
+            if i + 1 >= args.len() || args[i + 1].len() == 0 { fail CliError { message: "--mtp-depth requires a value" } }
+            let d = parse_count(args[i + 1], "--mtp-depth")?
+            if d < 1u64 || d > Q4MTP_MAX_DEPTH { fail CliError { message: "--mtp-depth must be in 1..3" } }
+            mtp_depth = d
+            i += 2
+        } else {
+            fail CliError { message: "unknown bridge option: $arg" }
+        }
+    }
+
+    let (dir, name) = bridge_resolve_model(model_arg)?
+    let loading = std.json.object()
+    loading.push("type", bridge_json_str("loading"))
+    loading.push("model", bridge_json_str(name))
+    bridge_send(loading.finish())?
+
+    // Watch both user signals so SIGUSR2 cannot kill the bridge while SIGUSR1
+    // is read nonblockingly as cancellation.
+    let watch: Vec<std.sys.Signal> = [std.sys.Signal.Usr1, std.sys.Signal.Usr2]
+    let watcher: std.sys.SignalWatcher = std.sys.Signals.open(watch)?
+    defer { std.sys.Signals.close(move watcher) ?? () }
+
+    if embed_is_dir(dir) {
+        if draft_dir.len() > 0 { fail CliError { message: "DFlash2 requires LFM3" } }
+        if mtp_mode == 1u8 || mtp_depth > 0u64 { fail CliError { message: "MTP requires Qwen4-MoE or Nano or a Nano SC checkpoint with a bundled head" } }
+        return embed_run_bridge(dir, name, context_arg, watcher)?
+    }
+    let arch = nano_arch(dir)
+    if moe_supported_type(arch) {
+        if !draft_dir.is_empty() && arch != "muse_glimmer" { fail CliError { message: "DFlash2 requires LFM3 or Muse Glimmer" } }
+        moe_check(dir, arch)?
+        // Missing --context-length selects the architecture maximum (Nano
+        // 327680, Qwen4 limited by its memory budget); explicit values follow the same per-arch cap.
+        let moe_capacity = match context_arg {
+            .Some(text) => bridge_moe_context_length(text, arch)?,
+            .None => 0u64,
+        }
+        return nano_run_bridge(dir, name, moe_capacity, watcher, mtp_mode, mtp_depth,
+            draft_dir, if has_width { width } else { 15u64 })?
+    }
+    if mtp_mode == 1u8 || mtp_depth > 0u64 {
+        fail CliError { message: "MTP requires Qwen4-MoE or Nano or a Nano SC checkpoint with a bundled head" }
+    }
+    let model_path = std.path.join(dir, "model.safetensors")
+    let tokenizer_path = std.path.join(dir, "tokenizer.json")
+    let load_start = std.perf.now_ns()
+    let (tokenizer, think_ids) = lfm3_load_tokenizer(tokenizer_path)?
+    let dev = metal.Device.system_default()?
+    defer dev.close()
+    let disable_mpp = match std.sys.Env.var("TRELLIS_BLOOD_NO_MPP") {
+        .Some(value) => value == "1",
+        .None => false,
+    }
+    let mpp_mode: MppMode = if disable_mpp { .Off } else if draft_dir.len() > 0 { .Full } else { .Exl3Only }
+    let model = Model.load_with_options(dev, model_path, capacity, mpp_mode)?
+    defer model.close()
+    if draft_dir.len() > 0 {
+        model.speculation = .Some(load_speculation(dev, draft_dir, capacity, width, model.bundle.lm_head)?)
+    }
+    let load_seconds = (std.perf.now_ns() - load_start).to_f64() / 1_000_000_000.0
+    let dflash_enabled = draft_dir.len() > 0
+    let cache_owner = ""
+    let mcp_hub = mcp_hub_new()
+    defer mcp_hub_close(mut mcp_hub)
+    bridge_send(bridge_ready_event_w(name, capacity, load_seconds, dflash_enabled, width, think_ids.supported()))?
+
+    let reader = std.io.StdinLineReader.new(std.io.Options {
+        max_line_bytes: bridge_MAX_LINE_BYTES,
+        buffer_bytes: 8192u64,
+    })
+    loop {
+        let line_opt: Option<str> = try {
+            reader.next_line()?
+        } catch {
+            std.io.TooLong { .. } => {
+                bridge_emit_error(Option<str>.None, "request line exceeds maximum length")?
+                break
+            }
+            std.Malformed { .. } => {
+                bridge_emit_error(Option<str>.None, "request line is not valid UTF-8")?
+                continue
+            }
+            std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+        }
+        let line = match line_opt {
+            .Some(text) => text,
+            .None => break,
+        }
+        if line.trim().len() == 0 {
+            continue
+        }
+        let request: std.json.Value = try {
+            std.json.decode_value_bytes(line, 96)?
+        } catch {
+            std.json.Bad { .. } => {
+                bridge_emit_error(Option<str>.None, "invalid JSON")?
+                continue
+            }
+        }
+        match bridge_field_str(request, "type") {
+            .Some(kind) => {
+                if kind == "generate" {
+                    // A late cancellation for a completed turn is stale.
+                    let _ = bridge_cancelled(watcher)?
+                    let request_id = bridge_field_str(request, "request_id")
+                    let failure: Option<str> = try {
+                        let owner = lfm3_cache_owner(request)?
+                        if owner.is_empty() || owner != cache_owner { model.valid = false }
+                        cache_owner = owner
+                        let _ = bridge_generate(mut model, tokenizer, think_ids, request, capacity, watcher, dflash_enabled, width)?
+                        Option<str>.None
+                    } catch {
+                        CliError { message } => .Some(message),
+                        metal.Error { message } => .Some(message),
+                        tokenizers.Error { message } => .Some(message),
+                        sampling.Error { message } => .Some(message),
+                        std.sys.IoError { .. } => .Some("i/o error"),
+                    }
+                    match failure {
+                        .Some(message) => {
+                            model.valid = false
+                            cache_owner = ""
+                            bridge_emit_error(move request_id, message)?
+                        }
+                        .None => {}
+                    }
+                } else if kind == "ping" {
+                    bridge_emit_pong(bridge_field_str(request, "request_id"))?
+                } else if kind == "shutdown" {
+                    mcp_hub_close(mut mcp_hub)
+                    bridge_emit_shutdown_ack(bridge_field_str(request, "request_id"))?
+                    return 0u8
+                } else if kind == "mcp_tool_catalog" {
+                    bridge_send(mcp_hub_catalog_event(mcp_hub, bridge_field_str(request, "request_id")))?
+                } else if kind == "mcp_call" {
+                    let rid = bridge_field_str(request, "request_id")
+                    let tname = bridge_field_str(request, "name") ?? ""
+                    let args_json = match request.get_view("arguments") {
+                        .Some(av) => std.json.encode<std.json.Value>(av.clone()),
+                        .None => "{}".clone(),
+                    }
+                    let o = std.json.object()
+                    o.push("type", bridge_json_str("mcp_result"))
+                    match rid { .Some(id) => o.push("request_id", std.json.Value.Str { value: id }), .None => {} }
+                    match mcp_hub_call(mut mcp_hub, tname, args_json) {
+                        .Ok(txt) => {
+                            o.push("ok", bridge_json_bool(true))
+                            o.push("text", bridge_json_str(txt))
+                        }
+                        .Err(e) => {
+                            o.push("ok", bridge_json_bool(false))
+                            o.push("text", bridge_json_str(e))
+                        }
+                    }
+                    bridge_send(o.finish())?
+                } else if kind == "set_dflash" {
+                    let rid = bridge_field_str(request, "request_id")
+                    let has_spec = model.speculation is .Some(_)
+                    let want_on = dflash_enabled
+                    if request.get_view("enabled") is .Some(ev) {
+                        if ev.as_bool() is .Some(b) { want_on = b }
+                        else { bridge_emit_error(move rid, "enabled must be a boolean")?; continue }
+                    }
+                    let next_w = width
+                    if request.get_view("width") is .Some(wv) {
+                        if wv.as_u64() is .Some(n) && n >= 1u64 && n <= MAX_DRAFT_WIDTH { next_w = n }
+                        else { bridge_emit_error(move rid, "width must be in 1..15")?; continue }
+                    }
+                    if want_on && !has_spec {
+                        bridge_emit_error(move rid, "start the bridge with --dflash2 DIR first")?
+                        continue
+                    }
+                    dflash_enabled = want_on
+                    width = next_w
+                    match move model.speculation {
+                        .Some(sp) => {
+                            sp.width = next_w
+                            model.speculation = .Some(sp)
+                        }
+                        .None => { model.speculation = .None }
+                    }
+                    let st = std.json.object()
+                    st.push("type", bridge_json_str("dflash_status"))
+                    match rid { .Some(id) => st.push("request_id", std.json.Value.Str { value: id }), .None => {} }
+                    st.push("dflash_active", bridge_json_bool(dflash_enabled))
+                    st.push("lfm3_max_width", std.json.Value.from_u64(MAX_DRAFT_WIDTH))
+                    st.push("lfm3_fixed_width", std.json.Value.from_u64(if dflash_enabled { width } else { 0u64 }))
+                    bridge_send(st.finish())?
+                } else if kind == "set_mtp" {
+                    bridge_emit_error(bridge_field_str(request, "request_id"), "MTP requires Qwen4-MoE or Nano or a Nano SC checkpoint with a bundled head")?
+                } else if kind == "set_mcp" {
+                    mcp_hub_configure(mut mcp_hub, request)
+                    bridge_send(mcp_hub_status_event(mcp_hub, bridge_field_str(request, "request_id")))?
+                } else {
+                    bridge_emit_error(bridge_field_str(request, "request_id"), "unsupported request type")?
+                }
+            }
+            .None => bridge_emit_error(bridge_field_str(request, "request_id"), "missing request type")?,
+        }
+    }
+    0u8
+}
+
+/// CLI commands used by the MLXL3 Desktop/Rune engine. Returns a process exit
+/// code; unexpected failures propagate to `main` for stderr reporting.
+priv fn bridge_cli(args: [str]) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, metal.MetalSys, std.sys.Signals, std.sys.ProcSys, std.sys.Process, std.sys.Clock }
+    fails { CliError, metal.Error, tokenizers.Error, std.sys.IoError, std.Malformed } {
+    if args.len() == 0 {
+        fail CliError { message: "missing command" }
+    }
+    let cmd = args[0]
+    if cmd == "runtime-info" {
+        if args.len() != 1 {
+            fail CliError { message: "runtime-info takes no arguments" }
+        }
+        bridge_send(bridge_runtime_info())?
+        return 0u8
+    }
+    if cmd == "list" {
+        if args.len() > 2 || (args.len() == 2 && args[1] != "--json") {
+            fail CliError { message: "usage: list --json" }
+        }
+        bridge_send(bridge_model_list()?)?
+        return 0u8
+    }
+    if cmd == "inspect" {
+        if (args.len() != 2 && !(args.len() == 3 && args[2] == "--summary")) || args[1].is_empty() {
+            fail CliError { message: "usage: inspect MODEL_DIR [--summary]" }
+        }
+        let (raw, _name) = bridge_resolve_model(args[1])?
+        let dir = cli_model_path(raw)?
+        let info = match registry_inspect_folder(dir.clone()) {
+            .Err(reason) => fail CliError { message: reason },
+            .Ok(value) => value,
+        }
+        if args.len() == 3 { cli_check_folder(dir, info.model_type)? }
+        let entry = bridge_model_entry(dir.clone(), info)
+        let arch = info.model_type.clone()
+        let o = std.json.object()
+        match entry {
+            .Object { keys, values } => {
+                for i in 0..keys.len() { o.push(keys[i].clone(), values[i].clone()) }
+            }
+            _ => {}
+        }
+        if args.len() == 3 && arch == "lfm3" {
+            let count = if registry_exists("$dir/model.safetensors") { 142u64 } else { info.modules }
+            o.push("module_count", std.json.Value.from_u64(count))
+        }
+        let is_emb = embed_is_dir(dir.clone())
+        let tools_ok = !is_emb && (arch == "lfm3" || moe_supported_type(arch))
+        o.push("embeddings_supported", bridge_json_bool(is_emb))
+        o.push("tool_calls_supported", bridge_json_bool(tools_ok))
+        o.push("json_schema_supported", bridge_json_bool(!is_emb && (arch == "lfm3" || arch == "qwen4_moe" || arch == "nemochonk")))
+        o.push("mtp_supported", bridge_json_bool((arch == "qwen4_moe" || arch == "nemochonk") && cli_mtp_present(dir)))
+        bridge_send(o.finish())?
+        return 0u8
+    }
+    if cmd == "register" || cmd == "remove" {
+        return cli_registry_edit(args)?
+    }
+    if cmd == "hub" || cmd == "serve" || cmd == "mcp" {
+        return cli_delegate(args)?
+    }
+    if cmd == "bridge" {
+        return bridge_run_bridge(args)?
+    }
+    fail CliError { message: "unknown command: $cmd" }
+}

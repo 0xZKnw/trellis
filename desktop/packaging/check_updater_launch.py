@@ -24,9 +24,9 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 DESKTOP = HERE.parent
-NAME = "Trellis Blood.app"
-MAIN = Path("Contents/MacOS/trellis")
-# Upgrade a disposable previous Blood install to this checkout's release.
+NAME = "Trellis Desktop.app"
+MAIN = Path("Contents/MacOS/MLXL3Studio")
+# Upgrade a disposable install to this checkout's release.
 INFO = plistlib.loads((HERE / "Info.plist").read_bytes())
 OLD = "0.1.0"
 NEW = INFO["CFBundleShortVersionString"]
@@ -57,7 +57,7 @@ def stage(root: Path, identifier: str) -> Path:
     main.write_text(declarations)
     shutil.copyfile(HERE / "updater_probe.blood", workspace / "app/updater_probe.blood")
     worker = workspace / "app/updater/updater_install.blood"
-    actual = "com.0xzknw.trellis-blood"
+    actual = "io.mlxl3.desktop"
     source = worker.read_text()
     assert actual in source
     worker.write_text(source.replace(actual, identifier))
@@ -84,13 +84,14 @@ def build(workspace: Path, identifier: str, version: str, number: int) -> Path:
         cwd=workspace,
     )
     metadata.write_text(source)
+    (executable.parent / "trellis").symlink_to(executable.name)
     for tool in ("lfm3_blood", "trellis-server"):
         shutil.copy("/usr/bin/true", executable.parent / tool)
     info = {
         "CFBundleIdentifier": identifier,
         "CFBundleName": "Trellis updater fixture",
         "CFBundlePackageType": "APPL",
-        "CFBundleExecutable": "trellis",
+        "CFBundleExecutable": "MLXL3Studio",
         "CFBundleShortVersionString": version,
         "CFBundleVersion": str(number),
         "LSBackgroundOnly": True,
@@ -155,7 +156,7 @@ def check(folder: Path, old: Path, new: Path, dmg: Path, engine: Path) -> None:
     else:
         payload = root / dmg.name
         shutil.copyfile(dmg, payload)
-        tag = f"blood-v{NEW}"
+        tag = f"v{NEW}"
     make_release(folder, payload, tag)
     print(f"Starting {scenario} through LaunchServices", flush=True)
     run("/usr/bin/open", "-g", "-n", installed)
@@ -215,7 +216,7 @@ def main() -> None:
         old = build(workspace, identifier, OLD, 8)
         new = build(workspace, identifier, NEW, BUILD)
         assert digest(old / MAIN) != digest(new / MAIN)
-        dmg = root / f"Trellis-Blood-v{NEW}-b{BUILD}-Apple-Silicon.dmg"
+        dmg = root / f"Trellis-Desktop-v{NEW}-b{BUILD}-arm64.dmg"
         run(
             "hdiutil",
             "create",

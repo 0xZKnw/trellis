@@ -13,11 +13,14 @@ class BundleTests(unittest.TestCase):
         here = Path(__file__).parent
         root = here.parents[1]
         info = plistlib.loads((here / "Info.plist").read_bytes())
+        self.assertEqual(info["CFBundleIdentifier"], "io.mlxl3.desktop")
+        self.assertEqual(info["CFBundleExecutable"], "MLXL3Studio")
+        self.assertEqual(info["CFBundleDisplayName"], "Trellis Desktop")
         version = info["CFBundleShortVersionString"]
         self.assertRegex(version, r"^[0-9]+\.[0-9]+\.[0-9]+$")
         self.assertGreater(int(info["CFBundleVersion"]), 0)
         self.assertIn(
-            f'@"Trellis-Blood/{version}"',
+            f'@"Trellis-Desktop/{version}"',
             (root / "desktop/app/macos/preview_mac.m").read_text(),
         )
         for src in ("desktop/app", "engine/src", "server/app"):
@@ -106,7 +109,7 @@ class BundleTests(unittest.TestCase):
             audit_macho.EXPECTED_MACHO,
             frozenset(
                 {
-                    "Contents/MacOS/trellis",
+                    "Contents/MacOS/MLXL3Studio",
                     "Contents/MacOS/lfm3_blood",
                     "Contents/MacOS/trellis-server",
                 }
@@ -115,13 +118,14 @@ class BundleTests(unittest.TestCase):
 
     def test_audit_requires_three_binaries_and_rejects_extra_macho(self):
         with tempfile.TemporaryDirectory() as tmp:
-            bundle = Path(tmp) / "Trellis Blood.app"
+            bundle = Path(tmp) / "Trellis Desktop.app"
             macos = bundle / "Contents" / "MacOS"
             macos.mkdir(parents=True)
             (bundle / "Contents/Info.plist").write_bytes(
                 plistlib.dumps({"LSMinimumSystemVersion": "15.0"})
             )
-            for name in ("trellis", "lfm3_blood", "trellis-server"):
+            (macos / "trellis").symlink_to("MLXL3Studio")
+            for name in ("MLXL3Studio", "lfm3_blood", "trellis-server"):
                 (macos / name).write_bytes(b"\xcf\xfa\xed\xfe")
             commands = "cmd LC_BUILD_VERSION\n minos 15.1\n sdk 27.2\n"
             with (
@@ -135,6 +139,20 @@ class BundleTests(unittest.TestCase):
                 patch("builtins.print"),
             ):
                 audit_macho.audit(bundle, "otool")
+                alias = macos / "trellis"
+                alias.unlink()
+                with self.assertRaises(audit_macho.AuditError):
+                    audit_macho.audit(bundle, "otool")
+                for target in (
+                    "../../MLXL3Studio",
+                    "lfm3_blood",
+                    str(macos / "MLXL3Studio"),
+                ):
+                    alias.symlink_to(target)
+                    with self.assertRaises(audit_macho.AuditError):
+                        audit_macho.audit(bundle, "otool")
+                    alias.unlink()
+                alias.symlink_to("MLXL3Studio")
                 (macos / "trellis-server").unlink()
                 with self.assertRaises(audit_macho.AuditError):
                     audit_macho.audit(bundle, "otool")

@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # Builds a signed (ad-hoc by default, or Developer ID via SIGN_IDENTITY)
-# distributable DMG + SHA-256 checksum for Trellis Blood.app.
+# distributable DMG + SHA-256 checksum for Trellis Desktop.app.
 # Never publishes externally and never touches /Applications.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/.." && pwd)"
-APP="${1:-$ROOT/dist/Trellis Blood.app}"
+APP="${1:-$ROOT/dist/Trellis Desktop.app}"
 OUT_DIR="${4:-$ROOT/dist}"
 SIGN_IDENTITY="${SIGN_IDENTITY:--}"
 
@@ -19,21 +19,21 @@ BUILD="${3:-$(plutil -extract CFBundleVersion raw "$INFO")}"
 python3 "$HERE/audit_macho.py" --otool otool "$APP"
 
 mkdir -p "$OUT_DIR"
-DMG_NAME="Trellis-Blood-v${VERSION}-b${BUILD}-Apple-Silicon.dmg"
+DMG_NAME="Trellis-Desktop-v${VERSION}-b${BUILD}-arm64.dmg"
 DMG_PATH="$OUT_DIR/$DMG_NAME"
 SHA_PATH="${DMG_PATH}.sha256"
 
 STAGE="$(mktemp -d "${TMPDIR:-/tmp}/trellis-blood-dmg.XXXXXX")"
 trap 'rm -rf "$STAGE"' EXIT
 
-/usr/bin/ditto "$APP" "$STAGE/Trellis Blood.app"
+/usr/bin/ditto "$APP" "$STAGE/Trellis Desktop.app"
 ln -s /Applications "$STAGE/Applications"
 
-codesign --force --deep --sign "$SIGN_IDENTITY" "$STAGE/Trellis Blood.app"
-codesign --verify --deep --strict "$STAGE/Trellis Blood.app"
+codesign --force --deep --sign "$SIGN_IDENTITY" "$STAGE/Trellis Desktop.app"
+codesign --verify --deep --strict "$STAGE/Trellis Desktop.app"
 
 rm -f "$DMG_PATH" "$SHA_PATH"
-hdiutil create -volname "Trellis Blood ${VERSION}" -srcfolder "$STAGE" -ov -format UDZO "$DMG_PATH" >/dev/null
+hdiutil create -volname "Trellis Desktop ${VERSION}" -srcfolder "$STAGE" -ov -format UDZO "$DMG_PATH" >/dev/null
 if [[ "$SIGN_IDENTITY" != "-" ]]; then
   codesign --force --sign "$SIGN_IDENTITY" "$DMG_PATH"
 fi

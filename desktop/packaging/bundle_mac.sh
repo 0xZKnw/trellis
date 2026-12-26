@@ -1,5 +1,5 @@
 #!/bin/bash
-# Assemble, sign (ad hoc), audit and atomically publish Trellis Blood.app.
+# Assemble, sign (ad hoc), audit and atomically publish Trellis Desktop.app.
 #
 # Usage:
 #   packaging/bundle_mac.sh <trellis-binary> <lfm3_blood-binary> \
@@ -23,7 +23,7 @@ APP_BIN="$1"
 ENGINE_BIN="$2"
 SERVER_BIN="$3"
 RES="$4"
-OUT="${5:-$ROOT/dist/Trellis Blood.app}"
+OUT="${5:-$ROOT/dist/Trellis Desktop.app}"
 PYTHON="${PYTHON:-python3}"
 OTOOL="${OTOOL:-otool}"
 CODESIGN="${CODESIGN:-/usr/bin/codesign}"
@@ -58,7 +58,9 @@ STAGE_APP="$STAGE/$(basename "$OUT")"
 mkdir -p "$STAGE_APP/Contents/MacOS" "$STAGE_APP/Contents/Resources/Fonts"
 
 # 1. Binaries and metadata.
-/usr/bin/install -m 755 "$APP_BIN" "$STAGE_APP/Contents/MacOS/trellis"
+/usr/bin/install -m 755 "$APP_BIN" "$STAGE_APP/Contents/MacOS/MLXL3Studio"
+# Preserve the Desktop entry point and expose the same signed executable as a CLI.
+ln -s MLXL3Studio "$STAGE_APP/Contents/MacOS/trellis"
 /usr/bin/install -m 755 "$ENGINE_BIN" "$STAGE_APP/Contents/MacOS/lfm3_blood"
 /usr/bin/install -m 755 "$SERVER_BIN" "$STAGE_APP/Contents/MacOS/trellis-server"
 /usr/bin/install -m 644 "$HERE/Info.plist" "$STAGE_APP/Contents/Info.plist"
@@ -103,15 +105,15 @@ fi
 
 # 3. Bundle contract: independent identity and executable name.
 PLIST="$STAGE_APP/Contents/Info.plist"
-[[ "$("$PLISTBUDDY" -c 'Print :CFBundleExecutable' "$PLIST")" == "trellis" ]] \
+[[ "$("$PLISTBUDDY" -c 'Print :CFBundleExecutable' "$PLIST")" == "MLXL3Studio" ]] \
   || die "unexpected CFBundleExecutable in $HERE/Info.plist"
-[[ "$("$PLISTBUDDY" -c 'Print :CFBundleIdentifier' "$PLIST")" == "com.0xzknw.trellis-blood" ]] \
+[[ "$("$PLISTBUDDY" -c 'Print :CFBundleIdentifier' "$PLIST")" == "io.mlxl3.desktop" ]] \
   || die "unexpected CFBundleIdentifier in $HERE/Info.plist"
 [[ "$("$PLISTBUDDY" -c 'Print :CFBundleIconFile' "$PLIST")" == "MLXL3DockV2.icns" ]] \
   || die "unexpected CFBundleIconFile in $HERE/Info.plist"
 
 # 4. Ad-hoc signature: the three executables first, then the enclosing bundle.
-"$CODESIGN" --force --sign - "$STAGE_APP/Contents/MacOS/trellis"
+"$CODESIGN" --force --sign - "$STAGE_APP/Contents/MacOS/MLXL3Studio"
 "$CODESIGN" --force --sign - "$STAGE_APP/Contents/MacOS/lfm3_blood"
 "$CODESIGN" --force --sign - "$STAGE_APP/Contents/MacOS/trellis-server"
 "$CODESIGN" --force --sign - "$STAGE_APP"

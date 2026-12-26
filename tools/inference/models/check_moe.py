@@ -15,7 +15,7 @@ else:
     import qualify_bridge as qb
 
 ROOT = Path(__file__).resolve().parents[3]
-ENGINE = ROOT / "desktop/dist/Trellis Blood.app/Contents/MacOS/lfm3_blood"
+ENGINE = ROOT / "desktop/dist/Trellis Desktop.app/Contents/MacOS/lfm3_blood"
 FRANCE = "Quelle est la capitale de la France ?"
 PORTUGAL = "Quelle est la capitale du Portugal ?"
 

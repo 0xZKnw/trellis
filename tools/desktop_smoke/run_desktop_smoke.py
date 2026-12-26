@@ -37,7 +37,7 @@ from runpy import run_path
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent.parent
-DEFAULT_BUNDLE = REPO / "desktop" / "dist" / "Trellis Blood.app"
+DEFAULT_BUNDLE = REPO / "desktop" / "dist" / "Trellis Desktop.app"
 DEFAULT_MODEL = (
     Path.home() / "Documents" / "mix-stq1_0" / "models" / "LFM3-1.7B-EXL3-5bpw"
 )
@@ -59,7 +59,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--bundle",
         type=Path,
         default=DEFAULT_BUNDLE,
-        help=f"Trellis Blood.app bundle (default: {DEFAULT_BUNDLE})",
+        help=f"Trellis Desktop.app bundle (default: {DEFAULT_BUNDLE})",
     )
     parser.add_argument(
         "--model",

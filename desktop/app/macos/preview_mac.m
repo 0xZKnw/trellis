@@ -287,7 +287,7 @@ uint32_t trellis_mac_notify_post(const uint8_t *title, uint64_t titleLen,
     @autoreleasepool {
         if (![[NSBundle mainBundle] bundleIdentifier]) return 0u;
         if ([NSApp isActive]) return 0u;
-        NSString *t = [[NSString alloc] initWithBytes:title length:titleLen encoding:NSUTF8StringEncoding] ?: @"Trellis Blood";
+        NSString *t = [[NSString alloc] initWithBytes:title length:titleLen encoding:NSUTF8StringEncoding] ?: @"Trellis Desktop";
         NSString *b = [[NSString alloc] initWithBytes:body length:bodyLen encoding:NSUTF8StringEncoding] ?: @"";
         NSString *i = [[NSString alloc] initWithBytes:ident length:identLen encoding:NSUTF8StringEncoding] ?: [[NSUUID UUID] UUIDString];
         UNMutableNotificationContent *content = [UNMutableNotificationContent new];
@@ -509,17 +509,17 @@ void trellis_mac_menubar_install(uint64_t host) {
                                                          forEventClass:kInternetEventClass
                                                             andEventID:kAEGetURL];
         gStatusItem = [[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength];
-        NSImage *img = [NSImage imageWithSystemSymbolName:@"sparkles" accessibilityDescription:@"Trellis Blood"];
+        NSImage *img = [NSImage imageWithSystemSymbolName:@"sparkles" accessibilityDescription:@"Trellis Desktop"];
         if (img) {
             img.template = YES;
             gStatusItem.button.image = img;
         } else {
             gStatusItem.button.title = @"T";
         }
-        NSMenu *menu = [[NSMenu alloc] initWithTitle:@"Trellis Blood"];
+        NSMenu *menu = [[NSMenu alloc] initWithTitle:@"Trellis Desktop"];
         NSMenuItem *launchItem = [[NSMenuItem alloc] initWithTitle:@"Palette rapide…" action:@selector(openLauncher:) keyEquivalent:@""];
         launchItem.target = gMenuTarget;
-        NSMenuItem *showItem = [[NSMenuItem alloc] initWithTitle:@"Afficher Trellis Blood" action:@selector(showApp:) keyEquivalent:@""];
+        NSMenuItem *showItem = [[NSMenuItem alloc] initWithTitle:@"Afficher Trellis Desktop" action:@selector(showApp:) keyEquivalent:@""];
         showItem.target = gMenuTarget;
         NSMenuItem *hideItem = [[NSMenuItem alloc] initWithTitle:@"Masquer" action:@selector(hideApp:) keyEquivalent:@""];
         hideItem.target = gMenuTarget;
@@ -639,7 +639,7 @@ int32_t trellis_mac_https_get(const uint8_t *urlBytes, uint64_t urlLen,
         cfg.timeoutIntervalForResource = 1800.0;
         NSURLSession *session = [NSURLSession sessionWithConfiguration:cfg delegate:del delegateQueue:nil];
         NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
-        [req setValue:@"Trellis-Blood/3.1.0" forHTTPHeaderField:@"User-Agent"];
+        [req setValue:@"Trellis-Desktop/3.1.0" forHTTPHeaderField:@"User-Agent"];
         if (tokBytes && tokLen > 0) {
             NSString *tok = [[NSString alloc] initWithBytes:tokBytes length:tokLen encoding:NSUTF8StringEncoding];
             if (tok.length > 0 && ![tok containsString:@"\r"] && ![tok containsString:@"\n"]) {
@@ -964,7 +964,7 @@ static uint32_t trellis_https_begin(const uint8_t *urlBytes, uint64_t urlLen,
         cfg.timeoutIntervalForResource = 1800.0;
         NSURLSession *session = [NSURLSession sessionWithConfiguration:cfg delegate:job delegateQueue:nil];
         NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
-        [req setValue:@"Trellis-Blood/3.1.0" forHTTPHeaderField:@"User-Agent"];
+        [req setValue:@"Trellis-Desktop/3.1.0" forHTTPHeaderField:@"User-Agent"];
         if (resumeAt > 0) {
             [req setValue:[NSString stringWithFormat:@"bytes=%llu-", (unsigned long long)resumeAt] forHTTPHeaderField:@"Range"];
         }

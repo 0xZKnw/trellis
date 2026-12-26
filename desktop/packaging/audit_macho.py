@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
-"""Audit a packaged Trellis Blood.app with otool, without executing the bundle.
+"""Audit a packaged Trellis Desktop.app with otool, without executing the bundle.
 
 The bundle is self-contained and links only macOS system libraries:
-- only Contents/MacOS/trellis, Contents/MacOS/lfm3_blood and
+- only Contents/MacOS/MLXL3Studio, Contents/MacOS/lfm3_blood and
   Contents/MacOS/trellis-server may be Mach-O;
 - every dependency reported by ``otool -L`` must live under a system prefix;
 - MLX, Rune, pi, Python and other language/embedded runtimes are refused in
   dependency paths even when they live under a system prefix;
-- LC_RPATH load commands, symlinks and extra Mach-O files are refused.
+- the only allowed link is the local CLI alias trellis -> MLXL3Studio;
+- LC_RPATH load commands and extra Mach-O files are refused.
 """
 
 from __future__ import annotations
@@ -22,7 +23,7 @@ from pathlib import Path
 
 EXPECTED_MACHO = frozenset(
     {
-        "Contents/MacOS/trellis",
+        "Contents/MacOS/MLXL3Studio",
         "Contents/MacOS/lfm3_blood",
         "Contents/MacOS/trellis-server",
     }
@@ -202,17 +203,20 @@ def audit(bundle: Path, otool: str) -> None:
     if not bundle.is_dir():
         raise AuditError(f"not an app bundle directory: {bundle}")
 
+    cli = bundle / "Contents/MacOS/trellis"
+    if not cli.is_symlink() or os.readlink(cli) != "MLXL3Studio":
+        raise AuditError("missing or invalid Desktop CLI alias")
     machos = []
     for root, dirs, files in os.walk(bundle, followlinks=False):
         dirs.sort()
         for name in dirs + files:
             path = Path(root) / name
-            if path.is_symlink():
+            if path != cli and path.is_symlink():
                 relative = path.relative_to(bundle).as_posix()
                 raise AuditError(f"symlink in bundle is not allowed: {relative}")
         for name in sorted(files):
             path = Path(root) / name
-            if is_macho(path):
+            if path != cli and is_macho(path):
                 machos.append(path)
 
     found = {path.relative_to(bundle).as_posix() for path in machos}
@@ -242,7 +246,7 @@ def audit(bundle: Path, otool: str) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("bundle", type=Path, help="path to Trellis Blood.app")
+    parser.add_argument("bundle", type=Path, help="path to Trellis Desktop.app")
     parser.add_argument(
         "--otool",
         default="otool",

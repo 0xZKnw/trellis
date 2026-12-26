@@ -37,6 +37,7 @@ from collections.abc import Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
+from runpy import run_path
 from typing import Any
 
 SCHEMA = "trellis-blood-qualify-bridge-v1"
@@ -204,14 +205,8 @@ class BenchmarkConfig:
 
 
 def default_gpu_lock_path() -> Path:
-    # tools/inference/models/qualify_bridge.py -> trellis-blood -> Documents/mix-stq1_0/...
-    return (
-        Path(__file__).resolve().parents[4]
-        / "mix-stq1_0"
-        / "build"
-        / "lfm3-dflash2"
-        / "gpu.lock"
-    )
+    helper = Path(__file__).resolve().parents[2] / "build/gpu_lock.py"
+    return Path(run_path(str(helper))["default_lock_path"]())
 
 
 def _is_number(value: Any) -> bool:

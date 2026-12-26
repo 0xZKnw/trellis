@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 import fcntl
-import os
 import subprocess
 import tempfile
 import time
 from pathlib import Path
+from runpy import run_path
 
 PACKAGING = Path(__file__).resolve().parent
-DEFAULT_LOCK = PACKAGING.parents[2] / "mix-stq1_0/build/lfm3-dflash2/gpu.lock"
+DEFAULT_LOCK = run_path(str(PACKAGING.parents[1] / "tools/build/gpu_lock.py"))["default_lock_path"]()
 FRAMEWORKS = (
     "AppKit",
     "Foundation",
@@ -57,7 +57,7 @@ def main() -> None:
             "TMPDIR": str(temp) + "/",
             "UBSAN_OPTIONS": "halt_on_error=1",
         }
-        lock = Path(os.environ.get("LFM3_GPU_LOCK", DEFAULT_LOCK))
+        lock = DEFAULT_LOCK
         with lock.open("a+b") as guard:
             deadline = time.monotonic() + 120
             while True:

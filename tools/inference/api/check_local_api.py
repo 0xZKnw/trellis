@@ -12,9 +12,10 @@ import tempfile
 import unittest
 from http.client import HTTPConnection
 from pathlib import Path
+from runpy import run_path
 
 SERVER = Path(__file__).resolve().parents[3] / "desktop/dist/Trellis Blood.app/Contents/MacOS/trellis-server"
-LOCK = Path(__file__).resolve().parents[4] / "mix-stq1_0/build/lfm3-dflash2/gpu.lock"
+LOCK = run_path(str(Path(__file__).resolve().parents[2] / "build/gpu_lock.py"))["default_lock_path"]()
 REAL = None
 
 FIXTURE = r'''

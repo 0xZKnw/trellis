@@ -20,7 +20,7 @@ from models import qualify_bridge as qb
 
 ROOT = Path(__file__).resolve().parents[2]
 BINARY = ROOT / "desktop/dist/Trellis Blood.app/Contents/MacOS/lfm3_blood"
-LOCK = ROOT.parent / "mix-stq1_0/build/lfm3-dflash2/gpu.lock"
+LOCK = qb.default_gpu_lock_path()
 
 
 def timeout(*_: object) -> None:

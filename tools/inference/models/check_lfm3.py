@@ -30,6 +30,7 @@ import tempfile
 import time
 from contextlib import contextmanager
 from pathlib import Path
+from runpy import run_path
 
 try:
     import numpy as np
@@ -98,10 +99,8 @@ def default_blood_binary() -> Path:
 
 
 def default_lock_path(mix_root: Path) -> Path:
-    raw = os.environ.get("LFM3_GPU_LOCK")
-    if raw:
-        return Path(raw).expanduser()
-    return mix_root / "build/lfm3-dflash2/gpu.lock"
+    helper = TRELLIS_ROOT / "tools/build/gpu_lock.py"
+    return Path(run_path(str(helper))["default_lock_path"](mix_root))
 
 
 def parse_args(argv=None):

@@ -60,7 +60,7 @@ py="$PWD/desktop/dist/font-tools/bin/python"
 "$py" -m pip install fonttools==4.69.1 skia-pathops==0.9.2
 make -C desktop bundle PYTHON="$py"
 make -C desktop audit
-app="$PWD/desktop/dist/Trellis Blood.app"
+app="$PWD/desktop/dist/Trellis Desktop.app"
 codesign --verify --deep --strict "$app"
 bin="$app/Contents/MacOS"
 python3 -B tools/cli/test_quantize_cli.py "$bin/lfm3_blood" "$bin/trellis"
@@ -68,7 +68,9 @@ python3 -B tools/cli/test_serve.py "$bin/lfm3_blood" "$bin/trellis-server" "$bin
 python3 -B desktop/packaging/check_updater_launch.py "$bin/lfm3_blood"
 ```
 
-The bundle contains three executables and uses ad hoc signing for local tests.
+The bundle keeps the macOS identifier `io.mlxl3.desktop` and the main executable
+`MLXL3Studio`. The `trellis` CLI is a relative symlink to that executable.
+The two other binaries are `lfm3_blood` and `trellis-server`. Local signing is ad hoc.
 The audit checks linked libraries. Run physical Metal checks separately on an
 idle Mac, for example `TB_QC_METAL=1 BLOOD_NO_VERDICT_CACHE=1 make test-lfm3`.
 
@@ -77,6 +79,21 @@ the version and build from the bundle just verified.
 
 ```sh
 SIGN_IDENTITY="-" bash desktop/packaging/build_dmg.sh "$app"
+bash tools/ci/check_dmg.sh
+```
+
+The smaller native image targets macOS 15 and later. To also build the in-place
+upgrade for 3.0.9 on macOS 26.2 and later, download the pinned
+[3.0.6 archive](https://github.com/0xZKnw/trellis/releases/download/engine-v3.0.6/MLXL3-Engine-v3.0.6-arm64.tar.gz)
+to Downloads. The 3.0.9 updater checks for the legacy runtime before launching
+the new app. The packaging script verifies the archive and its contents, adds
+the runtime only to the upgrade image, and signs the staged copy. Both images
+use Blood for inference.
+
+```sh
+archive="$HOME/Downloads/MLXL3-Engine-v3.0.6-arm64.tar.gz"
+TRELLIS_UPGRADE_ARCHIVE="$archive" SIGN_IDENTITY="-" bash desktop/packaging/build_dmg.sh "$app"
+TRELLIS_UPGRADE_ARCHIVE="$archive" bash tools/ci/check_dmg.sh
 ```
 
 These steps leave `/Applications` untouched and publish nothing. The

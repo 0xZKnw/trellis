@@ -1,8 +1,9 @@
-# Trellis Blood for macOS
+# Trellis Desktop for macOS
 
 Trellis uses Blood 0.0.23, `ui` / `ui.app` and a resident Blood/Metal engine.
-Its local workspace and application bundle are independent of Trellis
-Desktop 3.0.9. See [migration and compatibility](../docs/MIGRATION.md).
+The 3.1.0 update replaces Trellis Desktop 3.0.9 in Applications. Its workspace
+is separate from the 3.0.9 conversation file. See [upgrading and importing
+chats](../docs/MIGRATION.md).
 
 ## Workbench
 
@@ -81,10 +82,10 @@ python3 -m venv dist/font-tools
 dist/font-tools/bin/python -m pip install fonttools==4.69.1 skia-pathops==0.9.2
 make bundle PYTHON="$PWD/dist/font-tools/bin/python"
 make audit
-codesign --verify --deep --strict "dist/Trellis Blood.app"
+codesign --verify --deep --strict "dist/Trellis Desktop.app"
 ```
 
-`dist/Trellis Blood.app` contains `trellis`, `lfm3_blood` and `trellis-server`
+`dist/Trellis Desktop.app` contains `trellis`, `lfm3_blood` and `trellis-server`
 in `Contents/MacOS`. All linked dependencies are supplied by macOS.
 The build uses Python, the macOS SDK, the
 Blood compiler and the Apple signing tools. The application uses native
@@ -117,8 +118,8 @@ entry point and shared state live in `package.blood`, `main.blood` and
   their own draft text, attached images and one-shot Plan setting. Editing
   or retrying a question restores its images.
 - To copy conversations from the Rust desktop into an **empty** Blood profile,
-  quit both apps and run the new executable once with
-  `TRELLIS_IMPORT_RUST_HISTORY=1 "dist/Trellis Blood.app/Contents/MacOS/trellis"`
+  quit Trellis and run the new executable once with
+  `TRELLIS_IMPORT_RUST_HISTORY=1 "dist/Trellis Desktop.app/Contents/MacOS/trellis"`
   from this directory. The source defaults to
   `~/Library/Application Support/io.mlxl3.desktop/conversations.json`.
   Set `MLXL3_CONVERSATIONS_PATH` to choose another source. Imported project
@@ -392,7 +393,7 @@ path bypasses model discovery, history and preferences. For example, with
 the GPU available:
 
 ```sh
-"dist/Trellis Blood.app/Contents/MacOS/trellis" \
+"dist/Trellis Desktop.app/Contents/MacOS/trellis" \
   --headless-render "$PWD/dist/estampe.png" --frames 3 \
   --scene estampe --english --reference-size
 ```
@@ -440,7 +441,7 @@ After building the bundle, run the CPU checks from the repository root.
 with stubbed BLAS and LAPACK calls.
 
 ```sh
-bin="$PWD/desktop/dist/Trellis Blood.app/Contents/MacOS"
+bin="$PWD/desktop/dist/Trellis Desktop.app/Contents/MacOS"
 python3 -B tools/cli/test_quantize_cli.py "$bin/lfm3_blood" "$bin/trellis"
 bash tools/proofs/verify_qconvert_codec.sh
 ```
@@ -453,7 +454,7 @@ and sequences of 128 tokens. Allow space for both the temporary candidates
 and the export. The result remains in `$work/converted`.
 
 ```sh
-bin="$PWD/desktop/dist/Trellis Blood.app/Contents/MacOS"
+bin="$PWD/desktop/dist/Trellis Desktop.app/Contents/MacOS"
 work=$(mktemp -d)
 (
   cd desktop || exit 1

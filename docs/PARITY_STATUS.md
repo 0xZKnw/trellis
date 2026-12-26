@@ -1,9 +1,9 @@
-# Trellis Blood — parité fonctionnelle sur Mac
+# Trellis Desktop — parité fonctionnelle sur Mac
 
-## Version 3.1.0, build 146
+## Version 3.1.0, build 147
 
-Consultez le [guide de migration](MIGRATION.md) pour passer de Trellis Desktop
-à Trellis Blood sur Mac Apple Silicon avec macOS 15 ou ultérieur. Les mesures
+Le [guide de migration](MIGRATION.md) décrit la mise à jour depuis la 3.0.9
+et l’installation sur Mac Apple Silicon à partir de macOS 15. Les mesures
 sur modèles réels ci-dessous concernent les builds de développement 0.1.0.
 Elles ne mesurent pas les performances du DMG 3.1.0.
 

@@ -2,28 +2,29 @@
   <img src="desktop/resources/AppIcon.png" alt="" width="90">
 </p>
 
-<h1 align="center">Trellis</h1>
+<h1 align="center">Trellis Desktop</h1>
 
 <p align="center">
   Run language models on your Mac. Chat, work on a project, or connect an editor to a local API.
 </p>
 
 <p align="center">
-  <strong><a href="https://github.com/0xZKnw/trellis/releases/download/blood-v3.1.0/Trellis-Blood-v3.1.0-b146-Apple-Silicon.dmg">Download 3.1.0 for Apple silicon</a></strong>
-  &nbsp;·&nbsp; <a href="https://github.com/0xZKnw/trellis/releases/tag/blood-v3.1.0">Release notes &amp; checksum</a>
+  <strong><a href="https://github.com/0xZKnw/trellis/releases/download/v3.1.0/Trellis-Desktop-v3.1.0-b147-arm64.dmg">Download 3.1.0 for Apple silicon</a></strong>
+  &nbsp;·&nbsp; <a href="https://github.com/0xZKnw/trellis/releases/tag/v3.1.0">Release notes &amp; checksums</a>
+  &nbsp;·&nbsp; <a href="https://github.com/0xZKnw/trellis/releases/tag/v3.0.9">Windows 3.0.9</a>
   &nbsp;·&nbsp; <a href="docs/BUILD_AND_LICENSES.md">Build from source</a>
   &nbsp;·&nbsp; <a href="https://discord.gg/9hU46NVNnY">Discord</a>
 </p>
 
 ![Trellis working on a project, with three open tabs and a file read in the activity panel](docs/desktop/workbench/sidebar.png)
 
-**Trellis Blood 3.1.0** runs on Metal and is built with Blood 0.0.23. The app includes the inference engine, command-line tools, HTTP server and EXL3 converter. Model weights are a separate download. Once a compatible model is on disk, you can chat offline.
+**Trellis Desktop 3.1.0** runs on Metal and is built with Blood 0.0.23. The app includes the inference engine, command-line tools, HTTP server and EXL3 converter. Model weights are a separate download. Once a compatible model is on disk, you can chat offline.
 
 ## Get started
 
-> **Moving from Trellis Desktop 3.0.9?** Both apps can stay installed. To copy your conversations, follow the [import instructions](docs/MIGRATION.md#import-conversations) **before the first launch**. Trellis Blood can reuse your existing model directory.
+> **Upgrading from 3.0.9 on Mac?** Open **Settings → Updates** for an in-place upgrade. You can reuse your models. To bring over old chats into a new workspace, [install manually and import on first launch](docs/MIGRATION.md#import-conversations) instead. Existing Blood workspaces take priority.
 
-1. **Install.** On an Apple silicon Mac running **macOS 15 or later**, [verify the download](docs/MIGRATION.md#verify-the-download), open the disk image and drag **Trellis Blood** into Applications. This build is ad hoc signed. Apple has not notarized it.
+1. **Install.** On an Apple silicon Mac running **macOS 15 or later**, [verify the download](docs/MIGRATION.md#verify-the-download), open the disk image and drag **Trellis Desktop** into Applications. This build is ad hoc signed. Apple has not notarized it.
 2. **Choose a model.** Open **Models** to select a local checkpoint or download a supported model. LFM3 1.7B is a small starting point. Available memory and Metal features determine which models fit.
 3. **Start a conversation.** Ask a question, or choose **Open folder** to work on a project. Try *“Find the build instructions and tell me which tests I should run.”*
 
@@ -49,7 +50,7 @@ Trellis also supports local embeddings, image generation and SVG workflows with 
 The bundled CLI shares the desktop model registry. Set `MODEL_DIR` to an existing, supported model folder.
 
 ```sh
-trellis="/Applications/Trellis Blood.app/Contents/MacOS/trellis"
+trellis="/Applications/Trellis Desktop.app/Contents/MacOS/trellis"
 "$trellis" register demo "$MODEL_DIR"
 "$trellis" inspect demo --summary
 "$trellis" run demo -p "Explain how a compiler works in three sentences." --max-tokens 128

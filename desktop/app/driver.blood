@@ -388,11 +388,19 @@ priv fn approval_visible(s: App) -> bool {
 }
 
 priv fn approval_valid(s: App) -> bool needs { std.sys.Fs } {
-    if !s.busy || s.submitted || s.readonly || s.pending_call.is_empty() || s.project.is_empty() || !has_task(s) { return false }
+    approval_matches(s, s.pending_call)
+}
+
+priv fn approval_current(s: App, answer: str) -> bool {
+    if !s.busy || s.submitted || s.stopping || s.readonly || answer.is_empty() || s.project.is_empty() || !has_task(s) { return false }
     let ix = s.active.to_u64()
     if s.tasks[ix].project != s.project || s.tasks[ix].turns.is_empty() { return false }
     let n = s.tasks[ix].turns.len()
-    if s.tasks[ix].turns[n - 1].content != s.pending_call || s.tasks[ix].turns[n - 1].role != "assistant" { return false }
+    s.tasks[ix].turns[n - 1].content == answer && s.tasks[ix].turns[n - 1].role == "assistant"
+}
+
+priv fn approval_matches(s: App, answer: str) -> bool needs { std.sys.Fs } {
+    if s.bash_proc.active || !approval_current(s, answer) { return false }
     let resolved = try { std.path.resolve(s.project)? } catch { std.sys.IoError { .. } => return false }
     s.projects.contains(s.project) && resolved == s.project && resolved != "/"
 }
@@ -456,18 +464,39 @@ priv fn driver_continue_batch(
     mut s: App,
     mut t: Transport,
     answer: str,
-    calls: Vec<AgentProtoCall>,
     clean_root: str,
     mut results: Vec<str>,
     start_idx: u64,
     has_mut: bool,
     budget: u64,
 ) needs { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+    // The approval belongs to the whole response. Consume it before any
+    // side effect. A shell continuation resumes only at the next result.
+    let granted = if start_idx == 0u64 {
+        s.pending_call == answer
+    } else {
+        s.pending_call.is_empty() && !s.bash_proc.active && s.bash_proc.answer == answer
+            && s.bash_proc.next_call_idx == start_idx && s.bash_proc.clean_root == clean_root
+            && s.bash_proc.request_id == s.request_id && has_task(s)
+            && s.bash_proc.task_id == s.tasks[s.active.to_u64()].id
+    }
+    if !s.bash_proc.active { s.bash_proc = AgentBashProc {} }
+    let .Some(calls) = agent_parse_answer(answer.clone()) else {
+        finish_turn(mut s, tr(s, "Appel d’outil illisible.", "Unreadable tool call."))
+        return
+    }
+    if !granted || start_idx != results.len() || start_idx > calls.len()
+        || clean_root != s.project || !approval_matches(s, answer) || !agent_tools_enabled(s) {
+        finish_turn(mut s, tr(s, "Autorisation révoquée.", "Permission revoked."))
+        return
+    }
+    s.pending_call = ""
+    let err = driver_validate_calls(s, calls.clone())
+    if !err.is_empty() { finish_turn(mut s, err); return }
     let mcp_names = mcp_all_tool_names(s)
     for i in start_idx..calls.len() {
         let call = calls[i]
         let cname = call.name.clone()
-        let item_xml = driver_single_xml(call)
         if cname == AGENT_TOOL_BASH {
             let .Some(parsed) = driver_parse_bash(call.args.clone()) else {
                 finish_turn(mut s, tr(s, "Appel bash invalide.", "Invalid bash call."))
@@ -476,12 +505,13 @@ priv fn driver_continue_batch(
             match agent_bash_spawn(clean_root.clone(), parsed.0.clone(), parsed.1) {
                 .Ok(proc) => {
                     proc.answer = answer.clone()
+                    proc.task_id = s.tasks[s.active.to_u64()].id.clone()
+                    proc.request_id = s.request_id.clone()
                     proc.pre_results = results.clone()
                     proc.next_call_idx = i + 1u64
                     proc.has_mut = has_mut
                     proc.budget = budget
                     s.bash_proc = proc
-                    s.pending_call = ""
                     s.edit_review = .None
                     if has_task(s) {
                         let ix = s.active.to_u64()
@@ -508,7 +538,7 @@ priv fn driver_continue_batch(
             }
             r
         } else if cname == AGENT_TOOL_WRITE || cname == AGENT_TOOL_EDIT {
-            let .Some(rv) = agent_review(item_xml.clone(), clean_root.clone()) else {
+            let .Some(rv) = agent_review(driver_single_xml(call), clean_root.clone()) else {
                 finish_turn(mut s, tr(s, "Proposition ${cname} refusée (chemin, hash ou taille).", "Proposal ${cname} refused (path, hash or size)."))
                 return
             }
@@ -519,7 +549,9 @@ priv fn driver_continue_batch(
             }
             agent_transcript_last_tool(applied)
         } else if mcp_names.contains(cname.clone()) {
-            let mr = mcp_execute_call(mut s, item_xml)
+            // driver_validate_calls checked the global switch, model and
+            // project for every MCP item in this exact approved answer.
+            let mr = manager_call(mut s.mcp_runtime, cname, agent_call_arguments(call), false)
             agent_fit_tool_result(mr.text.clone(), budget)
         } else {
             finish_turn(mut s, tr(s, "Outil non pris en charge : ${cname}.", "Unsupported tool: ${cname}."))
@@ -532,6 +564,16 @@ priv fn driver_continue_batch(
 
 priv fn driver_pump_bash(mut s: App, mut t: Transport) needs { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
     if !s.bash_proc.active { return }
+    // Never append the previous command's output to a different task or turn.
+    let same_turn = has_task(s) && s.busy && s.bash_proc.request_id == s.request_id
+        && s.bash_proc.task_id == s.tasks[s.active.to_u64()].id
+    if !same_turn || s.bash_proc.clean_root != s.project || !s.pending_call.is_empty() || !approval_current(s, s.bash_proc.answer)
+        || !agent_allowed_tool(s, AGENT_TOOL_BASH) || !agent_tools_enabled(s) {
+        agent_bash_kill(mut s.bash_proc)
+        s.bash_proc = AgentBashProc {}
+        if same_turn { finish_turn(mut s, tr(s, "Autorisation révoquée.", "Permission revoked.")) }
+        return
+    }
     let polled = agent_bash_poll(mut s.bash_proc)
     if !polled.live_delta.is_empty() && has_task(s) {
         let ix = s.active.to_u64()
@@ -546,14 +588,9 @@ priv fn driver_pump_bash(mut s: App, mut t: Transport) needs { std.sys.Host, std
     let next_idx = s.bash_proc.next_call_idx
     let has_mut = s.bash_proc.has_mut
     let budget = s.bash_proc.budget
-    s.bash_proc = AgentBashProc {}
     let formatted = agent_bash_format_output(polled.exit_text, budget)
     results.push(formatted)
-    let .Some(calls) = agent_parse_answer(answer.clone()) else {
-        finish_turn(mut s, tr(s, "Appel d’outil illisible.", "Unreadable tool call."))
-        return
-    }
-    driver_continue_batch(mut s, mut t, answer, calls, clean_root, mut results, next_idx, has_mut, budget)
+    driver_continue_batch(mut s, mut t, answer, clean_root, mut results, next_idx, has_mut, budget)
 }
 
 priv fn approve_call(mut s: App, mut t: Transport) needs { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
@@ -618,7 +655,7 @@ priv fn approve_call(mut s: App, mut t: Transport) needs { std.sys.Host, std.sys
         }
         if has_mut { let _ = driver_checkpoint(mut s, "Avant exécution (${calls.len()} outils)") }
         let empty_res: Vec<str> = []
-        driver_continue_batch(mut s, mut t, answer, calls, clean_root, mut empty_res, 0u64, has_mut, agent_output_budget(s))
+        driver_continue_batch(mut s, mut t, answer, clean_root, mut empty_res, 0u64, has_mut, agent_output_budget(s))
         return
     }
     if transcript.is_empty() || transcript.len() > AGENT_PROTO_TRANSCRIPT_MAX {

@@ -391,13 +391,7 @@ test "Agent : Plan suspend MCP, les éditions et les résultats des outils préc
     }
 }
 
-test "MCP: serveur stdio local, accord par projet et appel approuvé une seule fois" {
-    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
-        let td = std.r#test.TempDir.with_prefix("trellis-mcp-stdio")?
-        defer td.close_quiet()
-        let root = std.path.resolve(td.path())?
-        let config = td.join("mcp.json")?
-        let script = r#"set -eu
+priv const MCP_ECHO_SCRIPT: str = r#"set -eu
 read_message() {
     IFS= read -r message
     case "$message" in *"$1"*) ;; *) exit 1 ;; esac
@@ -410,8 +404,19 @@ printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"echo","inputS
 read_message '"tools/call"'
 case "$message" in *'"value":"orchard"'*) ;; *) exit 2 ;; esac
 printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"orchard-4821"}]}}'
+if IFS= read -r message; then
+    case "$message" in *'"value":"pear"'*) ;; *) exit 3 ;; esac
+    printf '%s\n' '{"jsonrpc":"2.0","id":4,"result":{"content":[{"type":"text","text":"pear-5719"}]}}'
+fi
 while IFS= read -r extra; do exit 3; done"#
-        mcp_write_fixture_config(config, "local", McpServerConfig { command: "/bin/sh", args: ["-c", script] })
+
+test "MCP: serveur stdio local, accord par projet et appel approuvé une seule fois" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("trellis-mcp-stdio")?
+        defer td.close_quiet()
+        let root = std.path.resolve(td.path())?
+        let config = td.join("mcp.json")?
+        mcp_write_fixture_config(config, "local", McpServerConfig { command: "/bin/sh", args: ["-c", MCP_ECHO_SCRIPT] })
         let s = App { page: "agent", active: 0i64, model_family: MODEL_FAMILY_LFM3.clone(), project: root.clone(),
             projects: [root.clone()], mcp: McpUi { path: config }, prefs: Prefs { model: "/local" } }
         let tr = Transport {}
@@ -436,5 +441,63 @@ while IFS= read -r extra; do exit 3; done"#
         finish_turn(mut s, "")
         mcp_set_enabled(mut s, mut tr, false)
         assert s.mcp_runtime.clients.is_empty() && s.mcp_runtime.tools.is_empty()
+    }
+}
+
+test "MCP: mixed batches dispatch only the approved item, including after a shell command" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        for mode in ["read", "bash", "revoked", "resume"] {
+            let td = std.r#test.TempDir.with_prefix("trellis-mcp-batch")?
+            defer td.close_quiet()
+            let root = std.path.resolve(td.path())?
+            let config = td.join("mcp.json")?
+            std.sys.write_text("$root/result.txt", "local-942")?
+            mcp_write_fixture_config(config, "local", McpServerConfig { command: "/bin/sh", args: ["-c", MCP_ECHO_SCRIPT] })
+            let s = App { page: "agent", active: 0i64, request_id: "turn-1", model_family: MODEL_FAMILY_LFM3.clone(),
+                project: root.clone(), projects: [root.clone()], mcp: McpUi { path: config }, prefs: Prefs { model: "/local" },
+                allowed_tools: ["bash"] }
+            let t = Transport {}
+            mcp_set_enabled(mut s, mut t, true)
+            defer manager_close(mut s.mcp_runtime)
+            defer agent_bash_kill(mut s.bash_proc)
+            assert s.mcp_runtime.errors.is_empty()
+            mcp_project_toggle_tool(mut s, "local.echo")
+            let first = if mode == "read" { att_call("read", [("path", "result.txt")]) } else { att_call("bash", [("command", "printf local-942")]) }
+            let second = att_call("local.echo", [("value", "orchard")])
+            let answer = "${first}\n${second}"
+            if mode == "resume" { answer = "${second}\n${first}\n${att_call("local.echo", [("value", "pear")])}" }
+            s.tasks.push(Task { id: "batch", project: root.clone(), allowed_tools: ["bash"], turns: [Turn { role: "user", content: "Go" }, Turn { role: "assistant", content: answer.clone() }] })
+            s.busy = true
+            handle_complete(mut s)
+            assert s.pending_call == answer && !driver_pending_auto_approve(s)
+            assert mcp_execute_call(mut s, second.clone()).is_error
+            approve_call(mut s, mut t)
+            if mode != "read" { assert s.bash_proc.active && s.pending_call.is_empty() }
+            if mode == "resume" {
+                assert s.bash_proc.next_call_idx == 2u64 && s.bash_proc.pre_results.len() == 1u64
+                assert !approval_valid(s) && mcp_execute_call(mut s, second.clone()).is_error
+                assert mcp_execute_call(mut s, answer.clone()).is_error
+                approve_call(mut s, mut t)
+            }
+            if mode == "revoked" { s.project_tools = [] }
+            let deadline = std.perf.now_ns() + 3_000_000_000u64
+            while s.bash_proc.active && std.perf.now_ns() < deadline {
+                driver_pump_bash(mut s, mut t)
+                if s.bash_proc.active { std.time.sleep(std.time.millis(2)) }
+            }
+            assert !s.bash_proc.active && s.pending_call.is_empty()
+            if mode == "revoked" {
+                assert !s.busy && !s.error.is_empty() && s.transcript.is_empty()
+            } else if mode == "resume" {
+                let msgs = att_msgs(s.transcript)
+                assert msgs.len() == 4u64 && msgs[0].1 == answer && msgs[1].1.contains("orchard-4821")
+                assert msgs[2].1.contains("local-942") && msgs[3].1.contains("pear-5719")
+            } else {
+                let msgs = att_msgs(s.transcript)
+                assert msgs.len() == 3u64 && msgs[0].1 == answer && msgs[1].1.contains("local-942")
+                assert msgs[2].1.contains("orchard-4821") && s.tasks[0].transcript == s.transcript
+            }
+            assert mcp_execute_call(mut s, second).is_error
+        }
     }
 }

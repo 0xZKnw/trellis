@@ -6,7 +6,7 @@ import io
 import subprocess
 import sys
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import redirect_stderr
 from unittest.mock import patch
 
 import check_results as check
@@ -57,6 +57,9 @@ class VerificationReports(unittest.TestCase):
             "",
             line,
             line * 2,
+            line + line.replace("/tmp/project", "/different/tree"),
+            line + line.replace(":32:", ":0:"),
+            line + line.replace(":32:", ":032:"),
             ok + line,
             ok.replace("Confirmed over all paths", "Not confirmed", 1),
             ok.replace("bench_pairs", "other"),
@@ -66,13 +69,22 @@ class VerificationReports(unittest.TestCase):
                 check.confirmed("bench_pairs.percentile_index", text)
 
     def test_missing_rank_cannot_hide_behind_contracts(self) -> None:
-        with (
-            patch.object(check, "CONTRACTS", {}),
-            patch.object(check, "checked", return_value=""),
-            redirect_stdout(io.StringIO()),
-            self.assertRaises(ValueError),
+        verdict = "Verified binary64 comparisons and rank over real scores across 136 size/index pairs"
+        for log in (
+            "",
+            "unknown on 136 size/index pairs",
+            verdict.replace("136", "135"),
+            "counterexample\n" + verdict,
+            verdict + "\n" + verdict,
         ):
-            check.symbolic()
+            with (
+                self.subTest(log=log),
+                patch.object(check, "CONTRACTS", {}),
+                patch.object(check, "checked", return_value=log),
+                patch.object(check, "report"),
+                self.assertRaises(ValueError),
+            ):
+                check.symbolic()
 
     def test_failing_and_silent_tools_are_not_accepted(self) -> None:
         command = [sys.executable, "-c"]

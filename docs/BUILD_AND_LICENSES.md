@@ -75,9 +75,7 @@ To stage a local disk image and SHA-256 checksum under `desktop/dist/`, use
 the version and build from the bundle just verified.
 
 ```sh
-version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")
-build=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$app/Contents/Info.plist")
-SIGN_IDENTITY="-" bash desktop/packaging/build_dmg.sh "$app" "$version" "$build" "$PWD/desktop/dist"
+SIGN_IDENTITY="-" bash desktop/packaging/build_dmg.sh "$app"
 ```
 
 These steps leave `/Applications/Trellis Desktop.app` untouched and publish

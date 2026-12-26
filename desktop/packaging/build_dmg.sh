@@ -7,14 +7,15 @@ set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/.." && pwd)"
 APP="${1:-$ROOT/dist/Trellis Blood.app}"
-VERSION="${2:-0.1.0}"
-BUILD="${3:-5}"
 OUT_DIR="${4:-$ROOT/dist}"
 SIGN_IDENTITY="${SIGN_IDENTITY:--}"
 
 [[ -d "$APP" ]] || { echo "build_dmg: missing app bundle: $APP" >&2; exit 1; }
 [[ -x "$APP/Contents/MacOS/trellis" ]] || { echo "build_dmg: missing executable inside $APP" >&2; exit 1; }
 
+INFO="$APP/Contents/Info.plist"
+VERSION="${2:-$(plutil -extract CFBundleShortVersionString raw "$INFO")}"
+BUILD="${3:-$(plutil -extract CFBundleVersion raw "$INFO")}"
 python3 "$HERE/audit_macho.py" --otool otool "$APP"
 
 mkdir -p "$OUT_DIR"

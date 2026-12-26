@@ -60,6 +60,16 @@ entry point and shared state live in `package.blood`, `main.blood` and
   valid version is kept as `workspace.json.backup`. Home and each task keep
   their own draft text, attached images and one-shot Plan setting. Editing
   or retrying a question restores its images.
+- To copy conversations from the Rust desktop into an **empty** Blood profile,
+  quit both apps and run the new executable once with
+  `TRELLIS_IMPORT_RUST_HISTORY=1 "dist/Trellis Blood.app/Contents/MacOS/trellis"`
+  from this directory. The source defaults to
+  `~/Library/Application Support/io.mlxl3.desktop/conversations.json`.
+  Set `MLXL3_CONVERSATIONS_PATH` to choose another source. Imported project
+  names are labels and grant no filesystem permissions. A matching stream
+  checkpoint can restore an interrupted answer for manual resumption.
+  The original remains in place. Existing native history takes precedence,
+  and existing recovery files prevent first-time import.
 - Select a local checkpoint on the Models page or set `TRELLIS_BLOOD_MODEL`.
   LFM3 1.7B EXL3 MCG, including exports from Quantization Studio, can use a LiquidAI BF16 draft
   via `TRELLIS_BLOOD_DFLASH2`. LFM3 takes priority during initial discovery.

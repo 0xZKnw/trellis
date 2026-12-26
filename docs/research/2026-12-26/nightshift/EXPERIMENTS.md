@@ -761,3 +761,9 @@ Blood 0.0.23, vérification statique et 36/36 tests Muse sous ASan. Le test couv
 Parent `c12a15a`. Le bridge renvoyait le texte brut de l’assistant pour le tour suivant alors qu’il fournissait aussi la liste structurée des appels. L’assistant émettait alors deux représentations et pouvait réintroduire un appel écarté par la politique. Le contexte de cache garde ses octets d’origine. La conversation reçoit le commentaire extrait et les seuls appels admis.
 
 Vérification statique, 5/5 tests MCP avec garde et 5/5 contrôles de rejeu sous ASan. Les gabarits Qwen4, Nano et Muse préservent la partie textuelle et l’identifiant d’appel. Deux cas Muse avec et sans commentaire contrôlent le rendu ATEM final, la conservation de l’argument accentué, l’absence de l’appel refusé et une seule enveloppe par échange.
+
+## N96 — Boucle MCP, obligation satisfaite et interruption
+
+Sur `9e32111`, une obligation d’outil déjà satisfaite persistait dans les tours internes, jusqu’à une requête finale sans outils où elle devenait invalide. La première demande garde son obligation et les tours suivant un appel exécuté peuvent produire une réponse. Une annulation reçue entre deux appels arrête la boucle, vide le propriétaire du cache et évite un deuxième envoi. Un RPC synchrone déjà parti reste soumis à sa propre échéance. Le correctif ne l’interrompt pas en cours de route.
+
+`blood check`, 6/6 tests MCP avec garde et 6/6 sous ASan, politique initiale et finale, conservation de la configuration de génération, surveillance des signaux, compteur de requêtes du processus de test et reprise sur la même connexion.

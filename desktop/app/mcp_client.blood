@@ -484,6 +484,22 @@ fn has_method(message: std.json.Value) -> bool {
     }
 }
 
+/// Peer requests have their own id space. Preserve signed numbers and strings
+/// exactly. Notifications omit the id and must not receive a response.
+priv fn rpc_method_failure(message: std.json.Value) -> Option<std.json.Value> {
+    let .Some(pairs) = object_of(message) else { return .None }
+    let .Some(id) = get_pair(pairs, "id") else { return .None }
+    if !(id is .Number { .. }) && !(id is .Str { .. }) { return .None }
+    let reply = std.json.object()
+    reply.push("jsonrpc", wire_str("2.0"))
+    reply.push("id", id)
+    let err_obj = std.json.object()
+    err_obj.push("code", std.json.Value.Number { value: std.json.Number { text: "-32601" } })
+    err_obj.push("message", wire_str("Client method not supported"))
+    reply.push("error", err_obj.finish())
+    .Some(reply.finish())
+}
+
 fn json_line(value: std.json.Value) -> str {
     let out = std.json.encode<std.json.Value>(value.clone())
     out.push("\n")
@@ -515,18 +531,10 @@ fn stdio_request(
                 std.json.Bad { .. } => return .Err(McpErr { text: "invalid MCP JSON message".clone(), fatal: true }),
             }
             if has_method(message.clone()) {
-                if rpc_id(message.clone()) is .Some(req_id) {
-                    let reply = std.json.object()
-                    reply.push("jsonrpc", std.json.Value.Str { value: "2.0" })
-                    reply.push("id", std.json.Value.Number { value: std.json.Number { text: "${req_id}" } })
-                    let err_obj = std.json.object()
-                    err_obj.push("code", std.json.Value.Number { value: std.json.Number { text: "-32601" } })
-                    err_obj.push("message", std.json.Value.Str { value: "Client method not supported" })
-                    reply.push("error", err_obj.finish())
-                    let reply_line = json_line(reply.finish())
-                    match proc_write_bytes(mut conn.proc, std.bytes.of_str(reply_line).view_of(), deadline, cancelled) {
+                if rpc_method_failure(message) is .Some(reply) {
+                    match stdio_notify(mut conn, reply, deadline, cancelled) {
                         .Ok(_) => {}
-                        .Err(e) => return .Err(McpErr { text: e, fatal: true }),
+                        .Err(e) => return .Err(e),
                     }
                 }
                 continue
@@ -587,15 +595,11 @@ fn str_eq_ci(a: str, b: str) -> bool {
 }
 
 fn curl_escape(value: str) -> std.Result<str, str> {
-    let out = ""
     for i in 0..value.len() {
         let b = value.byte(i)
         if b == 10u8 || b == 13u8 || b == 0u8 { return .Err("invalid MCP HTTP configuration".clone()) }
-        if b == '\\' || b == '"' { out.push("\\") }
-        let bytes: [u8; 1] = [b]
-        out.push(std.text.from_utf8_slice(bytes) ?? "")
     }
-    .Ok(out)
+    .Ok(value.replace("\\", "\\\\").replace("\"", "\\\""))
 }
 
 fn client_private_open(path: str, how: std.sys.OpenHow) -> std.Result<std.os.Fd, i32> needs { std.os.Libc } {
@@ -700,6 +704,19 @@ fn http_exchange(
     cancelled: bool,
     deadline: u64,
 ) -> std.Result<Option<std.json.Value>, McpErr> needs { std.sys.Fs, std.os.Libc, std.sys.ProcSys, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    http_exchange_with(mut conn, payload, response_expected, cancelled, deadline, "/usr/bin/curl")
+}
+
+priv fn http_exchange_with(
+    mut conn: McpConnection,
+    payload: std.json.Value,
+    response_expected: bool,
+    cancelled: bool,
+    deadline: u64,
+    executable: str,
+) -> std.Result<Option<std.json.Value>, McpErr> needs { std.sys.Fs, std.os.Libc, std.sys.ProcSys, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    if cancelled { return .Err(McpErr { text: "MCP request cancelled".clone(), fatal: true }) }
+    if std.perf.now_ns() >= deadline { return .Err(McpErr { text: "MCP request timed out".clone(), fatal: true }) }
     let timeout = server_timeout_seconds(conn.config.clone())
     let url = match conn.config.url { .Some(u) => u, .None => return .Err(McpErr { text: "invalid MCP HTTP configuration".clone(), fatal: true }) }
     let .Ok(esc_url) = curl_escape(url) else { return .Err(McpErr { text: "invalid MCP HTTP configuration".clone(), fatal: true }) }
@@ -721,8 +738,8 @@ fn http_exchange(
         .Err(e) => return .Err(McpErr { text: e, fatal: true }),
     }
     let envp = proc_env_with([])
-    let argv: Vec<str> = ["/usr/bin/curl", "-q", "--proto", "=http,https", "--config", tmp.clone(), "--include", "--no-buffer", "--suppress-connect-headers"]
-    let proc = match proc_spawn("/usr/bin/curl", argv, envp, "") {
+    let argv: Vec<str> = [executable.clone(), "-q", "--proto", "=http,https", "--config", tmp.clone(), "--include", "--no-buffer", "--suppress-connect-headers"]
+    let proc = match proc_spawn(executable, argv, envp, "") {
         .Ok(p) => p,
         .Err(e) => {
             let _ = try { std.sys.Fs.remove(tmp.clone())? } catch { std.sys.IoError { .. } => () }
@@ -823,12 +840,19 @@ fn http_exchange(
                                 let message = try { std.json.decode<std.json.Value>(raw)? } catch {
                                     std.json.Bad { .. } => return .Err(McpErr { text: "invalid MCP SSE JSON".clone(), fatal: true }),
                                 }
-                                if !has_method(message.clone()) {
-                                    if expected_id is .Some(want) && rpc_id(message.clone()) == .Some(want) {
-                                        return match rpc_result(message) {
-                                            .Ok(v) => .Ok(.Some(v)),
-                                            .Err(e) => .Err(e),
+                                if has_method(message.clone()) {
+                                    if rpc_method_failure(message) is .Some(reply) {
+                                        // One response-only POST. It returns after its headers,
+                                        // under the original request's session and deadline.
+                                        match http_exchange_with(mut conn, reply, false, cancelled, deadline, executable) {
+                                            .Ok(_) => {}
+                                            .Err(e) => return .Err(e),
                                         }
+                                    }
+                                } else if expected_id is .Some(want) && rpc_id(message.clone()) == .Some(want) {
+                                    return match rpc_result(message) {
+                                        .Ok(v) => .Ok(.Some(v)),
+                                        .Err(e) => .Err(e),
                                     }
                                 }
                                 sse_data = "".clone()

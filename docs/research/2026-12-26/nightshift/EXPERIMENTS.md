@@ -305,3 +305,9 @@ Quatre scénarios de défilement, automatique ou manuel, arrêt ou ajout de sour
 Sur `663ef60`, le nom `mcp.server:list-all_2` était rejeté alors qu’il est accepté par la référence. Un objet imbriqué à 26 niveaux devenait une chaîne. Les quatre lectures d’arguments appliquent désormais le même budget de profondeur que leur réinsertion dans le pont. Six conteneurs de l’enveloppe sur 96 laissent 90 niveaux à l’objet. Les règles d’accès et le filtrage par la liste autorisée ne changent pas.
 
 Deux échecs reproduits avant correction. Trois tests supplémentaires vérifient les syntaxes XML, Nano et Muse, la préservation des arguments et le décodage de l’enveloppe complète à la limite 90 puis le rejet à 91. `blood check lfm3`, 12/12 sous `blood test lfm3 --release -k tool`, puis 3/3 ciblés sous garde, ASan et UBSan. Deux avertissements et un conseil de lint antérieurs dans le fichier. Cas CPU sans poids.
+
+## N37 — Sauvegarde d’un brouillon pendant une conversion
+
+Sur `129b807`, à l’expiration de la minuterie de sauvegarde pendant une conversion, le contenu était écrit mais le compteur restait à 1. La modification suivante ne programmait aucune sauvegarde. Les deux chemins de l’événement utilisent désormais la même routine qui réarme le mécanisme même si le contenu a déjà été sauvegardé.
+
+Échec reproduit sur l’assertion du compteur. Un test rejoue deux éditions et deux rechargements depuis un profil temporaire. Conversion simulée dans l’état d’application, sans démarrage de worker. `blood check app` et `BLOOD_NO_VERDICT_CACHE=1 blood test app/profile_journey_tests.blood` en garde, release, ASan et UBSan réussis.

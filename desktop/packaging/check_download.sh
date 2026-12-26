@@ -7,7 +7,7 @@ trap 'rm -r "$work"' EXIT
 mkdir "$work/home" "$work/temp"
 clang -std=c23 -Wall -Wextra -Werror -Wno-nullability-completeness -fobjc-arc \
     -fsanitize=address,undefined -framework AppKit -framework WebKit -framework Carbon \
-    -framework PDFKit -framework UserNotifications -framework Vision -framework Speech \
+    -framework PDFKit -framework UniformTypeIdentifiers -framework UserNotifications -framework Vision -framework Speech \
     -framework AVFoundation check_download.m -o "$work/check"
 HOME="$work/home" CFFIXED_USER_HOME="$work/home" TMPDIR="$work/temp" "$work/check"
 

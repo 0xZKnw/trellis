@@ -21,6 +21,7 @@ FRAMEWORKS = (
     "Speech",
     "AVFoundation",
     "PDFKit",
+    "UniformTypeIdentifiers",
     "Vision",
 )
 

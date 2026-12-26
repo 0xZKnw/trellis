@@ -8,6 +8,7 @@
 #import <PDFKit/PDFKit.h>
 #import <Speech/Speech.h>
 #import <UserNotifications/UserNotifications.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <Vision/Vision.h>
 #import <WebKit/WebKit.h>
 #include <fcntl.h>
@@ -1081,15 +1082,48 @@ static uint64_t trellis_commit_selection(NSModalResponse response, NSURL *url, u
     return utf8.length;
 }
 
-uint64_t trellis_mac_pick_file(uint8_t *outBuf, uint64_t outCap, uint32_t folder) {
+// Shared with local_picker_kind in mac_sys.blood. A save panel proposes a
+// new name; the caller owns validation, exclusive creation and error reporting.
+typedef NS_ENUM(uint32_t, TrellisPickerKind) {
+    TrellisOpenFile = 0, TrellisOpenFolder, TrellisOpenDocument,
+    TrellisSavePNG, TrellisSaveSVG, TrellisSaveWorkspace, TrellisNewModel,
+    TrellisOpenWorkspace, TrellisOpenImage, TrellisOpenMedia
+};
+
+static NSSavePanel *trellis_local_panel(TrellisPickerKind kind) {
+    if (kind > TrellisOpenMedia) return nil;
+    if (kind >= TrellisSavePNG && kind <= TrellisNewModel) {
+        NSSavePanel *save = [NSSavePanel savePanel];
+        save.canCreateDirectories = YES;
+        save.extensionHidden = NO;
+        if (kind == TrellisNewModel) {
+            save.nameFieldStringValue = @"Trellis-EXL3";
+        } else {
+            save.nameFieldStringValue = kind == TrellisSavePNG ? @"Trellis.png" :
+                kind == TrellisSaveSVG ? @"Trellis.svg" : @"Trellis.json";
+            save.allowedContentTypes = @[kind == TrellisSavePNG ? UTTypePNG :
+                kind == TrellisSaveSVG ? UTTypeSVG : UTTypeJSON];
+        }
+        return save;
+    }
+    NSOpenPanel *open = [NSOpenPanel openPanel];
+    open.canChooseFiles = kind != TrellisOpenFolder;
+    open.canChooseDirectories = kind == TrellisOpenFolder || kind == TrellisOpenDocument;
+    open.canCreateDirectories = open.canChooseDirectories;
+    open.allowsMultipleSelection = NO;
+    if (kind == TrellisOpenWorkspace) open.allowedContentTypes = @[UTTypeJSON];
+    if (kind == TrellisOpenImage) open.allowedContentTypes = @[UTTypeImage];
+    if (kind == TrellisOpenMedia) open.allowedContentTypes = @[UTTypePNG, UTTypeJPEG, UTTypeWebP, UTTypeWAV];
+    return open;
+}
+
+uint64_t trellis_mac_pick_file(uint8_t *outBuf, uint64_t outCap, uint32_t kind) {
     if (!outBuf || outCap == 0) return 0;
     __block uint64_t written = 0;
     void (^block)(void) = ^{
         @autoreleasepool {
-            NSOpenPanel *panel = [NSOpenPanel openPanel];
-            panel.canChooseFiles = !folder;
-            panel.canChooseDirectories = folder != 0;
-            panel.allowsMultipleSelection = NO;
+            NSSavePanel *panel = trellis_local_panel(kind);
+            if (!panel) return;
             NSModalResponse response = [panel runModal];
             written = trellis_commit_selection(response, panel.URL, outBuf, outCap);
         }

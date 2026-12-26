@@ -287,3 +287,9 @@ python3 -B tools/bench_context.py --binary "$ENGINE" --model "$LFM" \
   --power-source Battery --context-length 4096 --seed 42 --seed 2512 \
   --single-probes --output "$OUT/context-4096.jsonl"
 ```
+
+## N34 — Rejeu des outils, nom de la fonction et arguments
+
+À la suite de N29, quatre cas ont reproduit une mauvaise correspondance dans l’historique. Un identifiant dupliqué était accepté, le nom fourni pouvait masquer la fonction désignée par l’identifiant, un résultat Ollama sans identifiant n’était pas relié à son appel pour Nano et les arguments Ollama omis étaient refusés. Le serveur vérifie les identifiants de tout l’historique transmis, utilise le nom correspondant à l’identifiant et, pour les réponses Ollama sans identifiant, consomme le premier appel en attente du même nom dans le tour. Un objet vide représente les arguments omis.
+
+86/86 tests du serveur avec dépendances gelées et cache de verdict désactivé. Trois cas ciblés en release, garde, ASan et UBSan. Typage, lint sans nouvel avis, `make verify-vendor`, build release et cinq tests Python. Serveur réel, moteur de test local, 60 requêtes, 30 paires, 0 échec inattendu, médiane 12,413 ms et p95 19,333 ms. Les six allers-retours d’outils contrôlent maintenant le nom et l’identifiant reçus par le processus enfant. Pas de temps d’inférence dans cette mesure.

@@ -523,7 +523,86 @@ priv fn js_str(value: str) -> std.json.Value {
     std.json.Value.Str { value: value.clone() }
 }
 
-priv fn message_json(message: llm_api.Message) -> std.json.Value {
+// IDs are unique over one request, including prior assistant turns. Ollama
+// also accepts name-only replies. Bind these to the earliest matching call
+// still pending in the current turn, as Nano needs IDs to order the replies.
+priv struct ToolHistory {
+    names: Map<str, str> = Map.new<str, str>()
+    pending: Vec<str> = []
+    ollama: bool
+}
+
+priv fn history_arguments(f: view std.json.Value, path: str) -> std.json.Value fails { llm_api.Error } {
+    let .Some(args) = f.get_view("arguments") else { return std.json.object().finish() }
+    if args.is_null() { return std.json.object().finish() }
+    if args.is_object() { return args.to_owned() }
+    if args.as_str() is .Some(raw) {
+        if raw.trim().is_empty() { return std.json.object().finish() }
+        // Six enclosing containers in the bridge request, with a total limit of 96.
+        let parsed = try { std.json.decode_value_bytes(std.bytes.of_str(raw), 90)? }
+            catch { std.json.Bad { .. } => fail bad_request("invalid_value", .Some(path.clone()), "invalid tool arguments JSON") }
+        if parsed.is_object() { return parsed }
+    }
+    fail bad_request("invalid_type", .Some(path.clone()), "tool arguments must be a JSON object")
+}
+
+priv fn ToolHistory.calls(mut h: ToolHistory, raw: str, index: u64) -> std.json.Value fails { llm_api.Error } {
+    let calls = try { std.json.decode_value_bytes(std.bytes.of_str(raw), 96)? }
+        catch { std.json.Bad { .. } => fail bad_request("invalid_value", .Some("messages[$index].tool_calls"), "invalid tool calls") }
+    let items = std.buf.new<std.json.Value>()
+    for i in 0..calls.len() {
+        let path = "messages[$index].tool_calls[$i]"
+        let .Some(call) = calls.at_view(i) else { fail bad_request("invalid_type", .Some(path), "invalid tool call") }
+        let id = match call.get_view("id") { .Some(v) => v.as_str() ?? "", .None => "" }
+        if id.is_empty() { fail bad_request("invalid_value", .Some(path), "each tool call requires an id") }
+        if h.names.contains_str(id) { fail bad_request("invalid_value", .Some(path), "duplicate tool call id") }
+        if call.get_view("type") is .Some(kind) && kind.as_str() != .Some("function") {
+            fail bad_request("invalid_value", .Some(path), "tool calls must have type function")
+        }
+        let .Some(f) = call.get_view("function") else { fail bad_request("invalid_type", .Some(path), "missing tool function") }
+        let name = match f.get_view("name") { .Some(v) => v.as_str() ?? "", .None => "" }
+        if name.is_empty() { fail bad_request("invalid_value", .Some(path), "each tool call requires a function name") }
+        let func = std.json.object()
+        func.push("name", js_str(name))
+        func.push("arguments", history_arguments(f, path)?)
+        let item = std.json.object()
+        item.push("id", js_str(id))
+        item.push("type", js_str("function"))
+        item.push("function", func.finish())
+        items.push(item.finish())
+        h.names.insert(id.clone(), name.clone())
+        if h.ollama { h.pending.push(id.clone()) }
+    }
+    std.json.Value.List { items }
+}
+
+priv fn ToolHistory.result(mut h: ToolHistory, message: llm_api.Message, index: u64) -> (Option<str>, Option<str>) fails { llm_api.Error } {
+    let id = message.tool_call_id.clone()
+    let name = message.name.clone()
+    if name is .Some(n) && n.is_empty() {
+        fail bad_request("invalid_value", .Some("messages[$index].name"), "tool result name cannot be empty")
+    }
+    for i in 0..h.pending.len() {
+        let cid = h.pending[i]
+        if cid.is_empty() { continue }
+        if id is .Some(explicit) {
+            if explicit != cid { continue }
+        } else {
+            let .Some(candidate) = h.names.lookup_str(cid) else { continue }
+            let .Some(n) = name else { continue }
+            if n != candidate { continue }
+            id = .Some(cid.clone())
+        }
+        h.pending[i] = ""
+        break
+    }
+    // A client may have trimmed away the original call. Preserve its own
+    // name in that case, but prefer the function that actually issued it.
+    if id is .Some(cid) && h.names.lookup_str(cid) is .Some(known) { name = .Some(known.clone()) }
+    (id, name)
+}
+
+priv fn message_json(message: llm_api.Message, index: u64, mut history: ToolHistory) -> std.json.Value fails { llm_api.Error } {
     let m = std.json.object()
     m.push("role", js_str(message.role.name()))
     if message.reasoning_content is .Some(rc) { m.push("reasoning_content", js_str(rc)) }
@@ -551,51 +630,27 @@ priv fn message_json(message: llm_api.Message) -> std.json.Value {
     } else {
         m.push("content", js_str(message.content))
     }
-    if message.tool_calls_json is .Some(tc) {
-        if (try { Option<std.json.Value>.Some(std.json.decode_value_bytes(std.bytes.of_str(tc), 16)?) } catch { std.json.Bad { .. } => Option<std.json.Value>.None }) is .Some(v) {
-            if v.is_array() {
-                // OpenAI wire encodes function.arguments as a JSON string; the
-                // Qwen4/Nano bridge renderers expect a decoded JSON object.
-                let items = std.buf.new<std.json.Value>()
-                for i in 0..v.len() {
-                    if v.at_view(i) is .Some(call) && call.is_object() {
-                        let co = std.json.object()
-                        if call.get_view("id") is .Some(idv) { co.push("id", idv.to_owned()) }
-                        if call.get_view("type") is .Some(tv) { co.push("type", tv.to_owned()) }
-                        if call.get_view("function") is .Some(fv) && fv.is_object() {
-                            let fo = std.json.object()
-                            if fv.get_view("name") is .Some(nv) { fo.push("name", nv.to_owned()) }
-                            if fv.get_view("arguments") is .Some(av) {
-                                if av.as_str() is .Some(astr) {
-                                    let parsed_arg = try {
-                                        Option<std.json.Value>.Some(std.json.decode_value_bytes(std.bytes.of_str(astr), 16)?)
-                                    } catch {
-                                        std.json.Bad { .. } => Option<std.json.Value>.None,
-                                    }
-                                    if parsed_arg is .Some(obj) && obj.is_object() { fo.push("arguments", obj) }
-                                    else { fo.push("arguments", av.to_owned()) }
-                                } else {
-                                    fo.push("arguments", av.to_owned())
-                                }
-                            }
-                            co.push("function", fo.finish())
-                        }
-                        items.push(co.finish())
-                    }
-                }
-                m.push("tool_calls", std.json.Value.List { items })
-            } else {
-                m.push("tool_calls", v)
-            }
+    if message.role is llm_api.Role.Tool {
+        let (id, name) = history.result(message, index)?
+        if id is .Some(tid) { m.push("tool_call_id", js_str(tid)) }
+        if name is .Some(nm) { m.push("name", js_str(nm)) }
+    } else {
+        history.pending.clear()
+        if message.tool_calls_json is .Some(tc) {
+            let calls = history.calls(tc, index)?
+            if calls.len() > 0u64 { m.push("tool_calls", calls) }
         }
     }
-    if message.tool_call_id is .Some(tid) {
-        m.push("tool_call_id", js_str(tid))
-    }
-    if message.name is .Some(nm) {
-        m.push("name", js_str(nm))
-    }
     m.finish()
+}
+
+priv fn bridge_messages(req: llm_api.ChatRequest, wire: WireFormat) -> std.json.Value fails { llm_api.Error } {
+    let history = ToolHistory { ollama: wire is WireFormat.OllamaChat }
+    let items = std.buf.new<std.json.Value>()
+    for i in 0..req.messages.len() {
+        items.push(message_json(req.messages[i], i, mut history)?)
+    }
+    std.json.Value.List { items }
 }
 
 priv fn seed_bits(v: i64) -> u64 {
@@ -603,20 +658,12 @@ priv fn seed_bits(v: i64) -> u64 {
 }
 
 /// Encode one bridge `generate` request line (without the trailing newline).
-priv fn generate_line(req: llm_api.ChatRequest, request_id: str, cfg: Config) -> str {
-    generate_line_seed(req, request_id, cfg, .None)
-}
-
-pub fn generate_line_seed(req: llm_api.ChatRequest, request_id: str, cfg: Config, seed_override: Option<u64>) -> str {
+priv fn generate_line_seed(req: llm_api.ChatRequest, request_id: str, cfg: Config, seed_override: Option<u64>, messages: std.json.Value) -> str {
     let o = std.json.object()
     o.push("type", js_str("generate"))
     o.push("request_id", js_str(request_id))
     o.push("prefill_progress", std.json.Value.Bool { value: true })
-    let messages = std.buf.new<std.json.Value>()
-    for i in 0..req.messages.len() {
-        messages.push(message_json(req.messages[i]))
-    }
-    o.push("messages", std.json.Value.List { items: messages })
+    o.push("messages", messages)
     o.push("temperature", std.json.Value.from_f64(req.temperature))
     o.push("top_k", std.json.Value.from_u64(req.top_k))
     o.push("top_p", std.json.Value.from_f64(req.top_p))

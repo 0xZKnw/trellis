@@ -82,10 +82,8 @@ def main() -> None:
         elif last["role"] == "tool":
             call = body["messages"][-2]["tool_calls"][0]
             assert prompt == "23 °C" and call["function"]["arguments"] == {"city": "Zürich 🍀"}
-            if call["id"].startswith("call_ollama_"):
-                assert last["name"] == "weather"
-            else:
-                assert last["tool_call_id"] == call["id"] != "call_0"
+            assert last["name"] == "weather"
+            assert last["tool_call_id"] == call["id"] != "call_0"
             answer = "Très doux 🍀"
         elif "response_format" in body:
             answer = '{"ok":true}' if prompt == "valid" else '{"ok":'

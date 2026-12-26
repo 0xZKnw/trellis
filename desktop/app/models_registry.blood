@@ -33,6 +33,31 @@ pub struct RegistryScan {
 // Paths and cleaning
 // ---------------------------------------------------------------------------
 
+pub fn storage_expand_home(raw: str, home: str) -> str {
+    if raw == "~" { return home.clone() }
+    if raw.starts_with("~/") {
+        let tail = raw[2..raw.len()].clone()
+        return std.path.join(home.clone(), tail)
+    }
+    raw.clone()
+}
+
+pub fn storage_parent(path: str) -> str {
+    let n = path.len()
+    if n == 0u64 { return "" }
+    let end = n
+    while end > 1u64 && path.byte(end - 1u64) == 47u8 { end -= 1u64 }
+    let i = end
+    while i > 0u64 {
+        if path.byte(i - 1u64) == 47u8 {
+            if i == 1u64 { return "/".clone() }
+            return path[0..i - 1u64].clone()
+        }
+        i -= 1u64
+    }
+    "".clone()
+}
+
 pub fn registry_expand_home(raw: str, home: str) -> str {
     storage_expand_home(raw, home)
 }
@@ -492,6 +517,49 @@ priv fn registry_format_from_quant(quant: std.json.Value) -> (str, Option<f64>) 
     (format, bits)
 }
 
+priv fn registry_sidecar(path: str) -> Option<std.json.Value> needs { std.sys.Fs } {
+    try {
+        let bytes = std.sys.Fs.read_regular_bounded(path, 4_194_304u64)?
+        .Some(std.json.decode_value_bytes(bytes.view_of(), 32)?)
+    } catch { std.sys.IoError { .. } => .None, std.json.Bad { .. } => .None }
+}
+
+/// Dense Studio exports keep the original architecture in config.json.
+/// Refuse unrelated sidecars, partial jobs and ambiguous single-file layouts.
+pub fn registry_lfm3_conversion_bits(dir: str) -> Option<f64> needs { std.sys.Fs } {
+    if registry_exists("$dir/model.safetensors") { return .None }
+    let .Some(q) = registry_sidecar("$dir/quantization_config.json") else { return .None }
+    if registry_str_field(q, "quant_method") != "exl3" { return .None }
+    let .Some(report) = registry_sidecar("$dir/mlxl3_convert_report.json") else { return .None }
+    if registry_str_field(report, "family") != "lfm3" || registry_str_field(report, "status") != "complete"
+        || registry_u64_field(report, "codebook") != 1u64 { return .None }
+    let .Some(bits) = registry_f64_field(report, "bits") else { return .None }
+    if bits < 2.0 || bits > 8.0 { return .None }
+    let .Some(shards) = report.get_view("shards") else { return .None }
+    if !shards.is_array() || shards.len() != 1u64 { return .None }
+    let .Some(item) = shards.at_view(0u64) else { return .None }
+    let name = "model-00001-of-00001.safetensors"
+    if item.as_str() != .Some(name.clone()) { return .None }
+    for file in [name.clone(), "model.safetensors.index.json", "tokenizer.json"] {
+        let st = try { std.sys.Fs.lstat("$dir/$file")? } catch { std.sys.IoError { .. } => return .None }
+        if !(st.kind is .File) || st.len == 0u64 { return .None }
+    }
+    .Some(bits)
+}
+
+/// A conversion has one shard regardless of its projection count. Read
+/// the index rather than trusting a count in an optional converter report.
+fn registry_lfm3_modules(dir: str) -> u64 needs { std.sys.Fs } {
+    let .Some(index) = registry_sidecar("$dir/model.safetensors.index.json") else { return 0 }
+    let .Some(map) = index.get_view("weight_map") else { return 0 }
+    let std.json.Value.Object { keys, .. } = map else { return 0 }
+    let count = 0u64
+    for i in 0..keys.len() {
+        if std.buf.get(keys, i).ends_with(".trellis") { count += 1 }
+    }
+    count
+}
+
 priv fn registry_folder_size(folder: str, mut size: u64, mut modules: u64, mut complete: bool) needs { std.sys.Fs } {
     let entries = try { std.sys.Fs.list(folder.clone())? } catch {
         std.sys.IoError { .. } => { complete = false; return }
@@ -507,7 +575,7 @@ priv fn registry_folder_size(folder: str, mut size: u64, mut modules: u64, mut c
             registry_folder_size(p, mut size, mut modules, mut complete)
         } else if st.kind == std.sys.FileKind.File {
             size += st.len
-            if name.ends_with(".safetensors") { modules += 1u64 }
+            if name.ends_with(".safetensors") && st.len > 0u64 { modules += 1u64 }
         }
     }
 }
@@ -544,11 +612,18 @@ priv fn registry_inspect_folder(folder: str) -> Result<RegistryFolderInfo, str> 
         let pair = registry_format_from_quant(quant.clone())
         format = pair.0
         bits = pair.1
+    } else if model_type == "lfm3" && registry_lfm3_conversion_bits(resolved) is .Some(width) {
+        format = "EXL3"
+        bits = .Some(width)
     }
     let size = 0u64
     let modules = 0u64
     let complete = true
     registry_folder_size(resolved.clone(), mut size, mut modules, mut complete)
+    if !complete || modules == 0u64 { return .Err("Poids Safetensors absents ou inventaire incomplet.".clone()) }
+    if model_type == "lfm3" && format == "EXL3" && config.get_view("quantization_config").is_none() {
+        modules = registry_lfm3_modules(resolved)
+    }
     .Ok(RegistryFolderInfo { model_type, format, bits, size_bytes: size, modules, })
 }
 
@@ -765,89 +840,16 @@ pub fn registry_home_values() -> (str, str) needs { std.sys.Env } {
     (std.sys.Env.var("HOME") ?? "", std.sys.Env.var("MLXL3_HOME") ?? "")
 }
 
-pub fn registry_refresh_app(mut s: App) needs { std.sys.Fs, std.sys.Env } {
-    let (home, mlxl3_home) = registry_home_values()
-    let path = registry_path(home, mlxl3_home)
-    let scan = registry_scan(path.clone())
-    s.registry_path = path
-    s.registry_entries = scan.entries
-    s.registry_skipped = scan.skipped
-    s.registry_valid = scan.valid
-    s.registry_present = scan.exists
-    s.registry_ready = true
-    if !scan.valid {
-        s.registry_error = scan.error
-    } else {
-        s.registry_error = "".clone()
+/// Launch a sibling without a shell. Keep stdin for API keys, and propagate the exit code.
+fn registry_launch(words: [str]) -> u8 needs { std.sys.Process } fails { std.sys.IoError } {
+    let argv: Vec<std.bytes.Bytes> = []
+    for word in words { let arg = std.bytes.Bytes.with_capacity(word.len()); arg.push_str(word.clone()); argv.push(move arg) }
+    let opts = std.sys.SpawnOptions {
+        stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true,
     }
-}
-
-pub fn registry_register_app(mut s: App) needs { std.sys.Fs, std.sys.Env } {
-    if s.busy || s.serving { return }
-    let raw = s.model_input.trim()
-    if raw.is_empty() || !raw.starts_with("/") {
-        s.error = "Registre : indiquez un dossier de modèle absolu.".clone()
-        return
+    match std.sys.run_raw_inherit(std.sys.RawCommand.new(move argv), opts)? {
+        .Code { code } => code,
+        .Signal { number } => 128u8 + number,
+        .Unknown => 1u8,
     }
-    let (home, mlxl3_home) = registry_home_values()
-    let path = registry_path(home.clone(), mlxl3_home)
-    match registry_import_folder(path, raw, false, home) {
-        .Ok(entry) => {
-            s.error = ""
-            s.status = "Modèle enregistré dans models.json sous ${entry.name}.".clone()
-            s.model_input = "".clone()
-            registry_refresh_app(mut s)
-        }
-        .Err(message) => { s.error = message }
-    }
-}
-
-pub fn registry_remove_app(mut s: App, name: str) needs { std.sys.Fs, std.sys.Env } {
-    if s.busy || s.serving { return }
-    let (home, mlxl3_home) = registry_home_values()
-    let path = registry_path(home, mlxl3_home)
-    match registry_remove(path, name.clone(), "") {
-        .Ok(entry) => {
-            s.error = ""
-            s.status = "Entrée retirée du registre (fichiers conservés) : ${entry.name}.".clone()
-            registry_refresh_app(mut s)
-        }
-        .Err(message) => { s.error = message }
-    }
-}
-
-pub fn registry_migrate_app(mut s: App) needs { std.sys.Fs, std.sys.Env } {
-    if s.busy || s.serving { return }
-    let (home, mlxl3_home) = registry_home_values()
-    let path = registry_path(home.clone(), mlxl3_home)
-    let legacy = registry_legacy_path(home.clone())
-    match registry_migrate_legacy(path.clone(), legacy.clone(), home) {
-        .Ok(count) => {
-            s.error = ""
-            if count == 0u64 {
-                s.status = "Aucune entrée à importer de l’ancien registre (fichier d’origine inchangé).".clone()
-            } else {
-                s.status = "${count} entrée(s) importée(s) de l’ancien registre trellis (fichier d’origine inchangé).".clone()
-            }
-            registry_refresh_app(mut s)
-        }
-        .Err(message) => { s.error = message }
-    }
-}
-
-/// Removes any registration whose path matches `model_path` after a Trash.
-/// Best effort: a missing or invalid registry is left untouched.
-pub fn registry_unregister_path(mut s: App, model_path: str) needs { std.sys.Fs, std.sys.Env } {
-    let (home, mlxl3_home) = registry_home_values()
-    let path = registry_path(home, mlxl3_home)
-    let scan = registry_scan(path.clone())
-    if !scan.valid || !scan.exists { return }
-    for i in 0..scan.entries.len() {
-        let e = scan.entries[i].clone()
-        if e.path == model_path {
-            let _ = registry_remove(path.clone(), e.name.clone(), "")
-            break
-        }
-    }
-    registry_refresh_app(mut s)
 }

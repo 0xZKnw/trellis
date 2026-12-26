@@ -192,3 +192,24 @@ python3 -B tools/metrics/count_sources.py --repo "$RUST_REPO" --rev bc0dff5bab27
 ```
 
 `categories.maintained` dénombre les lignes physiques, non vides et octets par langage. `maintained_sections` ventile le même total par composant. Les lignes internes des chaînes de shaders sont déduites du langage hôte et affectées à Metal. La classification lexicale sépare notamment les tests et preuves, les dépendances, les correctifs locaux, les données générées, le moteur Blood embarqué côté Rust et le client Windows. Les versions Rust incluent les sources natives des applications Rune et Studio. Les scripts, les modèles et les dépôts tiers voisins sont hors du total. Les commentaires et les blancs font partie du nombre de lignes physiques. Cette métrique ne mesure ni le travail d’un auteur ni les instructions effectivement exécutées.
+
+## Vérification par quatre lignes de Qwen4
+
+Construire le moteur de référence `ea365b2` et le candidat N60 dans deux bundles distincts, à l’identique sauf le moteur. Renseigner `PRIOR`, `CAND`, `QWEN`, `CYBER` et les deux dossiers de projections exactes produits en profils isolés par Rust. Pour rejouer le test matériel synthétique, fournir `TB_QWEN4_CHECKPOINT=1` au test filtré `blood test lfm3 -k 'Qwen MTP small projections' --release` dans le paquet temporaire. Réserver le GPU pendant ces contrôles.
+
+```sh
+sh tools/proofs/verify_qwen_bt4.sh --cbmc
+python3 -B tools/inference/check_acceleration.py --engine "$CAND" "$QWEN" "$CYBER"
+for name in q4 cyb; do
+  if [ "$name" = q4 ]; then
+    model="$QWEN"; head="$QWEN_ENTRY"; depth=1
+  else
+    model="$CYBER"; head="$CYBER_ENTRY"; depth=3
+  fi
+  python3 -B tools/inference/bench_trellis.py --model "$model" --compact-head "$head" \
+    --variant prior "$depth" "$PRIOR" --variant cand "$depth" "$CAND" \
+    --context-length 2048 --power-source AC --pairs 5 --output "qbt-$name.jsonl" \
+    --case text:454:128:0 --case count:0:128:0
+  python3 -B tools/inference/bench_pairs.py "qbt-$name.jsonl" prior cand --strict
+done
+```

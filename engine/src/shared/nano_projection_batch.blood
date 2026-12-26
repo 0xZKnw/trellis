@@ -18,8 +18,8 @@
 ///   1) moe_project_in_batch: grid (rows/128, batch), 128 threads, identical
 ///      FWHT rounding to moe_project_in for every (b, column).
 ///   2) moe_qmv_mul1_batch_k2..k6: grid (cols/16, ceil(batch/BT)), 256
-///      threads, BT = 8 tokens per threadgroup (default; the MSL template also
-///      supports BT = 4/8/16 by changing one define). Each lane decodes the
+///      threads, BT = 16 tokens per threadgroup by default. The Qwen
+///      verification pipeline uses four slots for its small batches. Each lane decodes the
 ///      eight MoeW8 weights once per row tile and unrolls the accumulation over
 ///      all BT tokens in the original per-token order (t, acc.x/acc.y,
 ///      partials[bi][512], simd_sum). Partial sums are staged 4 tokens at a
@@ -277,7 +277,12 @@ inline void moe_qmv_mul1_batch_entry(device const uint* packed, device const hal
                                      device float* y, constant MoeBatchShape& m,
                                      uint col_tile, uint token_group, uint simd, uint lane,
                                      threadgroup float* partials) {
+#ifdef LFM3_MOE_BATCH_VERIFY
+    // The Qwen verifier has at most four rows, including the anchor.
+    const uint BT = K >= 5u ? 4u : MOE_BATCH_BT;
+#else
     const uint BT = MOE_BATCH_BT;
+#endif
     const uint PT = MOE_BATCH_PARTIAL_TOKENS;
     uint base_token = token_group * BT;
     uint valid = m.batch - base_token;
@@ -288,7 +293,7 @@ inline void moe_qmv_mul1_batch_entry(device const uint* packed, device const hal
     }
 }
 
-// LFM3_MOE_BATCH_QWEN_K5 keeps only the K=5 (rate2 10) QMV batch kernel plus
+// LFM3_MOE_BATCH_QWEN_K5 keeps K=5 (also K=6 for the MTP verifier) plus
 // the prologue and narrow epilogue for Qwen4/Cyber fallback (3 kernels).
 #ifndef LFM3_MOE_BATCH_QWEN_K5
 kernel void moe_qmv_mul1_batch_k2(device const uint* packed [[buffer(0)]],
@@ -336,7 +341,7 @@ kernel void moe_qmv_mul1_batch_k5(device const uint* packed [[buffer(0)]],
     moe_qmv_mul1_batch_entry<5u>(packed, x, y, m, group.x, group.y, simd, lane, partials);
 }
 
-#ifndef LFM3_MOE_BATCH_QWEN_K5
+#if !defined(LFM3_MOE_BATCH_QWEN_K5) || defined(LFM3_MOE_BATCH_VERIFY)
 kernel void moe_qmv_mul1_batch_k6(device const uint* packed [[buffer(0)]],
                                   device const half2* x [[buffer(1)]],
                                   device float* y [[buffer(2)]],
@@ -442,11 +447,13 @@ pub struct MoeProjectionBatch {
     out_w1_pipe: metal.Pipeline,
     out_readout_pipe: metal.Pipeline,
     rate_mask: u64,
+    verify_only: bool,
 }
 
 /// Rate mask bits for batched Mul1 (EXL3 rate2 4..12/K=2..6).
 pub const MOE_BATCH_RATE_MASK_ALL: u64 = 31u64
 pub const MOE_BATCH_RATE_MASK_QWEN: u64 = 8u64
+const MOE_BATCH_RATE_MASK_VERIFY: u64 = 24u64
 
 /// True when a MoeProjectionBatch instance compiled the QMV pipeline for
 /// rate2 in {4,6,8,10,12}: bit (rate2-4)/2.
@@ -473,6 +480,7 @@ pub fn MoeProjectionBatch.empty() -> MoeProjectionBatch {
         out_w1_pipe: metal.Pipeline.empty(),
         out_readout_pipe: metal.Pipeline.empty(),
         rate_mask: 0u64,
+        verify_only: false,
     }
 }
 
@@ -524,6 +532,7 @@ pub fn MoeProjectionBatch.new(dev: metal.Device) -> MoeProjectionBatch needs { m
         out_w1_pipe,
         out_readout_pipe,
         rate_mask: MOE_BATCH_RATE_MASK_ALL,
+        verify_only: false,
     }
 }
 
@@ -533,16 +542,37 @@ pub fn MoeProjectionBatch.new(dev: metal.Device) -> MoeProjectionBatch needs { m
 /// TensorOps MPP path is unavailable. The full MoeProjectionBatch.new (9
 /// pipelines, K=2..6 + w1/readout epilogues) is unchanged for other callers.
 pub fn MoeProjectionBatch.new_qwen(dev: metal.Device) -> MoeProjectionBatch needs { metal.MetalSys } fails { metal.Error } {
+    moe_batch_qwen(dev, false)?
+}
+
+/// The verifier projects attention and shared experts with K=5 and the
+/// full vocabulary with K=6. Routed K=2 experts use Grouped independently.
+fn MoeProjectionBatch.new_verify(dev: metal.Device) -> MoeProjectionBatch needs { metal.MetalSys } fails { metal.Error } {
+    moe_batch_qwen(dev, true)?
+}
+
+priv fn moe_batch_qwen(dev: metal.Device, verify_only: bool) -> MoeProjectionBatch needs { metal.MetalSys } fails { metal.Error } {
     let opts = metal.CompileOptions.new()
     defer opts.close()
     opts.set_fast_math(false)
-    let source = std.text.concat("#define LFM3_MOE_BATCH_QWEN_K5 1\n", MOE_PROJECTION_BATCH_MSL)
+    let flags = if verify_only {
+        "#define LFM3_MOE_BATCH_QWEN_K5 1\n#define LFM3_MOE_BATCH_VERIFY 1\n"
+    } else {
+        "#define LFM3_MOE_BATCH_QWEN_K5 1\n"
+    }
+    let source = std.text.concat(flags, MOE_PROJECTION_BATCH_MSL)
     let lib = dev.new_library_with_options(source, opts)?
     defer lib.close()
     let in_pipe = moe_batch_pipeline(dev, lib, "moe_project_in_batch", 128u64)?
     errdefer in_pipe.close()
     let qmv5_pipe = moe_batch_pipeline(dev, lib, "moe_qmv_mul1_batch_k5", 256u64)?
     errdefer qmv5_pipe.close()
+    let qmv6_pipe = if verify_only {
+        moe_batch_pipeline(dev, lib, "moe_qmv_mul1_batch_k6", 256u64)?
+    } else {
+        metal.Pipeline.empty()
+    }
+    errdefer qmv6_pipe.close()
     let out_pipe = moe_batch_pipeline(dev, lib, "moe_project_out_batch", 128u64)?
     errdefer out_pipe.close()
     MoeProjectionBatch {
@@ -551,11 +581,12 @@ pub fn MoeProjectionBatch.new_qwen(dev: metal.Device) -> MoeProjectionBatch need
         qmv3_pipe: metal.Pipeline.empty(),
         qmv4_pipe: metal.Pipeline.empty(),
         qmv5_pipe,
-        qmv6_pipe: metal.Pipeline.empty(),
+        qmv6_pipe,
         out_pipe,
         out_w1_pipe: metal.Pipeline.empty(),
         out_readout_pipe: metal.Pipeline.empty(),
-        rate_mask: MOE_BATCH_RATE_MASK_QWEN,
+        rate_mask: if verify_only { MOE_BATCH_RATE_MASK_VERIFY } else { MOE_BATCH_RATE_MASK_QWEN },
+        verify_only,
     }
 }
 
@@ -616,7 +647,7 @@ priv fn moe_batch_validate(
 
 /// Batched Mul1 projection for row-major FP32 x [batch, rows] and y
 /// [batch, cols]. tmp_in is FP16 [batch, rows]; tmp_out is FP32 [batch, cols]
-/// holding the raw QMV accumulator. Three dispatches total (BT = 8 tokens per
+/// holding the raw QMV accumulator. Three dispatches total (BT = 16 tokens per
 /// QMV threadgroup by default); each output row is bit-for-bit identical to
 /// MoeProjection.project for the same inputs.
 pub fn MoeProjectionBatch.project_batch(
@@ -632,6 +663,9 @@ pub fn MoeProjectionBatch.project_batch(
     tmp_out: metal.Buffer,
     batch: u64,
 ) needs { metal.MetalSys } fails { metal.Error } {
+    if k.verify_only && batch > 4u64 {
+        fail metal.Error { message: "lfm3: Qwen verification projection exceeds four rows" }
+    }
     moe_batch_validate(
         m,
         batch,

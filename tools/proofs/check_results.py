@@ -24,6 +24,7 @@ BOUNDS = {
     "muse_draft": ((12, 93), (8, 4)),
     "muse_qmm": ((132,) * 9, (4,)),
     "muse_ring": ((20,), (5,)),
+    "muse_votes": ((38,), (25,)),
     "qconvert_codec": ((113,) + (26,) * 7, (15,)),
     "qimg_attention": ((98,), (5,)),
     "qwen_argmax": ((10,), (3,)),
@@ -71,13 +72,15 @@ def bounded_counts(name: str, log: str) -> tuple[int, int]:
 
 def confirmed(target: str, log: str) -> int:
     lines = [line for line in log.splitlines() if line.strip()]
-    pattern = (
-        re.escape(target.split(".")[0]) + r"\.py:\d+: info: Confirmed over all paths\."
+    module = re.escape(target.split(".")[0])
+    pattern = re.compile(
+        rf"((?:[^:\n]*/)?{module}\.py):([1-9][0-9]*): info: Confirmed over all paths\."
     )
+    results = [m for line in lines if (m := pattern.fullmatch(line))]
     if (
         len(lines) != CONTRACTS[target]
-        or len(set(lines)) != len(lines)
-        or any(not re.fullmatch(pattern, line.rsplit("/", 1)[-1]) for line in lines)
+        or len({m[1] for m in results}) != 1
+        or len({m[2] for m in results}) != len(lines)
     ):
         raise ValueError(
             f"{target}: missing, duplicate or unconfirmed CrossHair verdict"
@@ -158,7 +161,10 @@ def symbolic() -> None:
         total += confirmed(target, log)
     report(f"**CrossHair confirmed {total} contracts across {len(CONTRACTS)} targets**")
     rank = checked([sys.executable, "-B", str(HERE / "verify_rank.py")], 90).strip()
-    if not rank.endswith("136 size/index pairs"):
+    if (
+        rank
+        != "Verified binary64 comparisons and rank over real scores across 136 size/index pairs"
+    ):
         raise ValueError(f"incomplete Z3 result: {rank}")
     report(rank)
 

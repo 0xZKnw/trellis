@@ -28,8 +28,18 @@ the Muse harness must fail as expected.
 | [Native conversion](verify_qconvert_codec.sh) | C slice adapter with BLAS/LAPACK contracts and address expressions for the seven codec variants. |
 | [LFM3](verify_dflash_projection.sh), [embeddings](verify_embed_gemm.sh), [attention](verify_embed_attention.sh), [image](verify_qimg_attention.sh) | Projection, tile, head and vector offsets under the shapes in each harness. |
 | [Muse ring](verify_muse_ring.sh), [TensorOps](verify_muse_qmm.sh), [draft](verify_muse_draft.sh), [rounding](verify_muse_down.sh) | Cache slot reuse, tensor addresses, candidate insertion and overflow cases. |
+| [Muse DFlash2 votes](verify_muse_votes.sh) | Extract the proposal count, matching loop and truncation rule from Blood. Check row bounds, the first mismatching vote and the exact output budget. |
 | [Mul1](verify_mul1.sh) | Four rates and six column counts in separate CBMC passes. |
 | Qwen4 | [Argmax](verify_qwen_argmax.sh), [MTP verification](verify_qwen_bt4.sh), [tail](verify_qwen_tail.sh), [ID bounds](verify_qwen_bounds.sh), [Hadamard](verify_qwen_hc.sh) and [projection](verify_qwen_projection.sh). |
+
+The Muse vote check allows arbitrary 32-bit token IDs, 64-bit widths and
+remaining budgets, and any position up to a context limit of 1,048,576.
+It models one successful cycle with one target vote per input row, up to 15
+proposals plus the anchor. The loop bound is 17 with unwinding assertions.
+Coverage requires a full match at every exact budget from 1 to 15, as well
+as rejected shapes, constrained context, a mismatch and a full bonus.
+Source checks tie the computed length to the two histories. The contents of
+the GPU buffers and the generated machine code are outside this model.
 
 Keep the assumptions in each harness explicit. If a source layout or verifier
 changes, inspect its extracted program and update the reviewed inventory with

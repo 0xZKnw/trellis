@@ -167,3 +167,9 @@ Deux essais rejetés. Une dimension de grille mal déclarée empêchait la compi
 Sur `23e4189`, trois cas en échec avant correction. Double reprise, fichier voisin inattendu et suppression via un alias. Un verrou non bloquant sur le dossier couvre les intervalles entre transferts, y compris entre le bureau et la CLI. Pause et annulation libèrent le descripteur. Le manifeste, l’identité du dossier et les tailles sont contrôlés avant publication. Le nettoyage tient compte des fichiers non gérés. La CLI met en pause le travail si son consommateur de progression se ferme.
 
 Deux exécutions de `blood test app/hub_tests.blood app/storage_tests.blood --guard` dans le bureau, 15/15. `blood check app`, cinq tests « Hub staging » sous ASan et cinq sous UBSan réussis. Fichiers jetables et concurrence par deux descripteurs sur les mêmes données. Pas d’accès réseau ou de modification d’un modèle existant.
+
+## N18 — Arrêt du flux et reprise d’un tour du bureau
+
+Deux scénarios en échec avant correction sur `1cf0c81`. Des fragments arrivés en retard repoussaient l’échéance d’arrêt de 15 secondes et une panne de moteur laissait une réponse partielle présentée comme terminée. Le délai part désormais de la demande d’arrêt. Un tour soumis interrompu reste reprenable et une erreur persistante de stockage reste visible.
+
+`blood check app`, 30/30 tests de pont, protocole et cycle de vie sous garde, dix tests ciblés « Desktop » réussis sous ASan et UBSan. Les fixtures injectent notamment 128 fragments retardés, un acquittement d’annulation sans déchargement, une rupture et une fin normale. Le rendu de l’application reste à revalider dans son ensemble.

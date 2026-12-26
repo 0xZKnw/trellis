@@ -707,3 +707,7 @@ Sur `a1062ca`, la première ouverture native peut importer une copie privée d�
 ## N86 — Dossier géré de modèles
 
 La découverte au démarrage ignorait `MLXL3_MODELS_DIR`, bien que la page de stockage respecte déjà ce chemin. Sur `a69ed7e`, les 17 tests de catalogue passent avec garde. Le test ajouté couvre un chemin absolu contenant un espace, l’expansion de `~/`, la valeur vide, la conservation de la source et le dossier des assistants indépendant. Toutes les données d’essai sont temporaires.
+
+## N87 — Éligibilité gloutonne avec top-k égal à un
+
+Un top-k de 1 à température positive était classé comme tirage dans Blood, contrairement à `ed21c13e`. Sur `96ddf13`, le classer comme déterministe si la répétition vaut 1 et les pénalités de présence et de fréquence sont nulles. Les réglages de l’utilisateur restent inchangés. Le test échoue avant correction, puis 216 combinaisons CPU et deux pénalités de fréquence signées confirment la sélection du chemin, le choix du jeton et l’absence de tirage dans le cas déterministe. Sept contrôles Target law sous ASan et 324 contrôles du moteur avec garde dans le stage d’intégration en cours. Les contrôles Metal nécessitant une variable d’environnement sont séparés.

@@ -19,7 +19,7 @@ from bench_trellis import Case
 from models import qualify_bridge as qb
 
 ROOT = Path(__file__).resolve().parents[2]
-BINARY = ROOT / "desktop/dist/Trellis Blood.app/Contents/MacOS/lfm3_blood"
+BINARY = ROOT / "desktop/dist/Trellis Desktop.app/Contents/MacOS/lfm3_blood"
 
 
 def timeout(*_: object) -> None:

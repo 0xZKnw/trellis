@@ -1,4 +1,4 @@
-# Trellis Blood desktop — Blood app, isolated LFM3 engine, HTTP server, macOS bundle.
+# Trellis Desktop — Blood app, isolated LFM3 engine, HTTP server, macOS bundle.
 #
 # Targets (all paths are relative to this desktop/ directory):
 #   all      alias for bundle
@@ -7,9 +7,9 @@
 #   server   blood build trellis_server.main --release (from ../server)
 #            into dist/.build/trellis-server
 #   bundle   stage, ad-hoc sign, otool-audit and atomically publish
-#            dist/Trellis Blood.app (Contents/MacOS/trellis + lfm3_blood
+#            dist/Trellis Desktop.app (Contents/MacOS/trellis + lfm3_blood
 #            + trellis-server, Trellis icon/fonts, independent bundle identifier)
-#   audit    otool dependency audit of the existing dist/Trellis Blood.app
+#   audit    otool dependency audit of the existing dist/Trellis Desktop.app
 #   check-assets   verify the offline icon, fonts, licenses and calibration data
 #   check    CPU-only Blood typecheck of app/ and ../server/app
 #   test     CPU-only headless Blood tests of app/ and ../server/app,
@@ -28,7 +28,7 @@ OTOOL ?= otool
 
 ROOT := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
 DIST_DIR := $(ROOT)/dist
-APP_BUNDLE := $(DIST_DIR)/Trellis Blood.app
+APP_BUNDLE := $(DIST_DIR)/Trellis Desktop.app
 BUILD_DIR := $(DIST_DIR)/.build
 APP_BINARY := $(BUILD_DIR)/trellis
 ENGINE_BINARY := $(BUILD_DIR)/lfm3_blood

@@ -2,7 +2,7 @@
 
 Runs the real Blood GUI `update` path on page `agent` (the only conversation
 mode) against the `lfm3_blood` bridge inside
-`desktop/dist/Trellis Blood.app`. Requires macOS Metal and a supported local
+`desktop/dist/Trellis Desktop.app`. Requires macOS Metal and a supported local
 model; it takes the shared GPU lock, uses only a disposable copy of `desktop/`
 (without `dist`, `.blood` or caches), and keeps all generations and
 `workspace.json` in temporary directories.

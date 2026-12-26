@@ -14,7 +14,7 @@ from http.client import HTTPConnection
 from pathlib import Path
 from runpy import run_path
 
-SERVER = Path(__file__).resolve().parents[3] / "desktop/dist/Trellis Blood.app/Contents/MacOS/trellis-server"
+SERVER = Path(__file__).resolve().parents[3] / "desktop/dist/Trellis Desktop.app/Contents/MacOS/trellis-server"
 REAL = None
 
 

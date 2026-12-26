@@ -3,7 +3,7 @@
 [Desktop commands](#run-the-signed-bundle-from-a-terminal) · [EXL3 conversion](#native-exl3-conversion) · [Sharded models](#sharded-text-models) · [LFM3 and the bridge](#native-lfm3-use)
 
 For the [Mac download](../README.md#get-started), the executables are in
-`/Applications/Trellis Blood.app/Contents/MacOS/`. Source examples below
+`/Applications/Trellis Desktop.app/Contents/MacOS/`. Source examples below
 start in the repository root after [building Trellis](BUILD_AND_LICENSES.md).
 Set `MODEL_DIR` to an absolute path containing the weights and tokenizer.
 Use a checkpoint that matches one of the export formats listed below.
@@ -16,9 +16,9 @@ read the same file as the desktop. Set `MLXL3_HOME` to an absolute directory
 for an isolated registry. Removing an alias leaves its weights in place.
 
 ```sh
-trellis="/Applications/Trellis Blood.app/Contents/MacOS/trellis"
+trellis="/Applications/Trellis Desktop.app/Contents/MacOS/trellis"
 # For a source build, use this path instead.
-# trellis="$PWD/desktop/dist/Trellis Blood.app/Contents/MacOS/trellis"
+# trellis="$PWD/desktop/dist/Trellis Desktop.app/Contents/MacOS/trellis"
 "$trellis" register demo "$MODEL_DIR"
 "$trellis" list --json
 "$trellis" inspect demo --summary
@@ -52,9 +52,9 @@ Set `SOURCE`, `OUTPUT` and `JOBS` to absolute paths. The parent of `OUTPUT`
 must already exist. `OUTPUT` itself must be new.
 
 ```sh
-engine="/Applications/Trellis Blood.app/Contents/MacOS/lfm3_blood"
+engine="/Applications/Trellis Desktop.app/Contents/MacOS/lfm3_blood"
 # For a source build, use this path instead.
-# engine="$PWD/desktop/dist/Trellis Blood.app/Contents/MacOS/lfm3_blood"
+# engine="$PWD/desktop/dist/Trellis Desktop.app/Contents/MacOS/lfm3_blood"
 probe=$(jq -cn --arg source "$SOURCE" '{operation:"probe",source:$source}' |
   "$engine" quantize | jq -ce 'select(.type=="result") | .result')
 jq -cn --argjson source "$probe" --arg output "$OUTPUT" --arg jobs "$JOBS" \
@@ -110,7 +110,7 @@ With a matching assistant already installed, the first command verifies the
 pair offline. The second runs a short greedy request.
 
 ```sh
-bin="/Applications/Trellis Blood.app/Contents/MacOS"
+bin="/Applications/Trellis Desktop.app/Contents/MacOS"
 "$bin/trellis" dflash-draft --target "$MODEL_DIR" --inspect "$DRAFT_DIR"
 "$bin/lfm3_blood" "$MODEL_DIR" --dflash2 "$DRAFT_DIR" --draft-width 15 \
   --prompt "Summarize how a sliding attention window works." --generate 128 --timings

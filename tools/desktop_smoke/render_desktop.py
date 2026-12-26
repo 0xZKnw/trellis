@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Render the 16 Trellis Blood desktop headless scenes and overview.jpg.
 
-The batch uses the bundled `Trellis Blood.app/Contents/MacOS/trellis` and the
+The batch uses the bundled `Trellis Desktop.app/Contents/MacOS/trellis` and the
 snapshot options defined by desktop/app/shell/scenes.blood and desktop/app/main.blood:
 
     trellis --headless-render FILE.png --frames 3 --scene NAME
@@ -55,7 +55,7 @@ except ModuleNotFoundError:
     ) from None
 
 ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_BUNDLE = ROOT / "desktop" / "dist" / "Trellis Blood.app"
+DEFAULT_BUNDLE = ROOT / "desktop" / "dist" / "Trellis Desktop.app"
 DEFAULT_OUT_DIR = ROOT / "desktop" / "dist" / "scenes"
 DEFAULT_GPU_LOCK = run_path(str(ROOT / "tools/build/gpu_lock.py"))["default_lock_path"]()
 OVERVIEW_NAME = "overview.jpg"
@@ -120,7 +120,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--bundle",
         type=Path,
         default=DEFAULT_BUNDLE,
-        help=f"Trellis Blood.app bundle (default: {DEFAULT_BUNDLE})",
+        help=f"Trellis Desktop.app bundle (default: {DEFAULT_BUNDLE})",
     )
     parser.add_argument(
         "--out-dir",

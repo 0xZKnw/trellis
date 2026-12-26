@@ -1,43 +1,56 @@
-# Moving to Trellis Blood 3.1.0
+# Upgrading to Trellis Desktop 3.1.0
 
-Trellis Blood runs alongside Trellis Desktop 3.0.9 on Apple silicon Macs with
-macOS 15 or later. The download includes the app, inference engine, server and
-EXL3 converter. Local inference needs a compatible checkpoint and Metal.
-Only the optional Hub features in Quantization Studio require the external
-`hf` tool. See [model formats and memory limits](CLI.md#sharded-text-models).
+Trellis Desktop keeps its name and location in Applications. The new app uses
+Blood for its workspace, inference engine, server and EXL3 converter.
+
+| Starting point | What to do |
+| --- | --- |
+| Trellis Desktop 3.0.9 on Apple silicon, macOS 26.2 or later | Use **Settings → Updates**. The updater chooses the [upgrade image](https://github.com/0xZKnw/trellis/releases/download/v3.1.0/MLXL3-Desktop-v3.1.0-b147-Apple-Silicon.dmg) and replaces the app. For first-time chat import, use the manual instructions below instead. |
+| New Mac installation or manual import on Apple silicon, macOS 15 or later | Download the [native image](https://github.com/0xZKnw/trellis/releases/download/v3.1.0/Trellis-Desktop-v3.1.0-b147-arm64.dmg) and verify it before installing. |
+| Standalone Trellis Blood build 146 | Quit the standalone app and install the native image manually. Your existing Blood workspace takes priority. Open one app at a time. |
+| Windows x64 | Use the [3.0.9 release](https://github.com/0xZKnw/trellis/releases/tag/v3.0.9). Version 3.1.0 is for Mac. |
+
+Both images install **Trellis Desktop.app**. Choose one. Only the larger image
+includes the legacy 3.0.6 runtime that the 3.0.9 updater validates before
+launch. Both run the native Blood engine. Weights are a separate download.
+Local inference needs a compatible checkpoint and Metal. Only the optional Hub
+features in Quantization Studio require the external `hf` tool. See
+[model formats and memory limits](CLI.md#sharded-text-models).
 
 ## Verify the download
 
-Download the [disk image](https://github.com/0xZKnw/trellis/releases/download/blood-v3.1.0/Trellis-Blood-v3.1.0-b146-Apple-Silicon.dmg) and its
-[SHA-256 file](https://github.com/0xZKnw/trellis/releases/download/blood-v3.1.0/Trellis-Blood-v3.1.0-b146-Apple-Silicon.dmg.sha256) to the same folder.
-With both original filenames in Downloads, run this in Terminal.
+For manual installation, save the [native DMG](https://github.com/0xZKnw/trellis/releases/download/v3.1.0/Trellis-Desktop-v3.1.0-b147-arm64.dmg)
+and [its checksum](https://github.com/0xZKnw/trellis/releases/download/v3.1.0/Trellis-Desktop-v3.1.0-b147-arm64.dmg.sha256)
+to Downloads with their original filenames. In Terminal, run
 
 ```sh
 cd "$HOME/Downloads"
-shasum -a 256 -c Trellis-Blood-v3.1.0-b146-Apple-Silicon.dmg.sha256
+shasum -a 256 -c Trellis-Desktop-v3.1.0-b147-arm64.dmg.sha256
 ```
 
-Check for `Trellis-Blood-v3.1.0-b146-Apple-Silicon.dmg: OK` and compare the hash
-with the [release notes](https://github.com/0xZKnw/trellis/releases/tag/blood-v3.1.0).
-If verification fails, discard the files. The app is ad hoc signed and
-has no Apple notarization. macOS may block it. You can also
+Look for `Trellis-Desktop-v3.1.0-b147-arm64.dmg: OK`. The
+[release notes](releases/desktop/release-v3.1.0.md#artifacts) list both hashes.
+If verification fails, discard the files. Both builds use ad hoc signing
+without Apple notarization. macOS may block them. You can also
 [build from source](BUILD_AND_LICENSES.md).
 
-Open the disk image and drag **Trellis Blood** to Applications.
-Leave **Trellis Desktop** installed if you still need it.
+Back up your chats and quit Trellis. Open the disk image, drag **Trellis Desktop**
+to Applications and replace the old copy if prompted. Read the next section
+before launching the new app.
 
 ## Import conversations
 
-Decide **before opening Trellis Blood for the first time**. For an empty
-workspace, open the app normally. To import, first quit both apps. Keep a
-backup of your existing chat history, then launch the new app from Terminal.
+An in-place update preserves the old conversation file. Importing it into a
+new workspace is optional. For a fresh workspace or an existing Blood profile,
+open Trellis Desktop normally. To copy 3.0.9 conversations into an **empty
+profile**, install manually and use this command for the **first launch**.
 
 ```sh
-TRELLIS_IMPORT_RUST_HISTORY=1 "/Applications/Trellis Blood.app/Contents/MacOS/trellis"
+TRELLIS_IMPORT_RUST_HISTORY=1 "/Applications/Trellis Desktop.app/Contents/MacOS/trellis"
 ```
 
 For a source build, replace the executable path with
-`desktop/dist/Trellis Blood.app/Contents/MacOS/trellis` from the checkout root.
+`desktop/dist/Trellis Desktop.app/Contents/MacOS/trellis` from the checkout root.
 
 The importer reads `~/Library/Application Support/io.mlxl3.desktop/conversations.json`
 or the file selected by `MLXL3_CONVERSATIONS_PATH`. It keeps that file intact.
@@ -50,28 +63,28 @@ labels grant no folder permissions.
 
 Check the conversation list and select a model in **Models**. Existing
 checkpoints can stay on disk. `MLXL3_MODELS_DIR` selects a different managed
-directory. The two apps can see shared model and image folders, so keep
-files needed by either app in place.
+directory. Both versions can use the same model and image folders, so keep
+files needed by either version in place.
 
-## Return to Trellis Desktop
+## Return to 3.0.9
 
-Quit Trellis Blood and open Trellis Desktop. New chats live in
+Quit Trellis Desktop. Restore the previous app from your backup or reinstall
+[3.0.9](https://github.com/0xZKnw/trellis/releases/tag/v3.0.9) on a compatible
+Mac. The old app reads its original conversation file. New chats live in
 `~/Library/Application Support/io.trellis.blood/workspace.json` and do not
-sync back to the old client. See [local data](../desktop/README.md#local-data)
-for settings, recovery files and custom paths.
+sync back. See [local data](../desktop/README.md#local-data) for settings,
+recovery files and custom paths.
 
 ## Release compatibility
 
-Install Blood separately the first time. Trellis Desktop 3.0.9 has its own
-updater and executable layout. Early Blood development builds can still point
-to the transition repository. The [3.0.9 release](https://github.com/0xZKnw/trellis/releases/tag/v3.0.9)
-retains its own downloads for the previous platforms.
+Trellis Desktop 3.1.0 reads `vX.Y.Z` releases from `0xZKnw/trellis` and selects
+`Trellis-Desktop-vX.Y.Z-bN-arm64.dmg`. Desktop 3.0.9 selects the matching
+`MLXL3-Desktop-vX.Y.Z-bN-Apple-Silicon.dmg` instead. The updater checks asset
+names, download URLs and SHA-256 digests.
 
-The 3.1.0 updater reads releases from `0xZKnw/trellis`. The two independent
-channels use `blood-vX.Y.Z` for the desktop and `blood-engine-vX.Y.Z` for the
-engine, with `-beta.N` for prereleases. The updater validates asset names,
-release URLs and SHA-256 digests. Older `v*` and `engine-v*` tags are ignored.
-The 3.1.0 desktop disk image includes its matching engine.
+The native engine has a separate `blood-engine-vX.Y.Z` channel. The old
+`engine-vX.Y.Z` runtime and standalone `blood-v3.1.0` app are separate
+releases. The desktop image already includes its matching Blood engine.
 
 ## Research and source archives
 

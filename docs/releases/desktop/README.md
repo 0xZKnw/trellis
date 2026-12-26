@@ -2,9 +2,11 @@
 
 [Documentation](../../README.md) · [Migration and first-run import](../../MIGRATION.md)
 
-## Trellis Blood for Apple silicon
+## Trellis Desktop for Apple silicon
 
-[Trellis Blood 3.1.0 · build 146](release-blood-v3.1.0.md) · [Download 3.1.0](https://github.com/0xZKnw/trellis/releases/tag/blood-v3.1.0)
+[Trellis Desktop 3.1.0 · build 147](release-v3.1.0.md) · [Download 3.1.0](https://github.com/0xZKnw/trellis/releases/tag/v3.1.0)
+
+The earlier [standalone Blood build 146](release-blood-v3.1.0.md) used a separate update channel. For upgrades from 3.0.9, use build 147.
 
 ## Trellis Desktop 3.0 and earlier
 

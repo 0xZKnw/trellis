@@ -8,9 +8,11 @@ speed have separate validation requirements.
 
 ## Build
 
-Keep the sibling libraries listed in [the engine README](../README.md)
-and the original `mix-stq1_0` checkout beside `trellis-blood`. The latter
-supplies the icon, fonts and navigation glyph definitions. To build with a
+From a fresh checkout, run `bash tools/checkout_blood.sh .. all` at
+the repository root. This puts the pinned libraries and a sparse
+`mix-stq1_0` checkout beside `trellis-blood`. The latter
+supplies the icon, fonts, navigation glyph definitions and the licensed
+WikiText-2 excerpt in `native/calibration`. To build with a
 separate Trellis Desktop 3.0.9 source checkout, set `TRELLIS_RESOURCES` to
 its `apps/MLXL3Studio/Resources` directory. Packaging derives the UI fonts
 in the temporary bundle. The font tools are build dependencies only.
@@ -26,10 +28,9 @@ make audit
 codesign --verify --deep --strict "dist/Trellis Blood.app"
 ```
 
-`dist/Trellis Blood.app` contains `trellis` (5.3 MiB, 19 system deps),
-`lfm3_blood` (4.9 MiB, 7 system deps) and `trellis-server` (1.2 MiB, 1 system
-dep) in `Contents/MacOS` (27 system-only dependencies total, zero Python, MLX,
-Rune or Pi runtime). The build uses Python, the macOS SDK, the
+`dist/Trellis Blood.app` contains `trellis`, `lfm3_blood` and `trellis-server`
+in `Contents/MacOS`. All linked dependencies are supplied by macOS.
+The build uses Python, the macOS SDK, the
 Blood compiler and the Apple signing tools. The application uses native
 Blood executables and macOS system frameworks. The audit checks linked
 libraries, runtime search paths and unexpected Mach-O files. It does not
@@ -41,9 +42,11 @@ identifier `com.0xzknw.trellis-blood` are for local use. The build leaves
 
 - The application stores tasks, drafts, project folders and preferences in
   `~/Library/Application Support/io.trellis.blood/workspace.json`. The previous
-  valid version is kept as `workspace.json.backup`.
+  valid version is kept as `workspace.json.backup`. Home and each task keep
+  their own draft text, attached images and one-shot Plan setting. Editing
+  or retrying a question restores its images.
 - Select a local checkpoint on the Models page or set `TRELLIS_BLOOD_MODEL`.
-  LFM3 1.7B EXL3 MCG (5 bpw v2 or 8 bpw) can use a LiquidAI BF16 draft
+  LFM3 1.7B EXL3 MCG, including exports from Quantization Studio, can use a LiquidAI BF16 draft
   via `TRELLIS_BLOOD_DFLASH2`. LFM3 takes priority during initial discovery.
   Muse-Glimmer 1.5 30B EXL3 Mul1 3.0 bpw supports text, image chat, `tool_calls`
   (`<atem:function_calls>`) and stdio MCP on the Agent page up to **32,768**
@@ -58,10 +61,17 @@ identifier `com.0xzknw.trellis-blood` are for local use. The build leaves
   an older or limited bridge that does not report them. This candidate accepts
   up to 327,680 requested tokens for Nano and 262,144 for Qwen4/Cyber-Frost
   (all 40 Qwen4 expert layers stay resident on 24 GiB Macs via the 18 GiB auto
-  RAM budget; override with `TB_QWEN_RAM_BUDGET_MIB`). Qwen4/Cyber-Frost also
-  exposes an opt-in MTP toggle in **Réglages › Modèles & DFlash** (live
-  `set_mtp` RPC).
-  The native Blood **Agent** (zero Pi runtime) supports zero-sandbox `bash`
+  RAM budget, configurable with `TB_QWEN_RAM_BUDGET_MIB`).
+- **Models & DFlash** controls speculative decoding. LFM3 supports a draft
+  width of 1–15 (default 3). Qwen4/Cyber-Frost supports MTP depths 1–3.
+  Nano shows an experimental MTP toggle only when the loaded bridge reports
+  a compatible head. It starts disabled and supports depths 1–2. Nano uses
+  MTP for greedy text generation within the first 2,048 tokens, with
+  temperature 0, repetition penalty 1, no presence or frequency penalty,
+  no logit bias or JSON constraint, and at least three tokens left to generate.
+  Other requests use standard decoding. Enabling MTP leaves sampling unchanged.
+  The desktop remembers sampling, context and acceleration settings per model.
+- The native Blood **Agent** supports unsandboxed `bash`
   (inherits user `PATH`/`HOME`, timeout 60 s default / 600 s max, real-time
   nonblocking stdout/stderr streaming with immediate process-group kill on
   Stop/unload, head+tail truncation saving full logs to `/tmp/trellis-bash-*.log`),
@@ -70,10 +80,9 @@ identifier `com.0xzknw.trellis-blood` are for local use. The build leaves
   discovery, `@file` mention expansion and a 3-strike RepeatGuard.
   The MoE CLI accepts an optional `--context-length N` to reserve a larger
   context for the same input. Full-length quality, peak memory and latency
-  still require validation. History,
-  drafts, attachments and tool results follow the negotiated limit. Drafts
-  are LFM3-only; LFM3, Nano and Qwen4 use model-specific Agent prompts
-  (see Agent below).
+  still require validation. History, drafts, attachments and tool results
+  follow the negotiated limit. LFM3, Nano, Muse and Qwen4 use model-specific
+  Agent prompts (see Agent below).
   The Models page also accepts an absolute local folder path. Refresh scans
   the model registries and local directories, preserving valid selections.
   Targets and drafts have separate lists. Weights are not included.
@@ -87,7 +96,9 @@ identifier `com.0xzknw.trellis-blood` are for local use. The build leaves
   bridge uses one JSON line per request or event. The UI rejects an
   incompatible handshake. Idle unloading applies to a ready desktop engine.
   Generation, tool approval and local server activity suspend the timer.
-  **Memory saving** suppresses Nano prefix reuse on subsequent requests.
+  Text requests can reuse the prompt prefix within a task on LFM3, Nano,
+  Muse and Qwen4. Requests containing images allow reuse only on Qwen4.
+  **Memory saving** disables prefix reuse and pauses automatic calibration.
 - **Lab** reads reply metrics from tasks in the selected project. New metrics
   include the local calendar day, model folder name, token counts and, when
   available, the time from the current request to the first answer delta.
@@ -100,26 +111,49 @@ identifier `com.0xzknw.trellis-blood` are for local use. The build leaves
   read without changing the saved turn. A one-token reply has no decode rate.
   The daily chart displays up to 90 days. The screenshot fixtures stay
   separate from the user's workspace.
-- **Lab → Compare** sends a shared text prompt to two different installed
-  models, one at a time. Pick an output limit (128–4,096 tokens) or use
+- **Lab → Compare** sends a shared text prompt to two installed models
+  or to one model at two different reasoning levels. Brief, Balanced and
+  Extended map to `low/high/xhigh` on Qwen4, `low/high/max` on Nano and
+  `low/medium/high` on Muse. LFM3 supports comparison between models only.
+  Pick an output limit (128–4,096 tokens) or use
   the remaining context. Each model gets a fresh Metal process and a greedy
   request without task history, tools, draft decoding or prompt reuse.
   Starting a comparison unloads the idle Agent model. Stop or leave the page
-  to cancel; the Agent draft, model selection and conversation stay intact.
+  to cancel. The Agent draft, model selection and conversation stay intact.
   A completed run contributes measurements even if the other model fails.
   Time to first text starts at request submission and excludes model loading.
   The local vote requires two nonempty completed answers and resets on a new
-  comparison, plus same-model reasoning-effort comparison (`brief`/`balanced`/`extended`).
+  comparison.
   The optional live test requires `TB_COMPARE_ENGINE`, `TB_COMPARE_A` and
   `TB_COMPARE_B` (absolute executable and two local model paths). Run
   `blood test app --release -k "Native comparison integration real Metal"`
   under the shared GPU lock. It checks a short Paris answer and cancellation
   during generation; different checkpoints can give different answers.
-- A branch keeps the selected message prefix and the project folder. It
+- **Agent Studio** opens from the clock button in a project conversation.
+  Choose two revisions, pick a file and switch between the diff and the saved
+  content. Edit or restore a file after reviewing the change. Studio takes a
+  backup and refuses the write if the file changed on disk. **Private branch**
+  copies the revision to its own directory. Applying a file back to the source
+  takes another confirmation. **ZIP** exports the selected revision to Downloads.
+- An ordinary conversation branch keeps the selected message prefix and the project folder. It
   starts with independent tool history and no inherited grants. A shared
   project folder still reflects its current files. Editing starts before the
   question and puts it in the composer. To remember a question, enable memories,
   select the bookmark beside the question, edit the text and confirm.
+  A task records the IDs of available memories on its first turn. Later
+  additions apply to new tasks. Disabling memories stops their inclusion
+  in the prompt.
+- **Projects** imports individual text files, PDFs and folders. A folder scan
+  skips hidden entries, symbolic links, `node_modules` and `target`. The desktop
+  processes one file per tick and stops if you switch projects. PDFKit extracts
+  text with OCR fallback. A question can retrieve up to five excerpts from the
+  current project. Expand a source under the answer to read the saved excerpt,
+  filename and PDF page when available.
+- Near the context limit, the composer offers **Prepare summary** after a
+  completed reply. This prepares a Plan request for review. Send it, then use
+  **Continue in new task** to place the reply in the home composer with Plan
+  enabled. An existing home draft blocks the transfer. Neither action sends
+  a message automatically.
 - Code blocks show language icons, copy and full-screen controls. Escape
   returns the keyboard to Blood and exits an enlarged preview. Long fixed-height
   blocks use a scrolling window of numbered lines. Blocks over 256 KiB or
@@ -152,44 +186,85 @@ identifier `com.0xzknw.trellis-blood` are for local use. The build leaves
   or replace one unambiguous text fragment in an existing file. The editor
   rejects hidden path components, symbolic links below the project, stale
   contents and files over 8 KiB. Changing tasks resets the option. Use a
-  trusted project: filesystem checks and publication are separate operations.
+  trusted project because filesystem checks and publication are separate operations.
   The external Pi runtime is not bundled.
+- The Agent sees the names and descriptions of enabled skills. It can call
+  `list_skills` and use `read_skill` to fetch a selected `SKILL.md` or a text
+  resource under its directory. Skills that disable model invocation stay
+  out of the model's catalog.
+- With a vision-capable model and a selected project, the Agent can request
+  a `screenshot` of a local HTML page. Each request requires explicit approval,
+  including in automatic modes. A temporary WebKit view renders the page at
+  960 × 640 and can simulate clicks, typing, key presses and waits. A request
+  can include up to 64 steps and four snapshots. This tool captures just the
+  rendered page and has no access to the Mac desktop.
 - Settings has seven tabs: General, Appearance, Models & memory,
   Conversations, Connections, Privacy and Updates. Appearance covers the five
   styles, system/light/dark theme, neutral/rose/amber/custom accent with a hex
   field, reading width, text size 12–24 pt, density, font, bubbles and sidebar
   width. Models & memory adds Battery, Balanced and Performance presets
-  (context 4096/8192/32768 clamped to the model capacity, 1m/5m/15m idle unload
-  and memory saving for Battery), startup model, idle unload and memory saving.
+  (target contexts of 4,096/8,192/32,768 and idle unload after 1/5/15 minutes).
+  The presets account for model capacity, current usage, RAM and memory
+  pressure. Battery also enables memory saving.
   General holds language, resume-last-task, native macOS background
   notifications (`UNUserNotificationCenter`), the native `NSStatusItem`
   menu bar item and the global `⌥⇧Space` show/hide hotkey (`Carbon`
-  HIToolbox, no Accessibility permission prompt). Activity exposes live MTP
-  auto-calibration across depths `0..3` on Qwen4/Cyber-Frost, and the composer
-  includes native macOS microphone dictation (`Speech.framework` + `AVAudioEngine`).
-  Connections holds the session Hugging Face token field, the direct
-  asynchronous HTTPS Hugging Face repo downloader (`NSURLSession`, strict
-  HTTPS-only, live file/byte progress and Cancel) and MCP preference;
-  Privacy shows local processing and image autosave; Updates chooses the
-  stable/beta channel and runs a strict HTTPS asynchronous GitHub Releases check.
-  Quantization Studio remains outside this zero-Python runtime.
-- Settings → Conversations imports missing tasks from native or Rune v1/v2
-  snapshots and manages memories (stored atomically in
-  `workspace.json.memories.json`, 64 entries / 4000 characters max). History
+  HIToolbox, no Accessibility permission prompt). The composer includes native
+  macOS microphone dictation (`Speech.framework` + `AVAudioEngine`).
+  Connections holds Hugging Face and MCP preferences. The **Hugging Face**
+  page searches repositories, shows model cards, branches, tags and variants,
+  and allows resuming a partial download after restart. Privacy shows local
+  processing and image autosave. **Updates** selects the stable or beta
+  channel and checks GitHub Releases. Installation verifies the download,
+  stages the application or engine and keeps a rollback copy until the
+  replacement reports a successful launch.
+- **Quantization Studio** loads a single dense LFM3 1.7B BF16 checkpoint,
+  captures activation rows, encodes EXL3 MCG and validates the export using
+  the bundled Blood engine. The local path runs offline with Metal and
+  Accelerate. You can select a folder with regular files or a Hugging Face
+  `owner/repo`. The latter requires the `hf` CLI and uses the inspected
+  revision. The worker verifies the weight file size, SHA-256 and local
+  layout before conversion. Choose a new output directory, the target bit
+  rate (2–8) and optional prefixes to retain as F16. The output head shares
+  the embedding table. Calibration uses WikiText-2 or your text. Supply
+  a separate text to measure perplexity and KL divergence. Completed
+  models are added to the registry. Publishing via `hf` defaults to private
+  and requires a separate confirmation and a new or empty destination.
+  See [native conversion](../README.md#native-exl3-conversion) for the CLI.
+- **Activity** shows memory pressure and offers manual calibration. The
+  desktop runs two prompts per setting, including a baseline with acceleration
+  off. It tests DFlash widths 1–15 on LFM3 with a loaded draft or MTP depths
+  1–3 on Qwen4/Cyber-Frost. Automatic calibration waits for 30 seconds of idle
+  time and reuses a saved result when available. High memory pressure blocks
+  calibration and interrupts a run in progress.
+- **Settings → Conversations** previews missing tasks from native or Rune v1/v2
+  snapshots. Choose whether to import projects and memories alongside tasks.
+  Import preserves existing drafts and backs up the active workspace before
+  writing. Memories use `workspace.json.memories.json` with a limit of 64
+  entries, 500 characters per entry and 4,000 characters in total. History
   recovery inspects `workspace.json.backup`, `.initial-v3` and
   `.before-restore` copies, preserves a damaged current file as `.damaged-*`
   and restores explicitly. Imported tasks have no filesystem permissions.
-  Export requires a new file and includes conversation text and preferences.
+  Export requires a new file. The portable snapshot can contain private text,
+  embedded images, project documents, memories and preferences.
 
 ## Local API
 
-Open the local server from Search (⌘K). Starting it releases the desktop
-engine. The server runs its own engine and listens only on 127.0.0.1.
-After startup, copy the base URL and bearer token from this page. The token
-is regenerated on each start and excluded from workspace files. Stop the
-server before sending another Agent message or changing models. The child
-receives only `HOME`, `PATH`, `USER`, `TMPDIR`, `LANG`, `LC_ALL` and
-`TRELLIS_BLOOD_DFLASH2` when set. The server token stays out of that list.
+Open **Server** from Search (⌘K). Select a model, enter a port from 1024
+to 65535 (default 8080) and optionally override the context length. Leave
+the field blank to use the model setting. Starting the server unloads the
+desktop engine. Stop it before sending an Agent message or changing models.
+
+**This Mac** listens on `127.0.0.1` by default. **Network** binds all IPv4
+interfaces (`0.0.0.0`). Use this option only on a trusted network because
+HTTP carries the bearer token and requests in clear text. On another device,
+replace `127.0.0.1` in the base URL with the Mac's network address.
+
+Once the server is ready, copy its base URL, model ID, token or test command.
+The copied curl command contains the live key. The desktop generates a fresh
+key at every start and passes it via `TRELLIS_BLOOD_SERVER_TOKEN` to the server
+process. The key stays out of process arguments, workspace files and the
+desktop lifecycle log. The server does not forward the key to its engine.
 See [server](../server/README.md) for routes and limits.
 
 ## Validation
@@ -239,11 +314,44 @@ JSON answer with the concatenated SSE answer. Neither test measures speed.
 For a sharded model, omit `"$DRAFT_DIR"` in the HTTP test. The additional
 `python3 tools/check_moe.py --full "$MODEL_DIR"` check exercises the signed
 engine directly, including cancellation and restart. Add `--allow-battery`
-to that check for functional testing off AC power. Voice input, other
-model families and the external Pi runtime are outside this build. Headless
+to that check for functional testing off AC power. Voice input and native
+permission dialogs require separate checks. Headless
 images do not validate native window focus, input methods or pixel parity.
 
 The [engine README](../README.md) includes historical measurements from earlier binaries.
+
+### Native conversion checks
+
+After building the bundle, run the CPU checks from the repository root.
+`verify_qconvert_codec.sh` requires CBMC. It checks bounds and indexing
+with stubbed BLAS and LAPACK calls.
+
+```sh
+bin="$PWD/desktop/dist/Trellis Blood.app/Contents/MacOS"
+python3 -B tools/test_quantize_cli.py "$bin/lfm3_blood" "$bin/trellis"
+bash tools/verify_qconvert_codec.sh
+```
+
+For the full GPU test, set `SOURCE` to an absolute path to the dense
+LFM3 1.7B BF16 folder and `VALIDATION` to a separate text file with
+at least 33 tokens. Run this alone on the GPU. It uses the signed worker,
+an isolated registry, the default WikiText-2 calibration text, 128 rows
+and sequences of 128 tokens. Allow space for both the temporary candidates
+and the export. The result remains in `$work/converted`.
+
+```sh
+bin="$PWD/desktop/dist/Trellis Blood.app/Contents/MacOS"
+work=$(mktemp -d)
+(
+  cd desktop || exit 1
+  MLXL3_HOME="$work/registry" TB_QC_WORK="$work" TB_QC_BIN="$bin" \
+  TB_QC_SOURCE="$SOURCE" TB_QC_VALIDATION="$VALIDATION" TB_QC_BITS=5 \
+  BLOOD_NO_VERDICT_CACHE=1 "$HOME/.blood/bin/blood" test app/quantize_tests.blood --release \
+    --timeout="trellis.Studio converts BF16 with the bundled worker and registers the export=3100"
+)
+"$bin/lfm3_blood" inspect "$work/converted" --summary
+python3 -B tools/desktop_smoke/run_desktop_smoke.py --model "$work/converted"
+```
 
 ### Images (candidate)
 

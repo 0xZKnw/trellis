@@ -331,7 +331,7 @@ entry point and shared state live in `package.blood`, `main.blood` and
   a separate text to measure perplexity and KL divergence. Completed
   models are added to the registry. Publishing via `hf` defaults to private
   and requires a separate confirmation and a new or empty destination.
-  See [native conversion](../README.md#native-exl3-conversion) for the CLI.
+  See [native conversion](../docs/CLI.md#native-exl3-conversion) for the CLI.
 - **Activity** shows memory pressure and offers manual calibration. The
   desktop runs two prompts per setting, including a baseline with acceleration
   off. It tests DFlash widths 1–15 on LFM3 with a loaded draft or MTP depths

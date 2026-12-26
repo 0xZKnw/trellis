@@ -2,7 +2,8 @@
 
 Use an Apple Silicon Mac with the macOS SDK, command-line developer tools,
 Git, Python 3 and Blood 0.0.23. The [bundle metadata](../desktop/packaging/Info.plist)
-declares macOS 13.0 as the minimum. Model memory and Metal feature requirements
+declares macOS 15.0 as the minimum. The bundle audit checks the deployment
+target of all three executables. Model memory and Metal feature requirements
 vary by workload. See the [parity report](PARITY_STATUS.md) for tested paths.
 
 The desktop app, engine and server use Blood and macOS system frameworks.
@@ -78,10 +79,12 @@ the version and build from the bundle just verified.
 SIGN_IDENTITY="-" bash desktop/packaging/build_dmg.sh "$app"
 ```
 
-These steps leave `/Applications/Trellis Desktop.app` untouched and publish
-nothing. Before public distribution, verify a clean checkout, passing CI,
-Developer ID signing and notarization. Test a fresh install and Finder launch,
-then migration and rollback with a disposable copy of user data.
+These steps leave `/Applications` untouched and publish nothing. The
+[3.1.0 download](MIGRATION.md#verify-the-download) uses an ad hoc signature
+and has no Apple notarization. For a Developer ID distribution, sign the app
+and disk image with the appropriate identity and verify notarization. Use a
+clean checkout, check CI and test a fresh install, Finder launch, migration
+and rollback with a disposable copy of user data.
 
 ## Licenses and notices
 

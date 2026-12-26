@@ -1,11 +1,24 @@
 # Desktop release notes
 
-[Documentation](../../README.md)
+[Documentation](../../README.md) · [Migration and first-run import](../../MIGRATION.md)
 
-[Trellis Desktop 3.0.1 · build 137](release-v3.0.1.md) · [Download 3.0.1](https://github.com/0xZKnw/trellis/releases/tag/v3.0.1)
+## Trellis Blood for Apple silicon
 
-## Previous releases
+[Trellis Blood 3.1.0 · build 146](release-blood-v3.1.0.md) · [Download 3.1.0](https://github.com/0xZKnw/trellis/releases/tag/blood-v3.1.0)
 
+## Trellis Desktop 3.0 and earlier
+
+[Download 3.0.9](https://github.com/0xZKnw/trellis/releases/tag/v3.0.9) for the previous desktop and its Windows installer.
+
+- [Trellis Desktop 3.0.9 · build 145](release-v3.0.9.md)
+- [Trellis Desktop 3.0.8 · build 144](https://github.com/0xZKnw/trellis/releases/tag/v3.0.8)
+- [Trellis Desktop 3.0.7 · build 143](release-v3.0.7.md)
+- [Trellis Desktop 3.0.6 · build 142](release-v3.0.6.md)
+- [Trellis Desktop 3.0.5 · build 141](release-v3.0.5.md)
+- [Trellis Desktop 3.0.4 · build 140](release-v3.0.4.md)
+- [Trellis Desktop 3.0.3 · build 139](release-v3.0.3.md)
+- [Trellis Desktop 3.0.2 · build 138](release-v3.0.2.md)
+- [Trellis Desktop 3.0.1 · build 137](release-v3.0.1.md)
 - [Trellis Desktop 3.0.0 · build 136](release-v3.0.0.md)
 - [Trellis Desktop 3.0.0 Beta 16](release-v3.0.0-beta.16.md)
 - [Trellis Desktop 3.0.0 Beta 15](release-v3.0.0-beta.15.md)

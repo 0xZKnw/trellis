@@ -639,7 +639,7 @@ int32_t trellis_mac_https_get(const uint8_t *urlBytes, uint64_t urlLen,
         cfg.timeoutIntervalForResource = 1800.0;
         NSURLSession *session = [NSURLSession sessionWithConfiguration:cfg delegate:del delegateQueue:nil];
         NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
-        [req setValue:@"Trellis-Blood/0.1.0" forHTTPHeaderField:@"User-Agent"];
+        [req setValue:@"Trellis-Blood/3.1.0" forHTTPHeaderField:@"User-Agent"];
         if (tokBytes && tokLen > 0) {
             NSString *tok = [[NSString alloc] initWithBytes:tokBytes length:tokLen encoding:NSUTF8StringEncoding];
             if (tok.length > 0 && ![tok containsString:@"\r"] && ![tok containsString:@"\n"]) {
@@ -964,7 +964,7 @@ static uint32_t trellis_https_begin(const uint8_t *urlBytes, uint64_t urlLen,
         cfg.timeoutIntervalForResource = 1800.0;
         NSURLSession *session = [NSURLSession sessionWithConfiguration:cfg delegate:job delegateQueue:nil];
         NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
-        [req setValue:@"Trellis-Blood/0.1.0" forHTTPHeaderField:@"User-Agent"];
+        [req setValue:@"Trellis-Blood/3.1.0" forHTTPHeaderField:@"User-Agent"];
         if (resumeAt > 0) {
             [req setValue:[NSString stringWithFormat:@"bytes=%llu-", (unsigned long long)resumeAt] forHTTPHeaderField:@"Range"];
         }

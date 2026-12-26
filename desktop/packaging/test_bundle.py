@@ -1,3 +1,4 @@
+import plistlib
 import tempfile
 import unittest
 from pathlib import Path
@@ -8,6 +9,54 @@ import audit_macho
 
 
 class BundleTests(unittest.TestCase):
+    def test_release_versions_match_the_installed_app(self):
+        here = Path(__file__).parent
+        root = here.parents[1]
+        info = plistlib.loads((here / "Info.plist").read_bytes())
+        version = info["CFBundleShortVersionString"]
+        self.assertRegex(version, r"^[0-9]+\.[0-9]+\.[0-9]+$")
+        self.assertGreater(int(info["CFBundleVersion"]), 0)
+        self.assertIn(
+            f'@"Trellis-Blood/{version}"',
+            (root / "desktop/app/macos/preview_mac.m").read_text(),
+        )
+        for src in ("desktop/app", "engine/src", "server/app"):
+            with self.subTest(package=src):
+                package = (root / src / "package.blood").read_text()
+                self.assertIn(f'version: "{version}"', package)
+        for src, name in (
+            ("desktop/app/updater/updater.blood", "UPDATER_CURRENT_VERSION"),
+            ("engine/src/bridge/bridge.blood", "bridge_VERSION"),
+        ):
+            with self.subTest(source=src):
+                self.assertIn(
+                    f'const {name}: str = "{version}"', (root / src).read_text()
+                )
+
+    def test_binary_deployment_target_must_fit_the_bundle(self):
+        def check(minos, advertised):
+            load_commands = f"Load command 3\n cmd LC_BUILD_VERSION\n platform 1\n minos {minos}\n sdk 27.2\n"
+            audit_macho.check_deployment_target(load_commands, advertised, "trellis")
+
+        check("15.0", "15.0")
+        check("15.0.0", "15")
+        check("14.10", "15.0")
+        for actual, advertised in [
+            ("15.0", "13.0"),
+            ("15.0.1", "15.0"),
+            ("15.10", "15.9"),
+            ("15.x", "15"),
+            ("15.0", ""),
+            ("15.0", "15.0.0.1"),
+        ]:
+            with (
+                self.subTest(actual=actual, advertised=advertised),
+                self.assertRaises(audit_macho.AuditError),
+            ):
+                check(actual, advertised)
+        with self.assertRaises(audit_macho.AuditError):
+            audit_macho.check_deployment_target("", "15.0", "trellis")
+
     def test_allowed_frameworks_and_runtime_exclusions(self):
         for path in [
             "/System/Library/Frameworks/Metal.framework/Versions/A/Metal",
@@ -27,11 +76,13 @@ class BundleTests(unittest.TestCase):
 
     def test_rpath_and_empty_otool_output(self):
         binary = Path("trellis")
-        with patch.object(audit_macho, "run_otool", return_value=""), self.assertRaises(audit_macho.AuditError):
+        with (
+            patch.object(audit_macho, "run_otool", return_value=""),
+            self.assertRaises(audit_macho.AuditError),
+        ):
             audit_macho.dependencies("otool", binary)
         raw = "Load command 3\n cmd LC_RPATH\n cmdsize 40\n path @loader_path (offset 12)\n"
-        with patch.object(audit_macho, "run_otool", return_value=raw):
-            self.assertEqual(audit_macho.rpaths("otool", binary), ["@loader_path"])
+        self.assertEqual(audit_macho.rpaths(raw), ["@loader_path"])
 
     def test_publication_and_rejection_of_symlink(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -67,10 +118,21 @@ class BundleTests(unittest.TestCase):
             bundle = Path(tmp) / "Trellis Blood.app"
             macos = bundle / "Contents" / "MacOS"
             macos.mkdir(parents=True)
+            (bundle / "Contents/Info.plist").write_bytes(
+                plistlib.dumps({"LSMinimumSystemVersion": "15.0"})
+            )
             for name in ("trellis", "lfm3_blood", "trellis-server"):
                 (macos / name).write_bytes(b"\xcf\xfa\xed\xfe")
-            with patch.object(audit_macho, "check_macho", return_value=0), patch(
-                "builtins.print"
+            commands = "cmd LC_BUILD_VERSION\n minos 15.1\n sdk 27.2\n"
+            with (
+                patch.object(audit_macho, "dependencies", return_value=[]),
+                patch.object(audit_macho, "run_otool", return_value=commands),
+                self.assertRaisesRegex(audit_macho.AuditError, "requires macOS 15.1"),
+            ):
+                audit_macho.audit(bundle, "otool")
+            with (
+                patch.object(audit_macho, "check_macho", return_value=0),
+                patch("builtins.print"),
             ):
                 audit_macho.audit(bundle, "otool")
                 (macos / "trellis-server").unlink()

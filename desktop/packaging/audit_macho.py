@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import plistlib
 import re
 import subprocess
 import sys
@@ -65,9 +66,7 @@ BANNED_SUBSTRINGS = (
     "runtime",
 )
 
-BANNED_PATTERNS = (
-    (re.compile(r"(^|[/_.-])(?:lib)?pi($|[/_.-])"), "pi"),
-)
+BANNED_PATTERNS = ((re.compile(r"(^|[/_.-])(?:lib)?pi($|[/_.-])"), "pi"),)
 
 MACHO_MAGICS = frozenset(
     {
@@ -123,9 +122,7 @@ def run_otool(otool: str, *args: str) -> str:
         raise AuditError(f"cannot run {otool}: {exc}") from exc
     if result.returncode != 0:
         detail = result.stderr.strip() or result.stdout.strip()
-        raise AuditError(
-            f"{' '.join(command)} failed ({result.returncode}): {detail}"
-        )
+        raise AuditError(f"{' '.join(command)} failed ({result.returncode}): {detail}")
     return result.stdout
 
 
@@ -141,8 +138,25 @@ def dependencies(otool: str, path: Path) -> list[str]:
     return deps
 
 
-def rpaths(otool: str, path: Path) -> list[str]:
-    output = run_otool(otool, "-l", str(path))
+def system_version(raw: str) -> tuple[int, int, int]:
+    match = re.fullmatch(r"([0-9]+)(?:\.([0-9]+))?(?:\.([0-9]+))?", raw)
+    if not match:
+        raise AuditError(f"invalid macOS version {raw!r}")
+    return int(match[1]), int(match[2] or 0), int(match[3] or 0)
+
+
+def check_deployment_target(output: str, minimum: str, relative: str) -> None:
+    # Each arm64 executable must be usable on the oldest advertised system.
+    targets = re.findall(r"^[ \t]*minos[ \t]+(\S+)[ \t]*$", output, re.MULTILINE)
+    if len(targets) != 1:
+        raise AuditError(f"{relative}: expected one macOS deployment target")
+    if system_version(targets[0]) > system_version(minimum):
+        raise AuditError(
+            f"{relative}: requires macOS {targets[0]}, bundle advertises {minimum}"
+        )
+
+
+def rpaths(output: str) -> list[str]:
     found = []
     in_rpath = False
     for line in output.splitlines():
@@ -160,21 +174,21 @@ def rpaths(otool: str, path: Path) -> list[str]:
 def check_dependency(dep: str, relative: str) -> None:
     hit = banned_hit(dep)
     if hit is not None:
-        raise AuditError(
-            f"{relative}: forbidden runtime dependency ({hit!r}): {dep}"
-        )
+        raise AuditError(f"{relative}: forbidden runtime dependency ({hit!r}): {dep}")
     if not dep.startswith(SYSTEM_PREFIXES) or os.path.normpath(dep) != dep:
         raise AuditError(
             f"{relative}: dependency outside macOS system locations: {dep}"
         )
 
 
-def check_macho(otool: str, bundle: Path, path: Path) -> int:
+def check_macho(otool: str, bundle: Path, path: Path, minimum: str) -> int:
     relative = path.relative_to(bundle).as_posix()
     deps = dependencies(otool, path)
     for dep in deps:
         check_dependency(dep, relative)
-    found_rpaths = rpaths(otool, path)
+    output = run_otool(otool, "-l", str(path))
+    check_deployment_target(output, minimum, relative)
+    found_rpaths = rpaths(output)
     if found_rpaths:
         raise AuditError(
             f"{relative}: unexpected LC_RPATH (self-contained bundle): "
@@ -207,13 +221,19 @@ def audit(bundle: Path, otool: str) -> None:
     if missing:
         raise AuditError("missing expected Mach-O binary: " + ", ".join(missing))
     if extra:
-        raise AuditError(
-            "unexpected Mach-O binary in bundle: " + ", ".join(extra)
-        )
+        raise AuditError("unexpected Mach-O binary in bundle: " + ", ".join(extra))
 
+    try:
+        info = plistlib.loads((bundle / "Contents/Info.plist").read_bytes())
+    except (OSError, plistlib.InvalidFileException) as exc:
+        raise AuditError(f"cannot read Info.plist: {exc}") from exc
+    if not isinstance(info, dict) or not isinstance(
+        info.get("LSMinimumSystemVersion"), str
+    ):
+        raise AuditError("missing LSMinimumSystemVersion in Info.plist")
     total = 0
     for path in sorted(machos):
-        total += check_macho(otool, bundle, path)
+        total += check_macho(otool, bundle, path, info["LSMinimumSystemVersion"])
     print(
         f"audit_macho: OK ({len(found)} Mach-O binaries, "
         f"{total} dependencies, system-only, no forbidden runtime)"

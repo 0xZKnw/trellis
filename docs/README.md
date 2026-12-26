@@ -7,6 +7,8 @@ organized by subject; their date, revision, and status matter more than their lo
 
 ## Start here
 
+[CLI and model formats](CLI.md) · [CPU reference](../engine/reference/README.md) · [Early Blood benchmarks](performance/blood-baseline-2026-12.md) · [Migration results](research/2026-12-26/nightshift/RESULTS.md)
+
 1. Read the [repository instructions](../AGENTS.md) and the [main README](../README.md).
 2. Before optimization, search the [research journal](research/README.md),
    then the associated reports and evidence before proposing a new experiment.

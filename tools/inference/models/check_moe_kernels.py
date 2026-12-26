@@ -3,7 +3,6 @@
 import argparse
 import shutil
 import subprocess
-import tempfile
 from pathlib import Path
 from runpy import run_path
 
@@ -16,18 +15,14 @@ def main():
     args = parser.parse_args()
     here = Path(__file__).resolve().parent
     build = run_path(str(here.parents[1] / "build/build_lfm3.py"))
-    with tempfile.TemporaryDirectory(prefix="trellis-metal-") as work:
-        dest = Path(work)
-        build["stage_workspace"](dest)
+    with build["temporary_workspace"]("trellis-metal-") as (dest, env):
         suite = Path("lfm3/moe_gpu_tests.blood")
         shutil.copyfile(here / suite.name, dest / suite)
         with (dest / suite).open("a") as out:
             for name in ("moe_projection_tests.blood", "muse_gpu_tests.blood"):
                 source = (here / name).read_text()
                 out.write("\n" + source.split("namespace lfm3", 1)[1])
-        lock = qb.acquire_shared_lock(
-            qb.default_gpu_lock_path(), 0
-        )
+        lock = qb.acquire_shared_lock(qb.default_gpu_lock_path(), 0)
         try:
             state = qb.capture_isolation(qb.SystemProbes())
             print("Functional test only:", state, flush=True)
@@ -52,6 +47,7 @@ def main():
                     "--release",
                 ],
                 cwd=dest,
+                env=env,
                 timeout=120,
                 check=True,
             )

@@ -7,7 +7,6 @@ import os
 import runpy
 import shutil
 import subprocess
-import tempfile
 from pathlib import Path
 
 from fixture import write_fixture
@@ -86,16 +85,13 @@ def main() -> None:
     args = parser.parse_args()
     build = runpy.run_path(str(BUILD))
     blood = build["_resolve_blood"](args.blood)
-    with tempfile.TemporaryDirectory(prefix="qwen-ownership-") as tmp:
-        stage = Path(tmp) / "stage"
-        stage.mkdir()
-        build["stage_workspace"](stage)
+    with build["temporary_workspace"]("qwen-ownership-") as (stage, base_env):
         mock_metal(stage)
-        model = Path(tmp) / "model"
+        model = stage.parent / "model"
         write_fixture(model)
         for compact in ("1", "0"):
             env = dict(
-                os.environ,
+                base_env,
                 Q4_MOCK_ROOT=str(model),
                 TB_QWEN4_MTP_WARM="0",
                 TB_QWEN4_MTP_COMPACT=compact,

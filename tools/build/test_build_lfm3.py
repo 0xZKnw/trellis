@@ -2,11 +2,51 @@
 
 from __future__ import annotations
 
+import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import build_lfm3 as build
+
+
+class TemporaryWorkspace(unittest.TestCase):
+    def test_build_and_store_are_disposable_even_on_interrupt(self) -> None:
+        for error in (None, OSError, KeyboardInterrupt):
+            with (
+                self.subTest(error=error),
+                patch.object(build, "stage_workspace") as stage,
+            ):
+                with patch.dict(
+                    os.environ, BLOOD_DB="caller", BLOOD_CACHE_DIR="shared"
+                ):
+                    try:
+                        with build.temporary_workspace() as (root, env):
+                            stage.assert_called_once_with(root)
+                            db = Path(env["BLOOD_DB"])
+                            self.assertEqual(root.parent, db.parent)
+                            self.assertNotEqual(root, db)
+                            self.assertEqual(os.environ["BLOOD_DB"], "caller")
+                            self.assertEqual(env["BLOOD_CACHE_DIR"], "shared")
+                            db.mkdir()
+                            (db / "cache").write_bytes(b"data")
+                            if error:
+                                raise error()
+                    except (KeyboardInterrupt, OSError) as exc:
+                        self.assertIs(type(exc), error)
+                    else:
+                        self.assertIsNone(error)
+                    self.assertFalse(root.parent.exists())
+
+    def test_failed_stage_removes_incomplete_sources(self) -> None:
+        with patch.object(
+            build, "stage_workspace", side_effect=build.StageError("missing")
+        ) as stage:
+            with self.assertRaisesRegex(build.StageError, "missing"):
+                with build.temporary_workspace():
+                    self.fail("An incomplete stage should never reach the compiler")
+            self.assertFalse(stage.call_args.args[0].parent.exists())
 
 
 class Layout(unittest.TestCase):

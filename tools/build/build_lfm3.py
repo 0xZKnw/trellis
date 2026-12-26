@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import os
 import re
 import shutil
@@ -10,6 +11,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+from collections.abc import Iterator
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -182,14 +184,19 @@ def stage_workspace(workspace: Path) -> None:
         _stage_package(src, workspace / name, include_shim, flat=name == "lfm3")
         members.append(name)
     # Same registry parser, exclusive lock and atomic writer as Desktop.
-    registry = (ROOT / "desktop/app/models/models_registry.blood").read_text(encoding="utf-8")
+    registry = (ROOT / "desktop/app/models/models_registry.blood").read_text(
+        encoding="utf-8"
+    )
     (workspace / "lfm3/models_registry.blood").write_text(
         registry.replace("namespace trellis", "namespace lfm3", 1), encoding="utf-8"
     )
     apply_exl3_patch(workspace)
     apply_metal_patch(workspace)
     # Keep the stdio peer beside the staged packages, independent of checkout path.
-    shutil.copyfile(ROOT / "tools/inference/bridge/mock_mcp_server.py", workspace / "mock_mcp_server.py")
+    shutil.copyfile(
+        ROOT / "tools/inference/bridge/mock_mcp_server.py",
+        workspace / "mock_mcp_server.py",
+    )
 
     members_list = ", ".join(f'"{name}"' for name in members)
     (workspace / "workspace.blood").write_text(
@@ -207,6 +214,24 @@ def stage_workspace(workspace: Path) -> None:
         if EXTERNAL_GIT_DEP.search(text):
             rel = manifest.relative_to(workspace)
             raise StageError(f"external .Git dependency remains in staged {rel}")
+
+
+@contextlib.contextmanager
+def temporary_workspace(
+    prefix: str = "trellis-lfm3-",
+) -> Iterator[tuple[Path, dict[str, str]]]:
+    """Keep Blood 0.0.23's per-checkout store beside the temporary sources.
+
+    A fresh path per build would otherwise leave a full compiler database in
+    the user's cache. The package cache stays shared. Only the child process
+    sees this BLOOD_DB override.
+    """
+    with tempfile.TemporaryDirectory(prefix=prefix) as tmp:
+        root = Path(tmp).resolve()
+        stage = root / "workspace"
+        stage.mkdir()
+        stage_workspace(stage)
+        yield stage, dict(os.environ, BLOOD_DB=str(root / "db"))
 
 
 def _resolve_blood(value: str) -> Path:
@@ -240,16 +265,12 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     output = Path(args.output).expanduser().resolve()
-    stage_dir: Path | None = None
     try:
         blood = _resolve_blood(args.blood)
         if output.exists() and output.is_dir():
             raise StageError(f"output path is a directory: {output}")
         if not args.test:
             output.parent.mkdir(exist_ok=True, parents=True)
-        stage_dir = Path(tempfile.mkdtemp(prefix="trellis-lfm3-"))
-        print(f"staging LFM3 workspace: {stage_dir}", flush=True)
-        stage_workspace(stage_dir)
         command = (
             [str(blood), "test", "lfm3", "--release"]
             if args.test
@@ -260,11 +281,13 @@ def main(argv: list[str] | None = None) -> int:
                 "--timeout=lfm3.svg checkpoint full CLIP and projector "
                 "from synthetic SAM features=1800"
             )
-        print("+ " + " ".join(command), flush=True)
-        try:
-            result = subprocess.run(command, cwd=str(stage_dir), check=False)
-        except OSError as exc:
-            raise StageError(f"could not run Blood ({blood}): {exc}") from exc
+        with temporary_workspace() as (stage, env):
+            print(f"staging LFM3 workspace: {stage}", flush=True)
+            print("+ " + " ".join(command), flush=True)
+            try:
+                result = subprocess.run(command, cwd=stage, env=env, check=False)
+            except OSError as exc:
+                raise StageError(f"could not run Blood ({blood}): {exc}") from exc
         if result.returncode != 0:
             return result.returncode
         if not args.test:
@@ -273,9 +296,6 @@ def main(argv: list[str] | None = None) -> int:
     except StageError as exc:
         print(f"build_lfm3: {exc}", file=sys.stderr)
         return 1
-    finally:
-        if stage_dir is not None:
-            shutil.rmtree(stage_dir, ignore_errors=True)
 
 
 def _on_sigterm(signum: int, frame: object) -> None:

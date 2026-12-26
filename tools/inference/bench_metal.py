@@ -127,9 +127,7 @@ def build_main(argv: list[str]) -> None:
         p.error("output already exists")
     build = run_path(str(Path(__file__).resolve().parents[1] / "build/build_lfm3.py"))
 
-    with tempfile.TemporaryDirectory(prefix="tb-profile-") as work:
-        root = Path(work)
-        build["stage_workspace"](root)
+    with build["temporary_workspace"]("tb-profile-") as (root, env):
         patch(root / "metal/shim/metal_shim.m")
         subprocess.run(
             [
@@ -141,6 +139,7 @@ def build_main(argv: list[str]) -> None:
                 args.output.resolve(),
             ],
             cwd=root,
+            env=env,
             check=True,
         )
 

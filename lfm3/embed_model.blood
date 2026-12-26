@@ -314,7 +314,8 @@ kernel void emb_rope(
 }
 
 // Bidirectional GQA attention with online softmax in FP32, isolated per sequence.
-// Grid: (Hq, n, 1), threadgroup: (hd, 1, 1) with hd <= 128.
+// One threadgroup per query head and row. The 64-wide fast path uses
+// two columns per SIMD lane. Other geometries keep one thread per column.
 // cfg = [n, Hq, Hkv, hd]
 kernel void emb_attn(
     device const float *q [[buffer(0)]],
@@ -325,7 +326,8 @@ kernel void emb_attn(
     device bfloat *out [[buffer(5)]],
     constant uint *cfg [[buffer(6)]],
     uint2 tgid [[threadgroup_position_in_grid]],
-    uint2 tid2 [[thread_position_in_threadgroup]]
+    uint2 tid2 [[thread_position_in_threadgroup]],
+    uint2 tgs [[threads_per_threadgroup]]
 ) {
     uint tid = tid2.x;
     uint h = tgid.x;
@@ -338,7 +340,36 @@ kernel void emb_attn(
     uint groups = hq / hkv;
     uint kvh = h / groups;
     float scale = rsqrt(float(hd));
-    float q_val = q[(ulong(row) * hq + h) * hd + tid];
+    ulong col = (ulong(row) * hq + h) * hd + tid;
+    float q_val = q[col];
+    if (hd == 64u && tgs.x == 32u) {
+        float q_hi = q[col + 32u];
+        float m = -INFINITY;
+        float l = 0.0f;
+        float2 acc = 0.0f;
+        for (uint t = lo; t < hi; t++) {
+            ulong ix = (ulong(t) * hkv + kvh) * hd + tid;
+            // Same reduction tree as red[] below: +32 locally, then
+            // +16, +8, +4, +2, +1 within one SIMD group, in that order.
+            // Round each FP32 product before adding, as in the original
+            // threadgroup stores. FMA contraction can change the BF16 result.
+            volatile float lo_prod = q_val * k[ix];
+            volatile float hi_prod = q_hi * k[ix + 32u];
+            float dot = lo_prod + hi_prod;
+            for (ushort s = 16; s > 0; s >>= 1)
+                dot += simd_shuffle_xor(dot, s);
+            float score = simd_shuffle(dot, ushort(0)) * scale;
+            float m_new = max(m, score);
+            float alpha = (l == 0.0f) ? 0.0f : exp(m - m_new);
+            float p = exp(score - m_new);
+            l = l * alpha + p;
+            acc = acc * alpha + p * float2(v[ix], v[ix + 32u]);
+            m = m_new;
+        }
+        out[col] = bfloat((l > 0.0f) ? (acc.x / l) : 0.0f);
+        out[col + 32u] = bfloat((l > 0.0f) ? (acc.y / l) : 0.0f);
+        return;
+    }
     threadgroup float red[128];
     float m = -INFINITY;
     float l = 0.0f;
@@ -362,7 +393,7 @@ kernel void emb_attn(
         m = m_new;
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    out[(ulong(row) * hq + h) * hd + tid] = bfloat((l > 0.0f) ? (acc / l) : 0.0f);
+    out[col] = bfloat((l > 0.0f) ? (acc / l) : 0.0f);
 }
 
 kernel void emb_silu_mul(
@@ -568,7 +599,14 @@ pub fn embed_is_dir(dir: str) -> bool needs { std.sys.Fs } {
     false
 }
 
-priv fn emb_pipe(dev: metal.Device, lib: metal.Library, name: str) -> metal.Pipeline needs { metal.MetalSys } fails { metal.Error } {
+fn emb_library(dev: metal.Device) -> metal.Library needs { metal.MetalSys } fails { metal.Error } {
+    let opts = metal.CompileOptions.new()
+    defer opts.close()
+    opts.set_fast_math(false)
+    dev.new_library_with_options(EMB_MSL, opts)?
+}
+
+fn emb_pipe(dev: metal.Device, lib: metal.Library, name: str) -> metal.Pipeline needs { metal.MetalSys } fails { metal.Error } {
     let f = lib.new_function(name)?
     defer f.close()
     dev.new_pipeline(f)?
@@ -767,10 +805,7 @@ pub fn EmbedModel.load(dev: metal.Device, dir: str) -> EmbedModel needs { std.sy
     }
     let ff = w1_shape[0]
 
-    let opts = metal.CompileOptions.new()
-    defer opts.close()
-    opts.set_fast_math(false)
-    let lib = dev.new_library_with_options(EMB_MSL, opts)?
+    let lib = emb_library(dev)?
     defer lib.close()
     let gather_pipe = emb_pipe(dev, lib, "emb_gather")?; errdefer gather_pipe.close()
     let rms_pipe = emb_pipe(dev, lib, "emb_rmsnorm")?; errdefer rms_pipe.close()
@@ -949,6 +984,10 @@ pub fn emb_unit_f64(vec: [f32]) -> Vec<f64> fails { metal.Error } {
     out
 }
 
+fn emb_attention_threads(hd: u64, simd_width: u64) -> u64 {
+    if hd == 64 && simd_width == 32 { 32 } else { hd }
+}
+
 /// Encode a batch of token-ID sequences in ONE GPU command buffer.
 /// Each sequence attends and convolves strictly within its own [start, end) span.
 pub fn EmbedModel.encode_batch(mut m: EmbedModel, batch: [Vec<u32>]) -> Vec<Vec<f64>> needs { metal.MetalSys } fails { metal.Error } {
@@ -980,6 +1019,7 @@ pub fn EmbedModel.encode_batch(mut m: EmbedModel, batch: [Vec<u32>]) -> Vec<Vec<
     let hd = m.head_dim
     let q_dim = hq * hd
     let kv_dim = hkv * hd
+    let attn_threads = emb_attention_threads(hd, m.attn_pipe.thread_execution_width())
 
     let need_alloc = match m.scratch {
         .Some(sc) => sc.cap_n < total_n || sc.cap_seqs < num_seqs,
@@ -1085,7 +1125,7 @@ pub fn EmbedModel.encode_batch(mut m: EmbedModel, batch: [Vec<u32>]) -> Vec<Vec<
                     enc.set_buffer(4, sc.end_buf, 0)?
                     enc.set_buffer(5, sc.attn_buf, 0)?
                     enc.set_u32s(6u64, acfg)?
-                    enc.dispatch(hq, total_n, 1u64, hd, 1u64, 1u64)?
+                    enc.dispatch(hq, total_n, 1u64, attn_threads, 1u64, 1u64)?
                     enc.memory_barrier(.Buffers)?
                     emb_gemm(m, enc, sc.attn_buf, op, sc.x_buf, total_n, q_dim, d, 1u32)?
                 }

@@ -145,3 +145,7 @@ python3 -B tools/bench_media_generation.py image --model "$IMAGE" --aux "$AUX" \
 ```
 
 Conserver localement les répertoires d’images. Le banc ne publie que des nombres et des empreintes. L’option `--cancel` exerce une interruption et une nouvelle génération sur le premier passage de chaque variante.
+
+## Attention LFM2.5 sur une largeur SIMD
+
+Sur un M5, exécuter `TB_EMBED_METAL=1 BLOOD_NO_VERDICT_CACHE=1 python3 -B tools/build_lfm3.py --test`. Le test compare la sortie BF16 complète du chemin historique et de la nouvelle voie pour trois séquences contiguës, de 1, 31 et 295 lignes. Pour reproduire le gain, reprendre la première invocation de la section vecteurs avec cinq paires et `--variant prior "$OLD" --variant cand "$NEW"` au lieu des deux bras initiaux. Pour N16, OLD est le moteur empaqueté de `a788215`, NEW celui du changement de N16. Les fichiers de mesure contiennent les SHA des exécutables. Vérifier également l’identité des empreintes de vecteur par cas. `CBMC=cbmc sh tools/verify_embed_attention.sh` contrôle les indices du noyau à partir des expressions Metal.

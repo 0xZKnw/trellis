@@ -48,6 +48,7 @@ pub struct HfDownloadState {
     pub revision: str = ""
     pub folder: str = ""
     pub stage: str = ""
+    pub stage_fd: i32 = -1i32
     pub target: str = ""
     pub api_path: str = ""
     pub files: Vec<str> = []
@@ -292,38 +293,60 @@ priv fn mac_hf_verify_file(path: str, expected_size: u64, expected_sha: str) -> 
     sz > 0u64
 }
 
-priv fn mac_hf_cleanup(mut s: App) needs { MacSys, std.sys.Fs } {
-    if s.hf_dl.handle != 0u32 {
-        MacSys.https_cancel(s.hf_dl.handle)
-        s.hf_dl.handle = 0u32
+priv fn mac_hf_interrupt(mut dl: HfDownloadState, pause: bool) needs { MacSys, std.sys.Fs } {
+    if dl.handle != 0u32 {
+        if pause && dl.phase == "file" { MacSys.https_pause(dl.handle) }
+        else { MacSys.https_cancel(dl.handle) }
+        dl.handle = 0u32
     }
-    if !s.hf_dl.stage.is_empty() {
-        let _ = try { std.sys.Fs.remove_tree(s.hf_dl.stage.clone())?; true } catch { std.sys.IoError { .. } => false }
+    // Metadata requests are always reissued at resume, never appended.
+    if dl.phase == "meta" && dl.api_path.starts_with("${mac_parent_dir(dl.target)}/.downloads/.query-")
+        && dl.api_path.ends_with(".json") && mac_parent_dir(dl.api_path) == "${mac_parent_dir(dl.target)}/.downloads" {
+        let _ = try { std.sys.Fs.remove(dl.api_path)? } catch { std.sys.IoError { .. } => () }
     }
+}
+
+priv fn mac_hf_cleanup(mut s: App) -> bool needs { MacSys, std.sys.Fs } {
+    mac_hf_interrupt(mut s.hf_dl, false)
+    let stage = s.hf_dl.stage.clone()
+    let removed = stage.is_empty()
+    if !stage.is_empty() {
+        let managed = mac_parent_dir(s.hf_dl.target)
+        let id = hub_id(s.hf_dl.repo, s.hf_dl.revision, s.hf_dl.variant)
+        if s.hf_dl.stage_fd < 0i32 { s.hf_dl.stage_fd = hub_stage_lock(stage) }
+        if hub_stage_current(s.hf_dl) && stage == "$managed/.downloads/$id" && hub_stage_matches(stage, id, s.hf_dl.files.view_of()) {
+            removed = storage_discard_partial(stage, managed) is .Ok(true)
+        }
+    }
+    hub_stage_unlock(mut s.hf_dl)
     s.hf_dl = HfDownloadState {}
+    removed
 }
 
 fn mac_hf_pause(mut s: App) needs { MacSys, std.sys.Fs } {
     if !s.hf_dl.active { return }
-    if s.hf_dl.handle != 0u32 {
-        MacSys.https_pause(s.hf_dl.handle)
-        s.hf_dl.handle = 0u32
-    }
+    mac_hf_interrupt(mut s.hf_dl, true)
     s.hf_dl.active = false
     s.hf_dl.paused = true
-    let _ = mac_hf_write_manifest(s)
+    hub_stage_unlock(mut s.hf_dl)
     s.hub.initialized = false
     s.hf_download_status = tr(s, "Téléchargement en pause (partiels conservés).", "Download paused (partial bytes kept).")
 }
 
 fn mac_hf_cancel(mut s: App) needs { MacSys, std.sys.Fs } {
     if !s.hf_dl.active && !s.hf_dl.paused { return }
-    mac_hf_cleanup(mut s)
+    let removed = mac_hf_cleanup(mut s)
     s.hub.initialized = false
-    s.hf_download_status = tr(s, "Téléchargement annulé (partiels supprimés).", "Download cancelled (partial files removed).")
+    s.hf_download_status = if removed { tr(s, "Téléchargement annulé (partiels supprimés).", "Download cancelled (partial files removed).") }
+        else { tr(s, "Téléchargement annulé. Dossier occupé ou modifié, fichiers conservés.", "Download cancelled. Folder busy or changed, files retained.") }
 }
 
 priv fn mac_hf_start_next_file(mut s: App) -> bool needs { MacSys, std.sys.Fs, std.sys.Env } {
+    if !hub_stage_current(s.hf_dl) {
+        mac_hf_pause(mut s)
+        s.hf_download_status = tr(s, "Dossier de téléchargement modifié.", "Download folder changed.")
+        return false
+    }
     while s.hf_dl.index < s.hf_dl.files.len() {
         let rel = s.hf_dl.files[s.hf_dl.index].clone()
         let dst = "${s.hf_dl.stage}/$rel"
@@ -363,8 +386,7 @@ priv fn mac_hf_start_next_file(mut s: App) -> bool needs { MacSys, std.sys.Fs, s
         s.hf_dl.handle = h
         s.hf_dl.received = offset
         s.hf_dl.expected = exp_sz
-        let _ = mac_hf_write_manifest(s)
-    s.hub.initialized = false
+        s.hub.initialized = false
         s.hf_download_status = mac_hf_progress_status(s)
         return false
     }
@@ -428,7 +450,10 @@ priv fn hub_resume(mut s: App, id: str) -> bool needs { MacSys, std.sys.Fs, std.
 
 priv fn hub_stage_matches(stage: str, id: str, files: [str]) -> bool needs { std.sys.Fs } {
     let .Some(job) = hub_read_job(stage.clone()) else { return false }
-    if job.id != id { return false }
+    if job.id != id || job.files.len() != files.len() { return false }
+    let expected = std.Map.new<str, bool>()
+    for file in files { expected.insert(file.clone(), true) }
+    for file in job.files { if !expected.contains(file) { return false } }
     let entries = try { std.sys.Fs.list(stage.clone())? } catch { std.sys.IoError { .. } => return false }
     for e in entries {
         let name = e.name.clone()
@@ -440,9 +465,16 @@ priv fn hub_stage_matches(stage: str, id: str, files: [str]) -> bool needs { std
             let duplicate = try { std.sys.Fs.exists("$stage/$base")? } catch { std.sys.IoError { .. } => true }
             if duplicate { return false }
         }
-        let expected = false
-        for file in files { if file == base { expected = true; break } }
-        if !expected { return false }
+        if !expected.contains(base) { return false }
+    }
+    true
+}
+
+priv fn hub_stage_complete(dl: HfDownloadState) -> bool needs { std.sys.Fs } {
+    if dl.index != dl.files.len() || dl.files.len() != dl.file_sizes.len() { return false }
+    if !hub_stage_current(dl) || !hub_stage_matches(dl.stage, hub_id(dl.repo, dl.revision, dl.variant), dl.files.view_of()) { return false }
+    for i in 0..dl.files.len() {
+        if dl.file_sizes[i] == 0u64 || mac_hf_file_part_size("${dl.stage}/${dl.files[i]}") != dl.file_sizes[i] { return false }
     }
     true
 }
@@ -457,6 +489,9 @@ priv fn hub_plan(mut s: App, doc: std.json.Value) -> str needs { MacSys, std.sys
     for v in variants {
         if v.id != s.hf_dl.variant { continue }
         for f in v.files {
+            if f.size == 0u64 {
+                return tr(s, "Taille non vérifiée : ${f.source}", "Unverified file size: ${f.source}")
+            }
             if f.size > MAC_HF_FILE_MAX {
                 return tr(s, "Fichier trop volumineux : ${f.source}", "File too large: ${f.source}")
             }
@@ -475,11 +510,14 @@ priv fn hub_plan(mut s: App, doc: std.json.Value) -> str needs { MacSys, std.sys
     let id = hub_id(s.hf_dl.repo, commit, s.hf_dl.variant)
     let stage = "${mac_parent_dir(s.hf_dl.api_path.clone())}/$id"
     let exists = try { std.sys.Fs.exists(stage.clone())? } catch { std.sys.IoError { .. } => true }
-    if exists && !hub_stage_matches(stage, id, s.hf_dl.files.view_of()) {
-        return tr(s, "Le dossier de reprise est incohérent. Vérifiez-le dans Stockage.", "Inconsistent resume folder. Check it in Storage.")
-    }
     let ok = try { std.sys.Fs.make_dir_all(stage.clone())?; true } catch { std.sys.IoError { .. } => false }
     if !ok || !storage_is_dir(stage.clone()) { return tr(s, "Création du dossier impossible.", "Could not create download directory.") }
+    s.hf_dl.stage_fd = hub_stage_lock(stage)
+    if s.hf_dl.stage_fd < 0i32 { return tr(s, "Dossier de téléchargement occupé ou inaccessible.", "Download folder busy or inaccessible.") }
+    if exists && !hub_stage_matches(stage, id, s.hf_dl.files.view_of()) {
+        hub_stage_unlock(mut s.hf_dl)
+        return tr(s, "Le dossier de reprise est incohérent. Vérifiez-le dans Stockage.", "Inconsistent resume folder. Check it in Storage.")
+    }
     s.hf_dl.stage = stage.clone()
     if !mac_hf_write_manifest(s) {
         return tr(s, "Enregistrement de la reprise impossible.", "Could not save the resume manifest.")
@@ -490,7 +528,7 @@ priv fn hub_plan(mut s: App, doc: std.json.Value) -> str needs { MacSys, std.sys
     }
     let need = hub_required(s.hf_dl.total_bytes, retained)
     let free = MacSys.disk_free_bytes(stage)
-    if free > 0u64 && free < need {
+    if free < need {
         let need_s = mac_format_bytes(need)
         let free_s = mac_format_bytes(free)
         return tr(s, "Espace disque insuffisant ($free_s libre, $need_s requis).", "Insufficient disk space ($free_s free, $need_s required).")
@@ -504,7 +542,7 @@ priv fn hub_finalize(mut s: App) needs { MacSys, std.sys.Fs, std.sys.Env } {
     let folder = s.hf_dl.folder.clone()
     let count = s.hf_dl.files.len()
     let renamed = try {
-        if std.sys.Fs.exists(target.clone())? { false }
+        if std.sys.Fs.exists(target.clone())? || !hub_stage_complete(s.hf_dl) { false }
         else { std.sys.Fs.rename(stage.clone(), target.clone())?; true }
     } catch { std.sys.IoError { .. } => false }
     if !renamed {
@@ -518,6 +556,7 @@ priv fn hub_finalize(mut s: App) needs { MacSys, std.sys.Fs, std.sys.Env } {
         .Ok(entry) => {
             s.hub.installed = entry
             let _ = try { std.sys.Fs.remove("$target/.hf-state.json")? } catch { std.sys.IoError { .. } => () }
+            hub_stage_unlock(mut s.hf_dl)
             s.hf_dl = HfDownloadState {}
             discover(mut s, home)
             registry_refresh_app(mut s)
@@ -525,6 +564,7 @@ priv fn hub_finalize(mut s: App) needs { MacSys, std.sys.Fs, std.sys.Env } {
         }
         .Err(reason) => {
             let restored = try { std.sys.Fs.rename(target.clone(), stage.clone())?; true } catch { std.sys.IoError { .. } => false }
+            hub_stage_unlock(mut s.hf_dl)
             if restored { mac_hf_pause(mut s) } else { s.hf_dl = HfDownloadState {} }
             s.hf_download_status = tr(s, "Enregistrement impossible. $reason", "Registration failed. $reason")
         }
@@ -560,9 +600,10 @@ fn mac_hf_poll(mut s: App) needs { MacSys, std.sys.Fs, std.sys.Env } {
         }
     } else {
         let rel = s.hf_dl.files[s.hf_dl.index].clone()
-        if code != 200i32 && code != 206i32 {
+        if (code != 200i32 && code != 206i32) || !hub_stage_current(s.hf_dl) {
             mac_hf_pause(mut s)
-            s.hf_download_status = hub_network_error(s, code)
+            s.hf_download_status = if code == 200i32 || code == 206i32 { tr(s, "Dossier de téléchargement modifié.", "Download folder changed.") }
+                else { hub_network_error(s, code) }
             return
         }
         let path = "${s.hf_dl.stage}/$rel"

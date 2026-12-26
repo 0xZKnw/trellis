@@ -78,7 +78,8 @@ priv fn hub_retained(stage: str, name: str, expected: u64) -> u64 needs { std.sy
 // A resume always re-fetches the pinned metadata, including the LFS digests.
 priv fn hub_read_job(stage: str) -> Option<HubJob> needs { std.sys.Fs } {
     if !storage_is_dir(stage.clone()) { return .None }
-    let .Some(raw) = mac_read_bounded_str("$stage/.hf-state.json", MAC_HF_API_MAX) else { return .None }
+    let raw = try { std.sys.Fs.read_regular_bounded_nofollow("$stage/.hf-state.json", MAC_HF_API_MAX)? }
+        catch { std.sys.IoError { .. } => return .None }
     let doc = try { std.json.decode_value_bytes(raw, 16)? } catch { std.json.Bad { .. } => return .None }
     let repo = wire_text(doc, "repo")
     let commit = std.text.lower(wire_text(doc, "revision"))
@@ -91,17 +92,47 @@ priv fn hub_read_job(stage: str) -> Option<HubJob> needs { std.sys.Fs } {
         name: hub_download_name(repo, variant),
         repo, commit, variant,
     }
-    let names = Vec.new<str>()
+    let names = std.Map.new<str, bool>()
     for i in 0..files.len() {
         let .Some(f) = files.at_view(i) else { return .None }
         let name = wire_text(f.to_owned(), "path")
         let bytes = wire_u64_opt(f.to_owned(), "size") ?? 0u64
         if !mac_hf_filename_allowed(name) || name.contains("/") || bytes > MAC_HF_FILE_MAX || names.contains(name) { return .None }
-        names.push(name.clone())
+        names.insert(name.clone(), true)
+        job.files.push(name.clone())
         job.total = std.u64.saturating_add(job.total, bytes)
         job.retained = std.u64.saturating_add(job.retained, hub_retained(stage, name, bytes))
     }
     .Some(job)
+}
+
+// One owner per staging directory across the GUI and CLI, including the
+// gaps between transfers. A crash closes the descriptor automatically.
+priv fn hub_stage_lock(path: str) -> i32 needs { std.sys.Fs } {
+    let fd = try { std.sys.Fs.open(path, .ReadNonBlockNoFollow)? } catch { std.sys.IoError { .. } => return -1i32 }
+    let locked = try {
+        std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+        let st = std.sys.Fs.stat_fd(fd)?
+        st.kind is .Dir && st.file_id().is_some() && st.file_id() == std.sys.Fs.lstat(path)?.file_id()
+    } catch { std.sys.IoError { .. } => false }
+    if !locked { std.sys.Fs.close_quiet(move fd); return -1i32 }
+    std.os.into_raw(move fd)
+}
+
+priv fn hub_stage_unlock(mut dl: HfDownloadState) needs { std.sys.Fs } {
+    if dl.stage_fd < 0i32 { return }
+    std.sys.Fs.close_quiet(std.os.from_raw(dl.stage_fd))
+    dl.stage_fd = -1i32
+}
+
+priv fn hub_stage_current(dl: HfDownloadState) -> bool needs { std.sys.Fs } {
+    if dl.stage_fd < 0i32 { return false }
+    let fd = std.os.from_raw(dl.stage_fd)
+    defer { let _ = std.os.into_raw(move fd) }
+    try {
+        let opened = std.sys.Fs.stat_fd(fd)?.file_id()
+        opened.is_some() && opened == std.sys.Fs.lstat(dl.stage)?.file_id()
+    } catch { std.sys.IoError { .. } => false }
 }
 
 priv fn hub_jobs(managed: str) -> Vec<HubJob> needs { std.sys.Fs } {
@@ -123,6 +154,9 @@ priv fn hub_migrate_jobs(managed: str) needs { std.sys.Fs } {
     for e in entries {
         if !e.name.ends_with(".part") { continue }
         let stage = "$managed/${e.name}"
+        let fd = hub_stage_lock(stage)
+        if fd < 0i32 { continue }
+        defer std.sys.Fs.close_quiet(std.os.from_raw(fd))
         let .Some(job) = hub_read_job(stage.clone()) else { continue }
         if "${job.name}.part" != e.name || !job.variant.is_empty() { continue }
         let dir = "$managed/.downloads"
@@ -147,6 +181,10 @@ priv fn hub_discard(mut s: App, id: str) -> bool needs { std.sys.Fs, std.sys.Env
     for job in hub_jobs(managed.clone()) {
         if id != job.id { continue }
         let stage = "$managed/.downloads/$id"
+        let fd = hub_stage_lock(stage)
+        if fd < 0i32 { return false }
+        defer std.sys.Fs.close_quiet(std.os.from_raw(fd))
+        if !hub_stage_matches(stage, id, job.files.view_of()) { return false }
         if storage_discard_partial(stage.clone(), managed.clone()) is .Ok(true) {
             if s.hf_dl.stage == stage { s.hf_dl = HfDownloadState {} }
             hub_refresh_jobs(mut s)

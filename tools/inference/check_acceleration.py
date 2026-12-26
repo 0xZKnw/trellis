@@ -14,7 +14,9 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
+import compact_head
 from bench_trellis import Case
+from models import qualify_bridge as qb
 
 ROOT = Path(__file__).resolve().parents[2]
 BINARY = ROOT / "desktop/dist/Trellis Blood.app/Contents/MacOS/lfm3_blood"
@@ -29,12 +31,11 @@ def timeout(*_: object) -> None:
 def bridge(binary: Path, model: Path, *options: str) -> Iterator[subprocess.Popen[str]]:
     args = [str(binary), "bridge", str(model), "--context-length", "2048", *options]
     with tempfile.TemporaryDirectory(prefix="trellis-bridge-") as home:
-        env = dict(os.environ, HOME=home, MLXL3_HOME=home + "/settings")
-        draft_root = Path("Library/Application Support/io.mlxl3.desktop/Drafts")
-        if (Path.home() / draft_root).is_dir():
-            link = Path(home) / draft_root
-            link.parent.mkdir(parents=True)
-            link.symlink_to(Path.home() / draft_root)
+        env = qb.isolated_environment(Path(home))
+        compact_head.isolate(env)
+        for key in ("MLXL3_NEMO_MTP_COUPLED", "TRELLIS_BLOOD_NO_MPP"):
+            if key in os.environ:
+                env[key] = os.environ[key]
         with subprocess.Popen(
             args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env
         ) as process:

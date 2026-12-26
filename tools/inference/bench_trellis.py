@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import compact_head
 import qualify_stock as qs
 from models import qualify_bridge as qb
 
@@ -329,14 +330,13 @@ def launch(
             argv += ["--dflash2", str(cfg.draft), "--draft-width", str(arm.width)]
         elif arm.width:
             argv += ["--mtp", "--mtp-depth", str(arm.width)]
-    if cfg.family == "qwen4_moe" and arm.width:
-        sub = Path(
-            "Library/Application Support/io.mlxl3.desktop/Drafts/qwen4-mtp-q4-v1"
-        )
-        if (Path.home() / sub).is_dir():
-            target = Path(env["HOME"]) / sub
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.symlink_to(Path.home() / sub, target_is_directory=True)
+    # The Rust LFM3 setup already points Models and Drafts into this run
+    # and makes only the user's explicit DFlash weights discoverable.
+    if not (arm.rust and draft):
+        drafts = compact_head.isolate(env)
+        head = getattr(cfg, "compact_head", None)
+        if head is not None:
+            head.stage(drafts)
     return argv, env
 
 
@@ -402,6 +402,10 @@ def block(cfg: argparse.Namespace, arm: Arm, pair: int, pos: int, f: Any) -> Non
                 "load_read_mib": round(mem["read"] / MIB, 2),
                 "backend": ready.get("backend"),
             }
+            if cfg.family == "qwen4_moe":
+                # Record the staged input, not a claim that the engine accepted it.
+                head = getattr(cfg, "compact_head", None)
+                common["compact_head"] = head.identity() if head else "cold"
             trials = [("warmup", Case("warmup", 0, 8, 0))]
             if cfg.cold:
                 trials.insert(0, ("cold", cfg.case[0]))
@@ -479,6 +483,10 @@ def main() -> None:
     )
     p.add_argument("--draft", type=Path)
     p.add_argument(
+        "--compact-head", type=Path, metavar="KEY_DIRECTORY",
+        help="stage one Qwen4 SHA-256 directory in each fresh profile (default: empty)",
+    )
+    p.add_argument(
         "--case", type=Case.parse, action="append", required=True, help="text:450:128:0"
     )
     p.add_argument("--context-length", type=int, default=2048)
@@ -520,6 +528,13 @@ def main() -> None:
             p.error("invalid label or width")
         if a.rust and cfg.family == "lfm3" and a.width not in (0, 3):
             p.error("stock DFlash2 uses the configured default mode only")
+    if cfg.compact_head is not None:
+        if cfg.family != "qwen4_moe" or not any(a.width for a in arms):
+            p.error("--compact-head requires a Qwen4 MTP variant")
+        try:
+            cfg.compact_head = compact_head.CompactHead.parse(cfg.compact_head)
+        except (OSError, ValueError) as exc:
+            p.error(f"invalid --compact-head: {exc}")
     fd = qb.acquire_shared_lock(cfg.lock, timeout=30)
     try:
         with cfg.output.open("x", encoding="utf-8") as f:

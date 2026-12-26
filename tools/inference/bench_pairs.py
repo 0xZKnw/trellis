@@ -66,6 +66,7 @@ def paired(a: Row, b: Row) -> tuple[bool, bool]:
     )
     comparable &= a["cached"] == 0 and a["evaluated"] == a["in"]
     comparable &= a.get("power_source") == b.get("power_source")
+    comparable &= a.get("compact_head") == b.get("compact_head")
     exact = all(
         bool(a[k]) and a[k] == b[k] for k in ("token_hash", "answer_sha", "stream_sha")
     )
@@ -107,6 +108,9 @@ def summarize(rows: list[Row], a: str, b: str, phase: str = "warm") -> list[Row]
         for sample in arms.values():
             if len({(x["binary"], x["width"]) for x in sample.values()}) != 1:
                 raise ValueError("mixed binary or width within an arm")
+            first = next(iter(sample.values())).get("compact_head")
+            if any(row.get("compact_head") != first for row in sample.values()):
+                raise ValueError("mixed compact heads within an arm")
         pairs = [(arms[a][i], arms[b][i]) for i in sorted(arms[a])]
         matches = [paired(x, y) for x, y in pairs]
         n = len(matches)
@@ -118,6 +122,8 @@ def summarize(rows: list[Row], a: str, b: str, phase: str = "warm") -> list[Row]
             "a": a,
             "b": b,
         }
+        if any("compact_head" in row for row in pairs[0]):
+            group["compact_heads"] = [row.get("compact_head") for row in pairs[0]]
         for k in METRICS:
             if any(row.get(k) is None for pair in pairs for row in pair):
                 continue

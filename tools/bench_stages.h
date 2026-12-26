@@ -89,10 +89,9 @@ static void tb_commit(id<MTLCommandBuffer> cmd) {
 }
 
 // Preserve bindings when splitting a compute encoder into timestamped passes.
-@interface TBEncoder : NSObject {
+@interface TBEncoder : BMEncoderScope {
 @public
     id<MTLCommandBuffer> command;
-    id<MTLComputeCommandEncoder> live;
     TBTiming *timer;
     id<MTLBuffer> slots[31];
     NSData *bytes[31];
@@ -159,18 +158,19 @@ static void tb_commit(id<MTLCommandBuffer> cmd) {
         [live endEncoding];
         live = nil;
         [self start];
-        for (id<MTLHeap> h in heaps) [live useHeap:h];
-        for (id<MTLResource> r in uses) [live useResource:r usage:(MTLResourceUsage)[uses objectForKey:r].unsignedIntegerValue];
+        id<MTLComputeCommandEncoder> pass = live;
+        for (id<MTLHeap> h in heaps) [pass useHeap:h];
+        for (id<MTLResource> r in uses) [pass useResource:r usage:(MTLResourceUsage)[uses objectForKey:r].unsignedIntegerValue];
         for (NSUInteger i = 0; i < 31; ++i) {
-            if (bytes[i]) [live setBytes:bytes[i].bytes length:bytes[i].length atIndex:i];
-            else if (slots[i]) [live setBuffer:slots[i] offset:offsets[i] atIndex:i];
+            if (bytes[i]) [pass setBytes:bytes[i].bytes length:bytes[i].length atIndex:i];
+            else if (slots[i]) [pass setBuffer:slots[i] offset:offsets[i] atIndex:i];
         }
         for (NSUInteger i = 0; i < 16; ++i) {
-            if (samplers[i]) [live setSamplerState:samplers[i] atIndex:i];
+            if (samplers[i]) [pass setSamplerState:samplers[i] atIndex:i];
         }
         for (NSUInteger i = 0; i < 32; ++i) {
-            if (textures[i]) [live setTexture:textures[i] atIndex:i];
-            if (shared[i]) [live setThreadgroupMemoryLength:shared[i] atIndex:i];
+            if (textures[i]) [pass setTexture:textures[i] atIndex:i];
+            if (shared[i]) [pass setThreadgroupMemoryLength:shared[i] atIndex:i];
         }
     }
     name = objc_getAssociatedObject(p, &tb_name) ?: p.label ?: @"unknown";
@@ -186,4 +186,3 @@ static void tb_commit(id<MTLCommandBuffer> cmd) {
 @end
 
 static TBEncoder *tb_enc(uint64_t u) { return (__bridge TBEncoder *)(void *)(uintptr_t)u; }
-static id<MTLComputeCommandEncoder> tb_live(uint64_t u) { return u ? tb_enc(u)->live : nil; }

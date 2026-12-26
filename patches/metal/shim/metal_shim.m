@@ -42,6 +42,36 @@ static uint64_t bm_keep(id obj) {
     return (uint64_t)(uintptr_t)(__bridge_retained void *)obj;
 }
 
+// A Blood defer can release an encoder before end() when a binding,
+// pipeline or kernel check fails. Metal requires endEncoding even for an
+// abandoned, uncommitted command buffer. The opaque handle owns the live
+// encoder until either explicit end() or release, whichever happens first.
+@interface BMEncoderScope : NSObject {
+@public
+    id live;
+}
+@end
+
+@implementation BMEncoderScope
+- (void)dealloc {
+    if (live) [live endEncoding];
+}
+@end
+
+static uint64_t bm_keep_encoder(id<MTLCommandEncoder> encoder) {
+    BMEncoderScope *scope = [BMEncoderScope new];
+    scope->live = encoder;
+    return bm_keep(scope);
+}
+
+static inline BMEncoderScope *bm_scope(uint64_t handle) {
+    return (__bridge BMEncoderScope *)(void *)(uintptr_t)handle;
+}
+
+static inline id bm_live(uint64_t handle) {
+    return handle ? bm_scope(handle)->live : nil;
+}
+
 static size_t bm_copy_out(const char *src, uint8_t *buf, size_t len) {
     if (src == NULL) return 0;
     size_t n = strlen(src);
@@ -1197,7 +1227,7 @@ int32_t bm_cb_new_blit_encoder(uint64_t cb, uint64_t *out_blit) {
             bm_set_error("blitCommandEncoder failed");
             return BM_ERR_API;
         }
-        *out_blit = bm_keep(blit);
+        *out_blit = bm_keep_encoder(blit);
     }
     return BM_OK;
 }
@@ -1219,14 +1249,14 @@ int32_t bm_cb_new_compute_encoder(uint64_t cb, uint64_t *out_encoder) {
             bm_set_error("computeCommandEncoder failed");
             return BM_ERR_API;
         }
-        *out_encoder = bm_keep(enc);
+        *out_encoder = bm_keep_encoder(enc);
     }
     return BM_OK;
 }
 
 int32_t bm_encoder_set_pipeline(uint64_t encoder, uint64_t pipeline) {
     @autoreleasepool {
-        id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)(void *)(uintptr_t)encoder;
+        id<MTLComputeCommandEncoder> enc = bm_live(encoder);
         id<MTLComputePipelineState> pipe = (__bridge id<MTLComputePipelineState>)(void *)(uintptr_t)pipeline;
         if (enc == nil || pipe == nil) {
             bm_set_error("invalid encoder or pipeline handle");
@@ -1243,7 +1273,7 @@ int32_t bm_encoder_memory_barrier(uint64_t encoder, uint32_t scope) {
         return BM_ERR_RANGE;
     }
     @autoreleasepool {
-        id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)(void *)(uintptr_t)encoder;
+        id<MTLComputeCommandEncoder> enc = bm_live(encoder);
         if (enc == nil) {
             bm_set_error("invalid encoder handle");
             return BM_ERR_INVALID;
@@ -1260,7 +1290,7 @@ int32_t bm_encoder_memory_barrier(uint64_t encoder, uint32_t scope) {
 
 int32_t bm_encoder_set_buffer(uint64_t encoder, uint64_t index, uint64_t buffer, uint64_t offset) {
     @autoreleasepool {
-        id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)(void *)(uintptr_t)encoder;
+        id<MTLComputeCommandEncoder> enc = bm_live(encoder);
         id<MTLBuffer> buf = (__bridge id<MTLBuffer>)(void *)(uintptr_t)buffer;
         if (enc == nil || buf == nil) {
             bm_set_error("invalid encoder or buffer handle");
@@ -1289,7 +1319,11 @@ int32_t bm_encoder_set_buffers(uint64_t encoder, uint64_t first, const uint64_t 
         return BM_ERR_INVALID;
     }
     @autoreleasepool {
-        id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)(void *)(uintptr_t)encoder;
+        id<MTLComputeCommandEncoder> enc = bm_live(encoder);
+        if (enc == nil) {
+            bm_set_error("invalid encoder handle");
+            return BM_ERR_INVALID;
+        }
         // Borrow live handles for this synchronous call. Validate the entire
         // range before changing any slot, without retaining each buffer.
         __unsafe_unretained id<MTLBuffer> buffers[31];
@@ -1312,16 +1346,16 @@ int32_t bm_encoder_set_buffers(uint64_t encoder, uint64_t first, const uint64_t 
 }
 
 int32_t bm_encoder_set_bytes(uint64_t encoder, uint64_t index, const uint8_t *src, size_t len) {
-    if (src == NULL && len > 0) {
+    if (src == NULL) {
         bm_set_error("bm_encoder_set_bytes: null source");
         return BM_ERR_INVALID;
     }
-    if (len > 4096) {
-        bm_set_error("setBytes supports at most 4096 bytes");
+    if (len == 0 || len > 4096) {
+        bm_set_error("setBytes requires 1..4096 bytes");
         return BM_ERR_RANGE;
     }
     @autoreleasepool {
-        id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)(void *)(uintptr_t)encoder;
+        id<MTLComputeCommandEncoder> enc = bm_live(encoder);
         if (enc == nil) {
             bm_set_error("invalid encoder handle");
             return BM_ERR_INVALID;
@@ -1360,7 +1394,7 @@ int32_t bm_encoder_dispatch(
         return BM_ERR_RANGE;
     }
     @autoreleasepool {
-        id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)(void *)(uintptr_t)encoder;
+        id<MTLComputeCommandEncoder> enc = bm_live(encoder);
         if (enc == nil) {
             bm_set_error("invalid encoder handle");
             return BM_ERR_INVALID;
@@ -1374,12 +1408,13 @@ int32_t bm_encoder_dispatch(
 
 int32_t bm_encoder_end(uint64_t encoder) {
     @autoreleasepool {
-        id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)(void *)(uintptr_t)encoder;
+        id<MTLComputeCommandEncoder> enc = bm_live(encoder);
         if (enc == nil) {
             bm_set_error("invalid encoder handle");
             return BM_ERR_INVALID;
         }
         [enc endEncoding];
+        bm_scope(encoder)->live = nil;
     }
     return BM_OK;
 }
@@ -1633,7 +1668,7 @@ int32_t bm_texture_replace_bytes(uint64_t texture, const uint8_t *src, size_t le
             bm_set_error("texture storage is private; use a blit encoder for upload");
             return BM_ERR_API;
         }
-        if (src == NULL && len > 0) {
+        if (src == NULL) {
             bm_set_error("bm_texture_replace_bytes: null source");
             return BM_ERR_INVALID;
         }
@@ -1665,7 +1700,7 @@ int32_t bm_texture_read_bytes(uint64_t texture, uint8_t *dst, size_t len) {
             bm_set_error("texture storage is private; use a blit encoder for readback");
             return BM_ERR_API;
         }
-        if (dst == NULL && len > 0) {
+        if (dst == NULL) {
             bm_set_error("bm_texture_read_bytes: null destination");
             return BM_ERR_INVALID;
         }
@@ -1687,7 +1722,7 @@ int32_t bm_texture_read_bytes(uint64_t texture, uint8_t *dst, size_t len) {
 }
 int32_t bm_encoder_set_texture(uint64_t encoder, uint64_t index, uint64_t texture) {
     @autoreleasepool {
-        id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)(void *)(uintptr_t)encoder;
+        id<MTLComputeCommandEncoder> enc = bm_live(encoder);
         id<MTLTexture> tex = (__bridge id<MTLTexture>)(void *)(uintptr_t)texture;
         if (enc == nil || tex == nil) {
             bm_set_error("invalid encoder or texture handle");
@@ -1749,7 +1784,7 @@ int32_t bm_device_new_sampler(uint64_t device, uint32_t filter, uint32_t address
 
 int32_t bm_encoder_set_sampler(uint64_t encoder, uint64_t index, uint64_t sampler) {
     @autoreleasepool {
-        id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)(void *)(uintptr_t)encoder;
+        id<MTLComputeCommandEncoder> enc = bm_live(encoder);
         id<MTLSamplerState> s = (__bridge id<MTLSamplerState>)(void *)(uintptr_t)sampler;
         if (enc == nil || s == nil) {
             bm_set_error("invalid encoder or sampler handle");
@@ -1875,7 +1910,7 @@ int32_t bm_encoder_dispatch_threads(
         return BM_ERR_RANGE;
     }
     @autoreleasepool {
-        id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)(void *)(uintptr_t)encoder;
+        id<MTLComputeCommandEncoder> enc = bm_live(encoder);
         if (enc == nil) {
             bm_set_error("invalid encoder handle");
             return BM_ERR_INVALID;
@@ -1897,7 +1932,7 @@ int32_t bm_encoder_set_threadgroup_memory_length(uint64_t encoder, uint64_t inde
         return BM_ERR_RANGE;
     }
     @autoreleasepool {
-        id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)(void *)(uintptr_t)encoder;
+        id<MTLComputeCommandEncoder> enc = bm_live(encoder);
         if (enc == nil) {
             bm_set_error("invalid encoder handle");
             return BM_ERR_INVALID;
@@ -1913,7 +1948,7 @@ int32_t bm_encoder_use_buffer(uint64_t encoder, uint64_t buffer, uint32_t usage)
         return BM_ERR_RANGE;
     }
     @autoreleasepool {
-        id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)(void *)(uintptr_t)encoder;
+        id<MTLComputeCommandEncoder> enc = bm_live(encoder);
         id<MTLBuffer> buf = (__bridge id<MTLBuffer>)(void *)(uintptr_t)buffer;
         if (enc == nil || buf == nil) {
             bm_set_error("invalid encoder or buffer handle");
@@ -1930,7 +1965,7 @@ int32_t bm_encoder_use_texture(uint64_t encoder, uint64_t texture, uint32_t usag
         return BM_ERR_RANGE;
     }
     @autoreleasepool {
-        id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)(void *)(uintptr_t)encoder;
+        id<MTLComputeCommandEncoder> enc = bm_live(encoder);
         id<MTLTexture> tex = (__bridge id<MTLTexture>)(void *)(uintptr_t)texture;
         if (enc == nil || tex == nil) {
             bm_set_error("invalid encoder or texture handle");
@@ -1943,7 +1978,7 @@ int32_t bm_encoder_use_texture(uint64_t encoder, uint64_t texture, uint32_t usag
 
 int32_t bm_encoder_use_heap(uint64_t encoder, uint64_t heap) {
     @autoreleasepool {
-        id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)(void *)(uintptr_t)encoder;
+        id<MTLComputeCommandEncoder> enc = bm_live(encoder);
         id<MTLHeap> h = (__bridge id<MTLHeap>)(void *)(uintptr_t)heap;
         if (enc == nil || h == nil) {
             bm_set_error("invalid encoder or heap handle");
@@ -1958,7 +1993,7 @@ int32_t bm_encoder_use_heap(uint64_t encoder, uint64_t heap) {
 
 int32_t bm_blit_fill_buffer(uint64_t blit, uint64_t buffer, uint64_t offset, uint64_t length, uint8_t value) {
     @autoreleasepool {
-        id<MTLBlitCommandEncoder> enc = (__bridge id<MTLBlitCommandEncoder>)(void *)(uintptr_t)blit;
+        id<MTLBlitCommandEncoder> enc = bm_live(blit);
         id<MTLBuffer> buf = (__bridge id<MTLBuffer>)(void *)(uintptr_t)buffer;
         if (enc == nil || buf == nil) {
             bm_set_error("invalid blit encoder or buffer handle");
@@ -1977,7 +2012,7 @@ int32_t bm_blit_fill_buffer(uint64_t blit, uint64_t buffer, uint64_t offset, uin
 int32_t bm_blit_copy_buffer(
     uint64_t blit, uint64_t src, uint64_t src_offset, uint64_t dst, uint64_t dst_offset, uint64_t length) {
     @autoreleasepool {
-        id<MTLBlitCommandEncoder> enc = (__bridge id<MTLBlitCommandEncoder>)(void *)(uintptr_t)blit;
+        id<MTLBlitCommandEncoder> enc = bm_live(blit);
         id<MTLBuffer> s = (__bridge id<MTLBuffer>)(void *)(uintptr_t)src;
         id<MTLBuffer> d = (__bridge id<MTLBuffer>)(void *)(uintptr_t)dst;
         if (enc == nil || s == nil || d == nil) {
@@ -2005,7 +2040,7 @@ int32_t bm_blit_copy_buffer_to_texture(
     uint64_t blit, uint64_t buffer, uint64_t buffer_offset, uint64_t bytes_per_row, uint64_t bytes_per_image,
     uint64_t texture, uint64_t width, uint64_t height) {
     @autoreleasepool {
-        id<MTLBlitCommandEncoder> enc = (__bridge id<MTLBlitCommandEncoder>)(void *)(uintptr_t)blit;
+        id<MTLBlitCommandEncoder> enc = bm_live(blit);
         id<MTLBuffer> buf = (__bridge id<MTLBuffer>)(void *)(uintptr_t)buffer;
         id<MTLTexture> tex = (__bridge id<MTLTexture>)(void *)(uintptr_t)texture;
         if (enc == nil || buf == nil || tex == nil) {
@@ -2053,7 +2088,7 @@ int32_t bm_blit_copy_texture_to_buffer(
     uint64_t blit, uint64_t texture, uint64_t buffer, uint64_t buffer_offset, uint64_t bytes_per_row,
     uint64_t bytes_per_image, uint64_t width, uint64_t height) {
     @autoreleasepool {
-        id<MTLBlitCommandEncoder> enc = (__bridge id<MTLBlitCommandEncoder>)(void *)(uintptr_t)blit;
+        id<MTLBlitCommandEncoder> enc = bm_live(blit);
         id<MTLTexture> tex = (__bridge id<MTLTexture>)(void *)(uintptr_t)texture;
         id<MTLBuffer> buf = (__bridge id<MTLBuffer>)(void *)(uintptr_t)buffer;
         if (enc == nil || buf == nil || tex == nil) {
@@ -2099,12 +2134,13 @@ int32_t bm_blit_copy_texture_to_buffer(
 
 int32_t bm_blit_end(uint64_t blit) {
     @autoreleasepool {
-        id<MTLBlitCommandEncoder> enc = (__bridge id<MTLBlitCommandEncoder>)(void *)(uintptr_t)blit;
+        id<MTLBlitCommandEncoder> enc = bm_live(blit);
         if (enc == nil) {
             bm_set_error("invalid blit encoder handle");
             return BM_ERR_INVALID;
         }
         [enc endEncoding];
+        bm_scope(blit)->live = nil;
     }
     return BM_OK;
 }
@@ -2260,7 +2296,7 @@ int32_t bm_argument_encoder_set_sampler(uint64_t encoder, uint64_t index, uint64
 
 int32_t bm_encoder_set_argument_buffer(uint64_t encoder, uint64_t buffer, uint64_t offset, uint64_t index) {
     @autoreleasepool {
-        id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)(void *)(uintptr_t)encoder;
+        id<MTLComputeCommandEncoder> enc = bm_live(encoder);
         id<MTLBuffer> buf = (__bridge id<MTLBuffer>)(void *)(uintptr_t)buffer;
         if (enc == nil || buf == nil) {
             bm_set_error("invalid encoder or argument buffer handle");
@@ -2502,7 +2538,7 @@ int32_t bm_cb_set_label(uint64_t cb, const uint8_t *label, size_t len) {
 
 int32_t bm_encoder_set_label(uint64_t encoder, const uint8_t *label, size_t len) {
     @autoreleasepool {
-        id<MTLCommandEncoder> enc = (__bridge id<MTLCommandEncoder>)(void *)(uintptr_t)encoder;
+        id<MTLCommandEncoder> enc = bm_live(encoder);
         if (enc == nil) {
             bm_set_error("invalid encoder handle");
             return BM_ERR_INVALID;
@@ -2519,7 +2555,7 @@ int32_t bm_encoder_set_label(uint64_t encoder, const uint8_t *label, size_t len)
 
 int32_t bm_encoder_insert_debug_signpost(uint64_t encoder, const uint8_t *label, size_t len) {
     @autoreleasepool {
-        id<MTLCommandEncoder> enc = (__bridge id<MTLCommandEncoder>)(void *)(uintptr_t)encoder;
+        id<MTLCommandEncoder> enc = bm_live(encoder);
         if (enc == nil) {
             bm_set_error("invalid encoder handle");
             return BM_ERR_INVALID;
@@ -2536,7 +2572,7 @@ int32_t bm_encoder_insert_debug_signpost(uint64_t encoder, const uint8_t *label,
 
 int32_t bm_encoder_push_debug_group(uint64_t encoder, const uint8_t *label, size_t len) {
     @autoreleasepool {
-        id<MTLCommandEncoder> enc = (__bridge id<MTLCommandEncoder>)(void *)(uintptr_t)encoder;
+        id<MTLCommandEncoder> enc = bm_live(encoder);
         if (enc == nil) {
             bm_set_error("invalid encoder handle");
             return BM_ERR_INVALID;
@@ -2553,7 +2589,7 @@ int32_t bm_encoder_push_debug_group(uint64_t encoder, const uint8_t *label, size
 
 int32_t bm_encoder_pop_debug_group(uint64_t encoder) {
     @autoreleasepool {
-        id<MTLCommandEncoder> enc = (__bridge id<MTLCommandEncoder>)(void *)(uintptr_t)encoder;
+        id<MTLCommandEncoder> enc = bm_live(encoder);
         if (enc == nil) {
             bm_set_error("invalid encoder handle");
             return BM_ERR_INVALID;

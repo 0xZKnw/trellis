@@ -29,11 +29,8 @@ def patch(path: Path) -> None:
             raise ValueError(f"Metal shim changed at {pattern}")
         src = src.replace(pattern, replacement)
 
-    one(
-        '#include "metal_shim.h"',
-        '#include "metal_shim.h"\n'
-        + Path(__file__).with_name("bench_stages.h").read_text(),
-    )
+    anchor = "static size_t bm_copy_out("
+    one(anchor, Path(__file__).with_name("bench_stages.h").read_text() + "\n" + anchor)
     one(
         "*out_pipeline = bm_keep(pipe);",
         "objc_setAssociatedObject(pipe, &tb_name, fn.name, OBJC_ASSOCIATION_COPY_NONATOMIC);\n        *out_pipeline = bm_keep(pipe);",
@@ -58,27 +55,7 @@ def patch(path: Path) -> None:
         [wrap start];
         id<MTLComputeCommandEncoder> enc = wrap->live;""",
     )
-    one("*out_encoder = bm_keep(enc);", "*out_encoder = bm_keep(wrap);")
-    one(
-        """        [enc endEncoding];
-    }
-    return BM_OK;
-}
-
-int32_t bm_cb_commit""",
-        """        [enc endEncoding];
-        tb_enc(encoder)->live = nil;
-    }
-    return BM_OK;
-}
-
-int32_t bm_cb_commit""",
-    )
-    for protocol in ["MTLCommandEncoder", "MTLComputeCommandEncoder"]:
-        old = f"(__bridge id<{protocol}>)(void *)(uintptr_t)encoder"
-        if old not in src:
-            raise ValueError(f"missing {protocol}")
-        src = src.replace(old, "tb_live(encoder)")
+    one("*out_encoder = bm_keep_encoder(enc);", "*out_encoder = bm_keep(wrap);")
     one("[enc setComputePipelineState:pipe];", "[tb_enc(encoder) select:pipe];")
     for entry in ["[enc dispatchThreadgroups:", "[enc dispatchThreads:"]:
         one(entry, "[tb_enc(encoder) record];\n        " + entry)
@@ -219,7 +196,9 @@ def summarize(raw: str) -> dict[str, Any]:
         if line.startswith("TBERR"):
             raise ValueError(line)
         if line.startswith("TBC "):
-            _, number, t_encode, t_elapsed, t_gpu, dispatches, first, last = line.split()
+            _, number, t_encode, t_elapsed, t_gpu, dispatches, first, last = (
+                line.split()
+            )
             if number in commands:
                 raise ValueError("duplicate command")
             commands[number] = (

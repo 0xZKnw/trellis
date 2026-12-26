@@ -137,7 +137,10 @@ curl -sN http://127.0.0.1:8787/v1/chat/completions \
 - `GET /v1/capabilities` : reflète dynamiquement les capacités du moteur chargé :
   - `reasoning_effort` (`qwen4_moe`, `nemochonk`, `muse_glimmer`), champs
     `reasoning_content` (OpenAI), bloc `thinking` (Anthropic) et
-    `message.thinking` (Ollama).
+    `message.thinking` (Ollama). Si le moteur annonce
+    `reasoning_effort_supported=false`, demander un effort de raisonnement
+    laisse visible une réponse ordinaire. Les phases et balises de réflexion
+    explicites restent reconnues.
   - `tool_calls` (`tools`, `tool_choice`, `tool_calls`, `role: "tool"`,
     Anthropic `tool_use`, Ollama `tool_calls`) sur `qwen4_moe` et `nemochonk`.
   - `json_schema` / `validated_json` / `constrained_decoding`

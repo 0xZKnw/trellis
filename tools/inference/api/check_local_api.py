@@ -27,7 +27,7 @@ assert "TRELLIS_BLOOD_SERVER_TOKEN" not in os.environ
 assert os.getenv("TRELLIS_BLOOD_DFLASH2") == "/fixtures/draft"
 assert sys.argv[1:] == ["bridge", "/fixtures/local", "--context-length", "2048"]
 print('{"type":"loading"}', flush=True)
-print('{"type":"ready","bridge_protocol":1,"backend":"metal","mlx_enabled":false,"json_schema_supported":true}', flush=True)
+print('{"type":"ready","bridge_protocol":1,"backend":"metal","mlx_enabled":false,"json_schema_supported":true,"reasoning_effort_supported":false}', flush=True)
 for line in sys.stdin:
     request = json.loads(line)
     assert request["type"] == "generate"
@@ -84,6 +84,26 @@ class LocalAPI(unittest.TestCase):
             for choice in event.get("choices", []):
                 self.assertFalse(choice.get("delta", {}).get("content"), stream)
 
+    def check_ordinary_answers(self, body):
+        # The fixture explicitly has no reasoning support.
+        for route, opts in (
+            ("chat/completions", {"reasoning_effort": "high"}),
+            ("messages", {"thinking": {"type": "adaptive", "display": "omitted"}}),
+        ):
+            request = {**body, **opts}
+            raw = self.request(route, request)
+            answer = json.loads(raw)
+            wire = self.request(route, {**request, "stream": True})
+            self.assertIn("Réponse", wire)
+            self.assertIn(" locale", wire)
+            if route == "messages":
+                self.assertNotIn("thinking_delta", wire)
+                self.assertEqual(answer["content"][0]["type"], "text")
+                self.assertEqual(answer["content"][0]["text"], "Réponse locale")
+            else:
+                self.assertNotIn("reasoning_content", wire)
+                self.assertEqual(answer["choices"][0]["message"]["content"], "Réponse locale")
+
     def test_auth_generation_stream_and_shutdown(self):
         if REAL:
             lock = LOCK.open("a")
@@ -94,7 +114,10 @@ class LocalAPI(unittest.TestCase):
             if REAL:
                 child = SERVER.with_name("lfm3_blood")
                 model, draft = REAL
-                env = {k: os.environ[k] for k in ("PATH", "HOME", "TMPDIR", "USER") if k in os.environ}
+                env = {k: os.environ[k] for k in ("PATH", "USER") if k in os.environ}
+                models = Path(temp) / "Models"
+                models.mkdir()
+                env.update(HOME=temp, TMPDIR=temp, MLXL3_MODELS_DIR=str(models))
             else:
                 child = Path(temp) / "engine fixture.py"
                 child.write_text(f"#!{sys.executable}\n" + FIXTURE)
@@ -143,6 +166,7 @@ class LocalAPI(unittest.TestCase):
                         for payload in (wire, stream):
                             self.assertNotIn("do-not-forward", payload)
                             self.assertNotIn("generation_status", payload)
+                        self.check_ordinary_answers(body)
                         self.check_schema_failures(body)
                         # The next turn must still use the same live server.
                         recovered = json.loads(self.request("chat/completions", body))

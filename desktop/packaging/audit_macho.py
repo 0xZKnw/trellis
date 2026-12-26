@@ -3,7 +3,7 @@
 
 The bundle is self-contained and links only macOS system libraries:
 - only Contents/MacOS/MLXL3Studio, Contents/MacOS/lfm3_blood and
-  Contents/MacOS/trellis-server may be Mach-O;
+  Contents/MacOS/trellis-server, Pi and its pinned native module may be Mach-O.
 - every dependency reported by ``otool -L`` must live under a system prefix;
 - MLX, Rune, pi, Python and other language/embedded runtimes are refused in
   dependency paths even when they live under a system prefix;
@@ -26,6 +26,8 @@ EXPECTED_MACHO = frozenset(
         "Contents/MacOS/MLXL3Studio",
         "Contents/MacOS/lfm3_blood",
         "Contents/MacOS/trellis-server",
+        "Contents/Resources/pi/pi",
+        "Contents/Resources/pi/native/darwin/prebuilds/darwin-arm64/darwin-platform.node",
     }
 )
 

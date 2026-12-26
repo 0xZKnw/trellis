@@ -24,7 +24,7 @@ the Muse and desktop batch harnesses must fail as expected.
 
 | Harnesses | What is checked |
 | --- | --- |
-| [Desktop tool batch](verify_agent_batch.sh) | One ordered visit per call with valid approval, matching result counts across Bash suspensions and rejection of stale or inconsistent resumes. |
+| [Desktop tool batch](verify_agent_batch.sh) | One ordered visit per call with valid approval, including registered projects and private task folders. Checks matching result counts across Bash suspensions and rejects stale or inconsistent resumes. Filesystem operations are abstract predicates. |
 | [Chat and vision](verify_vision.sh) | Extracted Blood guards for the queued line, newline, 8,000,000-byte text and 16 MiB vision limits, plus one step of the 8-picture, 8 MiB cumulative check under its induction invariant. |
 | [Native conversion](verify_qconvert_codec.sh) | C slice adapter with BLAS/LAPACK contracts and address expressions for the seven codec variants. |
 | [LFM3](verify_dflash_projection.sh), [embeddings](verify_embed_gemm.sh), [attention](verify_embed_attention.sh), [image](verify_qimg_attention.sh) | Projection, tile, head and vector offsets under the shapes in each harness. |

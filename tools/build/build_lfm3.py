@@ -15,7 +15,7 @@ from collections.abc import Iterator
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-BLOOD_VERSION = "0.0.23"
+BLOOD_VERSION = "0.0.24"
 
 # (workspace member / directory name, local source, include FFI shim directory)
 PACKAGES = (
@@ -221,7 +221,7 @@ def stage_workspace(workspace: Path) -> None:
 def temporary_workspace(
     prefix: str = "trellis-lfm3-",
 ) -> Iterator[tuple[Path, dict[str, str]]]:
-    """Keep Blood 0.0.23's per-checkout store beside the temporary sources.
+    """Keep Blood 0.0.24's per-checkout store beside the temporary sources.
 
     A fresh path per build would otherwise leave a full compiler database in
     the user's cache. The package cache stays shared. Only the child process

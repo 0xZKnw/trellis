@@ -28,6 +28,9 @@ for bin in MLXL3Studio trellis-server lfm3_blood; do
         cmp "$app/Contents/MacOS/$bin" "$copy/Contents/MacOS/$bin"
     fi
 done
+for file in pi trellis-tools.mjs photon_rs_bg.wasm native/darwin/prebuilds/darwin-arm64/darwin-platform.node; do
+    cmp "$app/Contents/Resources/pi/$file" "$copy/Contents/Resources/pi/$file"
+done
 if [[ -n ${TRELLIS_UPGRADE_ARCHIVE:-} ]]; then
     python3 -B desktop/packaging/desktop_upgrade.py verify "$TRELLIS_UPGRADE_ARCHIVE" "$app" "$copy"
     if [[ ${TRELLIS_TEST_LEGACY_RUNTIME:-0} == 1 ]]; then

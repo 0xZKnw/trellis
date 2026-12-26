@@ -124,7 +124,7 @@ uniquement pour remplir le journal, ni publier sans demande de l'utilisateur.
 
 ## Vérification formelle
 
-- Le bureau et le serveur utilisent Blood 0.0.23. Les commandes de préparation
+- Le bureau et le serveur utilisent Blood 0.0.24. Les commandes de préparation
   et de vérification figurent dans [le guide de build](docs/BUILD_AND_LICENSES.md).
   Vérifier la révision du compilateur avant les tests. Isoler les profils,
   les magasins Blood et les fichiers temporaires.

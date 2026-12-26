@@ -15,7 +15,7 @@ We welcome issues and pull requests in **English or French**. Our
 
 ## Build and test
 
-Start with the [build guide](docs/BUILD_AND_LICENSES.md) for Blood 0.0.23,
+Start with the [build guide](docs/BUILD_AND_LICENSES.md) for Blood 0.0.24,
 pinned dependencies and local packaging on Apple Silicon. See
 [AGENTS.md](AGENTS.md) for project conventions. After setup, run the checks
 for your change from the repository root.

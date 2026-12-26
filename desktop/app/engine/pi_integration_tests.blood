@@ -1,0 +1,163 @@
+namespace trellis
+
+// Only the model is simulated. The production dispatcher starts trellis-server
+// and Pi, loads the bundled extension and handles the real tool dialogs.
+priv fn pi_test_turn(mut s: App, mut t: Transport, prompt: str) -> bool needs { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+    s.draft = prompt.clone()
+    dispatch_turn(mut s, mut t, false)
+    let deadline = std.perf.now_ns() + 20_000_000_000u64
+    while s.busy && s.pending_call.is_empty() && std.perf.now_ns() < deadline {
+        pump_bridge(mut s, mut t)
+        if s.busy && prompt == "Stop here" && has_task(s) {
+            let turns = s.tasks[s.active.to_u64()].turns
+            if !turns.is_empty() && turns[turns.len() - 1u64].content == "Partial" {
+                stop_turn(mut s, mut t)
+                break
+            }
+        }
+        if s.busy { nap(5_000_000i64) }
+    }
+    if s.busy || !s.error.is_empty() {
+        std.sys.Stdio.eprintln("Pi test: prompt=$prompt ready=${s.ready} submitted=${s.submitted} error=${s.error}")
+    }
+    has_task(s) && !s.busy && !s.submitted && s.error.is_empty() && s.pending_call.is_empty()
+        && s.ready && t.is_server && t.running && !s.serving && s.pi.port != 0u64
+        && !s.pi.rpc.running && s.pi.dialog.is_empty()
+}
+
+// A failed list and seven successful reads use one round. Pi must return
+// separate errors for the remaining calls and still allow one corrective read.
+priv fn pi_test_batch(mut s: App, mut t: Transport, project: str) -> str needs { std.sys.Host, std.sys.ProcSys, std.os.Libc } fails { std.sys.IoError, std.Malformed } {
+    let path = "${agent_task_directory(s)}/pi/sessions/session.jsonl"
+    let before = std.sys.Fs.read_text(path)?
+    let secret = "unread-${std.perf.now_ns()}"
+    let mark = "corrected-${std.perf.now_ns()}"
+    std.sys.write_text("$project/fix.txt", mark)?
+    for i in 1u64..18u64 {
+        std.sys.write_text("$project/entry-$i.txt", if i <= 7u64 { "entry-$i" } else { secret })?
+    }
+    let previous = s.prefs.tool_rounds
+    s.prefs.tool_rounds = 2u64
+    if !pi_test_turn(mut s, mut t, "Recover batch") { return "Tool batch recovery failed" }
+    let turns = s.tasks[1].turns
+    if turns.len() != 4u64 || turns[3].interrupted || turns[3].was_streaming || turns[3].content != "1| $mark" {
+        return "Missing final answer after batch recovery"
+    }
+    // The OpenAI bridge only sees text. Inspect Pi's persistent toolResult
+    // events as well to distinguish actual errors from successful error text.
+    let after = std.sys.Fs.read_text(path)?
+    if !after.starts_with(before) || after.contains(secret) { return "History lost or excess read executed" }
+    let count = 0u64
+    for line in after[before.len()..after.len()].clone().split("\n") {
+        let event = pi_json(line)
+        let .Some(msg) = event.get_view("message") else { continue }
+        if wire_text(msg, "role") != "toolResult" { continue }
+        let failed = count == 0u64 || (count >= 8u64 && count < 18u64)
+        let .Some(flag) = msg.get_view("isError") else { return "Missing Pi result status" }
+        if flag.as_bool() != .Some(failed) { return "Unexpected Pi error flag at result $count" }
+        count += 1u64
+    }
+    if count != 19u64 { return "Missing Pi results, got $count" }
+
+    // The limit applies only to the current prompt. A changed file rules out
+    // a response copied from the preceding tool history.
+    std.sys.write_text("$project/fix.txt", "fresh-$mark")?
+    if !pi_test_turn(mut s, mut t, "Read again") { return "Tools unavailable on next prompt" }
+    s.prefs.tool_rounds = previous
+    let next = s.tasks[1].turns
+    if next.len() != 6u64 || next[5].content != "1| fresh-$mark" || next[5].interrupted
+        || next[5].tools.len() != 1u64 || next[5].tools[0].status != "done" { return "Next prompt did not read the file" }
+    ""
+}
+
+// Return diagnostics to the test after shutdown, including when a check fails.
+// A guarded assertion failure while the server is alive can orphan its child.
+priv fn pi_test_session(mut s: App, root: str) -> str needs { std.sys.Host, std.sys.ProcSys, std.os.Libc } fails { std.sys.IoError, std.Malformed } {
+    let t = Transport {}
+    defer driver_shutdown(mut s, mut t)
+    s.plan_draft = true
+    if !pi_test_turn(mut s, mut t, "Plan a read") { return "Plan failed" }
+    let pid = t.pid
+    let files = task_workspace(s)
+    let dir = "$root/agent-workspaces/${s.tasks[0].id}"
+    if files != "$dir/files" || !s.project.is_empty() || !s.projects.is_empty()
+        || (std.sys.Fs.lstat(files)?.mode & 0o777u16) != 0o700u16 { return "Invalid private workspace" }
+    let first = s.tasks[0].turns
+    if first.len() != 2u64 || !first[0].plan || s.plan_draft
+        || !first[1].tools.is_empty() || first[1].content != "Plan ready" { return "Invalid Plan turn" }
+
+    if !first[1].stats.contains("11.5 tok/s") || first[1].context_used != 72u64 { return "Missing model metrics" }
+    if !transport_send(mut t, calib_set_mtp_req(2u64, "accel-manual")) { return "Missing control pipe" }
+    let deadline = std.perf.now_ns() + 2_000_000_000u64
+    while !s.mtp_active && std.perf.now_ns() < deadline {
+        pump_bridge(mut s, mut t)
+        nap(5_000_000i64)
+    }
+    if !s.ready || !s.mtp_active || s.mtp_depth != 2u64 { return "Acceleration control failed" }
+
+    // The model cannot guess this value. It has to round-trip through
+    // read, the extension's RPC response and a second model request.
+    let mark = "privé-${std.perf.now_ns()}"
+    std.sys.write_text("$files/note.txt", mark)?
+    if !pi_test_turn(mut s, mut t, "Read the file") { return "Agent after Plan failed" }
+    if s.tasks.len() != 1u64 || s.tasks[0].turns.len() != 4u64 || s.tasks[0].turns[2].plan { return "Plan leaked into next turn" }
+    let turn = s.tasks[0].turns[3]
+    if turn.content != "1| $mark" || turn.was_streaming || turn.interrupted || turn.tools.len() != 1u64
+        || turn.tools[0].name != "read" || turn.tools[0].detail != "note.txt" || turn.tools[0].status != "done" { return "Private read failed" }
+    let session = "$dir/pi/sessions/session.jsonl"
+    let history = std.sys.Fs.read_text(session)?
+    if !history.contains(mark) || !history.contains("Plan ready") || history.contains(s.pi.key) { return "Invalid saved session" }
+
+    // Pi must reject an unoffered read, even for an existing, readable file.
+    let secret = "withheld-${std.perf.now_ns()}"
+    std.sys.write_text("$files/note.txt", secret)?
+    s.plan_draft = true
+    if !pi_test_turn(mut s, mut t, "Forbidden read") { return "Unexpected Plan failure" }
+    let blocked = s.tasks[0].turns[5]
+    if !blocked.tools.is_empty() || blocked.content != "Read refused" || std.sys.Fs.read_text(session)?.contains(secret) {
+        return "Plan performed a forbidden read"
+    }
+
+    let project = "$root/Projet de test"
+    std.sys.Fs.create_dir(project)?
+    std.sys.write_text("$project/note.txt", "Projet ouvert")?
+    select_task(mut s, -1i64)
+    local_pick_apply(mut s, mut t, "project", project)
+    if !pi_test_turn(mut s, mut t, "Read the project file") { return "Project read failed" }
+    if task_workspace(s) != project || s.tasks.len() != 2u64 || t.pid != pid
+        || s.tasks[1].turns[1].content != "1| Projet ouvert" || s.projects.len() != 1u64
+        || s.projects[0] != project || std.sys.Fs.read_text("$files/note.txt")? != secret { return "Workspace isolation failed" }
+
+    let batch_error = pi_test_batch(mut s, mut t, project)?
+    if !batch_error.is_empty() { return batch_error }
+    if !pi_test_turn(mut s, mut t, "Stop here") { return "Interrupted turn did not settle" }
+    let stopped = s.tasks[1].turns[7]
+    if !stopped.interrupted || stopped.was_streaming || stopped.content != "Partial" { return "Lost partial answer" }
+    save_store(mut s)
+    if std.sys.Fs.read_text(s.store_path)?.contains(s.pi.key) { return "Server credential persisted" }
+    unload(mut s, mut t)
+    if t.running || s.ready || !s.pi.key.is_empty() { return "Server did not unload" }
+    ""
+}
+
+test "Desktop Pi integration: Plan, private workspace, project session and cancellation" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        let bin = std.sys.Env.var("TRELLIS_TEST_PI")
+        let host = std.sys.Env.var("TRELLIS_TEST_SERVER")
+        assert bin.is_some() == host.is_some()
+        let .Some(pi) = bin else { return }
+        let .Some(server) = host else { assert false; return }
+        let td = std.r#test.TempDir.with_prefix("trellis-pi")?
+        defer td.close_quiet()
+        let root = std.path.resolve(td.path())?
+        let bridge = std.path.resolve("packaging/pi_test_bridge.py")?
+        let model = "$root/Test model"
+        std.sys.Fs.create_dir(model)?
+        let s = App {
+            engine_path: bridge, pi_path: pi, server_path: server, store_path: "$root/workspace.json",
+            prefs: Prefs { model },
+        }
+        let error = pi_test_session(mut s, root)?
+        assert error == ""
+    }
+}

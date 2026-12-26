@@ -112,15 +112,17 @@ PLIST="$STAGE_APP/Contents/Info.plist"
 [[ "$("$PLISTBUDDY" -c 'Print :CFBundleIconFile' "$PLIST")" == "MLXL3DockV2.icns" ]] \
   || die "unexpected CFBundleIconFile in $HERE/Info.plist"
 
-# 4. Ad-hoc signature: the three executables first, then the enclosing bundle.
+# 4. Sign bundled Pi and the native executables before sealing the app.
+bash "$HERE/install_pi.sh" "$ROOT/dist/pi-cache" "$STAGE_APP/Contents/Resources"
+"$CODESIGN" --force --sign - "$STAGE_APP/Contents/Resources/pi/pi"
+"$CODESIGN" --force --sign - "$STAGE_APP/Contents/Resources/pi/native/darwin/prebuilds/darwin-arm64/darwin-platform.node"
 "$CODESIGN" --force --sign - "$STAGE_APP/Contents/MacOS/MLXL3Studio"
 "$CODESIGN" --force --sign - "$STAGE_APP/Contents/MacOS/lfm3_blood"
 "$CODESIGN" --force --sign - "$STAGE_APP/Contents/MacOS/trellis-server"
 "$CODESIGN" --force --sign - "$STAGE_APP"
 "$CODESIGN" --verify --deep --strict "$STAGE_APP"
 
-# 5. Refuse MLX, Rune, pi, Python or any other non-system runtime dependency
-#    in all three executables.
+# 5. All five Mach-Os must link only to system libraries.
 "$PYTHON" "$HERE/audit_macho.py" --otool "$OTOOL" "$STAGE_APP"
 
 # 6. Publish atomically; a failed build never replaces the previous bundle.

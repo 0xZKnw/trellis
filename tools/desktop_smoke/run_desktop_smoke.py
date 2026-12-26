@@ -88,7 +88,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--blood",
         default=os.environ.get("BLOOD") or str(Path.home() / ".blood" / "bin" / "blood"),
-        help="Blood 0.0.23 executable (default: $BLOOD or ~/.blood/bin/blood)",
+        help="Blood 0.0.24 executable (default: $BLOOD or ~/.blood/bin/blood)",
     )
     parser.add_argument(
         "--keep",

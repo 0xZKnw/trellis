@@ -18,7 +18,7 @@ JSONL sur stdin/stdout.
 
 ## Construction et vérifications
 
-Dans le dossier `server/`, après installation de Blood 0.0.23
+Dans le dossier `server/`, après installation de Blood 0.0.24
 
 ```sh
 ~/.blood/bin/blood pkg fetch
@@ -251,7 +251,7 @@ se lance depuis la racine du dépôt, avec un moteur factice.
 - Pas de TLS, pas d'accès réseau externe.
 - La boucle HTTP reste disponible pendant les calculs. `/health` indique
   `busy` et `waiting`. Les réponses générées ferment la connexion après
-  écriture. Pour différer le statut HTTP avec le reactor Blood 0.0.23, le
+  écriture. Pour différer le statut HTTP avec le reactor Blood 0.0.24, le
   serveur envoie le préfixe `HTTP/1.1 ` avant la fin d’un tour JSON ou
   l’admission d’un flux en attente.
 - La suite Blood teste les échanges HTTP en mémoire. Les essais sur socket

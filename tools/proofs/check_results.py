@@ -16,7 +16,7 @@ ROOT = HERE.parents[1]
 # Minimum assertion count per CBMC invocation and minimum coverage goals per
 # witness pass, in script order. Reducing a bound needs a reviewed change here.
 BOUNDS = {
-    "agent_batch": ((25,), (32,)),
+    "agent_batch": ((25,), (34,)),
     "dflash_projection": ((12,), (5,)),
     "embed_attention": ((46,), (3,)),
     "embed_gemm": ((31, 32), (3, 4)),

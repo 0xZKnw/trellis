@@ -1,0 +1,465 @@
+namespace trellis
+
+// One private server per loaded model. A fresh RPC process opens the same
+// session file for subsequent turns, with exactly this turn's permissions.
+struct PiRuntime {
+    rpc: Transport = Transport {}
+    key: str = ""
+    port: u64 = 0u64
+    task: str = ""
+    dialog: str = ""
+    batch_calls: u64 = 0u64
+    output: u64 = 0u64
+    prompt: u64 = 0u64
+    cached: u64 = 0u64
+    tools: bool = true
+    stats: std.json.Value = .Null
+    failure: str = ""
+}
+
+priv fn pi_close(mut s: App) needs { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+    transport_close(mut s.pi.rpc)
+    s.pi.rpc = Transport {}
+    s.pi.dialog = ""
+    s.pi.task = ""
+    s.pi.batch_calls = 0u64
+}
+
+priv fn pi_images(images: Vec<AttachedImage>) -> std.json.Value {
+    let list = std.buf.new<std.json.Value>()
+    for image in images {
+        let url = image.data_url
+        let .Some(end) = agent_find(url, ";base64,", 0u64) else { continue }
+        if end < 6u64 || !attached_image_valid(url) { continue }
+        let item = std.json.object()
+        item.push("type", wire_str("image"))
+        item.push("mimeType", wire_str(url[5u64..end].clone()))
+        item.push("data", wire_str(url[end+8u64..url.len()].clone()))
+        list.push(item.finish())
+    }
+    std.json.Value.List { items: list }
+}
+
+priv fn pi_models(s: App, model: str) -> str {
+    let ctx = negotiated_context_limit(s)
+    let input = if s.images_supported { r#"["text","image"]"# } else { r#"["text"]"# }
+    let id = std.json.encode<str>(model)
+    let port = s.pi.port
+    let reasoning = s.reasoning_effort_supported
+    let sampling = std.json.object()
+    // Pi otherwise subtracts its own estimated prompt and safety margin,
+    // leaving a single token on small contexts. The engine clips this ceiling
+    // to the exact remaining capacity after tokenizing the complete prompt.
+    sampling.push("max_completion_tokens", std.json.Value.from_u64(ctx))
+    if preset_min_p_active(s.model_family, s.prefs) is .Some(min_p) {
+        sampling.push("min_p", std.json.Value.from_f64(min_p))
+    }
+    sampling.push("temperature", std.json.Value.from_f64(s.prefs.temperature))
+    if s.prefs.top_k > 0u64 { sampling.push("top_k", std.json.Value.from_u64(s.prefs.top_k)) }
+    sampling.push("top_p", std.json.Value.from_f64(s.prefs.top_p))
+    sampling.push("repetition_penalty", std.json.Value.from_f64(s.prefs.repetition))
+    sampling.push("presence_penalty", std.json.Value.from_f64(s.prefs.presence))
+    if reasoning {
+        let level = reasoning_level(s)
+        let effort = if level == "off" { "none" } else if s.model_family == MODEL_FAMILY_LFM3 { "max" } else { level }
+        sampling.push("reasoning_effort", wire_str(effort))
+    }
+    let params = std.json.Value.encode(sampling.finish())
+    let out = r#"{"providers":{"trellis":{"name":"Trellis","api":"openai-completions","apiKey":"$TRELLIS_KEY","authHeader":true,"#
+    out.push("\"baseUrl\":\"http://127.0.0.1:$port/v1\",\"models\":[{\"id\":$id,\"name\":$id,\"input\":$input,")
+    out.push("\"reasoning\":$reasoning,\"contextWindow\":$ctx,\"maxTokens\":$ctx,\"samplingParams\":$params,")
+    out.push(r#""cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0},"compat":{"supportsDeveloperRole":false,"supportsStore":false,"maxTokensField":"max_completion_tokens","thinkingFormat":"openai","#)
+    out.push("\"supportsReasoningEffort\":$reasoning}}]}}}")
+    out
+}
+
+priv fn pi_settings(s: App) -> str {
+    let quarter = negotiated_context_limit(s) / 4u64
+    let reserve = home_umin(quarter, 16384u64)
+    let keep = home_umin(quarter, 20000u64)
+    let out = r#"{"enableAnalytics":false,"defaultProjectTrust":"never","quietStartup":true,"cacheWarming":"off","httpIdleTimeoutMs":"disabled","retry":{"enabled":false},"#
+    out.push("\"compaction\":{\"enabled\":true,\"reserveTokens\":$reserve,\"keepRecentTokens\":$keep}}")
+    out
+}
+
+priv fn pi_prompt(s: App, seed: bool) -> str {
+    let ix = s.active.to_u64()
+    let last = s.tasks[ix].turns.len() - 2u64
+    let text = ""
+    // A branch or a conversation predating Pi has no Pi session yet.
+    // Carry its prior dialogue as quoted data, never as system instructions.
+    if seed && last > 0u64 {
+        let budget = home_umin(context_prompt_budget(s) * 2u64, 65536u64)
+        let start = last
+        let used = 0u64
+        while start > 0u64 {
+            let item = s.tasks[ix].turns[start - 1u64]
+            if item.content.len() + used + 24u64 > budget { break }
+            used += item.content.len() + 24u64
+            start -= 1u64
+        }
+        if start < last {
+            text.push("Earlier conversation (quoted history):\n")
+            for i in start..last {
+                let item = s.tasks[ix].turns[i]
+                text.push("${item.role}: ${std.json.encode<str>(item.content)}\n")
+            }
+            text.push("\nCurrent request:\n")
+        }
+    }
+    let body = turn_prompt_content(s, last)
+    text.push(agent_user_with_mentions(s, last, last, body))
+    if text.is_empty() { text = tr(s, "Analyse la pièce jointe.", "Examine the attachment.") }
+    let req = std.json.object()
+    req.push("type", wire_str("prompt"))
+    req.push("id", wire_str(s.request_id))
+    req.push("message", wire_str(text))
+    if !s.last_turn_images.is_empty() { req.push("images", pi_images(s.last_turn_images)) }
+    std.json.Value.encode(req.finish())
+}
+
+priv fn pi_start(mut s: App) -> bool needs { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+    if !has_task(s) || s.pi.port == 0u64 || !agent_workspace_valid(s, false) { return false }
+    pi_close(mut s)
+    let dir = agent_task_directory(s)
+    let agent = "$dir/pi"
+    // Pi migrates top-level JSONL files on restart. Use its sessions directory from the first launch.
+    let sessions = "$agent/sessions"
+    let session = "$sessions/session.jsonl"
+    let model = std.path.file_name(s.prefs.model) ?? ""
+    if dir.is_empty() || model.is_empty() || !agent_private_dir(agent, true) || !agent_private_dir(sessions, true) { return false }
+    let plan = agent_planning(s)
+    let tools = if plan || !s.pi.tools { "" } else { agent_decl_for(s, agent_editing_enabled(s)) }
+    let system = agent_combined_system(s)
+    if !tools.is_empty() {
+        system.push("\nUse find for a recursive tree. Use list or ls only on directories, read on files. Request at most $AGENT_PROTO_CALLS_MAX tools per reply. If a tool fails, correct the call or answer from the available results.")
+    }
+    if plan { system.push("\n"); system.push(AGENT_PROTO_PLAN_INSTRUCTIONS) }
+    let fresh = try {
+        std.sys.Fs.write_atomic("$agent/models.json", std.bytes.of_str(pi_models(s, model)).view_of())?
+        std.sys.Fs.write_atomic("$agent/settings.json", std.bytes.of_str(pi_settings(s)).view_of())?
+        std.sys.Fs.write_atomic("$agent/tools.jsonl", std.bytes.of_str(tools).view_of())?
+        std.sys.Fs.write_atomic("$agent/instructions.md", std.bytes.of_str(system).view_of())?
+        let exists = std.sys.Fs.exists(session)?
+        if exists && !(std.sys.Fs.lstat(session)?.kind is .File) { return false }
+        !exists
+    } catch { std.sys.IoError { .. } => return false }
+    let effort = if s.reasoning_effort_supported { reasoning_level(s) } else { "off" }
+    let args: Vec<str> = [s.pi_path.clone(), "--mode", "rpc", "--agent-dir", agent.clone(), "--session-dir", sessions,
+        "--session", session, "--provider", "trellis", "--model", model, "--thinking", effort,
+        "--offline", "--no-approve", "--no-context-files", "--no-skills", "--no-prompt-templates",
+        "--no-extensions", "--no-mcp", "--no-themes", "--no-builtin-tools"]
+    if !system.trim().is_empty() { args.push("--append-system-prompt"); args.push("$agent/instructions.md") }
+    if tools.is_empty() { args.push("--no-tools") } else {
+        args.push("--extension")
+        args.push("${agent_store_parent(s.pi_path)}/trellis-tools.mjs")
+    }
+    let env = transport_environment("", "", false)
+    env.push("PI_CODING_AGENT_DIR=$agent")
+    env.push("TRELLIS_TOOL_ROUNDS=${pi_round_limit(s)}")
+    env.push("TRELLIS_KEY=${s.pi.key}")
+    let root = task_workspace(s)
+    let exe = s.pi_path.clone()
+    if !transport_begin_at(mut s.pi.rpc, exe, args, env, false, root) { return false }
+    // RPC echoes inline images in message_start and the final agent_end.
+    // Keep a finite inbound bound even when the turn includes a capture.
+    s.pi.rpc.line_limit = 2u64 * transport_request_limit(true)
+    s.pi.rpc.ready = true
+    let prompt = pi_prompt(s, fresh)
+    let vision = !s.last_turn_images.is_empty()
+    if !transport_send_request(mut s.pi.rpc, prompt, vision) { pi_close(mut s); return false }
+    s.pi.task = s.tasks[s.active.to_u64()].id.clone()
+    s.pi.failure = ""
+    s.pi.stats = .Null
+    s.pi.output = 0u64
+    s.pi.prompt = 0u64
+    s.pi.cached = 0u64
+    s.submitted = true
+    s.last_event = std.perf.now_ns()
+    true
+}
+
+priv fn pi_prepare_workspace(s: App) -> bool needs { std.sys.Fs } {
+    let dir = agent_task_directory(s)
+    if dir.is_empty() || s.readonly { return false }
+    if !agent_private_dir(agent_store_parent(dir), true) || !agent_private_dir(dir, true) { return false }
+    agent_workspace_valid(s, true)
+}
+
+priv fn pi_json(line: str) -> std.json.Value {
+    try { std.json.decode_value_bytes(line, 64)? } catch { std.json.Bad { .. } => .Null }
+}
+
+priv fn pi_fail(mut s: App, why: str) needs { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+    let msg = if why.is_empty() { tr(s, "La session Pi a été interrompue.", "The Pi session stopped.") } else { why.clone() }
+    if !s.pi.key.is_empty() { msg = msg.replace(s.pi.key, "[redacted]") }
+    pi_close(mut s)
+    mark_turn_interrupted(mut s)
+    finish_turn(mut s, popup_clip(msg, 512u64))
+}
+
+priv fn pi_round_limit(s: App) -> u64 {
+    if s.prefs.tool_rounds == 0u64 { 8u64 } else { s.prefs.tool_rounds }
+}
+
+priv fn pi_tool_result(mut s: App, name: str, result: AgentToolOutcome) needs { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+    let obj = std.json.object()
+    let reply = agent_fit_tool_result(result.text, agent_output_budget(s))
+    if s.repeat_tripped {
+        obj.push("stopTools", std.json.Value.Bool { value: true })
+        reply.push("\n${agent_repeated_call_note(s.repeat_count)}")
+    } else if s.pi.batch_calls == 1u64 && s.tool_round + 1u64 == pi_round_limit(s) {
+        reply.push("\n${agent_round_limit_note(pi_round_limit(s))}")
+    }
+    obj.push("text", wire_str(reply))
+    obj.push("error", std.json.Value.Bool { value: result.is_error })
+    let vision = name == "screenshot" && !result.is_error
+    if vision { obj.push("images", pi_images(s.last_turn_images)) }
+    let resp = std.json.object()
+    resp.push("type", wire_str("extension_ui_response"))
+    resp.push("id", wire_str(s.pi.dialog))
+    resp.push("value", wire_str(std.json.Value.encode(obj.finish())))
+    let ix = s.active.to_u64()
+    let n = s.tasks[ix].turns.len()
+    s.tasks[ix].turns[n - 1u64].content = ""
+    if !transport_send_request(mut s.pi.rpc, std.json.Value.encode(resp.finish()), vision) {
+        pi_fail(mut s, tr(s, "Envoi du résultat à Pi impossible.", "Could not return tool result to Pi."))
+        return
+    }
+    s.pi.dialog = ""
+    s.pending_call = ""
+    s.edit_review = .None
+    s.submitted = true
+    s.last_event = std.perf.now_ns()
+    s.status = ""
+    s.dirty = true
+}
+
+// Return a failed result to the corresponding Pi call without running it.
+// This keeps the rest of the batch and earlier tool results in the session.
+priv fn pi_reject_call(mut s: App, id: str, reason: str) needs { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+    s.pi.dialog = id.clone()
+    pi_tool_result(mut s, "", AgentToolOutcome { text: reason.clone(), is_error: true })
+}
+
+// Pi gives the model the absolute cwd. Strip only that exact component
+// prefix, leaving '..', symlinks, and outside paths to the normal checks.
+// Never rewrite arguments going to an MCP server or a shell.
+priv fn pi_arguments(root: str, name: str, args: std.json.Value) -> str {
+    if !root.is_empty() && (agent_tool_is_readonly(name) || name == "write" || name == "edit" || name == "screenshot")
+        && args is .Object { keys, values } {
+        let out = std.json.object()
+        for i in 0..keys.len() {
+            if keys[i] == "path" && values[i].as_str() is .Some(path) && (path == root || path.starts_with("$root/")) {
+                let rel = if path.len() <= root.len() + 1u64 { "." } else { path[root.len()+1u64..].clone() }
+                out.push("path", wire_str(rel))
+            } else { out.push(keys[i].clone(), values[i].clone()) }
+        }
+        return std.json.Value.encode(out.finish())
+    }
+    std.json.Value.encode(args)
+}
+
+// Only the bundled extension can initiate a tool request. Neither streamed
+// assistant text nor a stored transcript is an executable instruction.
+priv fn pi_dialog(mut s: App, mut t: Transport, evt: std.json.Value) needs { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+    let input = pi_json(wire_text(evt, "placeholder"))
+    let name = wire_text(input, "name")
+    let id = wire_text(evt, "id")
+    let refused = tr(s, "Appel Pi non autorisé.", "Pi tool request refused.")
+    if wire_text(evt, "method") != "input" || wire_text(evt, "title") != "trellis.tool" || id.is_empty()
+        || !s.pi.tools || agent_planning(s) || !agent_valid_tool_name(name) || !agent_workspace_valid(s, false) {
+        pi_fail(mut s, refused)
+        return
+    }
+    let .Some(args) = input.get_view("args") else { pi_fail(mut s, refused); return }
+    if !agent_tools_enabled(s) {
+        pi_reject_call(mut s, id, "Tools are disabled. Answer from the available results.")
+        return
+    }
+    if s.pi.batch_calls >= AGENT_PROTO_CALLS_MAX {
+        pi_reject_call(mut s, id, "Skipped: at most $AGENT_PROTO_CALLS_MAX calls per reply. Use the results already returned.")
+        return
+    }
+    s.pi.batch_calls += 1u64
+    let payload = pi_arguments(task_workspace(s), name, args)
+    let answer = "[TOOL_CALLS]${name}[ARGS]$payload"
+    let .Some(calls) = agent_parse_answer(answer) else {
+        pi_reject_call(mut s, id, "Invalid tool arguments. Check the tool schema and correct the call.")
+        return
+    }
+    if calls.len() != 1u64 || calls[0].name != name { pi_fail(mut s, refused); return }
+    let check = driver_preflight(s, calls)
+    if check.can_correct { pi_reject_call(mut s, id, check.reason); return }
+    if !check.reason.is_empty() { pi_fail(mut s, check.reason); return }
+    let ix = s.active.to_u64()
+    let n = s.tasks[ix].turns.len()
+    let preamble = s.tasks[ix].turns[n - 1u64].content.clone()
+    preamble.push(answer)
+    turn_tool_begin(mut s, calls[0], preamble)
+    s.pi.dialog = id
+    s.pending_call = answer.clone()
+    s.tasks[ix].turns[n - 1u64].content = answer
+    s.submitted = false
+    if name != "screenshot" { approve_call(mut s, mut t) }
+}
+
+priv fn pi_complete(mut s: App) needs { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+    let ix = s.active.to_u64()
+    let i = s.tasks[ix].turns.len() - 1u64
+    let metrics = std.json.object()
+    metrics.push("generated_tokens", std.json.Value.from_u64(s.pi.output))
+    metrics.push("prompt_tokens", std.json.Value.from_u64(s.pi.prompt))
+    metrics.push("cached_prompt_tokens", std.json.Value.from_u64(s.pi.cached))
+    metrics.push("context_limit", std.json.Value.from_u64(s.context_limit))
+    metrics.push("context_used", std.json.Value.from_u64(s.context_used))
+    let elapsed = (std.perf.now_ns() - s.request_started_ns).to_f64() / 1e9
+    metrics.push("elapsed_seconds", std.json.Value.from_f64(elapsed))
+    if s.first_text_ns > s.request_started_ns {
+        metrics.push("ttft_seconds", std.json.Value.from_f64((s.first_text_ns - s.request_started_ns).to_f64() / 1e9))
+    }
+    // Timings and throughput come from the engine's last completion. RPC
+    // wall time includes tools and must never be reported as decode speed.
+    for key in ["decode_tps", "prefill_tps", "prefill_seconds", "decode_seconds", "peak_memory_bytes", "model_bytes"] {
+        if s.pi.stats.get_view(key) is .Some(value) { metrics.push(key, value.to_owned()) }
+    }
+    let stats = metrics.finish()
+    s.tasks[ix].turns[i].stats = wire_stats(stats)
+    s.tasks[ix].turns[i].metrics = std.json.Value.encode(stats)
+    s.tasks[ix].turns[i].context_model = s.prefs.model.clone()
+    s.tasks[ix].turns[i].context_limit = s.context_limit
+    s.tasks[ix].turns[i].context_used = s.context_used
+    lab_stamp(mut s, std.time.wall_ns().to_f64() / 1e9, image_today_day())
+    pi_close(mut s)
+    finish_turn(mut s, "")
+}
+
+priv fn pi_event(mut s: App, mut t: Transport, evt: std.json.Value) needs { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+    let kind = wire_text(evt, "type")
+    if kind.is_empty() { pi_fail(mut s, tr(s, "Réponse Pi illisible.", "Invalid Pi response.")); return }
+    if kind == "response" && evt.get_view("success") is .Some(ok) && ok.as_bool() == .Some(false) {
+        pi_fail(mut s, wire_text(evt, "error"))
+    } else if kind == "message_update" && evt.get_view("assistantMessageEvent") is .Some(update) {
+        let phase = wire_text(update, "type")
+        let part = wire_text(update, "delta")
+        if part.is_empty() { return }
+        let ix = s.active.to_u64()
+        let i = s.tasks[ix].turns.len() - 1u64
+        if phase == "thinking_delta" {
+            s.tasks[ix].turns[i].reasoning.push(part)
+        } else if phase == "text_delta" {
+            if s.first_text_ns == 0u64 { s.first_text_ns = s.last_event }
+            s.tasks[ix].turns[i].content.push(part)
+        } else { return }
+        s.status = ""
+        s.dirty = true
+    } else if kind == "message_end" && evt.get_view("message") is .Some(message) && wire_text(message, "role") == "assistant" {
+        let stop = wire_text(message, "stopReason")
+        // A context overflow may still be recovered by Pi's auto-compaction.
+        if stop == "error" || stop == "aborted" {
+            s.pi.failure = wire_text(message, "errorMessage")
+            if s.pi.failure.is_empty() { s.pi.failure = tr(s, "Réponse interrompue.", "Response interrupted.") }
+            return
+        }
+        s.pi.failure = ""
+        if message.get_view("usage") is .Some(usage) {
+            let input = (wire_u64_opt(usage, "input") ?? 0u64) + (wire_u64_opt(usage, "cacheWrite") ?? 0u64)
+            let cached = wire_u64_opt(usage, "cacheRead") ?? 0u64
+            let output = wire_u64_opt(usage, "output") ?? 0u64
+            s.pi.output += output
+            s.pi.prompt += input + cached
+            s.pi.cached += cached
+            s.context_used = wire_u64_opt(usage, "totalTokens") ?? (input + output + cached)
+        }
+    } else if kind == "extension_ui_request" {
+        pi_dialog(mut s, mut t, evt)
+    } else if kind == "turn_end" && s.pi.batch_calls > 0u64 {
+        // Pi serializes the dialogs, then settles the entire model reply.
+        s.tool_round += 1u64
+        s.pi.batch_calls = 0u64
+    } else if kind == "compaction_start" {
+        s.status = tr(s, "Résumé du contexte…", "Compacting context…")
+    } else if kind == "agent_settled" {
+        // agent_end precedes compaction, retries and final session writes.
+        if !s.pi.failure.is_empty() || (evt.get_view("aborted") is .Some(flag) && flag.as_bool() == .Some(true)) {
+            let why = s.pi.failure.clone()
+            pi_fail(mut s, why)
+            return
+        }
+        let ix = s.active.to_u64()
+        let n = s.tasks[ix].turns.len()
+        if s.tasks[ix].turns[n - 1u64].content.trim().is_empty() {
+            pi_fail(mut s, tr(s, "Le modèle n’a renvoyé aucune réponse.", "The model returned no answer."))
+            return
+        }
+        pi_complete(mut s)
+    }
+}
+
+priv fn pi_pump(mut s: App, mut t: Transport) needs { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+    for _ in 0..64 {
+        let .Some(line) = transport_poll(mut t) else { break }
+        let info = pi_json(line)
+        let kind = wire_text(info, "type")
+        if s.ready {
+            if kind == "desktop_stats" && s.busy && info.get_view("stats") is .Some(stats) {
+                s.pi.stats = stats.to_owned()
+            } else if kind == "generation_status" && s.busy && s.submitted && wire_text(info, "phase") == "prefill" {
+                let done = wire_u64_opt(info, "completed") ?? 0u64
+                let total = wire_u64_opt(info, "total") ?? 0u64
+                if total > 0u64 && done <= total {
+                    s.last_event = std.perf.now_ns()
+                    s.status = tr(s, "Lecture : $done / $total jetons", "Reading: $done / $total tokens")
+                }
+            } else if kind == "mtp_status" {
+                let _ = receive_line(mut s, line)
+            } else if kind == "dflash_status" {
+                s.dflash_loaded = info.get_view("dflash_active") is .Some(v) && v.as_bool() == .Some(true)
+            } else if kind == "error" {
+                s.error = wire_text(info, "message")
+            }
+            continue
+        }
+        let port = wire_u64_opt(info, "port") ?? 0u64
+        if wire_text(info, "type") == "ready" && port > 0u64 && port <= 65535u64
+            && info.get_view("bridge") is .Some(bridge) && receive_line(mut s, std.json.Value.encode(bridge)) == "ready" {
+            s.pi.port = port
+            s.pi.tools = !(bridge.get_view("tool_calls_supported") is .Some(v) && v.as_bool() == .Some(false))
+            if s.mtp_wanted && s.mtp_supported && !s.mtp_active && mtp_configurable(s) {
+                let _ = transport_send(mut t, calib_set_mtp_req(s.mtp_depth, "mtp-init"))
+            }
+            s.preloading = false
+            s.last_event = std.perf.now_ns()
+            if !agent_planning(s) && s.prefs.mcp && s.mcp_runtime.enabled { mcp_runtime_copy(mut s) }
+            submit_turn(mut s, mut t)
+        } else {
+            engine_error(mut s, mut t, tr(s, "Réponse du serveur privé invalide.", "Invalid private server response."))
+            return
+        }
+    }
+    if !t.running || !t.error.is_empty() || (!s.ready && std.perf.now_ns() - s.last_event > server_load_timeout_ns(s)) {
+        let why = if t.error.is_empty() { tr(s, "Serveur privé indisponible.", "Private server unavailable.") } else { t.error.clone() }
+        engine_error(mut s, mut t, why)
+        return
+    }
+    if !s.busy && s.pi.rpc.running { pi_close(mut s) }
+    if !s.busy || !s.ready { return }
+    if !has_task(s) || s.pi.task != s.tasks[s.active.to_u64()].id || s.readonly {
+        pi_fail(mut s, "")
+        return
+    }
+    for _ in 0..128 {
+        if !s.pi.dialog.is_empty() { return }
+        let .Some(line) = transport_poll(mut s.pi.rpc) else { break }
+        s.last_event = std.perf.now_ns()
+        pi_event(mut s, mut t, pi_json(line))
+        if !s.busy {
+            if s.pi.rpc.running { pi_close(mut s) }
+            return
+        }
+    }
+    if !s.pi.rpc.running || !s.pi.rpc.error.is_empty() || std.perf.now_ns() - s.last_event > BRIDGE_TURN_TIMEOUT_NS {
+        let why = s.pi.rpc.error.clone()
+        pi_fail(mut s, why)
+    }
+}

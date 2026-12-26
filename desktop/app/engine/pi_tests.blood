@@ -1,0 +1,180 @@
+namespace trellis
+
+priv fn pi_fixture(root: str) -> App {
+    let s = App { store_path: "$root/workspace.json", pi_path: "/app/pi", prefs: Prefs { model: "/local/model" } }
+    s.tasks = [Task { id: "task-1" }, Task { id: "task-2" }]
+    s.active = 0i64
+    s
+}
+
+test "Pi private files stay local to the task, even with stale shell permissions" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("private-tasks")?
+        defer temp.close_quiet()
+        let root = std.path.resolve(temp.path())?
+        let s = pi_fixture(root)
+        s.allowed_tools = ["bash"]
+        assert !agent_allowed_tool(s, "bash")
+        assert pi_prepare_workspace(s)
+        let first = task_workspace(s)
+        std.sys.write_text("$first/secret", "private")?
+        s.active = 1i64
+        assert pi_prepare_workspace(s)
+        assert !std.sys.Fs.exists("${task_workspace(s)}/secret")?
+        assert s.projects.is_empty() && s.project.is_empty()
+        s.active = 0i64
+        assert pi_prepare_workspace(s) && task_workspace(s) == first
+        assert std.sys.Fs.read_text("$first/secret")? == "private"
+        s.project = root.clone()
+        assert !pi_prepare_workspace(s)
+        s.tasks[0].project = root.clone()
+        assert !pi_prepare_workspace(s)
+        s.projects = [root.clone()]
+        assert pi_prepare_workspace(s) && task_workspace(s) == root
+        s.readonly = true
+        assert !pi_prepare_workspace(s)
+    }
+}
+
+test "Pi rejects substituted workspace directories and unsafe task identifiers" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("private-symlinks")?
+        defer temp.close_quiet()
+        let root = std.path.resolve(temp.path())?
+        let s = pi_fixture(root)
+        for id in ["", ".", "..", "a/b", "../escape", "/absolute", "a\\b", "invalid\n"] {
+            s.tasks[0].id = id.clone()
+            assert agent_task_directory(s).is_empty() && !pi_prepare_workspace(s)
+        }
+        s.tasks[0].id = "normal"
+        std.sys.Fs.symlink(root, "$root/agent-workspaces")?
+        assert !pi_prepare_workspace(s)
+        assert !std.sys.Fs.exists("$root/normal")?
+    }
+}
+
+test "Pi models retain supported reasoning levels and keep the bearer secret out of settings" {
+    let s = pi_fixture("/tmp")
+    s.pi.key = "secret-test-value"
+    s.pi.port = 39301u64
+    s.images_supported = true
+    s.ready = true
+    s.context_limit = 8192u64
+    s.reasoning_effort_supported = true
+    for family in [MODEL_FAMILY_LFM3, MODEL_FAMILY_QWEN4, MODEL_FAMILY_NANO, MODEL_FAMILY_MUSE] {
+        s.model_family = family.clone()
+        for level in reasoning_levels(s) {
+            s.prefs.reasoning_effort = level.clone()
+            let cfg = pi_models(s, "Test \"model\"")
+            let _ = std.json.Value.parse(cfg)?
+            let want = if level == "off" { "none" } else if family == MODEL_FAMILY_LFM3 { "max" } else { level.clone() }
+            assert cfg.contains("\"reasoning_effort\":\"$want\"")
+            assert cfg.contains("http://127.0.0.1:39301/v1") && !cfg.contains(s.pi.key)
+            assert cfg.contains(r#""input":["text","image"]"#)
+        }
+    }
+    let settings = pi_settings(s)
+    let _ = std.json.Value.parse(settings)?
+    assert !settings.contains(s.pi.key) && settings.contains("\"reserveTokens\":2048")
+    s.reasoning_effort_supported = false
+    assert !pi_models(s, "model").contains("reasoning_effort")
+}
+
+test "Chat uses the entire negotiated capacity independently of the stored reply cap" {
+    let s = pi_fixture("/tmp")
+    s.draft = "test"
+    assert start_turn(mut s, false)
+    for old in [1u64, 2048u64, 131072u64] {
+        s.prefs.max_tokens = old
+        for ctx in [2048u64, 8192u64, 262144u64, 327680u64, 1048576u64] {
+            s.context_limit = ctx
+            let model = pi_models(s, "local")
+            let _ = std.json.Value.parse(model)?
+            assert model.contains("\"maxTokens\":$ctx,") && model.contains("\"max_completion_tokens\":$ctx,")
+            assert wire_u64_opt(pi_json(request_line(s, "")), "max_tokens") == .Some(ctx)
+        }
+        s.model_context_limit = 8192u64
+        assert context_prompt_budget(s) == 6144u64
+        assert pi_models(s, "local").contains("\"max_completion_tokens\":8192,")
+        s.model_context_limit = 0u64
+    }
+    s.model_family = MODEL_FAMILY_NANO
+    assert preset_apply(mut s, "nano") == false
+    finish_turn(mut s, "")
+    assert preset_apply(mut s, "nano")
+    assert pi_models(s, "local").contains("\"min_p\":0.005")
+    s.draft = "next"
+    assert start_turn(mut s, false)
+    assert request_line(s, "").contains("\"min_p\":0.005")
+    s.prefs.temperature = 0.1
+    assert !pi_models(s, "local").contains("min_p") && !request_line(s, "").contains("min_p")
+}
+
+test "Pi counts tool batches only once and enforces the final answer boundary" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        let s = pi_fixture("/tmp")
+        let t = Transport {}
+        let end = pi_json(r#"{"type":"turn_end"}"#)
+        for limit in 1u64..9u64 {
+            s.prefs.tool_rounds = limit
+            s.tool_round = 0u64
+            for n in 0u64..limit {
+                assert agent_tools_enabled(s)
+                s.pi.batch_calls = n + 1u64
+                pi_event(mut s, mut t, end)
+                assert s.pi.batch_calls == 0u64 && s.tool_round == n + 1u64
+                pi_event(mut s, mut t, end)
+                assert s.tool_round == n + 1u64
+            }
+            assert !agent_tools_enabled(s)
+        }
+    }
+}
+
+test "Pi seeds pre-Pi and branched histories once, never executes streamed tool text" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        let s = pi_fixture("/tmp")
+        s.tasks[0].turns = [Turn { role: "user", content: "ancienne question" }, Turn { role: "assistant", content: "ancienne réponse" }]
+        s.draft = "suite"
+        assert start_turn(mut s, false)
+        let seed = wire_text(pi_json(pi_prompt(s, true)), "message")
+        assert seed.contains("ancienne réponse") && seed.ends_with("suite")
+        assert wire_text(pi_json(pi_prompt(s, false)), "message") == "suite"
+        let t = Transport {}
+        pi_event(mut s, mut t, pi_json(r#"{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"[TOOL_CALLS]bash[ARGS]{}"}}"#))
+        assert s.pending_call.is_empty() && s.pi.dialog.is_empty() && !s.bash_proc.active
+        assert s.tasks[0].turns[3].content == "[TOOL_CALLS]bash[ARGS]{}"
+        s.pi.key = "hidden-credential"
+        pi_event(mut s, mut t, pi_json(r#"{"type":"response","success":false,"error":"hidden-credential invalid"}"#))
+        assert !s.busy && !s.error.contains("hidden-credential") && s.error.contains("invalid")
+        assert s.tasks[0].turns[3].interrupted
+    }
+}
+
+test "Pi accepts only the exact workspace prefix and preserves traversal checks" {
+    let path = "/project/note.txt"
+    let args = pi_json(r#"{"path":"/project/note.txt","limit":1}"#)
+    assert pi_arguments("/project", "read", args) == r#"{"path":"note.txt","limit":1}"#
+    assert pi_arguments("/project", "ls", pi_json(r#"{"path":"/project"}"#)) == r#"{"path":"."}"#
+    assert pi_arguments("/proj", "read", args).contains(path)
+    assert pi_arguments("/project", "mcp_example", args).contains(path)
+    let input = pi_json(r#"{"path":"/project/../note.txt"}"#)
+    assert pi_arguments("/project", "write", input) == r#"{"path":"../note.txt"}"#
+}
+
+test "Pi waits for settlement after a recoverable context error" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        let s = pi_fixture("/tmp")
+        let t = Transport {}
+        s.draft = "test"
+        assert start_turn(mut s, false)
+        pi_event(mut s, mut t, pi_json(r#"{"type":"message_end","message":{"role":"assistant","stopReason":"error","errorMessage":"context full"}}"#))
+        pi_event(mut s, mut t, pi_json(r#"{"type":"agent_end","messages":[]}"#))
+        pi_event(mut s, mut t, pi_json(r#"{"type":"compaction_start"}"#))
+        assert s.busy && !s.status.is_empty()
+        pi_event(mut s, mut t, pi_json(r#"{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"ok"}}"#))
+        pi_event(mut s, mut t, pi_json(r#"{"type":"message_end","message":{"role":"assistant","stopReason":"stop"}}"#))
+        pi_event(mut s, mut t, pi_json(r#"{"type":"agent_settled","aborted":false}"#))
+        assert !s.busy && s.error.is_empty() && s.tasks[0].turns[1].content == "ok"
+    }
+}

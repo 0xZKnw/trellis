@@ -18,17 +18,19 @@
 
 ![Trellis working on a project, with three open tabs and a file read in the activity panel](docs/desktop/workbench/sidebar.png)
 
-**Trellis Desktop 3.1.0** runs on Metal and is built with Blood 0.0.23. The app includes the inference engine, command-line tools, HTTP server and EXL3 converter. Model weights are a separate download. Once a compatible model is on disk, you can chat offline.
+**Trellis Desktop** runs on Metal. The current source uses Blood 0.0.24 and bundles Pi 1.8.0 for agent sessions. The app includes the inference engine, command-line tools, HTTP server and EXL3 converter. Model weights are a separate download. Once a compatible model is on disk, you can chat offline.
 
 ## Get started
 
-> **Upgrading from 3.0.9 on Mac?** Open **Settings → Updates** for an in-place upgrade. You can reuse your models. To bring over old chats into a new workspace, [install manually and import on first launch](docs/MIGRATION.md#import-conversations) instead. Existing Blood workspaces take priority.
+> **Installing the published 3.1.0 update from 3.0.9 on Mac?** Open **Settings → Updates** for an in-place upgrade. You can reuse your models. To bring over old chats into a new workspace, [install manually and import on first launch](docs/MIGRATION.md#import-conversations) instead. Existing Blood workspaces take priority.
 
 1. **Install.** On an Apple silicon Mac running **macOS 15 or later**, [verify the download](docs/MIGRATION.md#verify-the-download), open the disk image and drag **Trellis Desktop** into Applications. This build is ad hoc signed. Apple has not notarized it.
 2. **Choose a model.** Open **Models** to select a local checkpoint or download a supported model. LFM3 1.7B is a small starting point. Available memory and Metal features determine which models fit.
 3. **Start a conversation.** Ask a question, or choose **Open folder** to work on a project. Try *“Find the build instructions and tell me which tests I should run.”*
 
 ## Working on a project
+
+In the current source build, the **+** beside **Projects** opens the macOS folder picker. Use the **+** beside a project to start a task there or the **+** beside **Recent** to start with an empty private folder. Trellis [imports previous conversations](docs/MIGRATION.md#current-source-builds) on launch.
 
 Use **⌘K** to find a chat or command, **⌘T** to open the unsent draft and **⌃Tab** to move between conversations. Each tab keeps its draft. Click the activity panel to see the model’s reasoning and tool calls. If a file is binary, the agent can [continue with the next file](docs/desktop/workbench/agent-recovery.png) and keep earlier results.
 
@@ -69,7 +71,7 @@ In **Models → Quantization Studio**, select an LFM3 1.7B BF16 checkpoint and a
 ## Tools, storage and network boundaries
 
 - Conversations and drafts live in your [local workspace](desktop/README.md#local-data). Model downloads, update checks and remote tools use the network.
-- Allowed project tools run automatically. Check **Tools** before opening an unfamiliar project. Shell commands run with your macOS account’s permissions.
+- Allowed project tools run automatically. Check **Agent → Configure tools** before opening an unfamiliar project. Shell commands run with your macOS account’s permissions.
 - The API listens on loopback by default. Keep the key private, including when sharing a copied curl command. See the [security policy](SECURITY.md).
 
 ## Development

@@ -287,7 +287,7 @@ uint32_t trellis_mac_notify_post(const uint8_t *title, uint64_t titleLen,
     @autoreleasepool {
         if (![[NSBundle mainBundle] bundleIdentifier]) return 0u;
         if ([NSApp isActive]) return 0u;
-        NSString *t = [[NSString alloc] initWithBytes:title length:titleLen encoding:NSUTF8StringEncoding] ?: @"Trellis Desktop";
+        NSString *t = [[NSString alloc] initWithBytes:title length:titleLen encoding:NSUTF8StringEncoding] ?: @"Trellis";
         NSString *b = [[NSString alloc] initWithBytes:body length:bodyLen encoding:NSUTF8StringEncoding] ?: @"";
         NSString *i = [[NSString alloc] initWithBytes:ident length:identLen encoding:NSUTF8StringEncoding] ?: [[NSUUID UUID] UUIDString];
         UNMutableNotificationContent *content = [UNMutableNotificationContent new];
@@ -371,25 +371,62 @@ static OSStatus trellis_hotkey_handler(EventHandlerCallRef next, EventRef event,
     return noErr;
 }
 
+// AppKit tracks the normal window frame, including a manual Fill or Zoom,
+// without restoring a dedicated full-screen Space. Never name snapshot windows.
+static void trellis_restore_frame(NSWindow *window) {
+    if (!window || window.frameAutosaveName.length) return;
+    [window setFrameAutosaveName:@"TrellisMain"];
+}
+
+void trellis_mac_prepare_window(uint64_t host) {
+    if (!host || !NSThread.isMainThread) return;
+    @autoreleasepool {
+        NSWindow *window = (__bridge NSWindow *)blood_mac_nswindow(host);
+        if (!window) return;
+        trellis_restore_frame(window);
+        // Wake a sleeping event loop when macOS changes appearance or
+        // uncovers the window. No retained Blood handle or polling timer.
+        void (^wake)(NSNotification *) = ^(NSNotification *note) {
+            (void)note;
+            [NSApp postEvent:[NSEvent otherEventWithType:NSEventTypeApplicationDefined
+                location:NSZeroPoint modifierFlags:0 timestamp:0 windowNumber:0
+                context:nil subtype:0 data1:0 data2:0] atStart:NO];
+        };
+        [NSNotificationCenter.defaultCenter addObserverForName:NSSystemColorsDidChangeNotification
+            object:nil queue:NSOperationQueue.mainQueue usingBlock:wake];
+        [NSNotificationCenter.defaultCenter addObserverForName:NSWindowDidChangeOcclusionStateNotification
+            object:window queue:NSOperationQueue.mainQueue usingBlock:wake];
+        [NSWorkspace.sharedWorkspace.notificationCenter
+            addObserverForName:NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification
+            object:nil queue:NSOperationQueue.mainQueue usingBlock:wake];
+    }
+}
+
+uint32_t trellis_mac_window_visible(uint64_t host) {
+    if (!host || !NSThread.isMainThread) return 0u;
+    @autoreleasepool {
+        NSWindow *window = (__bridge NSWindow *)blood_mac_nswindow(host);
+        return (window.occlusionState & NSWindowOcclusionStateVisible) != 0;
+    }
+}
+
+uint32_t trellis_mac_system_dark(void) {
+    @autoreleasepool {
+        // Blood explicitly styles the window; only the application inherits
+        // the system preference, including high-contrast variants.
+        NSAppearance *system = NSApplication.sharedApplication.effectiveAppearance;
+        NSAppearanceName name = [system bestMatchFromAppearancesWithNames:
+            @[NSAppearanceNameAqua, NSAppearanceNameDarkAqua]];
+        return [name isEqualToString:NSAppearanceNameDarkAqua];
+    }
+}
+
 // Blood owns the NSVisualEffectView. Only a real Cocoa window may expose
 // it, and only when the user's accessibility preferences allow transparency.
 uint32_t trellis_mac_sidebar_enabled(uint64_t host) {
     if (!host || !NSThread.isMainThread) return 0u;
     @autoreleasepool {
         if (!blood_mac_nswindow(host)) return 0u;
-        static dispatch_once_t watch;
-        dispatch_once(&watch, ^{
-            // One process-wide observer. No retained window or Blood pointer.
-            [NSWorkspace.sharedWorkspace.notificationCenter
-                addObserverForName:NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification
-                object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
-                    (void)note;
-                    // Wake an idle poll so the next reconciliation reads the new value.
-                    [NSApp postEvent:[NSEvent otherEventWithType:NSEventTypeApplicationDefined
-                        location:NSZeroPoint modifierFlags:0 timestamp:0 windowNumber:0
-                        context:nil subtype:0 data1:0 data2:0] atStart:NO];
-                }];
-        });
         return NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceTransparency ? 0u : 1u;
     }
 }
@@ -509,17 +546,17 @@ void trellis_mac_menubar_install(uint64_t host) {
                                                          forEventClass:kInternetEventClass
                                                             andEventID:kAEGetURL];
         gStatusItem = [[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength];
-        NSImage *img = [NSImage imageWithSystemSymbolName:@"sparkles" accessibilityDescription:@"Trellis Desktop"];
+        NSImage *img = [NSImage imageWithSystemSymbolName:@"sparkles" accessibilityDescription:@"Trellis"];
         if (img) {
             img.template = YES;
             gStatusItem.button.image = img;
         } else {
             gStatusItem.button.title = @"T";
         }
-        NSMenu *menu = [[NSMenu alloc] initWithTitle:@"Trellis Desktop"];
+        NSMenu *menu = [[NSMenu alloc] initWithTitle:@"Trellis"];
         NSMenuItem *launchItem = [[NSMenuItem alloc] initWithTitle:@"Palette rapide…" action:@selector(openLauncher:) keyEquivalent:@""];
         launchItem.target = gMenuTarget;
-        NSMenuItem *showItem = [[NSMenuItem alloc] initWithTitle:@"Afficher Trellis Desktop" action:@selector(showApp:) keyEquivalent:@""];
+        NSMenuItem *showItem = [[NSMenuItem alloc] initWithTitle:@"Afficher Trellis" action:@selector(showApp:) keyEquivalent:@""];
         showItem.target = gMenuTarget;
         NSMenuItem *hideItem = [[NSMenuItem alloc] initWithTitle:@"Masquer" action:@selector(hideApp:) keyEquivalent:@""];
         hideItem.target = gMenuTarget;

@@ -297,7 +297,7 @@ export MODEL_DIR="$HOME/Models/LFM3-1.7B-EXL3-5bpw"  # or your local export
 ```
 
 `make lfm3` runs `tools/build/build_lfm3.py` with `$(BLOOD)`.
-The workspaces pin Blood 0.0.23. Install it with `blood toolchain install 0.0.23`.
+The workspaces pin Blood 0.0.24. Install it with `blood toolchain install 0.0.24`.
 The Makefile falls back to `~/.blood/bin/blood` off `PATH`. It creates a fresh
 temporary workspace and removes it automatically on success, failure, or
 interruption. It stages `engine/src/`, the local `engine/sampling_metal/` package with
@@ -318,7 +318,7 @@ alone. The Metal sampling code ships in this source tree.
 `speculative`, `hub` and `llm-api` using the same sibling naming convention.
 It runs uncached release tests in temporary copies with separate Blood stores.
 For the pinned `blood-llm-api` example that still targets Blood 0.0.19,
-the temporary copy uses the server's 0.0.23 lockfile.
+the temporary copy uses the server's 0.0.24 lockfile.
 
 The build stages `.blood` sources, `package.blood` manifests, the Metal FFI
 in `metal/shim/` and the Accelerate adapter in `engine/src/shim/`. It leaves out

@@ -1,4 +1,4 @@
-"""Check workspace isolation and Blood 0.0.23 reports without running GPU tests."""
+"""Check workspace isolation and Blood 0.0.24 reports without running GPU tests."""
 
 from __future__ import annotations
 

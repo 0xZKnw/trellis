@@ -26,6 +26,42 @@ void *blood_mac_nswindow(uint64_t host) { return NULL; }
 - (BOOL)windowShouldClose:(NSWindow *)window { self.asked = YES; return NO; }
 @end
 
+static NSWindow *testWindow(void) {
+    NSWindow *window = [[NSWindow alloc] initWithContentRect:NSMakeRect(100, 100, 690, 480)
+        styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskResizable | NSWindowStyleMaskFullSizeContentView
+        backing:NSBackingStoreBuffered defer:NO];
+    window.releasedWhenClosed = NO;
+    trellis_restore_frame(window);
+    return window;
+}
+
+static void testWindowPreferences(void) {
+    NSRect visible = NSScreen.mainScreen.visibleFrame;
+    assert(!NSIsEmptyRect(visible));
+    for (NSValue *frame in @[[NSValue valueWithRect:visible],
+                             [NSValue valueWithRect:NSInsetRect(visible, 85, 68)]]) {
+        @autoreleasepool {
+            NSWindow *first = testWindow();
+            [first setFrame:frame.rectValue display:NO];
+            assert(!first.isVisible && first.frameAutosaveName.length);
+            [first close];
+        }
+        @autoreleasepool {
+            NSWindow *next = testWindow();
+            assert(NSEqualRects(next.frame, frame.rectValue));
+            assert(!next.isVisible && !(next.styleMask & NSWindowStyleMaskFullScreen));
+            [next close];
+        }
+    }
+    NSAppearance *original = NSApp.appearance;
+    NSApp.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+    assert(trellis_mac_system_dark() == 1);
+    NSApp.appearance = [NSAppearance appearanceNamed:NSAppearanceNameAqua];
+    assert(trellis_mac_system_dark() == 0);
+    NSApp.appearance = original;
+    puts("PASS windowed Fill, normal frame restoration and system theme");
+}
+
 static void stageDrop(NSPasteboard *board, NSArray *urls) {
     NSMutableArray *items = [NSMutableArray array];
     for (NSURL *url in urls) {
@@ -263,6 +299,7 @@ int main(int argc, char **argv) {
         if (argc != 2) return 1;
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyProhibited];
+        testWindowPreferences();
         testDrop(@(argv[1]));
         testEditor(@(argv[1]));
         testCapture(@(argv[1]));

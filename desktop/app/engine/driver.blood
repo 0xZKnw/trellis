@@ -2,15 +2,19 @@ namespace trellis
 
 /// Window teardown keeps was_streaming for recovery at the next launch.
 fn driver_shutdown(mut s: App, mut t: Transport) needs { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+    if s.pi.rpc.running { pi_close(mut s) }
+    s.pi = PiRuntime {}
     if s.bash_proc.active { agent_bash_kill(mut s.bash_proc) }
     if !s.quant.active.is_empty() { quant_cancel(mut s, mut t); return }
-    if s.submitted { transport_cancel(mut t) }
+    if s.submitted && !t.is_server { transport_cancel(mut t) }
     transport_close(mut t)
 }
 
 /// One resident child, owned by the event loop. Model state stays out of
 /// the serializable workspace and view tree.
 fn unload(mut s: App, mut t: Transport) needs { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+    if s.pi.rpc.running { pi_close(mut s) }
+    s.pi = PiRuntime {}
     if s.bash_proc.active { agent_bash_kill(mut s.bash_proc) }
     transport_close(mut t)
     s.ready = false
@@ -69,11 +73,11 @@ priv fn driver_persist_transcript(mut s: App) {
 /// Checkpoint Agent Studio avant/après une opération approuvée. N'échoue
 /// jamais le tour : renvoie false si le magasin n'est pas configuré/valide.
 priv fn driver_checkpoint(mut s: App, title: str) -> bool needs { std.sys.Fs } {
-    if s.store_path.is_empty() || !has_task(s) || s.project.is_empty() { return false }
+    if s.store_path.is_empty() || !agent_workspace_valid(s, false) { return false }
     let base = agent_store_base_for(s)
     let ix = s.active.to_u64()
     let task_id = s.tasks[ix].id.clone()
-    let root = s.project.clone()
+    let root = task_workspace(s)
     let made = agent_checkpoint_at(root, base, task_id, title, s.tasks[ix].turns.len())
     if made is .None { return false }
     agent_store_refresh(mut s)
@@ -117,6 +121,12 @@ priv fn submit_turn(mut s: App, mut t: Transport) needs { std.sys.Host, std.sys.
             let utext = s.tasks[s.active.to_u64()].turns[last_user].content.clone()
             s.mention_context = agent_expand_mentions(s.project.clone(), utext)
         }
+    }
+    if !s.pi_path.is_empty() {
+        if !pi_start(mut s) {
+            finish_turn(mut s, tr(s, "Impossible de démarrer la session Pi.", "Could not start the Pi session."))
+        }
+        return
     }
     // L3 — élagage puis compaction avant le rendu (Agent avec projet).
     if !agent_planning(s) && !s.project.is_empty() && !s.compact_failed && !s.compacting {
@@ -202,9 +212,14 @@ fn dispatch_turn(mut s: App, mut t: Transport, retry: bool) needs { std.sys.Host
         finish_turn(mut s, why)
         return
     }
+    if !s.pi_path.is_empty() && !pi_prepare_workspace(s) {
+        finish_turn(mut s, tr(s, "Le dossier de cette tâche est inaccessible.", "This task’s workspace is unavailable."))
+        return
+    }
     if !t.running {
         s.ready = false
-        if !open_model_bridge(s, mut t, s.prefs.model) {
+        let model = s.prefs.model.clone()
+        if !open_model_bridge(mut s, mut t, model) {
             let why = t.error.clone()
             engine_error(mut s, mut t, why)
             return
@@ -217,6 +232,13 @@ fn dispatch_turn(mut s: App, mut t: Transport, retry: bool) needs { std.sys.Host
 fn stop_turn(mut s: App, mut t: Transport) needs { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
     if !s.busy || s.stopping { return }
     mark_turn_interrupted(mut s)
+    if s.pi.rpc.running {
+        if s.bash_proc.active { agent_bash_kill(mut s.bash_proc) }
+        let _ = transport_send(mut s.pi.rpc, r#"{"type":"abort"}"#)
+        pi_close(mut s)
+        finish_turn(mut s, "")
+        return
+    }
     if s.bash_proc.active {
         agent_bash_kill(mut s.bash_proc)
         finish_turn(mut s, tr(s, "Commande bash interrompue.", "Bash command stopped."))
@@ -431,7 +453,7 @@ priv fn approval_valid(s: App) -> bool needs { std.sys.Fs } {
 }
 
 priv fn approval_current(s: App, answer: str) -> bool {
-    if !s.busy || s.submitted || s.stopping || s.readonly || answer.is_empty() || s.project.is_empty() || !has_task(s) { return false }
+    if !s.busy || s.submitted || s.stopping || s.readonly || answer.is_empty() || task_workspace(s).is_empty() || !has_task(s) { return false }
     let ix = s.active.to_u64()
     if s.tasks[ix].project != s.project || s.tasks[ix].turns.is_empty() { return false }
     let n = s.tasks[ix].turns.len()
@@ -440,8 +462,7 @@ priv fn approval_current(s: App, answer: str) -> bool {
 
 priv fn approval_matches(s: App, answer: str) -> bool needs { std.sys.Fs } {
     if s.bash_proc.active || !approval_current(s, answer) { return false }
-    let resolved = try { std.path.resolve(s.project)? } catch { std.sys.IoError { .. } => return false }
-    s.projects.contains(s.project) && resolved == s.project && resolved != "/"
+    agent_workspace_valid(s, false)
 }
 
 priv fn driver_finalize_tool_batch(
@@ -454,6 +475,15 @@ priv fn driver_finalize_tool_batch(
 ) needs { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
     let ix = s.active.to_u64()
     let n = s.tasks[ix].turns.len()
+    if !s.pi.dialog.is_empty() {
+        let observed = agent_repeat_observe(s.repeat_hash, s.repeat_count, driver_batch_fingerprint(calls, results))
+        s.repeat_hash = observed.0
+        s.repeat_count = observed.1
+        s.repeat_tripped = s.repeat_count >= AGENT_REPEAT_LIMIT
+        if has_mut { let _ = driver_checkpoint(mut s, "Après exécution") }
+        pi_tool_result(mut s, calls[0].name, results[0])
+        return
+    }
     let transcript = driver_tool_history(s.transcript, answer, calls, results, agent_output_budget(s))
     if transcript.is_empty() {
         finish_turn(mut s, tr(s, "Historique d’outils invalide.", "Invalid tool transcript."))
@@ -515,7 +545,7 @@ priv fn driver_continue_batch(
         return
     }
     if !granted || start_idx != results.len() || start_idx > calls.len()
-        || clean_root != s.project || !approval_matches(s, answer) || !agent_tools_enabled(s) {
+        || clean_root != task_workspace(s) || !approval_matches(s, answer) || !agent_tools_enabled(s) {
         finish_turn(mut s, tr(s, "Autorisation révoquée.", "Permission revoked."))
         return
     }
@@ -670,7 +700,7 @@ priv fn approve_call(mut s: App, mut t: Transport) needs { std.sys.Host, std.sys
     let results: Vec<AgentToolOutcome> = []
     if calls.len() == 1u64 && edit && s.edit_review.is_some() {
         let .Some(review) = s.edit_review else { return }
-        if !s.propose_edits || review.answer != answer || review.root != s.project {
+        if !s.propose_edits || review.answer != answer || review.root != task_workspace(s) {
             finish_turn(mut s, tr(s, "Autorisation révoquée.", "Permission revoked."))
             return
         }
@@ -683,7 +713,7 @@ priv fn approve_call(mut s: App, mut t: Transport) needs { std.sys.Host, std.sys
             text: result.text, is_error: result.is_error, issue: "remote"
         })
     } else {
-        let .Some(clean_root) = agent_clean_root(s.project.clone()) else {
+        let .Some(clean_root) = agent_clean_root(task_workspace(s)) else {
             finish_turn(mut s, tr(s, "Sélectionnez à nouveau le dossier du projet.", "Select the project folder again."))
             return
         }
@@ -707,6 +737,10 @@ priv fn driver_apply_edit(review: AgentReview) -> AgentToolOutcome needs { std.s
 
 fn pump_bridge(mut s: App, mut t: Transport) needs { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
     if !t.running { return }
+    if !s.pi.key.is_empty() && t.is_server && !s.serving {
+        pi_pump(mut s, mut t)
+        return
+    }
     // Bound a single UI turn even if the child has a large backlog.
     for _ in 0..128 {
         let .Some(line) = transport_poll(mut t) else { break }

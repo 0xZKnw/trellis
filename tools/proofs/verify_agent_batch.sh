@@ -14,6 +14,7 @@ app = Path("desktop/app")
 driver = (app / "engine/driver.blood").read_text()
 results = (app / "engine/agent_results.blood").read_text()
 agent = (app / "agent/agent.blood").read_text()
+workspace = (app / "agent/task_workspace.blood").read_text()
 if agent.count("const AGENT_PROTO_CALLS_MAX: u64 = 8u64\n") != 1:
     raise ValueError("review the batch bound")
 
@@ -53,8 +54,19 @@ fields = extract(driver, "approval_current", """
 """)
 fields.update(extract(driver, "approval_matches", """
     if @not_current@ { return false }
-    let resolved = try { std.path.resolve(s.project)? } catch { std.sys.IoError { .. } => return false }
     @project@
+"""))
+fields.update(extract(workspace, "agent_workspace_valid", """
+    if @wrong_owner@ { return false }
+    let root = task_workspace(s)
+    if @bad_root@ { return false }
+    if @explicit@ {
+        if @unknown@ { return false }
+    } else {
+        let dir = agent_task_directory(s)
+        if @unsafe_dir@ { return false }
+    }
+    @canonical@
 """))
 fields.update(extract(agent, "agent_tools_enabled", """
     let rounds = if @unset@ { @default@ } else { @configured@ }
@@ -85,7 +97,7 @@ _, special, after = approval.partition("let results: Vec<AgentToolOutcome> = []"
 if not special or approval.count("driver_continue_batch(") != 1:
     raise ValueError("review initial approval and empty result vector")
 initial = re.search(
-    r"let \.Some\(clean_root\) = agent_clean_root\(s.project.clone\(\)\) else \{ "
+    r"let \.Some\(clean_root\) = agent_clean_root\(task_workspace\(s\)\) else \{ "
     r"finish_turn\(mut s, reason\) return \} if has_mut \{ let _ = driver_checkpoint\([^}]+\$\{calls\.len\(\)\}[^}]+\} "
     r"driver_continue_batch\(mut s, mut t, answer, clean_root, mut results, (\d+u64), has_mut, agent_output_budget\(s\)\) return \}",
     after,
@@ -185,7 +197,7 @@ atoms = {
     "driver_history_call(answer, calls).is_empty()": "!g.fits",
     "s.busy": "g.busy", "s.submitted": "g.submitted", "s.stopping": "g.stop",
     "s.readonly": "g.readonly", "answer.is_empty()": "!g.answer",
-    "s.project.is_empty()": "!g.project", "has_task(s)": "g.task",
+    "task_workspace(s).is_empty()": "!g.project", "s.project.is_empty()": "!g.explicit_folder", "has_task(s)": "g.task",
     "s.tasks[ix].project != s.project": "!g.task_project",
     "s.tasks[ix].turns.is_empty()": "!g.turn",
     "s.tasks[ix].turns[n - 1].content == answer": "g.content",
@@ -193,8 +205,14 @@ atoms = {
     "s.bash_proc.active": "g.active",
     "approval_current(s, answer)": "current(g)",
     "approval_current(s, s.bash_proc.answer)": "current(g)",
-    "s.projects.contains(s.project)": "g.registered",
-    "resolved == s.project": "g.resolved", 'resolved != "/"': "!g.root",
+    "agent_workspace_valid(s, false)": "workspace_ok(g)",
+    "s.tasks[s.active.to_u64()].project != s.project": "!g.task_project",
+    "s.projects.contains(root)": "g.registered", "root.is_empty()": "!g.project",
+    'root == "/"': "g.root", '(std.path.resolve(root) ?? "") == root': "g.resolved",
+    "agent_clean_root(root).is_some()": "g.safe",
+    "agent_private_dir(agent_store_parent(dir), create)": "g.parent_ok",
+    "agent_private_dir(dir, create)": "g.dir_ok",
+    "agent_private_dir(root, create)": "g.files_ok",
     "s.prefs.tool_rounds": "g.limit", "s.tool_round": "g.round",
     "agent_planning(s)": "g.planning", "s.repeat_tripped": "g.repeated",
     "s.pending_call == answer": "(g.pending == 1)", "s.pending_call.is_empty()": "(g.pending == 0)",
@@ -204,7 +222,7 @@ atoms = {
     "s.bash_proc.clean_root != s.project": "!g.clean",
     "s.bash_proc.request_id == s.request_id": "g.request",
     "s.bash_proc.task_id == s.tasks[s.active.to_u64()].id": "g.owner",
-    "results.len()": "length", "calls.len()": "count", "clean_root != s.project": "!g.clean",
+    "results.len()": "length", "calls.len()": "count", "clean_root != task_workspace(s)": "!g.clean",
     "approval_matches(s, answer)": "matches(g)", "agent_tools_enabled(s)": "enabled(g)",
     "err.is_empty()": "g.validated", "agent_allowed_tool(s, AGENT_TOOL_BASH)": "g.bash",
     "polled.done": "done", "polled.timed_out": "timeout", "polled.failed": "failed",
@@ -234,6 +252,7 @@ typedef struct {
     bool busy, submitted, stop, readonly, answer, project, task, task_project, turn, content, assistant;
     bool active, registered, resolved, root, planning, repeated, shell_answer, shell_root;
     bool request, owner, clean, parsed, validated, bash, history, fits;
+    bool explicit_folder, safe, parent_ok, dir_ok, files_ok;
     uint8_t pending; // 0 empty, 1 same nonempty answer, other values unrelated
     uint64_t round, limit, next;
 } State;
@@ -242,6 +261,16 @@ static bool current(State g) {
     if (@inactive@) return false;
     if (@wrong_task@) return false;
     return @same_answer@;
+}
+static bool workspace_ok(State g) {
+    if (@wrong_owner@) return false;
+    if (@bad_root@) return false;
+    if (@explicit@) {
+        if (@unknown@) return false;
+    } else {
+        if (@unsafe_dir@) return false;
+    }
+    return @canonical@;
 }
 static bool matches(State g) {
     if (@not_current@) return false;
@@ -281,7 +310,8 @@ static void check_guards(uint64_t count) {
         !g.planning && !g.repeated && g.round < (g.limit ? g.limit : 8);
     bool same = g.request && g.owner && !g.pending;
     bool grant = start ? same && g.next == start && g.shell_answer && g.shell_root : g.pending == 1;
-    bool base = live && g.parsed && g.registered && g.resolved && !g.root && !g.active;
+    bool allowed = g.explicit_folder ? g.registered : g.parent_ok && g.dir_ok && g.files_ok;
+    bool base = live && g.parsed && allowed && g.safe && g.resolved && !g.root && !g.active;
     bool valid = base && grant && g.validated && g.clean && length == start && start <= count;
     assert(approve(g) == (base && g.pending && g.validated && g.history && g.fits));
     bool accepted = enter(g, start, length, count);
@@ -291,6 +321,8 @@ static void check_guards(uint64_t count) {
     assert(phase == (!g.active ? IDLE : !may_poll ? KILL : done ? READY : WAIT));
 #ifdef WITNESS
     __CPROVER_cover(accepted && !start);
+    __CPROVER_cover(accepted && g.explicit_folder && !g.parent_ok);
+    __CPROVER_cover(accepted && !g.explicit_folder && !g.registered);
     __CPROVER_cover(accepted && start == count);
     bool ready = base && grant && g.validated && g.clean;
     __CPROVER_cover(ready && !accepted && start == count && length == start - 1);
@@ -317,6 +349,7 @@ int main(void) {
     State g = {
         .busy=true, .answer=true, .project=true, .task=true, .task_project=true,
         .turn=true, .content=true, .assistant=true, .registered=true, .resolved=true,
+        .explicit_folder=true, .safe=true,
         .clean=true, .parsed=true, .validated=true, .bash=true, .history=true, .fits=true, .pending=1
     };
     uint64_t start_idx = @initial@, length = 0, visits = 0;

@@ -1,6 +1,6 @@
 # Trellis Desktop for macOS
 
-Trellis uses Blood 0.0.23, `ui` / `ui.app` and a resident Blood/Metal engine.
+Trellis uses Blood 0.0.24, `ui` / `ui.app` and a resident Blood/Metal engine.
 The 3.1.0 update replaces Trellis Desktop 3.0.9 in Applications. Its workspace
 is separate from the 3.0.9 conversation file. See [upgrading and importing
 chats](../docs/MIGRATION.md).
@@ -19,10 +19,15 @@ draft. Control–Tab and Shift–Control–Tab cycle through open chats. Command
 closes a tab and keeps its conversation in history. Open tabs are local to
 the current session. Each conversation retains its own draft.
 
-Use **Open folder** in the composer to pick a project. With no folder
-selected, the conversation is a chat. In a project, allowed tools run
-automatically. **Tools** controls permissions. Shell access runs with your
-user account, so enable it only for a trusted project.
+The **+** beside **Projects** opens the macOS folder picker. The **+**
+beside a project starts a task there. The **+** beside **Recent** starts
+one in its own empty folder. The composer **+** opens the macOS file picker
+directly. The eject button beside the model unloads it. The window remembers
+its size and position, including a window expanded to the desktop.
+
+Use **Agent → Configure tools** to allow edits. Shell access runs with your
+user account, so enable it only for a trusted project. **Plan** applies to
+one message and offers no tools.
 
 The **Thinking** control lists the selected model's supported levels.
 LFM3, Qwen4, Nano and Muse start with reasoning enabled. A model can
@@ -34,22 +39,20 @@ The final reply stays below it. Reopening a saved turn never runs its tools agai
 A failed operation stays on its own row. For example, a binary read is
 labelled [**Binary file**](../docs/desktop/workbench/agent-recovery.png)
 and the agent can read the next source file.
-Each tool returns a success or a diagnostic to the model in call order.
-The app validates the batch and project grants before running it. Stopping
-a task or revoking a permission takes precedence over recovery.
-Under context pressure older exchanges are removed as groups. The latest
-call and a result per operation remain together. If those cannot fit,
-the desktop reports the limit before sending another request.
-If a tool request hits the model's output limit, the entire batch is
-discarded before execution. The agent can ask for one fresh response per
-step after a cut request or an empty reply following tool use. An unknown
-tool, a command used as a function name or invalid shell parameters can
-trigger one correction per turn. The app never runs the malformed batch,
-replays a saved result or raises the configured tool limit. A second failed
-attempt leaves completed results available for review.
+Pi 1.8.0 manages the agent loop, session history and context compaction.
+The desktop checks the current folder and permissions before executing each
+tool and returns its result to Pi. A model reply uses one tool round, even
+when it requests several operations. The desktop runs up to eight calls per
+reply and returns an individual error for each excess call. After the last
+round, Pi asks for a final answer with tools disabled. Only requests from
+the bundled extension can trigger operations. Text in a response or saved
+conversation is inert.
 
-The right sidebar contains generation controls and measurements from the
-last completed reply in that chat. It docks on wide windows and floats over
+The right sidebar shows context usage and sampling controls. **Use maximum**
+stages the model's context capacity. **Apply and reload** confirms a change.
+Chat replies can use all space left after the engine tokenizes the prompt.
+**Apply recommended settings** restores the selected model's default sampling
+preset when one exists. The sidebar docks on wide windows and floats over
 the conversation in narrow ones. macOS supplies the sidebar material. Menus
 and floating panels blur the underlying scene in Metal. Reduce Transparency
 selects opaque surfaces. The sidebar, reading column and composer move
@@ -64,7 +67,7 @@ sidebar because there is no desktop behind the window.
 
 ## Build
 
-Use macOS on Apple Silicon with the developer tools and Blood 0.0.23.
+Use macOS on Apple Silicon with the developer tools and Blood 0.0.24.
 Run these commands from the repository root. The first step places the
 pinned Blood libraries beside the checkout. The icon, fonts, glyphs,
 license notices and WikiText-2 excerpt live in [resources](resources/).
@@ -86,13 +89,16 @@ codesign --verify --deep --strict "dist/Trellis Desktop.app"
 ```
 
 `dist/Trellis Desktop.app` contains `trellis`, `lfm3_blood` and `trellis-server`
-in `Contents/MacOS`. All linked dependencies are supplied by macOS.
+in `Contents/MacOS`. Packaging fetches the pinned arm64 Pi archive once,
+checks its SHA-256 digest and bundles Pi and the Trellis extension under
+`Contents/Resources/pi`. A separate Node installation is unnecessary.
 The build uses Python, the macOS SDK, the
 Blood compiler and the Apple signing tools. The application uses native
 Blood executables and macOS system frameworks. The audit checks linked
 libraries, runtime search paths and unexpected Mach-O files. It does not
-establish numerical or visual equivalence. The ad hoc signature and bundle
-identifier `com.0xzknw.trellis-blood` are for local use. The build leaves
+establish numerical or visual equivalence. The app uses ad hoc signing and keeps the
+bundle identifier `io.mlxl3.desktop` and executable `MLXL3Studio` for updates.
+The Dock displays **Trellis**. The build leaves
 `/Applications` untouched.
 
 ## Source layout
@@ -117,16 +123,14 @@ entry point and shared state live in `package.blood`, `main.blood` and
   valid version is kept as `workspace.json.backup`. Home and each task keep
   their own draft text, attached images and one-shot Plan setting. Editing
   or retrying a question restores its images.
-- To copy conversations from the Rust desktop into an **empty** Blood profile,
-  quit Trellis and run the new executable once with
-  `TRELLIS_IMPORT_RUST_HISTORY=1 "dist/Trellis Desktop.app/Contents/MacOS/trellis"`
-  from this directory. The source defaults to
-  `~/Library/Application Support/io.mlxl3.desktop/conversations.json`.
-  Set `MLXL3_CONVERSATIONS_PATH` to choose another source. Imported project
-  names are labels and grant no filesystem permissions. A matching stream
-  checkpoint can restore an interrupted answer for manual resumption.
-  The original remains in place. Existing native history takes precedence,
-  and existing recovery files prevent first-time import.
+- On launch Trellis merges missing conversations from the Rust desktop and
+  Rune prototype into the local history. Existing Blood tasks, selections
+  and drafts take priority. Trellis remembers imported IDs so deleting a
+  conversation in Blood does not bring it back on the next launch.
+  A project is reattached only if already known and accessible in Blood.
+  Shell grants and private Pi state stay with the original app.
+  The source files are read only. Set `MLXL3_CONVERSATIONS_PATH` to select
+  one source, or `TRELLIS_IMPORT_RUST_HISTORY=0` to disable automatic import.
 - Select a local checkpoint on the Models page or set `TRELLIS_BLOOD_MODEL`.
   The managed target directory follows `MLXL3_MODELS_DIR` when set. An empty
   override keeps the default Rust desktop model folder. Discovery leaves
@@ -184,10 +188,8 @@ entry point and shared state live in `package.blood`, `main.blood` and
   opens. You can also load a model from the library, apply a context limit
   from the inspector, or send a message to load the selected model.
   Vision-capable engines accept PNG/JPEG/WebP attachments in the composer
-  (up to 5 MiB raw each) via `images[]`. A chat request includes pictures
-  from earlier user messages in order, with up to 8 pictures and 8 MiB
-  total. A project prompt uses the pictures from the latest turn. The first
-  import from Rune preserves up to 8 MiB of pictures per turn or draft.
+  (up to 5 MiB raw each). Pi receives inline images with each new prompt.
+  Imports from Rune preserve up to 8 MiB of pictures per turn or draft.
   The local vision bridge accepts up to 16 MiB per encoded request including
   the images. Text alone and other requests retain their 8,000,000-byte limit.
   The composer and Settings expose the same choices. LFM3 offers on/off.
@@ -266,29 +268,19 @@ entry point and shared state live in `package.blood`, `main.blood` and
   The content policy blocks remote resources (including CDNs) and forms.
   Embedded pages have no native message bridge. Code copy uses the parsed
   source even when the preview is open.
-- Agent uses a bounded local tool loop when
-  a project has been selected, with a family-specific rendered prompt and
-  tool-call dialect (LFM3/Qwen4 XML, Nano `[TOOL_CALLS]`, Muse ATEM).
-  A Muse project tool needs a matching function recipient from the engine.
-  Examples addressed to the user remain text. The rendered prompt is
-  budgeted against the engine-negotiated context: the requested answer length
-  is reserved, oldest conversation history is dropped first, and tool results
-  are shortened dynamically (head and tail kept) instead of a fixed 1,400-byte
-  cut. A request that still exceeds the budget after fitting is refused before
-  sending with a readable context error. Composer and attachment limits start
-  at 64 KiB and grow with the negotiated context up to 1 MiB. The default tools
-  (`read`, `list`, `search`, `grep`, `find`, `ls`) run in the selected folder. The menu offers **Agent**
-  and the one-shot **Plan · next message without tools** (stored on that user
-  turn as `Turn.plan`, re-read from Rune `trellisPlan`, kept when editing or
-  retrying, and offering no tools for that turn only; an interrupted Plan can
-  be resumed from the draft). **Allow project edits** lives in the Tools menu
-  as an option, no longer as a conversation mode.
-  When permitted, edits can run automatically. The agent can create one new file
-  or replace one unambiguous text fragment in an existing file. The editor
-  rejects hidden path components, symbolic links below the project, stale
-  contents and files over 8 KiB. Changing tasks resets the option. Use a
-  trusted project because filesystem checks and publication are separate operations.
-  The external Pi runtime is not bundled.
+- The desktop launches Pi in offline RPC mode with a separate agent directory
+  and session for each task under `agent-workspaces/<id>/pi`. The workspace
+  is the chosen project or a private `files` directory beside `pi`.
+  The first prompt after an import or branch includes a bounded excerpt
+  of prior dialogue. Pi can resume its own session on subsequent turns.
+  The private Blood server listens on a system-assigned loopback port and
+  requires an ephemeral credential. Its lifetime follows the loaded model.
+  The public server settings do not affect that listener.
+  Pi's built-in tools and automatic extension discovery are disabled.
+  The desktop offers `read`, `list`, `search`, `grep`, `find` and `ls`
+  by default. Write and edit require explicit permission. Bash also requires
+  a selected project and its own grant. Each operation is checked again
+  against the active task, including traversal and symlink checks.
 - The Agent sees the names and descriptions of enabled skills. It can call
   `list_skills` and use `read_skill` to fetch a selected `SKILL.md` or a text
   resource under its directory. Skills that disable model invocation stay

@@ -44,7 +44,7 @@ def digest(path: Path) -> str:
 
 def stage(root: Path, identifier: str) -> Path:
     workspace = root / "build"
-    # Blood 0.0.23 resolves the frozen lock from its user package cache. A
+    # Blood 0.0.24 resolves the frozen lock from its user package cache. A
     # fresh checkout has no .blood/pkgs to copy into the disposable workspace.
     shutil.copytree(DESKTOP / "app", workspace / "app")
     for name in ("package.lock", "workspace.blood"):

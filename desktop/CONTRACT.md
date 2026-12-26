@@ -2,7 +2,7 @@
 
 `app/state.blood` définit les types communs. Namespace `trellis`. Référence
 [Rune archivée](https://github.com/0xZKnw/trellis/tree/bc0dff5bab2745eb86b1b15cdc264600f15041ba/apps/MLXL3Rune/src). Exemples API : `../../blood-obsidian/app`.
-Utiliser `~/.blood/bin/blood` 0.0.23 (ou `~/.blood/toolchains/v0.0.23/blood`). Aucune fenêtre, aucun accès GPU, aucune
+Utiliser `~/.blood/bin/blood` 0.0.24 (ou `~/.blood/toolchains/v0.0.24/blood`). Aucune fenêtre, aucun accès GPU, aucune
 inférence même de test. Chaque contributeur teste son module dans une copie
 temporaire isolée avec `state.blood` et les signatures manquantes si nécessaire.
 Ne pas modifier les fichiers des autres. Le moteur est en Blood et Metal. L’aperçu HTML utilise le framework
@@ -33,7 +33,11 @@ Les tours hérités portent `inherited` et ne sont pas recomptés dans le Lab.
 de contexte qu’à la validation du brouillon. `Startup` ouvre le modèle choisi
 une seule fois au démarrage si la préférence est activée. `IdleWake` vérifie
 de nouveau l’inactivité avant de fermer un moteur de conversation prêt.
-Mode unique `agent` : aucun mode de conversation persistant. Le popup `mode` propose **Agent** et
+L’application macOS lance Pi 1.8.0 pour chaque tour et conserve une session par tâche.
+Le serveur privé écoute uniquement sur la boucle locale. Le répertoire de travail
+est celui du projet ou le dossier privé `agent-workspaces/<id>/files`. La reprise des
+conversations Rust conserve les messages et laisse les autorisations dans l’application d’origine.
+Le mode par défaut est `agent`. Le popup `mode` propose **Agent** et
 **Plan · prochain message sans outils** (one-shot `plan_draft`, consommé à l'envoi et porté par
 `Turn.plan`), plus « Configurer les outils… » vers le popup `tools`. « Autoriser les modifications
 du projet » (ex-« Agent avec édition ») est une option d'outils (`AgentEdits`), pas un mode.

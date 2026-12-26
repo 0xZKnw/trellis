@@ -40,6 +40,14 @@ before launching the new app.
 
 ## Import conversations
 
+### Current source builds
+
+Trellis automatically copies missing conversations from the 3.0.9 and Rune prototype profiles into the local workspace at launch. You can already have conversations in the new workspace. Trellis keeps your existing drafts, ignores duplicate IDs and remembers deletions. The original conversation files stay intact. Only folders you have already authorized in the new workspace can be reattached. Shell permissions and tool sessions are excluded.
+
+Set `TRELLIS_IMPORT_RUST_HISTORY=0` to disable this automatic step or `MLXL3_CONVERSATIONS_PATH` to select a single source. The Dock shows **Trellis**. The bundle path and identifier stay compatible with in-place updates.
+
+### Published 3.1.0 installers
+
 An in-place update preserves the old conversation file. Importing it into a
 new workspace is optional. For a fresh workspace or an existing Blood profile,
 open Trellis Desktop normally. To copy 3.0.9 conversations into an **empty

@@ -1,14 +1,19 @@
 # Building Trellis on macOS
 
 Use an Apple Silicon Mac with the macOS SDK, command-line developer tools,
-Git, Python 3 and Blood 0.0.23. The [bundle metadata](../desktop/packaging/Info.plist)
+Git, Python 3 and Blood 0.0.24. The [bundle metadata](../desktop/packaging/Info.plist)
 declares macOS 15.0 as the minimum. The bundle audit checks the deployment
-target of all three executables. Model memory and Metal feature requirements
+targets of all five Mach-O files. Model memory and Metal feature requirements
 vary by workload. See the [parity report](PARITY_STATUS.md) for tested paths.
 
 The desktop app, engine and server use Blood and macOS system frameworks.
 The local converter uses Metal and Accelerate. Python generates fonts at build
 time. Remote operations in Quantization Studio use a separately installed `hf` CLI.
+
+The build includes the Pi 1.8.0 agent harness. [The installer](../desktop/packaging/install_pi.sh)
+caches its arm64 archive in `desktop/dist/pi-cache/` and verifies the pinned SHA-256
+before extraction. Pi runs in offline RPC mode and connects to the private
+loopback server. A separate Node installation is unnecessary.
 
 ## Prepare a checkout
 
@@ -18,9 +23,9 @@ installed, select the pinned compiler. The [CI workflow](../.github/workflows/ci
 also shows how to verify the macOS arm64 archive by SHA-256.
 
 ```sh
-blood toolchain install 0.0.23
-export BLOOD_TOOLCHAIN=0.0.23
-export BLOOD="$HOME/.blood/toolchains/v0.0.23/blood"
+blood toolchain install 0.0.24
+export BLOOD_TOOLCHAIN=0.0.24
+export BLOOD="$HOME/.blood/toolchains/v0.0.24/blood"
 "$BLOOD" --version
 bash tools/build/checkout_blood.sh .. all
 (cd desktop && "$BLOOD" pkg fetch)
@@ -113,6 +118,7 @@ their own terms. See the [fixture index](../tests/fixtures/README.md) for test d
 
 Keep these files with their respective resources in `Contents/Resources/`.
 
+- [`LICENSES/pi-MIT.txt`](../LICENSES/pi-MIT.txt) accompanies the Pi runtime.
 - [`calibration/NOTICE`](../desktop/resources/calibration/NOTICE) accompanies the
   unmodified WikiText-2 raw excerpt prepared by PonyExl3 from Salesforce's
   Wikipedia-derived dataset. CC BY-SA 3.0 applies to this corpus.

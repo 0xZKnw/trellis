@@ -15,7 +15,8 @@ class BundleTests(unittest.TestCase):
         info = plistlib.loads((here / "Info.plist").read_bytes())
         self.assertEqual(info["CFBundleIdentifier"], "io.mlxl3.desktop")
         self.assertEqual(info["CFBundleExecutable"], "MLXL3Studio")
-        self.assertEqual(info["CFBundleDisplayName"], "Trellis Desktop")
+        self.assertEqual(info["CFBundleDisplayName"], "Trellis")
+        self.assertEqual(info["CFBundleName"], "Trellis")
         version = info["CFBundleShortVersionString"]
         self.assertRegex(version, r"^[0-9]+\.[0-9]+\.[0-9]+$")
         self.assertGreater(int(info["CFBundleVersion"]), 0)
@@ -104,7 +105,7 @@ class BundleTests(unittest.TestCase):
             with self.assertRaises(atomic_swap.SwapError):
                 atomic_swap.atomic_publish(str(stage), str(link))
 
-    def test_expected_macho_set_has_three_executables(self):
+    def test_expected_macho_set_includes_pi(self):
         self.assertEqual(
             audit_macho.EXPECTED_MACHO,
             frozenset(
@@ -112,11 +113,13 @@ class BundleTests(unittest.TestCase):
                     "Contents/MacOS/MLXL3Studio",
                     "Contents/MacOS/lfm3_blood",
                     "Contents/MacOS/trellis-server",
+                    "Contents/Resources/pi/pi",
+                    "Contents/Resources/pi/native/darwin/prebuilds/darwin-arm64/darwin-platform.node",
                 }
             ),
         )
 
-    def test_audit_requires_three_binaries_and_rejects_extra_macho(self):
+    def test_audit_requires_five_binaries_and_rejects_extra_macho(self):
         with tempfile.TemporaryDirectory() as tmp:
             bundle = Path(tmp) / "Trellis Desktop.app"
             macos = bundle / "Contents" / "MacOS"
@@ -125,8 +128,9 @@ class BundleTests(unittest.TestCase):
                 plistlib.dumps({"LSMinimumSystemVersion": "15.0"})
             )
             (macos / "trellis").symlink_to("MLXL3Studio")
-            for name in ("MLXL3Studio", "lfm3_blood", "trellis-server"):
-                (macos / name).write_bytes(b"\xcf\xfa\xed\xfe")
+            for name in audit_macho.EXPECTED_MACHO:
+                (bundle / name).parent.mkdir(parents=True, exist_ok=True)
+                (bundle / name).write_bytes(b"\xcf\xfa\xed\xfe")
             commands = "cmd LC_BUILD_VERSION\n minos 15.1\n sdk 27.2\n"
             with (
                 patch.object(audit_macho, "dependencies", return_value=[]),

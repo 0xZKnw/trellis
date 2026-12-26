@@ -1,5 +1,5 @@
-/// Opt-in import into an empty native profile. Leave the old application,
-/// its JSON, backups and stream checkpoint usable for rollback.
+/// Import Rust conversations into Blood. Keep the optional full-profile
+/// adoption separate, and never write to the source files or checkpoints.
 namespace trellis
 
 @derive(std.Json)
@@ -32,7 +32,7 @@ priv fn adoption_checkpoint(mut snap: Snapshot, path: str, original: str) needs 
     }
 }
 
-priv fn adoption_native(src: str, text: str) -> Option<str> needs { std.sys.Fs } {
+priv fn adoption_snapshot(src: str, text: str) -> Option<Snapshot> needs { std.sys.Fs } {
     let snap = parse_snapshot(text) ?? return .None
     let ids = std.Map.new<str, bool>()
     let latest = ""
@@ -67,6 +67,11 @@ priv fn adoption_native(src: str, text: str) -> Option<str> needs { std.sys.Fs }
         adoption_checkpoint(mut snap, src, text)
         snap.selectedConversationID = .Some(interrupted)
     }
+    .Some(snap)
+}
+
+priv fn adoption_native(src: str, text: str) -> Option<str> needs { std.sys.Fs } {
+    let snap = adoption_snapshot(src, text) ?? return .None
     // A Rune project name is a label, never a filesystem authorization.
     if snap.projects is .Some(projects) {
         let safe = projects.clone()
@@ -144,5 +149,103 @@ fn load_desktop_store(mut s: App, home: str) needs { std.sys.Fs, std.sys.Env } {
         load_store(mut s)
     } catch {
         std.sys.IoError { .. } => load_error(mut s, "Stockage : migration impossible. Fichiers d’origine conservés."),
+    }
+}
+
+// The Rust app records Pi's user/assistant turns in the same workspace as
+// earlier conversations. Its private Pi sessions and tool grants stay there.
+priv fn adoption_stage_history(s: App, mut pending: App, src: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(before) = adoption_stat(src)? else { return true }
+    if !(before.kind is .File) { return false }
+    for path in [s.store_path.clone(), recovery_rolling_path(s.store_path), mem_path(s.store_path)] {
+        if migration_same_path(src, path) || migration_same_file(src, path) { return false }
+    }
+    // Rust replaces its workspace atomically. Avoid decoding potentially
+    // hundreds of MiB on subsequent launches when nothing has changed.
+    let stamp = "${before.dev}:${before.inode}:${before.len}:${before.modified.ns}"
+    if s.rust_history_stamps.contains(stamp) {
+        pending.rust_history_stamps.push(stamp)
+        return true
+    }
+    let text = read_text_bounded(src) ?? return false
+    let snap = adoption_snapshot(src, text) ?? return false
+    if std.sys.Fs.lstat(src)? != before { return false }
+    let original = App {}
+    if !apply_snapshot_checked(mut original, snap) { return false }
+    history_read_compat(mut original)
+    for i in 0..original.tasks.len() {
+        let task = original.tasks[i]
+        let id = std.text.upper(task.id)
+        if s.rust_history_ids.contains(id) || pending.rust_history_ids.contains(id) { continue }
+        // Record even a collision, so deleting an already migrated chat in
+        // Blood never resurrects it on the next Rust workspace change.
+        pending.rust_history_ids.push(id)
+        let duplicate = for local in s.tasks {
+            if std.text.eq_ignore_ascii_case(local.id, task.id) { break true }
+        } else { false }
+        if duplicate { continue }
+        let imported = task.clone()
+        let folder = snap.conversations[i].agentFolder ?? ""
+        imported.project = ""
+        if s.projects.contains(folder) && agent_clean_root(folder) is .Some(_)
+            && migration_resolve(folder) == .Some(folder.clone()) { imported.project = folder.clone() }
+        imported.memory_ids = []
+        for j in 0..imported.turns.len() { imported.turns[j].sources = [] }
+        pending.tasks.push(move imported)
+    }
+    pending.rust_history_stamps.push(stamp)
+    true
+}
+
+priv fn adoption_merge_history(mut s: App, sources: Vec<str>) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dst = s.store_path.clone()
+    let before = adoption_stat(dst)?
+    if before is .Some(st) && !(st.kind is .File) { return false }
+    let pending = App {}
+    let complete = true
+    for src in sources {
+        if !(adoption_stage_history(s, mut pending, src) ?? false) { complete = false }
+    }
+    if pending.rust_history_ids.is_empty() { return complete }
+    let next = s.clone()
+    for id in pending.rust_history_ids { next.rust_history_ids.push(id.clone()) }
+    next.rust_history_stamps = pending.rust_history_stamps
+    // Rust stores newest first, Blood newest last. Prepend the older chats
+    // while keeping the current native selection, order and drafts intact.
+    next.tasks = []
+    for step in 0..pending.tasks.len() {
+        next.tasks.push(pending.tasks[pending.tasks.len() - 1u64 - step].clone())
+    }
+    if has_task(s) { next.active += pending.tasks.len().to_i64() }
+    for task in s.tasks { next.tasks.push(task.clone()) }
+    if adoption_stat(dst)? != before { return false }
+    if before is .None {
+        for path in [recovery_rolling_path(dst), recovery_initial_path(dst), recovery_undo_path(dst), mem_path(dst)] {
+            if adoption_stat(path)? is .Some(_) { return false }
+        }
+        let encoded = encode_store(next, MAX_STORE_BYTES) ?? return false
+        if parse_native(encoded) is .None { return false }
+        adoption_write(dst, encoded)?
+    } else {
+        save_store(mut next)
+        if next.readonly { return false }
+    }
+    s = next
+    complete
+}
+
+/// Run once after loading the native store, before restoring its selection.
+/// A bad Rust source must never make the user's Blood profile read-only.
+fn import_rust_conversations(mut s: App, home: str) needs { std.sys.Fs, std.sys.Env } {
+    if s.readonly || s.busy || s.store_path.is_empty() || home.is_empty()
+        || std.sys.Env.var("TRELLIS_IMPORT_RUST_HISTORY") == .Some("0") { return }
+    let custom = std.sys.Env.var("MLXL3_CONVERSATIONS_PATH") ?? ""
+    let sources: Vec<str> = if custom.is_empty() {
+        ["$home/Library/Application Support/io.mlxl3.desktop/conversations.json",
+         "$home/Library/Application Support/io.mlxl3.rune-prototype/conversations.json"]
+    } else { [custom] }
+    if !(adoption_merge_history(mut s, sources) ?? false) && s.error.is_empty() {
+        s.error = tr(s, "Certaines conversations de l’ancienne version n’ont pas pu être importées. Les originaux sont conservés.",
+            "Some conversations from the previous version couldn't be imported. The originals are unchanged.")
     }
 }

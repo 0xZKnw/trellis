@@ -1005,6 +1005,85 @@ test "api recovers cleanly via replace_engine after engine EOF" {
     assert !api.is_failed()
 }
 
+// Pi 1.8 openai-completions sends an array for user text and no tool name
+// on the result. The second request replays the streamed call by its public ID.
+test "desktop Pi streams a tool call, replays its result and reports cached usage" {
+    let request = r#"{"model":"local/trellis","messages":[{"role":"system","content":"Coding assistant."},{"role":"user","content":[{"type":"text","text":"Read fixture.txt."}]}HISTORY],"stream":true,"stream_options":{"include_usage":true},"max_completion_tokens":1024,"tools":[{"type":"function","function":{"name":"read","description":"Read text","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}}],"reasoning_effort":"high","temperature":0.2,"top_k":48,"top_p":0.8,"repetition_penalty":1.02,"presence_penalty":0.1}"#
+    let api = new_api([
+        r#"{"type":"delta","request_id":"trellis-1","phase":"thinking","text":"Need file."}"#,
+        r#"{"type":"complete","request_id":"trellis-1","stats":{"prompt_tokens":1200,"generated_tokens":30},"stop_reason":"tool_calls","assistant_context":"","visible_content":"","tool_calls":[{"id":"call_0","type":"function","function":{"name":"read","arguments":"{\"path\":\"fixture.txt\"}"}}]}"#,
+        r#"{"type":"delta","request_id":"trellis-2","phase":"thinking","text":"Found it."}"#,
+        delta_line("trellis-2", "fixture data"),
+        r#"{"type":"complete","request_id":"trellis-2","stats":{"prompt_tokens":1300,"generated_tokens":8,"cached_prompt_tokens":1200},"stop_reason":"stop","assistant_context":"fixture data"}"#,
+    ], Config {})
+    api.engine.ready = r#"{"tool_calls_supported":true,"reasoning_effort_supported":true}"#
+    let first = post_chat(mut api, request.replace("HISTORY", ""))?
+    assert status_of(first.raw) == 200
+    let sent = std.json.Value.parse(api.engine.sent[0])?
+    assert text_field(sent, "reasoning_effort") == "high"
+    assert u64_field(sent, "max_tokens") == 1024 && u64_field(sent, "top_k") == 48
+    assert object_field(sent, "temperature").as_f64() == .Some(0.2)
+    assert object_field(sent, "top_p").as_f64() == .Some(0.8)
+    assert object_field(sent, "repetition_penalty").as_f64() == .Some(1.02)
+    assert object_field(sent, "presence_penalty").as_f64() == .Some(0.1)
+    assert text_field(array_at(array_field(sent, "messages"), 1), "content") == "Read fixture.txt."
+    api.pump()
+    let frames = api.take_frames()
+    assert frames.len() == 6 && frames[1].bytes.contains(r#""reasoning_content":"Need file.""#)
+    let frame = frames[2].bytes
+    assert frame.starts_with("data: ") && frame.ends_with("\n\n")
+    let delta = object_field(first_choice(std.json.Value.parse(frame[6..frame.len()].trim())?), "delta")
+    let call = array_at(array_field(delta, "tool_calls"), 0)
+    assert object_field(call, "index").as_u64() == .Some(0u64)
+    let id = text_field(call, "id")
+    assert !id.is_empty() && id != "call_0" && text_field(call, "type") == "function"
+    let function = object_field(call, "function")
+    assert text_field(function, "name") == "read"
+    assert text_field(function, "arguments") == r#"{"path":"fixture.txt"}"#
+    assert frames[3].bytes.contains(r#""finish_reason":"tool_calls""#)
+    assert frames[4].bytes.contains(r#""choices":[]"#) && frames[4].bytes.contains(r#""total_tokens":1230"#)
+    assert frames[5].bytes == llm_api.done_sse() && frames[5].close_after
+
+    let history = r#",{"role":"assistant","content":null,"reasoning_content":"Need file.","tool_calls":[{"id":"CID","type":"function","function":{"name":"read","arguments":"{\"path\":\"fixture.txt\"}"}}]},{"role":"tool","content":"fixture data","tool_call_id":"CID"}"#
+    let second = post_chat(mut api, request.replace("HISTORY", history.replace("CID", id)))?
+    assert status_of(second.raw) == 200
+    let messages = array_field(std.json.Value.parse(api.engine.sent[1])?, "messages")
+    let assistant = array_at(messages, 2)
+    assert text_field(assistant, "reasoning_content") == "Need file."
+    let replayed = array_at(array_field(assistant, "tool_calls"), 0)
+    assert text_field(replayed, "id") == id
+    assert text_field(object_field(object_field(replayed, "function"), "arguments"), "path") == "fixture.txt"
+    let result = array_at(messages, 3)
+    assert text_field(result, "name") == "read" && text_field(result, "tool_call_id") == id
+    api.pump()
+    let reply = api.take_frames()
+    assert reply.len() == 6 && reply[2].bytes.contains(r#""content":"fixture data""#)
+    assert reply[3].bytes.contains(r#""finish_reason":"stop""#)
+    assert reply[4].bytes.contains(r#""prompt_tokens_details":{"cached_tokens":1200}"#)
+    assert reply[4].bytes.contains(r#""prompt_tokens":1300"#) && reply[4].bytes.contains(r#""completion_tokens":8"#)
+    assert reply[5].bytes == llm_api.done_sse() && reply[5].close_after
+}
+
+test "native Blood answer survives a zero-length thinking phase at every Pi effort" {
+    for effort in ["none", "low", "medium", "high", "xhigh", "max"] {
+        for stream in ["false", "true"] {
+            let api = new_api([
+                delta_line("trellis-1", "Done"),
+                complete_line("trellis-1", 10, 1, "stop", "Done"),
+            ], Config {})
+            api.engine.ready = r#"{"runtime_version":"lfm3-blood","reasoning_effort_supported":true}"#
+            let body = r#"{"messages":[{"role":"user","content":"Hi"}],"stream":STREAM,"reasoning_effort":"LEVEL"}"#
+            let res = post_chat(mut api, body.replace("LEVEL", effort).replace("STREAM", stream))?
+            assert status_of(res.raw) == 200
+            assert text_field(std.json.Value.parse(api.engine.sent[0])?, "reasoning_effort") == effort
+            let wire = res.raw
+            api.pump()
+            for f in api.take_frames() { wire.push(f.bytes) }
+            assert wire.contains(r#""content":"Done""#) && !wire.contains("reasoning_content")
+        }
+    }
+}
+
 test "streaming OpenAI and Anthropic emit tool_calls/tool_use with matching finish_reason" {
     let tc_ev_oai = r#"{"type":"complete","request_id":"trellis-1","stats":{"prompt_tokens":10,"generated_tokens":6},"stop_reason":"tool_calls","assistant_context":"Checking.","visible_content":"Checking.","tool_calls":[{"id":"call_r0_0","type":"function","function":{"name":"lookup","arguments":"{\"q\":\"Paris\"}"}}]}"#
     let oai_lines: Vec<str> = [delta_line("trellis-1", "Checking."), tc_ev_oai]

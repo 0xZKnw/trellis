@@ -97,3 +97,9 @@ Suite — validation et publication de l’arithmétique MTP, projections de Mus
 **Autres contrôles.** Blood check et 251 entrées en release, certaines nécessitant leurs variables matérielles. Bornes du contexte vérifiées en mode gardé, ASan et UBSan. Le linter conserve des avertissements existants. Un mode explicite remplace un second drapeau booléen signalé par le linter. CBMC sur les expressions d’adressage extraites des deux mélanges et de la sortie des experts, 1 à 4 lignes, 8 routages, 512 ou 2 048 sorties. 53 propriétés et deux cibles atteintes après correction du nom de la source symbolique dans le harnais. Ni le calcul numérique ni Metal ne sont prouvés. Ruff et mypy passent pour le test du pont.
 
 Prochaines vérifications — coût des modes Qwen4 à alimentation comparable, optimisation des projections de Muse, stabilité de l’annulation du bureau après un échec intermittent de la CI de N05.
+
+## N07 — Équité et budget de lecture du serveur, 11 h 28
+
+**Deux corrections à partir de `a788215`.** Un lot continu de 66 événements privait le réacteur de la main au-delà des 64 prévus. La limite d'une ligne de quatre octets acceptait cinq octets quand la fin de ligne arrivait dans la même lecture. [Les tests de débit et annulation](../../../../server/app/api_tests.blood) et [de découpage](../../../../server/app/core_tests.blood) ont reproduit ces deux échecs. Le compteur progresse désormais à chaque événement. La limite inclut le saut de ligne indépendamment du découpage de la lecture.
+
+Avec `cd server`, `blood check --all-errors` et les 79 tests de `BLOOD_NO_VERDICT_CACHE=1 blood test --frozen` réussissent. Les 12 tests ciblés `blood test app/ -k 'bridge '` passent aussi séparément sous `--guard`, `--asan` et `--ubsan`. Le serveur release temporaire passe le test HTTP local sur fixture. Aucun gain de latence déduit de ces contrôles.

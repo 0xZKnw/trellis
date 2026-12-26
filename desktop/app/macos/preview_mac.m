@@ -393,6 +393,14 @@ uint32_t trellis_mac_sidebar_enabled(uint64_t host) {
     }
 }
 
+// The observer above wakes the runner for both accessibility settings.
+uint32_t trellis_mac_reduce_motion(void) {
+    if (!NSThread.isMainThread) return 1u;
+    @autoreleasepool {
+        return NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion ? 1u : 0u;
+    }
+}
+
 uint32_t trellis_mac_poll_launcher(void) {
     trellis_event_init_lock();
     [gEventLock lock];

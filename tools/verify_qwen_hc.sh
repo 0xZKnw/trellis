@@ -9,7 +9,7 @@ python3 -B - "$work/tile.c" <<'PY'
 from pathlib import Path
 import re
 import sys
-src = Path("lfm3/q4_ops.blood").read_text()
+src = Path("engine/src/models/qwen4/q4_ops.blood").read_text()
 k = src.split("kernel void q4_hc_down_batch(", 1)[1].split("\n}", 1)[0]
 for name, value in (("WIDTH",8192),("LOWRANK",256),("THREADS",256),("DOWN_ROWS",8),("DOWN_TOKENS",8)):
     assert f"constant uint Q4_{name} = {value}u;" in src

@@ -9,7 +9,7 @@ python3 - "$work/tiles.c" <<'PY'
 import sys
 from pathlib import Path
 
-src = Path("lfm3/embed_model.blood").read_text()
+src = Path("engine/src/models/embedding/embed_model.blood").read_text()
 kernel = src.split("kernel void emb_gemm_mpp(", 1)[1].split("\n}", 1)[0]
 assert "enc.dispatch((n + 63u64) / 64u64, (rows + 31u64) / 32u64, 1u64, 128u64, 1u64, 1u64)?" in src
 assert "auto c_slice = tC.slice(n0, m0);" in kernel

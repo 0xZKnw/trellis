@@ -14,7 +14,7 @@ from pathlib import Path
 import re
 import sys
 
-source = Path("patches/exl3/kernels.blood").read_text()
+source = Path("engine/patches/exl3/kernels.blood").read_text()
 kernel = source.split("inline void verify_tiles(", 1)[1]
 window = source.split("inline FastWindow fast_window(uint c, uint r) {", 1)[1].split("}", 1)[0]
 

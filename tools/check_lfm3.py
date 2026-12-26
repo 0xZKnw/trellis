@@ -12,7 +12,7 @@ on the shared GPU lock file.
 
 Run with the existing venv Python:
     ../mix-stq1_0/.venv/bin/python tools/check_lfm3.py --reference-only
-    ../mix-stq1_0/.venv/bin/python tools/check_lfm3.py --blood ./lfm3_blood
+    ../mix-stq1_0/.venv/bin/python tools/check_lfm3.py --blood ./build/bin/lfm3_blood
 """
 
 from __future__ import annotations
@@ -94,7 +94,7 @@ def default_blood_binary() -> Path:
     raw = os.environ.get("LFM3_BLOOD")
     if raw:
         return Path(raw).expanduser()
-    return TRELLIS_ROOT / "lfm3_blood"
+    return TRELLIS_ROOT / "build/bin/lfm3_blood"
 
 
 def default_lock_path(mix_root: Path) -> Path:

@@ -9,7 +9,7 @@ import bench_metal as bm
 
 class MetalTraceTest(unittest.TestCase):
     def test_patch_only_disposable_shim(self):
-        src = Path(__file__).resolve().parents[1] / "patches/metal/shim/metal_shim.m"
+        src = Path(__file__).resolve().parents[1] / "engine/patches/metal/shim/metal_shim.m"
         with tempfile.TemporaryDirectory() as work:
             shim = Path(work) / "instrumented.m"
             shim.write_bytes(src.read_bytes())

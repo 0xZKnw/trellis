@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parent.parent
 
 # (workspace member / directory name, local source, include FFI shim directory)
 PACKAGES = (
-    ("lfm3", ROOT / "lfm3", True),
+    ("lfm3", ROOT / "engine/src", True),
     ("metal", ROOT.parent / "blood-metal" / "metal", True),
     ("exl3", ROOT.parent / "blood-exl3" / "exl3", False),
     ("safetensors", ROOT.parent / "blood-safetensors" / "safetensors", False),
@@ -24,7 +24,7 @@ PACKAGES = (
     ("sampling", ROOT.parent / "blood-sampling" / "sampling", False),
     ("nn_metal", ROOT.parent / "blood-nn-metal" / "nn_metal", False),
     ("attention", ROOT.parent / "blood-attention" / "attention", False),
-    ("sampling_metal", ROOT / "sampling_metal", False),
+    ("sampling_metal", ROOT / "engine/sampling_metal", False),
     ("generation", ROOT.parent / "blood-generation" / "generation", False),
     ("jinja", ROOT.parent / "blood-jinja" / "jinja", False),
     ("kv_cache", ROOT.parent / "blood-kv-cache" / "kv_cache", False),
@@ -32,9 +32,9 @@ PACKAGES = (
 )
 
 EXTERNAL_GIT_DEP = re.compile(r"\bsource\s*:\s*\.Git\b")
-EXL3_PATCH = ROOT / "patches" / "exl3"
+EXL3_PATCH = ROOT / "engine/patches" / "exl3"
 EXL3_PATCH_FILES = ("exl3.blood", "kernels.blood", "mpp.blood")
-METAL_PATCH = ROOT / "patches" / "metal"
+METAL_PATCH = ROOT / "engine/patches" / "metal"
 DEP_BLOCK_START = re.compile(r"\bDep\s*\{")
 
 
@@ -93,9 +93,13 @@ def patch_metal_dependency(text: str) -> str:
     return patched
 
 
-def _stage_package(src: Path, dst: Path, include_shim: bool) -> None:
+def _stage_package(
+    src: Path, dst: Path, include_shim: bool, *, flat: bool = False
+) -> None:
     """Copy only Blood sources, package manifests and (for metal) its FFI shim."""
     dst.mkdir(parents=True, exist_ok=False)
+    # One namespace. Keep staged names stable for source-based fixtures.
+    names = {"models_registry.blood"}
     for root, dirs, files in os.walk(src, followlinks=False):
         root_path = Path(root)
         dirs[:] = sorted(
@@ -114,6 +118,16 @@ def _stage_package(src: Path, dst: Path, include_shim: bool) -> None:
             if not (name.endswith(".blood") or in_shim):
                 continue
             target = dst / rel_dir / name
+            if flat:
+                if path.is_symlink():
+                    raise StageError(f"linked engine source: {path}")
+                if name.endswith(".blood"):
+                    if rel_dir.parts and name.casefold() == "package.blood":
+                        raise StageError(f"nested engine manifest: {path}")
+                    if name.casefold() in names:
+                        raise StageError(f"conflicting engine source name: {path}")
+                    names.add(name.casefold())
+                    target = dst / name
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(path, target)
     if not (dst / "package.blood").is_file():
@@ -165,7 +179,7 @@ def stage_workspace(workspace: Path) -> None:
     for name, src, include_shim in PACKAGES:
         if not src.is_dir():
             raise StageError(f"missing local package directory: {src}")
-        _stage_package(src, workspace / name, include_shim)
+        _stage_package(src, workspace / name, include_shim, flat=name == "lfm3")
         members.append(name)
     # Same registry parser, exclusive lock and atomic writer as Desktop.
     registry = (ROOT / "desktop/app/models_registry.blood").read_text(encoding="utf-8")
@@ -219,8 +233,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--output",
-        default=str(ROOT / "lfm3_blood"),
-        help="output binary path (default: lfm3_blood in the repository root)",
+        default=str(ROOT / "build/bin/lfm3_blood"),
+        help="output binary path (default: build/bin/lfm3_blood)",
     )
     args = parser.parse_args(argv)
 
@@ -230,6 +244,8 @@ def main(argv: list[str] | None = None) -> int:
         blood = _resolve_blood(args.blood)
         if output.exists() and output.is_dir():
             raise StageError(f"output path is a directory: {output}")
+        if not args.test:
+            output.parent.mkdir(exist_ok=True, parents=True)
         stage_dir = Path(tempfile.mkdtemp(prefix="trellis-lfm3-"))
         print(f"staging LFM3 workspace: {stage_dir}", flush=True)
         stage_workspace(stage_dir)

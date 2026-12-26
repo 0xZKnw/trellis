@@ -8,7 +8,7 @@ python3 -B - "$work/ids.c" <<'PY'
 from pathlib import Path
 import re
 import sys
-src = Path("lfm3/q4_mtp.blood").read_text()
+src = Path("engine/src/models/qwen4/q4_mtp.blood").read_text()
 kernel = src.split("kernel void q4mtp_argmax_rows(",1)[1].split("\n}",1)[0]
 body = kernel.split("for (uint i = tid; i < vocab; i += 256u) {",1)[1].split("\n    }",1)[0]
 end = "if (want_lp" + kernel.split("if (want_lp",1)[1].split("    float se",1)[0]

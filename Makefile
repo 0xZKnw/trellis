@@ -1,8 +1,9 @@
 BLOOD ?= $(shell command -v blood 2>/dev/null || echo $(HOME)/.blood/bin/blood)
 PYTHON ?= python3
-DECODER ?= trellis_decoder
-LFM3_BIN ?= lfm3_blood
-MODEL ?= fixtures/tiny.safetensors
+DECODER ?= build/bin/trellis_decoder
+LFM3_BIN ?= build/bin/lfm3_blood
+REFERENCE := engine/reference
+MODEL ?= $(REFERENCE)/fixtures/tiny.safetensors
 BINARY ?= $(LFM3_BIN)
 MODEL_DIR ?= ../mix-stq1_0/models/LFM3-1.7B-EXL3-5bpw
 GPU_LOCK ?= $(shell if [ -f ../mix-stq1_0/build/lfm3-dflash2/gpu.lock ]; then printf '%s\n' ../mix-stq1_0/build/lfm3-dflash2/gpu.lock; else printf '%s/blood-gpu.lock\n' "$${TMPDIR:-/tmp}"; fi)
@@ -32,14 +33,15 @@ stage:
 	@if [ -f "$(STAGE_OWNER)" ]; then rm -rf "$(STAGE)"; fi
 	@mkdir -p "$(STAGE)/runtime" "$(STAGE)/safetensors" "$(STAGE)/tensor" "$(STAGE)/nn" "$(STAGE)/sampling"
 	@printf 'trellis-blood staging scratch\n' > "$(STAGE_OWNER)"
-	@cp -R runtime/. "$(STAGE)/runtime/"
+	@cp -R "$(REFERENCE)/runtime/." "$(STAGE)/runtime/"
 	@cp -R "$(UPSTREAM_SAFETENSORS)/." "$(STAGE)/safetensors/"
 	@cp -R "$(UPSTREAM_TENSOR)/." "$(STAGE)/tensor/"
 	@cp -R "$(UPSTREAM_NN)/." "$(STAGE)/nn/"
 	@cp -R "$(UPSTREAM_SAMPLING)/." "$(STAGE)/sampling/"
-	@cp workspace.blood "$(STAGE)/workspace.blood"
+	@cp "$(REFERENCE)/workspace.blood" "$(STAGE)/workspace.blood"
 
-$(DECODER): stage runtime/package.blood runtime/trellis.blood runtime/main.blood workspace.blood
+$(DECODER): stage
+	@mkdir -p "$(dir $(DECODER))"
 	cd "$(STAGE)" && $(BLOOD) build trellis.main --release -o "$(abspath $(DECODER))"
 
 # Stage LFM3 with local sibling packages in a fresh temporary workspace, then
@@ -51,7 +53,7 @@ test-lfm3:
 	$(PYTHON) tools/build_lfm3.py --blood "$(BLOOD)" --test
 
 test: $(DECODER)
-	$(PYTHON) runtime/verify_fixture.py "$(abspath $(DECODER))" $(MODEL) fixtures/reference.json
+	$(PYTHON) "$(REFERENCE)/runtime/verify_fixture.py" "$(abspath $(DECODER))" "$(MODEL)" "$(REFERENCE)/fixtures/reference.json"
 	$(PYTHON) -B tools/crosscheck.py "$(abspath $(DECODER))"
 
 verify: test test-lfm3 verify-libs

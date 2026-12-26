@@ -2,9 +2,9 @@
 """Deterministic reference for the tiny dense decoder fixture.
 
 Uses only the Python standard library. Generates:
-  fixtures/tiny.safetensors  (raw little-endian F32 safetensors weights)
-  fixtures/reference.json    (prompt, generated, prompt logits)
-  fixtures/reference.blood.txt (plain Blood constants for integration)
+  engine/reference/fixtures/tiny.safetensors  (raw little-endian F32 safetensors weights)
+  engine/reference/fixtures/reference.json    (prompt, generated, prompt logits)
+  engine/reference/fixtures/reference.blood.txt (plain Blood constants for integration)
 
 Architecture (one pre-norm Llama-like block):
   vocab=32, dim=16, head_dim=4, q_heads=4, kv_heads=2, ffn=24,
@@ -23,7 +23,7 @@ import struct
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-FIXTURES = ROOT / "fixtures"
+FIXTURES = ROOT / "engine/reference/fixtures"
 
 VOCAB = 32
 DIM = 16

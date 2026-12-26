@@ -59,7 +59,7 @@ TB_QC_METAL=1 BLOOD_NO_VERDICT_CACHE=1 python3 -B tools/build_lfm3.py --test
 
 - `calibration/NOTICE` accompagne le corpus WikiText-2 de Salesforce, extrait repris sans modification depuis Trellis et distribué sous CC BY-SA 3.0.
 - `EXL3-NOTICE.md` (depuis `../blood-exl3/exl3/NOTICE.md`)
-- `Sampling-Metal-LICENSE` (depuis `sampling_metal/LICENSE`)
+- `Sampling-Metal-LICENSE` (depuis `engine/sampling_metal/LICENSE`)
 - `LLM-API-LICENSE` (depuis `server/llm_api/LICENSE`)
 
 ## Checklist de release (sans publication automatique)

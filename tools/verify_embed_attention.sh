@@ -8,7 +8,7 @@ trap 'rm -r "$work"' EXIT
 python3 - "$work/addresses.c" <<'PY'
 import sys
 from pathlib import Path
-src=Path('lfm3/embed_model.blood').read_text().split('kernel void emb_attn(',1)[1].split('threadgroup float red[128]',1)[0]
+src=Path('engine/src/models/embedding/embed_model.blood').read_text().split('kernel void emb_attn(',1)[1].split('threadgroup float red[128]',1)[0]
 def extract(fragment):
     return next(line.strip() for line in src.splitlines() if fragment in line)
 for needle in ['if (hd == 64u && tgs.x == 32u)', 'k[ix + 32u]', 'v[ix + 32u]', 'q[col + 32u]', 'out[col + 32u]', 'for (ushort s = 16; s > 0; s >>= 1)', 'simd_shuffle(dot, ushort(0))']:

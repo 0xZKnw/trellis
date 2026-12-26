@@ -9,7 +9,7 @@ from pathlib import Path
 import re
 import sys
 
-source = Path("lfm3/muse_model.blood").read_text()
+source = Path("engine/src/models/muse/muse_model.blood").read_text()
 assert "MUSE_RING_ROWS: u64 = MUSE_SLIDING_WINDOW - 1 + MUSE_BATCH" in source
 assert "if sliding && limit > MUSE_RING_ROWS { MUSE_RING_ROWS } else { limit }" in source
 assert "uint n=p.y?min(pos+1,2048u):(pos+1), start=pos+1-n;" in source

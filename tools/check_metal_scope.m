@@ -1,7 +1,7 @@
 // No Metal device required. Exercise the same opaque handles as Blood.
 #import <Foundation/Foundation.h>
 #include <assert.h>
-#include "../patches/metal/shim/metal_shim.h"
+#include "../engine/patches/metal/shim/metal_shim.h"
 
 @interface CountingEncoder : NSObject
 @property int ends;

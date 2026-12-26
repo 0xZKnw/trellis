@@ -9,7 +9,7 @@ python3 - "$work/slots.c" <<'PY'
 from pathlib import Path
 import sys
 
-source = Path("lfm3/q4_mix.blood").read_text()
+source = Path("engine/src/models/qwen4/q4_mix.blood").read_text()
 kernel = source.split("kernel void q4m_long_index_tail(", 1)[1].split("\n}", 1)[0]
 body = kernel.split("]]) {", 1)[1].split("uint off =", 1)[0]
 assert "raw + ulong(row) * 128ul + off" in kernel

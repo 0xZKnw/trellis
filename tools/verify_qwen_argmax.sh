@@ -10,7 +10,7 @@ from pathlib import Path
 import re
 import sys
 
-source = Path("lfm3/q4_mtp.blood").read_text()
+source = Path("engine/src/models/qwen4/q4_mtp.blood").read_text()
 kernel = source.split("kernel void q4mtp_argmax_rows(", 1)[1].split("\n}", 1)[0]
 before, middle, after = kernel.split("threadgroup_barrier(mem_flags::mem_threadgroup);")
 scratch = "\n".join(re.findall(r"threadgroup ((?:uint|float) \w+\[\d+\];)", before))

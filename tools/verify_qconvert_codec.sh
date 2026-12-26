@@ -98,7 +98,7 @@ int main(void) {
 }
 SHIM
 
-src=lfm3/qconvert_codec.blood
+src=engine/src/conversion/qconvert_codec.blood
 {
     echo '#include <assert.h>'
     echo 'typedef unsigned uint;'
@@ -139,9 +139,9 @@ check_codec() {
     echo "$report"
     tail -2 "$work/$report.log"
 }
-check_codec shim "$work/shim.c" -I "$work" -I lfm3/shim
+check_codec shim "$work/shim.c" -I "$work" -I engine/src/shim
 "$cbmc" --arch arm64 --os macos --unwind 1 --cover cover -DCHECK_COVERAGE \
-    "$work/shim.c" -I "$work" -I lfm3/shim > "$work/coverage.log" 2>&1
+    "$work/shim.c" -I "$work" -I engine/src/shim > "$work/coverage.log" 2>&1
 grep '15 of 15 covered' "$work/coverage.log"
 for k in 2 3 4 5 6 7 8; do
     check_codec "metal-k$k" "$work/metal.c" "-DRATE=$k"

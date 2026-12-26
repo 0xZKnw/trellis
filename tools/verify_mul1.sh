@@ -10,7 +10,7 @@ from pathlib import Path
 import re
 import sys
 
-source = Path("patches/exl3/kernels.blood").read_text()
+source = Path("engine/patches/exl3/kernels.blood").read_text()
 def body(name):
     return source.split(f" {name}(", 1)[1].split("\n}", 1)[0]
 

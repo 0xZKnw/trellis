@@ -11,11 +11,11 @@ python3 tools/reference.py
 
 Outputs (all deterministic, byte-for-byte reproducible):
 
-- `fixtures/tiny.safetensors` — 12,856-byte real safetensors file, raw
+- `engine/reference/fixtures/tiny.safetensors` — 12,856-byte real safetensors file, raw
   little-endian `F32`, no biases.
-- `fixtures/reference.json` — keys `prompt`, `generated`, `logits`
+- `engine/reference/fixtures/reference.json` — keys `prompt`, `generated`, `logits`
   (`logits` is `5 x 32` prompt logits, row-major `[position][vocab]`).
-- `fixtures/reference.blood.txt` — plain Blood constants for integration:
+- `engine/reference/fixtures/reference.blood.txt` — plain Blood constants for integration:
   - `const EXPECTED: [f32; 160]` — flattened prompt logits
     (`EXPECTED[t * 32 + token]` = logit for position `t`, vocab id `token`).
   - `const GENERATED: [u32; 8]` — 8 greedily generated token IDs.
@@ -83,7 +83,7 @@ a compliant `f32` implementation should agree within roughly `1e-4`
 ## Cross-checking a compiled decoder
 
 ```sh
-python3 tools/crosscheck.py ./trellis_decoder
+python3 tools/crosscheck.py ./build/bin/trellis_decoder
 ```
 
 `tools/crosscheck.py` accepts the compiled decoder path as its only argument,
@@ -124,7 +124,7 @@ safetensors file and JSON to validate them.
 Reproducibility hashes (SHA-256):
 
 ```
-765eadc959a0c0f707daea531b2d91e3cd8bc6c1920cccaf4645af0b54b6031b  fixtures/reference.blood.txt
-dcae888efc7dfa8d0ca94aa4f2dbd0cc2b51a9ac655183c99fc236fe3b6e4936  fixtures/reference.json
-8e4e7b03253aad38cb80bbd1a4cd310836b18af1e203cc39264eed705aa05597  fixtures/tiny.safetensors
+765eadc959a0c0f707daea531b2d91e3cd8bc6c1920cccaf4645af0b54b6031b  engine/reference/fixtures/reference.blood.txt
+dcae888efc7dfa8d0ca94aa4f2dbd0cc2b51a9ac655183c99fc236fe3b6e4936  engine/reference/fixtures/reference.json
+8e4e7b03253aad38cb80bbd1a4cd310836b18af1e203cc39264eed705aa05597  engine/reference/fixtures/tiny.safetensors
 ```

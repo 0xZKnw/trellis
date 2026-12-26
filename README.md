@@ -13,11 +13,22 @@ This repository contains four programs:
 - **Local API** — [trellis-server](server/README.md) exposes OpenAI, Anthropic
   and Ollama endpoints, streaming, tools and embeddings. The default listener
   is local. Network access requires an API key.
-- **Native LFM3, Mistral 5 Nano, Qwen4 and Muse-Glimmer:** the Blood/Metal decoder in `lfm3/`, built as
-  `./lfm3_blood`. It is native and runs without Python at runtime.
-- **Tiny CPU Trellis fixture:** the scalar CPU reference decoder in `runtime/`,
-  built as `./trellis_decoder`. The **Trellis** sections below apply only to
+- **Native LFM3, Mistral 5 Nano, Qwen4 and Muse-Glimmer:** the Blood/Metal decoder in `engine/src/`, built as
+  `./build/bin/lfm3_blood`. It is native and runs without Python at runtime.
+- **Tiny CPU Trellis fixture:** the scalar CPU reference decoder in `engine/reference/runtime/`,
+  built as `./build/bin/trellis_decoder`. The **Trellis** sections below apply only to
   this tiny fixture program.
+
+## Project map
+
+| Area | Start here |
+| --- | --- |
+| Native engine | [Models, bridge, conversion and CPU reference](engine/README.md) |
+| macOS app | [Desktop sources and packaging](desktop/README.md) |
+| Local API | [Server, protocols and configuration](server/README.md) |
+| Integrations | [Retrieval and MCP examples](integrations/README.md) |
+| Development | [Build, verification and benchmark tools](tools/README.md) |
+| Qualification | [Build notes and licenses](docs/BUILD_AND_LICENSES.md) and [parity status](PARITY_STATUS.md) |
 
 ## Run the signed bundle from a terminal
 
@@ -97,7 +108,7 @@ For **Muse-Glimmer 1.5 30B**, use the 3.0 bpw EXL3 Mul1 export
 including `config.json`, `generation_config.json` and `tokenizer.json`.
 Supports direct text replies, chat history, `reasoning_effort`, FP16 KV cache,
 2,048-slot sliding ring buffers, cross-turn prefix reuse, `Mul1Mpp` prefill
-up to **32,768** tokens, and native Metal EXL3 vision (`lfm3/muse_vision.blood`,
+up to **32,768** tokens, and native Metal EXL3 vision (`engine/src/models/muse/muse_vision.blood`,
 50 layers streamed), `tool_calls` (`<atem:function_calls>`) and stdio MCP (`set_mcp`).
 
 Keep the index and all its shards together. The engine validates headers,
@@ -112,9 +123,9 @@ and answer share this budget. Request a smaller allocation with
 | Model | Maximum requested context | Attention above 2,048 tokens | Multimodal / Tools / JSON |
 | --- | ---: | --- | --- |
 | LFM3 1.7B (5/8 bpw) | 262,144 | hybrid | DFlash2 (1–15 proposals), `tool_calls`, `json_schema`, stdio MCP (`set_mcp`) |
-| Mistral 5 Nano (`turboderp` / `WynnD QAD`) | 327,680 | DSA + prefix cache | Experimental MTP (SC heads, depth 1–2, sampling by opt-in), `reasoning_effort`, `tool_calls`, `json_schema`, stdio MCP (`set_mcp`), native Metal EXL3 Pixtral vision (`lfm3/nano_vision.blood`, 30 layers streamed, 0 audio tensors in local exports) |
-| Qwen4 and Cyber-Frost 35B | 262,144 | QSA (40/40 resident on 24 GiB Macs via 18 GiB auto budget) | opt-in MTP (`--mtp`, `set_mtp`), `reasoning_effort`, `tool_calls`, `json_schema`, stdio MCP (`set_mcp`), native BF16 Metal vision + interleaved M-RoPE (`lfm3/q4_vision.blood`) |
-| Muse-Glimmer 1.5 30B | 32,768 | 2,048-slot sliding ring; global every 4th layer; FP16 KV | `reasoning_effort`, prefix reuse, `Mul1Mpp`, `tool_calls`, stdio MCP (`set_mcp`), native Metal EXL3 vision (`lfm3/muse_vision.blood`, 50 layers streamed) |
+| Mistral 5 Nano (`turboderp` / `WynnD QAD`) | 327,680 | DSA + prefix cache | Experimental MTP (SC heads, depth 1–2, sampling by opt-in), `reasoning_effort`, `tool_calls`, `json_schema`, stdio MCP (`set_mcp`), native Metal EXL3 Pixtral vision (`engine/src/models/nano/nano_vision.blood`, 30 layers streamed, 0 audio tensors in local exports) |
+| Qwen4 and Cyber-Frost 35B | 262,144 | QSA (40/40 resident on 24 GiB Macs via 18 GiB auto budget) | opt-in MTP (`--mtp`, `set_mtp`), `reasoning_effort`, `tool_calls`, `json_schema`, stdio MCP (`set_mcp`), native BF16 Metal vision + interleaved M-RoPE (`engine/src/models/qwen4/q4_vision.blood`) |
+| Muse-Glimmer 1.5 30B | 32,768 | 2,048-slot sliding ring; global every 4th layer; FP16 KV | `reasoning_effort`, prefix reuse, `Mul1Mpp`, `tool_calls`, stdio MCP (`set_mcp`), native Metal EXL3 vision (`engine/src/models/muse/muse_vision.blood`, 50 layers streamed) |
 | LFM2.5-Embedding-350M | — | Bidirectional BF16, Metal 4 MPP `matmul2d` `32×64` | Native embeddings (`/v1/embeddings` float & base64, `/api/embed`, `/api/embeddings`) |
 | Unlimited-SVG 8 bpw | — | DeepEncoder SAM + CLIP-L + DeepSeek-V2 MoE | Image-to-SVG byte-for-byte identical to Rust (`test_rgba.png`: 8.87 s cold M5) |
 | Qwen-Image-2.1 Turbo EXL3 4-bit | — | Qwen3-VL Q4 text encoder + 32-block EXL3 DiT (Metal 4 MPP) + RGBA VAE | Native text-to-image (`512×512`, 8 steps: **39.68 s** M5; zero Python/MLX) |
@@ -127,7 +138,7 @@ to cap its context independently, set `TB_QWEN_LONG_CONTEXT` to 0, 1, 2, 3 or 4 
 2,048, 8,192, 32,768, 131,072 or 262,144 tokens respectively.
 
 `lfm3_blood bridge` also includes a native stdio JSON-RPC 2.0 MCP client
-(`lfm3/mcp_client.blood`, protocol `2025-11-25`) supporting `set_mcp` (`servers[]`
+(`engine/src/bridge/mcp_client.blood`, protocol `2025-11-25`) supporting `set_mcp` (`servers[]`
 or `config_path`), `mcp_tool_catalog`, direct `mcp_call`, and `mcp_enabled` +
 `tool_rounds` loops on Qwen4/Cyber-Frost and NemoChonk.
 
@@ -226,13 +237,13 @@ and verifies the 1,057 × 1,280 output, including row delimiters. Its SAM
 features are synthetic. Allow several minutes for this test.
 
 ```sh
-python3 tools/build_lfm3.py --output ./lfm3_blood
-./lfm3_blood "$MODEL_DIR" --prompt "Quelle est la capitale de la France ?" --generate 32
+python3 tools/build_lfm3.py --output ./build/bin/lfm3_blood
+./build/bin/lfm3_blood "$MODEL_DIR" --prompt "Quelle est la capitale de la France ?" --generate 32
 ```
 
 With the desktop bundle built, run `python3 tools/check_moe.py --full "$MODEL_DIR"`
 for a functional check under the shared GPU lock. For a standalone build, add
-`--engine ./lfm3_blood`. Muse runs the text-only checks. It checks the selected
+`--engine ./build/bin/lfm3_blood`. Muse runs the text-only checks. It checks the selected
 architecture, two short French answers, interruption and recovery.
 
 To check how many tokens the CLI actually processes, use the synthetic
@@ -240,7 +251,7 @@ prefill diagnostic on macOS. Choose an unused output directory and set
 `--tokens` explicitly. Large inputs can occupy the GPU for hours.
 
 ```sh
-python3 tools/check_moe_window.py ./lfm3_blood "$MODEL_DIR" .bench/window-01 \
+python3 tools/check_moe_window.py ./build/bin/lfm3_blood "$MODEL_DIR" .bench/window-01 \
     --tokens 2048 --timeout 600 --authorize-gpu
 ```
 
@@ -273,13 +284,13 @@ Build:
 ```sh
 make lfm3
 export MODEL_DIR=../mix-stq1_0/models/LFM3-1.7B-EXL3-5bpw  # or your local export
-./lfm3_blood "$MODEL_DIR" --prompt 'Quelle est la capitale du Portugal ?' --generate 32
+./build/bin/lfm3_blood "$MODEL_DIR" --prompt 'Quelle est la capitale du Portugal ?' --generate 32
 ```
 
 `make lfm3` runs `tools/build_lfm3.py` with `$(BLOOD)` (Blood 0.0.22; the
 Makefile falls back to `~/.blood/bin/blood` off `PATH`). It creates a fresh
 temporary workspace and removes it automatically on success, failure, or
-interruption. It stages `lfm3/`, the local `sampling_metal/` package with
+interruption. It stages `engine/src/`, the local `engine/sampling_metal/` package with
 independently addressable ranking rows, and the sibling `blood-*` checkouts listed
 below. The libraries are published under [0xZKnw on GitHub](https://github.com/0xZKnw?tab=repositories&q=blood-).
 To fetch the native dependencies in a fresh checkout, from `trellis-blood/`:
@@ -296,7 +307,7 @@ alone. The Metal sampling code ships in this source tree.
 `make verify-libs` also tests `tensor`, `tensor-metal`, `nn`, `moe`, `quant`,
 `speculative`, `hub` and `llm-api` using the same sibling naming convention.
 The build stages `.blood` sources, `package.blood` manifests, the Metal FFI
-in `metal/shim/` and the Accelerate adapter in `lfm3/shim/`. It leaves out
+in `metal/shim/` and the Accelerate adapter in `engine/src/shim/`. It leaves out
 model weights, fixtures, caches and lockfiles. In the temporary workspace
 only, each library's `.Git` Metal
 dependency becomes `Dep { name: "metal", allow_ffi: true }`; FFI declarations
@@ -308,8 +319,8 @@ For literal text without chat formatting, use `--raw`. For a known token
 sequence, `--tokens` bypasses the tokenizer:
 
 ```sh
-./lfm3_blood "$MODEL_DIR" --raw 'La capitale du Portugal est' --generate 8
-./lfm3_blood "$MODEL_DIR" --tokens 124894,123 --generate 1 --logits FILE
+./build/bin/lfm3_blood "$MODEL_DIR" --raw 'La capitale du Portugal est' --generate 8
+./build/bin/lfm3_blood "$MODEL_DIR" --tokens 124894,123 --generate 1 --logits FILE
 ```
 
 `--logits FILE` requires a path that does not already exist and writes the
@@ -333,9 +344,9 @@ It keeps one tokenizer, model, Metal queue and cache in the process. Run:
 
 ```sh
 export TRELLIS_BLOOD_MODEL="$(cd "$MODEL_DIR" && pwd)"
-./lfm3_blood runtime-info
-./lfm3_blood list --json
-./lfm3_blood bridge "$TRELLIS_BLOOD_MODEL" --context-length 2048
+./build/bin/lfm3_blood runtime-info
+./build/bin/lfm3_blood list --json
+./build/bin/lfm3_blood bridge "$TRELLIS_BLOOD_MODEL" --context-length 2048
 ```
 
 Send a line like:
@@ -385,12 +396,12 @@ that fallback. File detection alone cannot establish engine compatibility.
 The CLI uses the same Hub implementation through the desktop executable.
 
 ```sh
-./lfm3_blood hub search exl3 --limit 10
-./lfm3_blood hub details "$REPO" --revision main
-./lfm3_blood hub download "$REPO" --revision "$COMMIT" --folder "$VARIANT_ID"
-./lfm3_blood hub pending
-./lfm3_blood hub resume "$JOB_ID"
-./lfm3_blood hub discard "$JOB_ID"
+./build/bin/lfm3_blood hub search exl3 --limit 10
+./build/bin/lfm3_blood hub details "$REPO" --revision main
+./build/bin/lfm3_blood hub download "$REPO" --revision "$COMMIT" --folder "$VARIANT_ID"
+./build/bin/lfm3_blood hub pending
+./build/bin/lfm3_blood hub resume "$JOB_ID"
+./build/bin/lfm3_blood hub discard "$JOB_ID"
 ```
 
 Take the commit and variant ID from `details`. Omit `--folder` for the
@@ -400,7 +411,7 @@ or discard a job. Completed files are checked against available sizes
 and LFS SHA-256 digests before registration.
 
 For private or gated repositories, set `HF_TOKEN` or supply a token on
-standard input with `./lfm3_blood hub auth login`. The token file uses
+standard input with `./build/bin/lfm3_blood hub auth login`. The token file uses
 `HF_TOKEN_PATH`, then `$HF_HOME/token`, then `~/.cache/huggingface/token`.
 `hub auth logout` removes the local token file. An environment token
 remains active until unset.
@@ -426,8 +437,8 @@ Use the local BF16 [LiquidAI/LFM3-1.7B-DFlash2](https://huggingface.co/LiquidAI/
 directory containing `config.json` and `model.safetensors`:
 
 ```sh
-./lfm3_blood "$MODEL_DIR" --dflash2 "$DRAFT_DIR" --prompt "Explain how a solar cell works." --generate 128 --timings
-./lfm3_blood bridge "$MODEL_DIR" --dflash2 "$DRAFT_DIR" --context-length 0
+./build/bin/lfm3_blood "$MODEL_DIR" --dflash2 "$DRAFT_DIR" --prompt "Explain how a solar cell works." --generate 128 --timings
+./build/bin/lfm3_blood bridge "$MODEL_DIR" --dflash2 "$DRAFT_DIR" --context-length 0
 make verify-dflash DRAFT_DIR="$DRAFT_DIR"
 ```
 
@@ -553,14 +564,14 @@ Reference/chat validation tools (not runtime dependencies of `lfm3_blood`):
 make test-lfm3       # chat formatting, sampling options, stop strings and scheduling
 make verify-libs     # all 20 sibling packages, release mode
 make verify-bridge   # real checkpoint, streaming, reuse, cancellation and seeded draws
-../mix-stq1_0/.venv/bin/python tools/check_lfm3.py --blood ./lfm3_blood
-../mix-stq1_0/.venv/bin/python tools/chat_lfm3.py ./lfm3_blood "$MODEL_DIR" ../mix-stq1_0/build/lfm3-dflash2/gpu.lock
-python3 tools/check_prefill.py "$SCALAR_BINARY" ./lfm3_blood "$MODEL_DIR" "$GPU_LOCK"
-python3 tools/check_rune.py "$RUNE_TEST_BINARY" ./lfm3_blood "$MODEL_DIR" "$GPU_LOCK"
-python3 tools/check_context.py ./lfm3_blood "$MODEL_DIR" "$GPU_LOCK" --context 8192 --seed 2033876888317970917
-python3 tools/check_capacity.py ./lfm3_blood "$MODEL_DIR" "$GPU_LOCK"
+../mix-stq1_0/.venv/bin/python tools/check_lfm3.py --blood ./build/bin/lfm3_blood
+../mix-stq1_0/.venv/bin/python tools/chat_lfm3.py ./build/bin/lfm3_blood "$MODEL_DIR" ../mix-stq1_0/build/lfm3-dflash2/gpu.lock
+python3 tools/check_prefill.py "$SCALAR_BINARY" ./build/bin/lfm3_blood "$MODEL_DIR" "$GPU_LOCK"
+python3 tools/check_rune.py "$RUNE_TEST_BINARY" ./build/bin/lfm3_blood "$MODEL_DIR" "$GPU_LOCK"
+python3 tools/check_context.py ./build/bin/lfm3_blood "$MODEL_DIR" "$GPU_LOCK" --context 8192 --seed 2033876888317970917
+python3 tools/check_capacity.py ./build/bin/lfm3_blood "$MODEL_DIR" "$GPU_LOCK"
 python3 tools/check_position.py "$MODEL_DIR" "$GPU_LOCK"
-python3 tools/check_draft_boundary.py ./lfm3_blood "$MODEL_DIR" "$GPU_LOCK" "$DRAFT_DIR"
+python3 tools/check_draft_boundary.py ./build/bin/lfm3_blood "$MODEL_DIR" "$GPU_LOCK" "$DRAFT_DIR"
 ```
 
 `MODEL_DIR` and `GPU_LOCK` can override the Makefile defaults. For the last six
@@ -597,7 +608,7 @@ sequence matches. The default power source is AC; `--power Battery` requires
 battery operation throughout. Low-power mode must be off in either case.
 
 ```sh
-../mix-stq1_0/.venv/bin/python tools/measure_lfm3.py ./lfm3_blood \
+../mix-stq1_0/.venv/bin/python tools/measure_lfm3.py ./build/bin/lfm3_blood \
   "$MODEL_DIR" "$GPU_LOCK" .bench/comparison --compare "$SCALAR_BINARY" \
   --desktop --runs 3
 python3 tools/summarize_lfm3.py .bench/comparison/ledger.jsonl
@@ -679,7 +690,7 @@ same `boussole` token, rejected the one proposal and continued with the same
 To reproduce with the earlier executable as `PREVIOUS_BINARY`:
 
 ```sh
-../mix-stq1_0/.venv/bin/python tools/measure_lfm3.py ./lfm3_blood \
+../mix-stq1_0/.venv/bin/python tools/measure_lfm3.py ./build/bin/lfm3_blood \
   "$MODEL_DIR" "$GPU_LOCK" .bench/three-way --compare "$PREVIOUS_BINARY" \
   --dflash2 "$DRAFT_DIR" --include-target --runs 6 --desktop --power Battery
 ```
@@ -716,7 +727,7 @@ To reproduce from the repository root with the previous executable saved as
 `PREVIOUS_BINARY`:
 
 ```sh
-../mix-stq1_0/.venv/bin/python tools/measure_lfm3.py ./lfm3_blood \
+../mix-stq1_0/.venv/bin/python tools/measure_lfm3.py ./build/bin/lfm3_blood \
   "$MODEL_DIR" "$GPU_LOCK" .bench/lfm3-round4 \
   --baseline .bench/lfm3-round3-20261223/ledger.jsonl \
   --compare "$PREVIOUS_BINARY" \
@@ -757,7 +768,7 @@ bit-identical logits to the Round 4 build on 1–512 token prompts).
 Reproduction (previous executable saved as `PREVIOUS_BINARY`):
 
 ```sh
-../mix-stq1_0/.venv/bin/python tools/measure_lfm3.py ./lfm3_blood \
+../mix-stq1_0/.venv/bin/python tools/measure_lfm3.py ./build/bin/lfm3_blood \
   "$MODEL_DIR" "$GPU_LOCK" .bench/lfm3-round5-mpp \
   --baseline .bench/lfm3-round4-20261223/ledger.jsonl \
   --compare "$PREVIOUS_BINARY" \
@@ -814,7 +825,7 @@ Hadamard and tests). All 366 tests on the 20 sibling packages pass.
 To reproduce with the Round-5 executable saved as `PREVIOUS_BINARY`:
 
 ```sh
-../mix-stq1_0/.venv/bin/python tools/measure_lfm3.py ./lfm3_blood \
+../mix-stq1_0/.venv/bin/python tools/measure_lfm3.py ./build/bin/lfm3_blood \
   "$MODEL_DIR" "$GPU_LOCK" .bench/lfm3-round6-prefill \
   --baseline .bench/lfm3-round5-mpp-20261223/ledger.jsonl \
   --compare "$PREVIOUS_BINARY" \
@@ -826,7 +837,7 @@ To reproduce with the Round-5 executable saved as `PREVIOUS_BINARY`:
 Apple M5, 24 GiB, AC power, `lowpowermode=0`, `--context-length 4096`. Paired run via
 `bench_rust_vs_blood.py` (`exit 0`). Blood uses Metal 4 MPP `bfloat` `matmul2d`
 (`32×64`) for `LFM2.5-Embedding-350M`, fused `Q4Ple.prepare_step`/`encode` and
-`q4_accumulate_8`, GPU checked argmax (`lfm3/gpu_argmax.blood`) for greedy
+`q4_accumulate_8`, GPU checked argmax (`engine/src/shared/gpu_argmax.blood`) for greedy
 Qwen4/Nemo decode, and cached 1-phase 3-span loading (`pool_load_nano_3span_fast`)
 for WynnD QAD.
 
@@ -849,23 +860,10 @@ top5=5/5, kl=2.55e-5, rms=0.035`, Nemo turboderp & WynnD QAD exact 10/10
 greedy IDs, and `LFM2.5-Embedding-350M` cosine similarity vs Rust
 `0.9999925`–`0.9999936`.
 
-## Layout
-
-- `lfm3/` — native LFM3, Nano and Qwen4 Blood/Metal decoders.
-- `tools/build_lfm3.py` — isolated LFM3 staging/build driver.
-- `tools/check_lfm3.py`, `tools/chat_lfm3.py` — LFM3 validation helpers.
-- `runtime/package.blood` — `trellis` CPU fixture manifest and dependencies.
-- `runtime/trellis.blood` — fixture model loading, forward pass, cached decode.
-- `runtime/main.blood` — fixture CLI entry point (`trellis.main`).
-- `runtime/verify_fixture.py` — fixture regression harness.
-- `workspace.blood` — fixture workspace members `runtime`, `safetensors`,
-  `tensor`, `nn`, `sampling`.
-- `fixtures/` — tiny fixture model, reference output, and reference helpers.
-
 ## Trellis tiny CPU fixture
 
-The rest of this file describes only the tiny CPU `./trellis_decoder`
-fixture. It loads `fixtures/tiny.safetensors` (F32 safetensors), validates every
+The rest of this file describes only the tiny CPU `./build/bin/trellis_decoder`
+fixture. It loads `engine/reference/fixtures/tiny.safetensors` (F32 safetensors), validates every
 weight shape, runs one pre-norm Llama-like block with a KV cache, prints the
 5x32 teacher-forced prompt logits, and greedily generates 8 new token IDs.
 
@@ -876,11 +874,10 @@ sibling repositories (`../blood-safetensors/safetensors`,
 `../blood-tensor/tensor`, `../blood-nn/nn`,
 `../blood-sampling/sampling`). Blood requires members below the workspace
 root, so the Makefile stages a dedicated ignored `.stage/` workspace marked
-with `.stage/.owner`; only that owned scratch is removed. Existing top-level
-copies are left untouched and upstream modules are not vendored.
+with `.stage/.owner`. Only this owned scratch directory is replaced.
 
 ```sh
-make         # stage upstreams and build ./trellis_decoder
+make         # stage upstreams and build ./build/bin/trellis_decoder
 make test    # stage upstreams, build, run fixture regressions and tools/crosscheck.py
 make verify  # make test plus local sibling packages' release test suites
 make clean   # remove owned .stage scratch and built binaries
@@ -899,7 +896,7 @@ Useful variables: `BLOOD`, `PYTHON`, `DECODER`, `LFM3_BIN`, `MODEL`,
 
 - exits successfully for prompt `1,5,9,2,7` and 8 generated IDs;
 - returns all 160 prompt logits with shape `5x32`, finite values, and maximum
-  absolute difference at most `1e-4` from `fixtures/reference.json`;
+  absolute difference at most `1e-4` from `engine/reference/fixtures/reference.json`;
 - returns exactly the reference greedy token IDs;
 - rejects `--generate 18446744073709551615` cleanly (exit 1, error on stderr,
   no abort or trap) without allocating;
@@ -912,9 +909,9 @@ Useful variables: `BLOOD`, `PYTHON`, `DECODER`, `LFM3_BIN`, `MODEL`,
 ### Tiny CPU CLI
 
 ```sh
-./trellis_decoder fixtures/tiny.safetensors
-./trellis_decoder fixtures/tiny.safetensors --prompt 1,5,9,2,7 --generate 8
-./trellis_decoder fixtures/tiny.safetensors --prompt 1,5,9,2,7 --generate 8 --seed 1
+./build/bin/trellis_decoder engine/reference/fixtures/tiny.safetensors
+./build/bin/trellis_decoder engine/reference/fixtures/tiny.safetensors --prompt 1,5,9,2,7 --generate 8
+./build/bin/trellis_decoder engine/reference/fixtures/tiny.safetensors --prompt 1,5,9,2,7 --generate 8 --seed 1
 ```
 
 Defaults are prompt `1,5,9,2,7` and 8 generated tokens. Without `--seed`,

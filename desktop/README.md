@@ -129,7 +129,8 @@ entry point and shared state live in `package.blood`, `main.blood` and
   (inherits user `PATH`/`HOME`, timeout 60 s default / 600 s max, real-time
   nonblocking stdout/stderr streaming with immediate process-group kill on
   Stop/unload, head+tail truncation saving full logs to `/tmp/trellis-bash-*.log`),
-  session approval modes (`ask`, `auto_edit`, `yolo`), mixed multi-call batches
+  automatic execution of allowed project tools, a separate confirmation for local HTML previews,
+  and mixed multi-call batches
   with before/after checkpoints, automatic `AGENTS.md`/`CLAUDE.md`/`.trellis/rules.md`
   discovery, `@file` mention expansion and a 3-strike RepeatGuard.
   The MoE CLI accepts an optional `--context-length N` to reserve a larger

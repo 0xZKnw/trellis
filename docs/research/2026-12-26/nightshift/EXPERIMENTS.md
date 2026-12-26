@@ -711,3 +711,9 @@ La découverte au démarrage ignorait `MLXL3_MODELS_DIR`, bien que la page de st
 ## N87 — Éligibilité gloutonne avec top-k égal à un
 
 Un top-k de 1 à température positive était classé comme tirage dans Blood, contrairement à `ed21c13e`. Sur `96ddf13`, le classer comme déterministe si la répétition vaut 1 et les pénalités de présence et de fréquence sont nulles. Les réglages de l’utilisateur restent inchangés. Le test échoue avant correction, puis 216 combinaisons CPU et deux pénalités de fréquence signées confirment la sélection du chemin, le choix du jeton et l’absence de tirage dans le cas déterministe. Sept contrôles Target law sous ASan et 324 contrôles du moteur avec garde dans le stage d’intégration en cours. Les contrôles Metal nécessitant une variable d’environnement sont séparés.
+
+## N88 — Débordement FP16 sur un document long avec DFlash2
+
+[Diagnostic et préinscription MB-06](../muse-blood.md). En ajoutant le vérificateur de blocs à l’assistant de `5f567dc`, le document de 127 fiches déclenche une erreur de proposition aux alentours de la position 4 580 aussi bien sur Rust `ed21c13e` que sur Blood. La cause isolée dans Blood est un débordement lors de la transformée inverse de la projection descendante de l’assistant. Étendre uniquement les exposants débordants à significande identique, sans changer l’encodage des poids ou les projections de la cible. Une échelle commune à toute la ligne risquerait de perdre des nombres de faible amplitude.
+
+Sur M5, quatre essais Metal de l’assistant passent dont une reproduction déterministe ligne 8, colonne 4 385. Les valeurs finies du témoin sont comparées bit à bit. Les trois contrôles TensorOps et la comparaison de la cible avec `TB_MUSE_QMM_CHECKPOINT` passent aux six longueurs. 34 tests Muse du stage d’intégration sous ASan. Sur les 4 569 jetons de la requête réelle, la génération spéculative termine désormais la requête sans repli et retrouve les 72 jetons de la cible Rust standard.

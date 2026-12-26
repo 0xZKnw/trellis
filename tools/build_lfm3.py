@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parent.parent
 
 # (workspace member / directory name, local source, include FFI shim directory)
 PACKAGES = (
-    ("lfm3", ROOT / "lfm3", False),
+    ("lfm3", ROOT / "lfm3", True),
     ("metal", ROOT.parent / "blood-metal" / "metal", True),
     ("exl3", ROOT.parent / "blood-exl3" / "exl3", False),
     ("safetensors", ROOT.parent / "blood-safetensors" / "safetensors", False),

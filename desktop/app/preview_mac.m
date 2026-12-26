@@ -645,6 +645,7 @@ int32_t trellis_mac_https_get(const uint8_t *urlBytes, uint64_t urlLen,
 @property(nonatomic) int32_t failCode;
 @property(nonatomic) BOOL done;
 @property(nonatomic) BOOL cancelled;
+@property(nonatomic) BOOL resumable;
 @property(nonatomic, copy) NSString *tmpPath;
 @property(nonatomic, copy) NSString *outPath;
 @property(nonatomic, strong) NSURLSession *session;
@@ -666,6 +667,32 @@ static NSMutableDictionary<NSNumber *, TrellisHttpsJob *> *trellis_https_jobs(vo
 }
 
 static uint32_t gTrellisHttpsNextId = 1;
+
+// A response to "bytes=start-" must finish the representation. A partial
+// segment or a response for a different offset cannot complete the file.
+static uint64_t trellis_range_total(NSHTTPURLResponse *http, uint64_t start, uint64_t limit) {
+    NSString *range = [http valueForHTTPHeaderField:@"Content-Range"];
+    if (!range || !start) return 0;
+    NSRange slash = [range rangeOfString:@"/"];
+    if (slash.location == NSNotFound) return 0;
+    int64_t n = [[range substringFromIndex:NSMaxRange(slash)] longLongValue];
+    if (n <= 0 || (uint64_t)n > limit || start >= (uint64_t)n) return 0;
+    NSString *wanted = [NSString stringWithFormat:@"bytes %llu-%lld/%lld", start, n - 1, n];
+    if ([range caseInsensitiveCompare:wanted] != NSOrderedSame) return 0;
+    int64_t len = http.expectedContentLength;
+    return len < 0 || (uint64_t)len == (uint64_t)n - start ? (uint64_t)n : 0;
+}
+
+static bool trellis_chunk_fits(uint64_t received, uint64_t count, uint64_t limit) {
+    return received <= limit && count <= limit - received;
+}
+
+static bool trellis_part_owned(TrellisHttpsJob *job) {
+    struct stat file, path;
+    return job.fd >= 0 && !fstat(job.fd, &file) && file.st_nlink == 1 &&
+        !lstat(job.tmpPath.fileSystemRepresentation, &path) &&
+        path.st_dev == file.st_dev && path.st_ino == file.st_ino;
+}
 
 @implementation TrellisHttpsJob
 - (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task
@@ -690,27 +717,32 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
 didReceiveResponse:(NSURLResponse *)response
  completionHandler:(void (^)(NSURLSessionResponseDisposition))completionHandler {
     (void)session;
-    (void)dataTask;
     NSLock *lock = trellis_https_lock();
     [lock lock];
-    if (self.cancelled) {
+    if (self.cancelled || self.failCode != 0 || self.fd < 0) {
         [lock unlock];
         completionHandler(NSURLSessionResponseCancel);
         return;
     }
-    if ([response isKindOfClass:NSHTTPURLResponse.class]) {
-        self.statusCode = (int32_t)((NSHTTPURLResponse *)response).statusCode;
-    }
-    if (self.statusCode == 200 && self.received > 0 && self.fd >= 0) {
-        // Server ignored Range header: restart file cleanly from byte 0.
-        lseek(self.fd, 0, SEEK_SET);
-        ftruncate(self.fd, 0);
-        self.received = 0;
-    }
-    int64_t exp = response.expectedContentLength;
-    self.expected = exp > 0 ? (uint64_t)exp + self.received : 0;
+    NSHTTPURLResponse *http = [response isKindOfClass:NSHTTPURLResponse.class] ? (id)response : nil;
+    self.statusCode = (int32_t)http.statusCode;
+    NSString *encoding = [http valueForHTTPHeaderField:@"Content-Encoding"];
+    BOOL encoded = encoding.length && [encoding caseInsensitiveCompare:@"identity"] != NSOrderedSame;
+    if (self.statusCode == 206) {
+        uint64_t offset = [dataTask.originalRequest valueForHTTPHeaderField:@"Range"] ? self.received : 0;
+        self.expected = encoded ? 0 : trellis_range_total(http, offset, self.maxBytes);
+        if (!self.expected) self.failCode = -4;
+    } else if (self.statusCode == 200) {
+        // A server can ignore Range. Do not truncate before it accepts the GET.
+        int64_t length = encoded ? -1 : response.expectedContentLength;
+        self.expected = length > 0 ? (uint64_t)length : 0;
+        if (self.expected > self.maxBytes) self.failCode = -2;
+        else if (ftruncate(self.fd, 0) || lseek(self.fd, 0, SEEK_SET) < 0) self.failCode = -3;
+        else self.received = 0;
+    } else if (!http) self.failCode = -4;
+    BOOL accept = !self.failCode && (self.statusCode == 200 || self.statusCode == 206);
     [lock unlock];
-    completionHandler(NSURLSessionResponseAllow);
+    completionHandler(accept ? NSURLSessionResponseAllow : NSURLSessionResponseCancel);
 }
 
 - (void)URLSession:(NSURLSession *)session dataTask:(NSURLSessionDataTask *)dataTask
@@ -718,12 +750,12 @@ didReceiveResponse:(NSURLResponse *)response
     (void)session;
     NSLock *lock = trellis_https_lock();
     [lock lock];
-    if (self.cancelled || self.failCode != 0 || self.fd < 0) {
+    if (self.cancelled || self.failCode != 0 || self.fd < 0 || (self.statusCode != 200 && self.statusCode != 206)) {
         [lock unlock];
         [dataTask cancel];
         return;
     }
-    if (data.length > self.maxBytes - self.received) {
+    if (!trellis_chunk_fits(self.received, data.length, self.expected ?: self.maxBytes)) {
         self.failCode = -2;
         [lock unlock];
         [dataTask cancel];
@@ -734,6 +766,7 @@ didReceiveResponse:(NSURLResponse *)response
     int fd = self.fd;
     while (left > 0) {
         ssize_t w = write(fd, ptr, left);
+        if (w < 0 && errno == EINTR) continue;
         if (w <= 0) {
             self.failCode = -3;
             [lock unlock];
@@ -749,31 +782,35 @@ didReceiveResponse:(NSURLResponse *)response
 
 - (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task
 didCompleteWithError:(NSError *)error {
-    (void)task;
     NSLock *lock = trellis_https_lock();
     [lock lock];
-    int fd = self.fd;
-    self.fd = -1;
-    BOOL cancelled = self.cancelled;
-    int32_t fail = self.failCode;
-    if (error && fail == 0) {
-        fail = cancelled ? -5 : -4;
-        self.failCode = fail;
+    // Retry an unsatisfiable range once, preserving the prefix until a full
+    // response arrives. The replacement request has no Range to retry again.
+    if (!self.cancelled && !self.failCode && self.statusCode == 416 &&
+        [task.originalRequest valueForHTTPHeaderField:@"Range"]) {
+        NSMutableURLRequest *full = [task.originalRequest mutableCopy];
+        [full setValue:nil forHTTPHeaderField:@"Range"];
+        self.statusCode = 0;
+        NSURLSessionDataTask *next = [session dataTaskWithRequest:full];
+        self.task = next;
+        [lock unlock];
+        [next resume];
+        return;
     }
-    NSString *tmpPath = self.tmpPath;
-    NSString *outPath = self.outPath;
-    if (fd >= 0) close(fd);
-    if (!cancelled && fail == 0) {
-        if (rename(tmpPath.fileSystemRepresentation, outPath.fileSystemRepresentation) != 0) {
-            unlink(tmpPath.fileSystemRepresentation);
-            self.failCode = -3;
+    BOOL accepted = self.statusCode == 200 || self.statusCode == 206;
+    if (!self.cancelled && !self.failCode && (accepted || !self.statusCode)) {
+        if (error || !accepted || (self.expected && self.received != self.expected)) self.failCode = -4;
+    }
+    if (!self.cancelled) {
+        if (!trellis_part_owned(self)) self.failCode = -3;
+        else if (accepted && !self.failCode) {
+            if (rename(self.tmpPath.fileSystemRepresentation, self.outPath.fileSystemRepresentation)) self.failCode = -3;
+        } else if (!self.resumable || !self.received) {
+            unlink(self.tmpPath.fileSystemRepresentation);
         }
-    } else if (cancelled && self.maxBytes > 0 && fail == -5) {
-        // Hard cancel already unlinked tmpPath; pause keeps partial bytes.
-    } else if (tmpPath.length) {
-        // Keep partial file on network drop (-4) so Range resume can continue.
-        if (fail != -4) unlink(tmpPath.fileSystemRepresentation);
     }
+    if (self.fd >= 0) close(self.fd);
+    self.fd = -1;
     self.done = YES;
     self.task = nil;
     self.session = nil;
@@ -781,57 +818,6 @@ didCompleteWithError:(NSError *)error {
     [session finishTasksAndInvalidate];
 }
 @end
-
-// Starts an async strict HTTPS-only bounded atomic GET.
-// Returns handle (> 0) or 0 on immediate validation/I/O error.
-uint32_t trellis_mac_https_start(const uint8_t *urlBytes, uint64_t urlLen,
-                                 const uint8_t *tokBytes, uint64_t tokLen,
-                                 const uint8_t *outBytes, uint64_t outLen,
-                                 uint64_t maxBytes) {
-    @autoreleasepool {
-        if (!urlBytes || !urlLen || !outBytes || !outLen || maxBytes == 0) return 0;
-        NSString *urlStr = [[NSString alloc] initWithBytes:urlBytes length:urlLen encoding:NSUTF8StringEncoding];
-        NSURL *url = urlStr ? [NSURL URLWithString:urlStr] : nil;
-        if (!url || ![url.scheme.lowercaseString isEqualToString:@"https"] || !url.host.length) return 0;
-        NSString *outPath = [[NSString alloc] initWithBytes:outBytes length:outLen encoding:NSUTF8StringEncoding];
-        if (!outPath.length) return 0;
-        NSString *tmpPath = [outPath stringByAppendingString:@".part"];
-        int fd = open(tmpPath.fileSystemRepresentation, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
-        if (fd < 0) return 0;
-
-        TrellisHttpsJob *job = [TrellisHttpsJob new];
-        job.fd = fd;
-        job.maxBytes = maxBytes;
-        job.tmpPath = tmpPath;
-        job.outPath = outPath;
-
-        NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
-        cfg.timeoutIntervalForRequest = 30.0;
-        cfg.timeoutIntervalForResource = 1800.0;
-        NSURLSession *session = [NSURLSession sessionWithConfiguration:cfg delegate:job delegateQueue:nil];
-        NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
-        [req setValue:@"Trellis-Blood/0.1.0" forHTTPHeaderField:@"User-Agent"];
-        if (tokBytes && tokLen > 0) {
-            NSString *tok = [[NSString alloc] initWithBytes:tokBytes length:tokLen encoding:NSUTF8StringEncoding];
-            if (tok.length > 0 && ![tok containsString:@"\r"] && ![tok containsString:@"\n"]) {
-                [req setValue:[@"Bearer " stringByAppendingString:tok] forHTTPHeaderField:@"Authorization"];
-            }
-        }
-        NSURLSessionDataTask *task = [session dataTaskWithRequest:req];
-        job.session = session;
-        job.task = task;
-
-        NSLock *lock = trellis_https_lock();
-        [lock lock];
-        uint32_t handle = gTrellisHttpsNextId++;
-        if (gTrellisHttpsNextId == 0) gTrellisHttpsNextId = 1;
-        trellis_https_jobs()[@(handle)] = job;
-        [lock unlock];
-
-        [task resume];
-        return handle;
-    }
-}
 
 // 0 = running, >0 = HTTP status done, -1 bad URL/redirect, -2 too large, -3 I/O, -4 network, -5 cancelled, -6 unknown handle.
 int32_t trellis_mac_https_poll(uint32_t handle) {
@@ -880,8 +866,8 @@ void trellis_mac_https_cancel(uint32_t handle) {
     if (job) {
         job.cancelled = YES;
         if (job.failCode == 0) job.failCode = -5;
+        if (trellis_part_owned(job)) unlink(job.tmpPath.fileSystemRepresentation);
         if (job.fd >= 0) { close(job.fd); job.fd = -1; }
-        if (job.tmpPath.length) unlink(job.tmpPath.fileSystemRepresentation);
         task = job.task;
         session = job.session;
         job.task = nil;
@@ -907,31 +893,35 @@ void trellis_mac_https_release(uint32_t handle) {
     if (stillRunning) trellis_mac_https_cancel(handle);
 }
 
-// Starts a resumable strict HTTPS-only bounded GET starting from byte `offset`.
-// On HTTP 200 (server ignored Range), resets the `.part` file cleanly.
-uint32_t trellis_mac_https_start_range(const uint8_t *urlBytes, uint64_t urlLen,
+// Shared by metadata and resumable payload requests.
+static uint32_t trellis_https_begin(const uint8_t *urlBytes, uint64_t urlLen,
                                        const uint8_t *tokBytes, uint64_t tokLen,
                                        const uint8_t *outBytes, uint64_t outLen,
-                                       uint64_t maxBytes, uint64_t offset) {
+                                       uint64_t maxBytes, uint64_t offset, BOOL resumable) {
     @autoreleasepool {
-        if (!urlBytes || !urlLen || !outBytes || !outLen || maxBytes == 0) return 0;
+        if (!urlBytes || !urlLen || !outBytes || !outLen || !maxBytes ||
+            memchr(outBytes, 0, outLen) || memchr(urlBytes, 0, urlLen)) return 0;
         NSString *urlStr = [[NSString alloc] initWithBytes:urlBytes length:urlLen encoding:NSUTF8StringEncoding];
         NSURL *url = urlStr ? [NSURL URLWithString:urlStr] : nil;
         if (!url || ![url.scheme.lowercaseString isEqualToString:@"https"] || !url.host.length) return 0;
         NSString *outPath = [[NSString alloc] initWithBytes:outBytes length:outLen encoding:NSUTF8StringEncoding];
         if (!outPath.length) return 0;
         NSString *tmpPath = [outPath stringByAppendingString:@".part"];
-        uint64_t resumeAt = offset;
-        struct stat st;
-        if (resumeAt > 0 && (lstat(tmpPath.fileSystemRepresentation, &st) != 0 || !S_ISREG(st.st_mode) || (uint64_t)st.st_size != resumeAt)) {
-            resumeAt = 0;
-        }
-        int flags = O_WRONLY | O_CREAT | O_NOFOLLOW | (resumeAt > 0 ? O_APPEND : O_TRUNC);
-        int fd = open(tmpPath.fileSystemRepresentation, flags, 0600);
+        // Lock before inspecting or modifying the prefix, including for a
+        // fresh request from another process targeting the same destination.
+        int fd = open(tmpPath.fileSystemRepresentation, O_WRONLY | O_CREAT | O_NOFOLLOW | O_EXLOCK | O_NONBLOCK, 0600);
         if (fd < 0) return 0;
+        struct stat st;
+        if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_nlink != 1) {
+            close(fd);
+            return 0;
+        }
+        uint64_t resumeAt = offset && offset < maxBytes && (uint64_t)st.st_size == offset ? offset : 0;
+        if (resumeAt && lseek(fd, 0, SEEK_END) != st.st_size) { close(fd); return 0; }
 
         TrellisHttpsJob *job = [TrellisHttpsJob new];
         job.fd = fd;
+        job.resumable = resumable;
         job.maxBytes = maxBytes;
         job.received = resumeAt;
         job.tmpPath = tmpPath;
@@ -946,6 +936,7 @@ uint32_t trellis_mac_https_start_range(const uint8_t *urlBytes, uint64_t urlLen,
         if (resumeAt > 0) {
             [req setValue:[NSString stringWithFormat:@"bytes=%llu-", (unsigned long long)resumeAt] forHTTPHeaderField:@"Range"];
         }
+        if (resumable) [req setValue:@"identity" forHTTPHeaderField:@"Accept-Encoding"];
         if (tokBytes && tokLen > 0) {
             NSString *tok = [[NSString alloc] initWithBytes:tokBytes length:tokLen encoding:NSUTF8StringEncoding];
             if (tok.length > 0 && ![tok containsString:@"\r"] && ![tok containsString:@"\n"]) {
@@ -966,6 +957,20 @@ uint32_t trellis_mac_https_start_range(const uint8_t *urlBytes, uint64_t urlLen,
         [task resume];
         return handle;
     }
+}
+
+uint32_t trellis_mac_https_start(const uint8_t *urlBytes, uint64_t urlLen,
+                                 const uint8_t *tokBytes, uint64_t tokLen,
+                                 const uint8_t *outBytes, uint64_t outLen,
+                                 uint64_t maxBytes) {
+    return trellis_https_begin(urlBytes, urlLen, tokBytes, tokLen, outBytes, outLen, maxBytes, 0, NO);
+}
+
+uint32_t trellis_mac_https_start_range(const uint8_t *urlBytes, uint64_t urlLen,
+                                       const uint8_t *tokBytes, uint64_t tokLen,
+                                       const uint8_t *outBytes, uint64_t outLen,
+                                       uint64_t maxBytes, uint64_t offset) {
+    return trellis_https_begin(urlBytes, urlLen, tokBytes, tokLen, outBytes, outLen, maxBytes, offset, YES);
 }
 
 // Stops an active download while preserving partial bytes on disk for later resume.

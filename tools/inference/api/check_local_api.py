@@ -38,6 +38,8 @@ for line in sys.stdin:
                               stop_reason="length", stats=dict(prompt_tokens=5, generated_tokens=2))), flush=True)
         continue
     assert request["messages"][-1] == {"role": "user", "content": "Bonjour !"}
+    print(json.dumps(dict(type="generation_status", request_id=rid, phase="prefill",
+                          completed=128, total=256, tool_name="do-not-forward")), flush=True)
     for word in ["Réponse", " locale"]:
         print(json.dumps(dict(type="delta", request_id=rid, phase="answer", text=word)), flush=True)
     print(json.dumps(dict(type="complete", request_id=rid, assistant_context="Réponse locale",
@@ -134,6 +136,13 @@ class LocalAPI(unittest.TestCase):
                     words = [json.loads(e)["choices"][0]["delta"].get("content", "") for e in events]
                     self.assertEqual("".join(words), answer)
                     if not REAL:
+                        self.assertEqual(wire.count(": working\n\n"), 1)
+                        stream = self.request("messages", {**body, "stream": True})
+                        self.assertEqual(stream.count('event: ping\ndata: {"type":"ping"}\n\n'), 1)
+                        self.assertEqual(stream.count("event: message_stop"), 1)
+                        for payload in (wire, stream):
+                            self.assertNotIn("do-not-forward", payload)
+                            self.assertNotIn("generation_status", payload)
                         self.check_schema_failures(body)
                         # The next turn must still use the same live server.
                         recovered = json.loads(self.request("chat/completions", body))

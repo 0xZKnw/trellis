@@ -135,6 +135,7 @@ class StressAPI(unittest.TestCase):
             return list(api.events(res, route, b"private-key"))
 
     def test_require_the_right_terminator_for_each_protocol(self):
+        self.assertEqual(self.parse(b": working\n\ndata: [DONE]\n\n"), [])
         done = b"data: [DONE]\n\n"
         self.assertEqual(self.parse('data: {"text":"🍀"}\n\n'.encode() + done), [{"text": "🍀"}])
         self.assertEqual(self.parse(b'{"done":true}\n', api.OLLAMA), [{"done": True}])
@@ -143,6 +144,8 @@ class StressAPI(unittest.TestCase):
             (b'data: {"type":"message_start"}\n', api.MESSAGES),
             (b'{"done":false}\n', api.OLLAMA),
             (done * 2, api.CHAT),
+            (b": private-key\n\n" + done, api.CHAT),
+            (b': working\n\n{"done":true}\n', api.OLLAMA),
             (b'data: {"text":"private-key"}\n' + done, api.CHAT),
             (b'data: {"error":{}}\n' + done, api.CHAT),
             (b'data: {"text":"\xf0\x9f"}\n' + done, api.CHAT),

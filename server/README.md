@@ -193,7 +193,10 @@ puis envoie une ligne `generate` par tour :
 ```
 
 Les événements `generation_status` de préremplissage Qwen et Nano renouvellent le délai
-d’inactivité. Ils restent internes au serveur. Le serveur consomme aussi les événements `context_usage`, `delta` (`phase: "answer"` ou `phase: "thinking"`),
+d’inactivité. En streaming, chacun produit un commentaire SSE `: working` pour
+OpenAI ou un événement `ping` pour Anthropic. Les détails de progression
+restent internes. Les réponses JSON et les flux Ollama ne changent pas.
+Le serveur consomme aussi les événements `context_usage`, `delta` (`phase: "answer"` ou `phase: "thinking"`),
 `complete` (`stats.prompt_tokens`, `stats.generated_tokens`, `stop_reason`, `stop_sequence` si reconnue,
 `assistant_context`) et `error`. Le texte final doit correspondre exactement à la
 concaténation des deltas de réponse. Le champ `stop_reason` devient `stop`, `length` ou `tool_calls`. Toute

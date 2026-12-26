@@ -113,7 +113,7 @@ def events(res: HTTPResponse, path: str, secret: bytes) -> Iterator[JSON]:
     for raw in res:
         require(secret not in raw, "credential in stream")
         line = raw.decode("utf-8").strip()
-        if not line or (sse and line.startswith("event:")):
+        if not line or (sse and line.startswith(("event:", ":"))):
             continue
         require(not done, "data after stream terminator")
         if sse:

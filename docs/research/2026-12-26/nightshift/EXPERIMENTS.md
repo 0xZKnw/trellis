@@ -535,3 +535,9 @@ Sur le texte, le chargement varie de +0,49 % et +1,66 %, le premier texte de +1,
 **Choix et contrôle.** Lancer `blood pkg fetch` à partir des verrous suivis, puis exiger `git diff --exit-code` sur ces verrous. Le serveur et Desktop dans une extraction neuve valident 5 et 10 dépendances respectivement, sans altérer un seul octet de leurs verrous. `blood pkg fetch --offline --frozen` puis `blood check` réussissent dans les deux copies. Actionlint réussi.
 
 **Vérification réelle de N62.** Exécutable signé de d9185fd sur M5. [18 générations séquentielles et 90 essais accélérés](data/reference/acceleration-0.0.23.txt) via `tools/inference/check_acceleration.py`. Les 64 essais DFlash2 LFM3 5 et 8 bpw, 18 MTP Qwen4 et Cyber-Frost et 8 MTP Nano turboderp et WynnD QAD correspondent à leur référence en jetons, texte et arrêt. Cache LFM3 et Qwen4 sur les cinq sondes, 0, 13, 0, 0, 0. Contrôle fonctionnel avec le nouveau compilateur, sans conclusion de vitesse.
+
+## N64 — Remettre les contrôles Metal de Muse en phase avec le moteur
+
+**Reproduction.** `python3 -B tools/inference/models/check_moe_kernels.py` sur M5, 4/6 réussis, deux erreurs de compilation de la bibliothèque Muse. Reproduit avec Blood 0.0.22 sur fa51ad5 et 0.0.23 sur d9185fd. Les tests autonomes compilaient le texte du shader sans la constante de taille de l’anneau et utilisaient encore un tampon KV FP32. Le moteur appelle déjà `muse_library` et stocke les clés et valeurs en FP16.
+
+**Correction.** Utiliser le constructeur réel et des données FP16, avec un marqueur futur fini à 65 504. Conserver les seuils de 10⁻⁵ sur les requêtes et la sortie FP32. Comparer les bits des clés après arrondissement FP16 et les 256 valeurs recopiées. 6/6 tests Metal réussis sous 0.0.23, notamment sur deux rangées voisines de la limite 2 048, en mode global et glissant, avec et sans RoPE. Aucune modification du calcul de production.

@@ -267,3 +267,9 @@ MLXL3_NEMO_MTP_COUPLED=1 python3 -B tools/check_acceleration.py --engine "$ENGIN
 ## N31 — Démarrage reproductible de la fixture MCP
 
 [CI sur 1a606c8](https://github.com/0xZKnw/trellis-blood/actions/runs/51939050875) en échec sur l’initialisation de la fixture activée par N27. 266/267 côté moteur, serveur et bureau réussis. L’erreur d’origine n’était pas affichée. L’interpréteur Python est maintenant choisi dans le PATH du runner, en mode isolé sans packages externes. Le démarrage à froid a un budget séparé de dix secondes. L’appel volontairement bloqué conserve son délai d’une seconde et doit fermer la connexion. Les erreurs d’initialisation sont affichées. Test réussi en local sous garde et en release après `blood check`. À vérifier au prochain passage hébergé.
+
+## N32 — Transport du bureau, lignes JSONL fragmentées
+
+Sur `bbd87c6`, le transport parcourait à nouveau le début d’une ligne à chaque fragment. Le curseur de recherche reprend au premier octet inconnu et revient au début de la ligne suivante après consommation ou compactage. Le contrôle de taille et le décodage UTF-8 portent toujours sur la ligne complète. Tests des 91 paires de coupures d’une séquence UTF-8 et CRLF, de la ligne suivante, du Markdown hors écran et de l’historique à la reprise puis à la clôture.
+
+`cd desktop && TRELLIS_STREAM_TIMING=1 BLOOD_NO_VERDICT_CACHE=1 blood test app/streaming_tests.blood -k multi-read --release --show-output`. [Mesures](desktop-transport.jsonl) de `transport_poll` sur fichier jetable lu par fragments. Une chauffe puis cinq répétitions par version, en séries successives. Médianes en ms pour 576 Kio, 1 152 Kio, 2 304 Kio et 4 608 Kio respectivement 0,430 → 0,204, 1,200 → 0,396, 3,326 → 0,941 et 8,295 → 1,645. Au plus grand format, plages 7,818–8,680 et 1,102–1,925. Mesure CPU isolée sans inférence. Aucun gain de première réponse affichée déduit de ces durées. Typage du bureau, 38/38 tests sous garde et 3/3 ciblés sous ASan et UBSan.

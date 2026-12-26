@@ -1,7 +1,5 @@
-/// CPU-only tests for the nano-host-opt overlay (no Metal device): SIMD
-/// validation/argmax parity with the scalar loops, non-finite rejection at
-/// the exact original index/message, and exact token/RNG/error parity of the
-/// bridge sampling fast paths against sampling.*.
+/// CPU-only parity of SIMD validation against scalar logits and Nano
+/// sampling against a per-token penalty oracle and the sampling library.
 namespace lfm3
 
 priv fn ho_scalar_greedy(xs: [f32]) -> u32 {
@@ -45,38 +43,30 @@ priv fn ho_scalar_checked_result(xs: [f32]) -> str {
     out
 }
 
-priv fn ho_scalar_ranked(mut logits: Vec<f32>, recent: [u32], repetition: f32, presence: f32) -> u32 fails { sampling.Error } {
-    let n = logits.len()
-    if n == 0 {
-        fail sampling.Error { message: "logits must not be empty" }
+priv fn ho_scalar_ranked(mut logits: Vec<f32>, history: [u32], repetition: f32, presence: f32) -> u32 fails { sampling.Error } {
+    if logits.is_empty() { fail sampling.Error { message: "logits must not be empty" } }
+    for token in history {
+        if token.to_u64() >= logits.len() { fail sampling.Error { message: "recent token index is out of range" } }
     }
-    if presence != 0.0f32 || repetition != 1.0f32 {
-        for i in 0..recent.len() {
-            let id = recent[i].to_u64()
-            if id >= n {
-                fail sampling.Error { message: "recent token index is out of range" }
-            }
-            let seen = false
-            for j in 0..i {
-                if recent[j] == recent[i] { seen = true }
-            }
-            if !seen {
-                let value = logits[id]
-                if presence != 0.0f32 {
-                    logits[id] = value - presence
-                }
-                let scored = logits[id]
-                if repetition != 1.0f32 {
-                    if scored > 0.0f32 {
-                        logits[id] = scored / repetition
-                    } else if scored < 0.0f32 {
-                        logits[id] = scored * repetition
-                    }
-                }
+    for id in 0..logits.len() {
+        let seen = false
+        for i in 0..history.len() {
+            if id != history[i].to_u64() { continue }
+            seen = true
+            if history.len() - i <= 20u64 {
+                if logits[id] > 0.0f32 { logits[id] /= repetition }
+                else { logits[id] *= repetition }
             }
         }
+        if seen { logits[id] -= presence }
     }
     ho_scalar_greedy(logits.view_of())
+}
+
+priv fn ho_bridge_ranked(mut logits: Vec<f32>, history: [u32], repetition: f32, presence: f32) -> u32 fails { sampling.Error } {
+    let opts = TurnOptions { sampling_options: sampling.Options { temperature: 0.0, repetition_penalty: repetition }, presence, seed: 1u64, limit: 1u64 }
+    let rng = sampling.Rng.seeded(opts.seed)
+    nb_choose_token(mut logits, opts, sampling_mode(opts), history, mut rng, .None)?
 }
 
 /// Deterministic pseudo-random f32 logits in [-10, 10] scaled by 1/100.
@@ -119,31 +109,22 @@ priv fn ho_same_bits(a: [f32], b: [f32]) -> bool {
 }
 
 priv fn ho_try_opt(logits: [f32], options: sampling.Options, recent: [u32], seed: u64) -> str {
-    let rng = sampling.Rng.seeded(seed)
-    let out = try {
-        let token = nb_sample_filtered_opt(logits, options, recent, mut rng)?
-        "ok:$token:${rng.next_u64()}"
-    } catch {
-        sampling.Error { message } => "err:$message:${rng.next_u64()}"
-    }
-    out
+    let row = Vec.with_capacity<f32>(logits.len())
+    for v in logits { row.push(v) }
+    ho_try_full_presence(mut row, options, recent, 0.0f32, seed)
 }
 
 priv fn ho_try_sampling(logits: [f32], options: sampling.Options, recent: [u32], seed: u64) -> str {
-    let rng = sampling.Rng.seeded(seed)
-    let out = try {
-        let token = sampling.sample_filtered_with_rng(logits, options, recent, [], mut rng)?
-        "ok:$token:${rng.next_u64()}"
-    } catch {
-        sampling.Error { message } => "err:$message:${rng.next_u64()}"
-    }
-    out
+    let row = Vec.with_capacity<f32>(logits.len())
+    for v in logits { row.push(v) }
+    ho_try_ref_presence(mut row, options, recent, 0.0f32, seed)
 }
 
 priv fn ho_try_full_presence(mut logits: Vec<f32>, options: sampling.Options, recent: [u32], presence: f32, seed: u64) -> str {
     let rng = sampling.Rng.seeded(seed)
+    let opts = TurnOptions { sampling_options: options, presence, seed, limit: 3u64 }
     let out = try {
-        let token = nb_sample_logits_full(mut logits, options, recent, presence, mut rng)?
+        let token = nb_choose_token(mut logits, opts, sampling_mode(opts), recent, mut rng, .None)?
         "ok:$token:${rng.next_u64()}"
     } catch {
         sampling.Error { message } => "err:$message:${rng.next_u64()}"
@@ -154,20 +135,19 @@ priv fn ho_try_full_presence(mut logits: Vec<f32>, options: sampling.Options, re
 priv fn ho_try_ref_presence(mut logits: Vec<f32>, options: sampling.Options, recent: [u32], presence: f32, seed: u64) -> str {
     let rng = sampling.Rng.seeded(seed)
     let out = try {
-        if presence != 0.0f32 {
-            for i in 0..recent.len() {
-                let id = recent[i].to_u64()
-                if id >= logits.len() {
-                    fail sampling.Error { message: "recent token index is out of range" }
-                }
-                let seen = false
-                for j in 0..i {
-                    if recent[j] == recent[i] { seen = true }
-                }
-                if !seen { logits[id] -= presence }
+        let best = ho_scalar_ranked(mut logits, recent, options.repetition_penalty, presence)?
+        let token = best
+        if options.temperature != 0.0f32 && options.top_k != 1u32 {
+            // Excluding candidates below min_p up front leaves exactly the
+            // intersection with top-k before the library computes top-p.
+            let excluded = Vec.new<u32>()
+            for i in 0..logits.len() {
+                let score = (logits[i].to_f64() - logits[best.to_u64()].to_f64()) / options.temperature.to_f64()
+                if std.f64.exp(score) < options.min_p.to_f64() { excluded.push(i.to_u32()) }
             }
+            let neutral = sampling.Options { temperature: options.temperature, top_k: options.top_k, top_p: options.top_p }
+            token = sampling.sample_filtered_with_rng(logits.view_of(), neutral, [], excluded.view_of(), mut rng)?
         }
-        let token = sampling.sample_filtered_with_rng(logits.view_of(), options, recent, [], mut rng)?
         "ok:$token:${rng.next_u64()}"
     } catch {
         sampling.Error { message } => "err:$message:${rng.next_u64()}"
@@ -315,7 +295,7 @@ test "host-opt greedy and ranked-first bridge helpers match scalar oracle" {
                         ours.push(v)
                         ref.push(v)
                     }
-                    let a = nb_ranked_first(mut ours, recent.view_of(), penalties[qi], presences[pi])?
+                    let a = ho_bridge_ranked(mut ours, recent.view_of(), penalties[qi], presences[pi])?
                     let b = ho_scalar_ranked(mut ref, recent.view_of(), penalties[qi], presences[pi])?
                     assert a == b
                     assert ho_same_bits(ours.view_of(), ref.view_of())
@@ -323,20 +303,22 @@ test "host-opt greedy and ranked-first bridge helpers match scalar oracle" {
             }
         }
     }
-    // Non-neutral penalty can overflow f32 to +inf; scalar and SIMD agree.
+    // Exclude overflow during raw-logit penalties. If it removes the whole
+    // support, reject the row before touching the RNG.
     let over = Vec.filled<f32>(16u64, 0.0f32)
-    let ovs: [f32] = over.slice_mut(0, 16u64)
-    ovs[3] = std.f32.MAX
-    let ovr = Vec.filled<f32>(16u64, 0.0f32)
-    let ovrs: [f32] = ovr.slice_mut(0, 16u64)
-    ovrs[3] = std.f32.MAX
-    let one_recent: [u32; 1] = [3u32]
-    assert nb_ranked_first(mut over, one_recent, 1e-30f32, 0.0f32)? == ho_scalar_ranked(mut ovr, one_recent, 1e-30f32, 0.0f32)?
+    over[3] = std.f32.MAX
+    let opts = sampling.Options { temperature: 1.0, repetition_penalty: 1e-30f32 }
+    assert ho_bridge_ranked(mut over, [3u32], 1e-30f32, 0.0f32)? == 0u32
+    let control = sampling.Rng.seeded(3u64)
+    let next = control.next_u64()
+    assert ho_try_opt([std.f32.MAX], opts, [0u32], 3u64) == "err:sampling: invalid sampling distribution:$next"
+    let point = sampling.Options { temperature: 0.0, repetition_penalty: 1e-30f32 }
+    assert ho_try_opt([std.f32.MAX], point, [0u32], 3u64) == "err:no finite Nano logits after penalties:$next"
     // Recent out of range with non-neutral penalties fails identically.
     let bad_recent: [u32; 2] = [0u32, 16u32]
     let ours_e = Vec.filled<f32>(16u64, 1.0f32)
     let ref_e = Vec.filled<f32>(16u64, 1.0f32)
-    let got = try { let _ = nb_ranked_first(mut ours_e, bad_recent, 1.1f32, 0.0f32)?; "ok" } catch { sampling.Error { message } => message }
+    let got = try { let _ = ho_bridge_ranked(mut ours_e, bad_recent, 1.1f32, 0.0f32)?; "ok" } catch { sampling.Error { message } => message }
     let want = try { let _ = ho_scalar_ranked(mut ref_e, bad_recent, 1.1f32, 0.0f32)?; "ok" } catch { sampling.Error { message } => message }
     assert got == want && got == "recent token index is out of range"
 }
@@ -352,7 +334,6 @@ test "host-opt bounded and full sampling match sampling.* token, RNG and errors"
         let us: [f32] = under.slice_mut(0, n)
         us[0] = 0.0f32
         if n > 1u64 { us[n - 1u64] = -1.0f32 }
-        let patterns: [u64; 3] = [0u64, 1u64, 2u64]
         for pat in 0..3u64 {
             let view = if pat == 0u64 { rand.view_of() }
                 else if pat == 1u64 { ties.view_of() }
@@ -372,7 +353,6 @@ test "host-opt bounded and full sampling match sampling.* token, RNG and errors"
             r_mix2.push((n - 1u64).to_u32())
             r_mix2.push(0u32)
             r_mix2.push((n / 3u64).to_u32())
-            let lists: [u64; 4] = [0u64, 1u64, 2u64, 3u64]
             for li in 0..4u64 {
                 let recent = if li == 0u64 { r_empty.view_of() }
                     else if li == 1u64 { r_dup.view_of() }
@@ -401,7 +381,7 @@ test "host-opt bounded and full sampling match sampling.* token, RNG and errors"
     // Error parity: empty logits, invalid options and out-of-range recent.
     let empty: [f32] = []
     let base = ho_logits(16u64, 5u64)
-    let good = sampling.Options { temperature: 0.8f32, top_k: 0u32 }
+    let good = sampling.Options { temperature: 0.8f32, top_k: 0u32, repetition_penalty: 1.1f32 }
     assert ho_try_opt(empty, good, [], 1u64) == ho_try_sampling(empty, good, [], 1u64)
     let bad_opts: [sampling.Options; 12] = [
         sampling.Options { temperature: 0.0f32 },
@@ -417,22 +397,16 @@ test "host-opt bounded and full sampling match sampling.* token, RNG and errors"
         sampling.Options { repetition_penalty: 0.0f32 },
         sampling.Options { repetition_penalty: std.f32.INFINITY },
     ]
-    let recent_ok: [u32; 2] = [0u32, 3u32]
-    for i in 0..bad_opts.len() {
-        assert ho_try_opt(base.view_of(), bad_opts[i], recent_ok, 2u64) == ho_try_sampling(base.view_of(), bad_opts[i], recent_ok, 2u64)
-        let bounded = sampling.Options { temperature: bad_opts[i].temperature, top_k: 4u32, top_p: bad_opts[i].top_p, min_p: bad_opts[i].min_p, repetition_penalty: bad_opts[i].repetition_penalty }
-        assert ho_try_opt(base.view_of(), bounded, recent_ok, 2u64) == ho_try_sampling(base.view_of(), bounded, recent_ok, 2u64)
+    for opts in bad_opts {
+        let got = try { nb_validate_sampling_options(opts)?; "ok" } catch { sampling.Error { message } => message }
+        let rng = sampling.Rng.seeded(2u64)
+        let want = try { let _ = sampling.sample_filtered_with_rng(base.view_of(), opts, [], [], mut rng)?; "ok" } catch { sampling.Error { message } => message }
+        assert got == want && got != "ok"
     }
     let recent_bad: [u32; 2] = [0u32, 16u32]
     assert ho_try_opt(base.view_of(), good, recent_bad, 3u64) == ho_try_sampling(base.view_of(), good, recent_bad, 3u64)
-    let bounded = sampling.Options { temperature: 0.8f32, top_k: 4u32 }
+    let bounded = sampling.Options { temperature: 0.8f32, top_k: 4u32, repetition_penalty: 1.1f32 }
     assert ho_try_opt(base.view_of(), bounded, recent_bad, 3u64) == ho_try_sampling(base.view_of(), bounded, recent_bad, 3u64)
-    // Presence is not applied by nb_sample_filtered_opt itself; it must leave logits untouched.
-    let untouched = ho_logits(33u64, 88u64)
-    let before = Vec.with_capacity<f32>(33u64)
-    for i in 0..33u64 { before.push(untouched[i]) }
-    let _ = ho_try_opt(untouched.view_of(), good, recent_ok, 4u64)
-    assert ho_same_bits(untouched.view_of(), before.view_of())
 }
 
 test "host-opt sample-logits-full presence parity with target sampler" {
@@ -442,7 +416,6 @@ test "host-opt sample-logits-full presence parity with target sampler" {
         sampling.Options { temperature: 1.2f32, top_k: 5u32, top_p: 0.95f32, min_p: 0.0f32, repetition_penalty: 1.0f32 },
         sampling.Options { temperature: 0.3f32, top_k: 200u32, top_p: 1.0f32, min_p: 0.01f32, repetition_penalty: 0.85f32 },
     ]
-    let recents: [u64; 4] = [0u64, 1u64, 2u64, 3u64]
     let presences: [f32; 3] = [0.0f32, 0.3f32, -0.2f32]
     for oi in 0..opts_list.len() {
         let opts = opts_list[oi]
@@ -485,11 +458,11 @@ test "host-opt sample-logits-full presence parity with target sampler" {
     let got = ho_try_full_presence(mut logits_a, good, bad_recent, 0.5f32, 9u64)
     let want = ho_try_ref_presence(mut logits_b, good, bad_recent, 0.5f32, 9u64)
     assert got == want
-    // presence == 0 skips the mutation loop and reaches the sampler's same bounds check.
+    // Disabled penalties do not inspect history or modify the row.
     let logits_c = ho_logits(16u64, 4u64)
     let logits_d = ho_logits(16u64, 4u64)
     let got0 = ho_try_full_presence(mut logits_c, good, bad_recent, 0.0f32, 9u64)
-    let want0 = ho_try_ref_presence(mut logits_d, good, bad_recent, 0.0f32, 9u64)
+    let want0 = ho_try_ref_presence(mut logits_d, good, [], 0.0f32, 9u64)
     assert got0 == want0
 }
 
@@ -524,7 +497,7 @@ test "host-opt choose-token uses validated greedy hint and falls back to greedy 
     assert nb_choose_token(mut logits, settings, .Greedy, [], mut rng, .Some(argmax))? == argmax
     let rng2 = sampling.Rng.seeded(5u64)
     assert nb_choose_token(mut logits, settings, .Greedy, [], mut rng2, .None)? == argmax
-    // Ranked k=1 consumes no RNG draw and matches nb_ranked_first.
+    // Ranked k=1 consumes no RNG draw and matches the independent scalar reference.
     let hist: [u32; 3] = [2u32, 5u32, 2u32]
     let ranked_settings = TurnOptions {
         sampling_options: sampling.Options { temperature: 0.0f32, repetition_penalty: 1.25f32 },
@@ -537,7 +510,51 @@ test "host-opt choose-token uses validated greedy hint and falls back to greedy 
     let rng3 = sampling.Rng.seeded(5u64)
     let control = sampling.Rng.seeded(5u64)
     let via_choose = nb_choose_token(mut l1, ranked_settings, .Ranked { k: 1u64, repetition: 1.25f32, presence: 0.2f32 }, hist, mut rng3, .None)?
-    let via_ranked = nb_ranked_first(mut l2, hist, 1.25f32, 0.2f32)?
+    let via_ranked = ho_scalar_ranked(mut l2, hist, 1.25f32, 0.2f32)?
     assert via_choose == via_ranked
     assert rng3.next_u64() == control.next_u64()
+}
+
+test "host-opt Nano computes nucleus after min-p for full and bounded candidates" {
+    for k in [0u32, 4u32] {
+        let options = sampling.Options { temperature: 1.0, top_p: 0.6, min_p: 0.25, top_k: k }
+        let opts = TurnOptions { sampling_options: options, presence: 0.0, seed: 0u64, limit: 3u64 }
+        for seed in 0..64u64 {
+            let row: Vec<f32> = [0.0, -0.7, -1.6, -1.6, -8.0]
+            let rng = sampling.Rng.seeded(seed)
+            let control = sampling.Rng.seeded(seed)
+            let _ = control.next_u64()
+            assert nb_choose_token(mut row, opts, sampling_mode(opts), [], mut rng, .None)? == 0u32
+            assert rng.next_u64() == control.next_u64()
+        }
+    }
+}
+
+test "host-opt Nano includes prompt and hidden tokens in raw-logit penalty history" {
+    // The first token is outside the repetition window but presence still
+    // applies. Two occurrences of 1 in the tail both divide its positive logit.
+    let history = Vec.filled<u32>(21u64, 3u32)
+    history[0] = 0u32
+    history[19] = 1u32
+    history[20] = 1u32
+    let opts = TurnOptions { sampling_options: sampling.Options { temperature: 0.0, repetition_penalty: 2.0 }, presence: 1.0, seed: 17u64, limit: 3u64 }
+    let row: Vec<f32> = [3.0, 8.0, 2.5, -1.0]
+    let rng = sampling.Rng.seeded(opts.seed)
+    let control = sampling.Rng.seeded(opts.seed)
+    assert nb_choose_token(mut row, opts, sampling_mode(opts), history.view_of(), mut rng, .None)? == 2u32
+    assert row[0] == 2.0f32 && row[1] == 1.0f32 && row[2] == 2.5f32 && row[3] == -262145.0f32
+    assert rng.next_u64() == control.next_u64()
+}
+
+test "host-opt Nano frequency counts the whole turn and top-k one consumes no RNG" {
+    let history = Vec.filled<u32>(22u64, 1u32)
+    history[0] = 0u32
+    history[1] = 0u32
+    let opts = TurnOptions { sampling_options: sampling.Options { temperature: 1.0, top_k: 1 }, presence: 0.25, frequency: 0.5, seed: 9u64, limit: 3u64 }
+    let row: Vec<f32> = [3.0, 2.0, 2.5]
+    let rng = sampling.Rng.seeded(opts.seed)
+    let control = sampling.Rng.seeded(opts.seed)
+    assert nb_choose_token(mut row, opts, sampling_mode(opts), history.view_of(), mut rng, .Some(0u32))? == 2u32
+    assert row[0] == 1.75f32 && row[1] == -8.25f32 && row[2] == 2.5f32
+    assert rng.next_u64() == control.next_u64()
 }

@@ -52,7 +52,7 @@ def stage(root: Path, identifier: str) -> Path:
     assert entry
     main.write_text(declarations)
     shutil.copyfile(HERE / "updater_probe.blood", workspace / "app/updater_probe.blood")
-    worker = workspace / "app/updater_install.blood"
+    worker = workspace / "app/updater/updater_install.blood"
     actual = "com.0xzknw.trellis-blood"
     source = worker.read_text()
     assert actual in source
@@ -64,7 +64,7 @@ def build(workspace: Path, identifier: str, version: str, number: int) -> Path:
     bundle = workspace.parent / version / NAME
     executable = bundle / MAIN
     executable.parent.mkdir(parents=True)
-    metadata = workspace / "app/updater.blood"
+    metadata = workspace / "app/updater/updater.blood"
     declaration = f'UPDATER_CURRENT_VERSION: str = "{OLD}"'
     source = metadata.read_text()
     assert declaration in source

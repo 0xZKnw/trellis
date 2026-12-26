@@ -2,7 +2,7 @@
 """Render the 16 Trellis Blood desktop headless scenes and overview.jpg.
 
 The batch uses the bundled `Trellis Blood.app/Contents/MacOS/trellis` and the
-snapshot options defined by desktop/app/scenes.blood and desktop/app/main.blood:
+snapshot options defined by desktop/app/shell/scenes.blood and desktop/app/main.blood:
 
     trellis --headless-render FILE.png --frames 3 --scene NAME
             [--english] [--compact|--reference-size|--wide] [--expanded]

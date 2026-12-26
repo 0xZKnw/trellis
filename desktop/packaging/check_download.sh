@@ -16,7 +16,7 @@ if [ "${1:-}" = --cbmc ]; then
     # filesystem are exercised by the integration test above.
     {
         printf '#include <stdint.h>\n#include <stdbool.h>\n#include <assert.h>\n'
-        sed -n '/^static bool trellis_chunk_fits(/,/^}/p' ../app/preview_mac.m
+        sed -n '/^static bool trellis_chunk_fits(/,/^}/p' ../app/macos/preview_mac.m
         cat <<'PROOF'
 extern uint64_t nondet_u64(void);
 int main(void) {

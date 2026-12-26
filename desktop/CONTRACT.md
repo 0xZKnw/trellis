@@ -44,13 +44,13 @@ Nano) ; le tour Agent suivant les réoffre. `EditTurn` restaure le texte et le `
 utilisateur édité. Réglages : 7 onglets (`general`, `appearance`, `models`, `conversations`,
 `connections`, `privacy`, `updates`, état de session `settings_tab`), ~34 préférences dans `Prefs`
 (apparence, notifications, démarrage, déchargement, MCP, souvenirs, canal de mise à jour) et
-`set_pref`/`prefs_valid` stricts ; profils `battery`/`balanced`/`performance` via `profiles.blood`
+`set_pref`/`prefs_valid` stricts ; profils `battery`/`balanced`/`performance` via `app/lab/profiles.blood`
 (contexte 4096/8192/32768 borné par `model_context_limit`, déchargement 1m/5m/15m, économie de
-mémoire pour Battery). Souvenirs : `memories.blood` (normalisation 500 caractères/entrée, 64
-entrées/4000 caractères, fichier `<store>.memories.json` atomique). Récupération : `recovery.blood`
+mémoire pour Battery). Souvenirs : `app/store/memories.blood` (normalisation 500 caractères/entrée, 64
+entrées/4000 caractères, fichier `<store>.memories.json` atomique). Récupération : `app/store/recovery.blood`
 (copies `.initial-v3`, `.backup`, `.before-restore`, fichier endommagé conservé `.damaged-*`).
-Notifications : `notify.blood` (client factice pour les tests ; livraison seulement en arrière-plan,
-jamais annulée). Mises à jour : `updater.blood` (releases GitHub, canal stable/beta, empreinte
+Notifications : `app/macos/notify.blood` (client factice pour les tests ; livraison seulement en arrière-plan,
+jamais annulée). Mises à jour : `app/updater/updater.blood` (releases GitHub, canal stable/beta, empreinte
 SHA-256, badge `update_badge`). Look `estampe/graphite/aurora/minimal`. `Set` emploie les
 noms exacts de Prefs pour les préférences (booléens `true/false`, flottants et entiers décimaux) ;
 les clés d'action UI (`project_input`, `model_input`, `data_path`, `memory_input`, `memory_add`,

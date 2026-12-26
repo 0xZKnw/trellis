@@ -2,9 +2,9 @@
 #pragma clang diagnostic push
 // The standalone preview implementation is included here to call its static helpers.
 #pragma clang diagnostic ignored "-Wnullability-completeness"
-#import "../app/preview_mac.m"
+#import "../app/macos/preview_mac.m"
 #pragma clang diagnostic pop
-#import "../app/agent_capture.m"
+#import "../app/macos/agent_capture.m"
 #include <assert.h>
 
 void *blood_mac_nswindow(uint64_t host) { return NULL; }

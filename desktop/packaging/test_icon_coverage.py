@@ -25,7 +25,7 @@ def unicode_ranges(font):
 class IconCoverage(unittest.TestCase):
     def test_marks_used_in_navigation_and_settings(self):
         here = Path(__file__).parent
-        source = (here.parent / "app/settings.blood").read_text(encoding="utf-8")
+        source = (here.parent / "app/shell/settings.blood").read_text(encoding="utf-8")
         marks = source.split("fn stg_mark(", 1)[1].split("\n}", 1)[0]
         points = {int(code, 16) for code in re.findall(r"\\u\{([0-9A-Fa-f]+)\}", marks)}
         self.assertTrue(points)
@@ -36,7 +36,7 @@ class IconCoverage(unittest.TestCase):
 
 
 def check_code_font(path):
-    source = (Path(__file__).parent.parent / "app/code_marks.blood").read_text(encoding="utf-8")
+    source = (Path(__file__).parent.parent / "app/chat/code_marks.blood").read_text(encoding="utf-8")
     points = {int(code, 16) for code in re.findall(r"\\u\{([0-9A-Fa-f]+)\}", source)}
     if not points:
         raise ValueError("No language icons found in code_marks.blood")

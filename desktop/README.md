@@ -38,6 +38,21 @@ establish numerical or visual equivalence. The ad hoc signature and bundle
 identifier `com.0xzknw.trellis-blood` are for local use. The build leaves
 `/Applications` untouched.
 
+## Source layout
+
+`app/` is one Blood package in the `trellis` namespace. The manifest,
+entry point and shared state live in `package.blood`, `main.blood` and
+`state.blood`. Blood discovers the modules and their tests recursively.
+
+| Under `app/` | Responsibilities |
+| --- | --- |
+| `shell/`, `macos/` | Navigation, settings, native system services and Objective-C bridges |
+| `chat/`, `agent/`, `workspace/` | Conversations, tools, projects and shared workspaces |
+| `engine/`, `server/` | Inference transport, command line and local API server |
+| `models/`, `hub/`, `quantize/` | Model registry, downloads and conversion |
+| `lab/`, `media/` | Calibration, comparisons, image and SVG generation |
+| `store/`, `updater/` | Persistence, migration, recovery and app updates |
+
 ## Local data
 
 - The application stores tasks, drafts, project folders and preferences in
@@ -162,7 +177,7 @@ identifier `com.0xzknw.trellis-blood` are for local use. The build leaves
   up to 2 MiB and Markdown, CSV, TSV or JSON up to 64 KiB. Markdown supports
   basic headings and list items. Quoted and irregular tables fall back to
   plain text. The macOS host embeds one non-persistent WebKit view via
-  `preview_mac.m`. An isolated frame permits inline JavaScript and CSS.
+  `app/macos/preview_mac.m`. An isolated frame permits inline JavaScript and CSS.
   The content policy blocks remote resources (including CDNs) and forms.
   Embedded pages have no native message bridge. Code copy uses the parsed
   source even when the preview is open.
@@ -346,7 +361,7 @@ work=$(mktemp -d)
   cd desktop || exit 1
   MLXL3_HOME="$work/registry" TB_QC_WORK="$work" TB_QC_BIN="$bin" \
   TB_QC_SOURCE="$SOURCE" TB_QC_VALIDATION="$VALIDATION" TB_QC_BITS=5 \
-  BLOOD_NO_VERDICT_CACHE=1 "$HOME/.blood/bin/blood" test app/quantize_tests.blood --release \
+  BLOOD_NO_VERDICT_CACHE=1 "$HOME/.blood/bin/blood" test app/quantize/quantize_tests.blood --release \
     --timeout="trellis.Studio converts BF16 with the bundled worker and registers the export=3100"
 )
 "$bin/lfm3_blood" inspect "$work/converted" --summary

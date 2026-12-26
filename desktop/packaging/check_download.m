@@ -55,7 +55,7 @@
 @end
 
 #define NSURLSessionConfiguration FixtureConfig
-#include "../app/preview_mac.m"
+#include "../app/macos/preview_mac.m"
 #undef NSURLSessionConfiguration
 void *blood_mac_nswindow(uint64_t host) { (void)host; abort(); }
 

@@ -182,7 +182,7 @@ def stage_workspace(workspace: Path) -> None:
         _stage_package(src, workspace / name, include_shim, flat=name == "lfm3")
         members.append(name)
     # Same registry parser, exclusive lock and atomic writer as Desktop.
-    registry = (ROOT / "desktop/app/models_registry.blood").read_text(encoding="utf-8")
+    registry = (ROOT / "desktop/app/models/models_registry.blood").read_text(encoding="utf-8")
     (workspace / "lfm3/models_registry.blood").write_text(
         registry.replace("namespace trellis", "namespace lfm3", 1), encoding="utf-8"
     )

@@ -144,7 +144,7 @@ static AudioHandler recognition;
 #define SFSpeechURLRecognitionRequest AudioRequest
 #define SFSpeechRecognitionTask AudioTask
 #define SFSpeechRecognitionResult AudioResult
-#import "../app/preview_mac.m"
+#import "../app/macos/preview_mac.m"
 void *blood_mac_nswindow(uint64_t host) { (void)host; return NULL; }
 
 static void pump(void) {

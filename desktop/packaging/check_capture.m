@@ -1,5 +1,5 @@
 // CPU regression tests. No application, window, page or capture is created.
-#import "../app/agent_capture.m"
+#import "../app/macos/agent_capture.m"
 #include <assert.h>
 
 int main(void) {

@@ -1,5 +1,5 @@
 // Isolated integration test. Run on macOS under the same GPU lock as renders.
-#import "../app/preview_mac.m"
+#import "../app/macos/preview_mac.m"
 static NSWindow *hostWindow;
 void *blood_mac_nswindow(uint64_t host) {
     return host == 1 ? (__bridge void *)hostWindow : NULL;

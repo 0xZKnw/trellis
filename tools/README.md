@@ -5,6 +5,7 @@ Run commands from the repository root. Start with the [build instructions](../do
 | Directory | Purpose |
 | --- | --- |
 | [build/](build/) | Check out exact revisions and assemble the Blood workspace. `make lfm3` builds the engine, `make test-lfm3` runs its tests. |
+| [ci/](ci/) | Install digest-pinned tools on disposable runners and verify a local DMG by mounting it read-only. See the [CI workflow](../.github/workflows/ci.yml). |
 | [cli/](cli/) | Use the terminal chat client and check registry, server and converter commands. |
 | [desktop_smoke/](desktop_smoke/README.md) | Exercise the desktop in a temporary profile or render scenes for review. |
 | [inference/](inference/) | Measure throughput, latency, memory, media output and multi-turn context. The [measurement guide](../docs/research/2026-12-26/nightshift/REPRODUCE.md) lists the inputs, controls and commands. |

@@ -1,11 +1,26 @@
 # GitHub Actions
 
-- [CI](ci.yml) runs on pull requests targeting `main`, every push to `main`
-  and manual dispatch. The macOS jobs pin Blood 0.0.23, check the desktop and
-  HTTP server, test the engine on CPU, run native and bounded checks, package
-  and audit the three executables and exercise their CLI and update contracts.
-  The build verifies icons, calibration data and fonts from this checkout.
-  Physical Metal inference and benchmarks are separate local checks.
+[CI](ci.yml) runs for pull requests, merge queue entries, pushes to
+`main` and manual dispatches. A newer revision cancels an older run of
+the same pull request. Pushes to `main` keep separate results.
+
+| Job | What it checks |
+| --- | --- |
+| Workflows and scripts | actionlint, ShellCheck and Python syntax |
+| Desktop and server | Pinned API sources, frozen workspaces, guarded Blood suites, targeted ASan and UBSan, Python fixtures and native macOS integrations |
+| Engine | Release tests, Metal encoder lifetimes on the host, diagnostic build and Qwen4 allocation failures |
+| Bounded checks | CBMC 6.11.0, extracted integer expressions and CPU oracles for the converter, embeddings, image processing, LFM3, Muse, Qwen4 and EXL3 |
+| Signed application | Bundle and resource audit, read-only DMG mount, executable comparison, both CLIs, local HTTP, update, relaunch and rollback |
+
+**Trellis CI** is the aggregate check for branch rules. It requires all five
+jobs to succeed. The [suite runner](../../tools/build/ci_suite.py) rejects
+empty or skipped suites, stale Blood verdicts, malformed results and nonzero
+exits. It records counts in the job summary. The hosted jobs have read-only
+repository access. They use no model weights, publishing keys or production
+accounts. Model-dependent test bodies may return early on a hosted runner.
+Run the [physical checks](../../docs/BUILD_AND_LICENSES.md) separately before
+claiming numerical parity or a performance improvement.
+
 - [Commit attribution](commit-attribution.yml) tests the local commit hook
   and checks the incoming commit messages.
 - [Website checks](website.yml) run for changes to the site or its workflow.

@@ -17,6 +17,77 @@ priv fn wire_message(role: str, content: str) -> std.json.Value {
     m.finish()
 }
 
+// Keep the bytes in the request's images array. Mark their positions in
+// the transcript so each model can emit its own vision tokens exactly once.
+fn wire_user_message(content: str, images: u64) -> std.json.Value {
+    if images == 0 { return wire_message("user", content) }
+    let parts = std.buf.new<std.json.Value>()
+    for _ in 0..images {
+        let part = std.json.object()
+        part.push("type", wire_str("image"))
+        parts.push(part.finish())
+    }
+    if !content.is_empty() {
+        let text = std.json.object()
+        text.push("type", wire_str("text"))
+        text.push("text", wire_str(content))
+        parts.push(text.finish())
+    }
+    let m = std.json.object()
+    m.push("role", wire_str("user"))
+    m.push("content", std.json.Value.List { items: parts })
+    m.finish()
+}
+
+priv fn count_turn_images(images: Vec<AttachedImage>, mut count: u64, mut bytes: u64) -> bool {
+    for image in images {
+        if count >= ATTACHMENT_IMAGE_MAX_COUNT { return false }
+        let size = attached_image_bytes(image.data_url)
+        if size == 0 || size > ATTACHMENT_SNAPSHOT_IMAGE_BYTES - bytes { return false }
+        count += 1
+        bytes += size
+    }
+    true
+}
+
+// Check the complete outgoing set before clearing a draft or overwriting
+// the previous answer. Rendered project prompts only include the last user.
+priv fn can_send_turn_images(mut s: App, retry: bool) -> bool {
+    let count = 0u64
+    let bytes = 0u64
+    let ok = true
+    if has_task(s) {
+        let t = s.active.to_u64()
+        let n = s.tasks[t].turns.len()
+        for i in 0..n {
+            if !s.project.is_empty() && (!retry || i + 2 != n) { continue }
+            if s.tasks[t].turns[i].role != "user" { continue }
+            if !count_turn_images(s.tasks[t].turns[i].images, mut count, mut bytes) { ok = false; break }
+        }
+    }
+    if !ok || (!retry && !count_turn_images(s.draft_images, mut count, mut bytes)) {
+        s.error = tr(s, "Vérifiez les images. Limite de 8 images et 8 Mio par demande, historique compris.",
+            "Check the pictures. Each request can include up to 8 images and 8 MiB including history.")
+        return false
+    }
+    if count > 0 && s.ready && !s.images_supported {
+        s.error = tr(s, "Ce modèle actif ne prend pas en charge les images.", "The active model does not support images.")
+        return false
+    }
+    true
+}
+
+fn request_has_images(s: App, rendered: bool) -> bool {
+    if s.compacting { return false }
+    if !s.last_turn_images.is_empty() { return true }
+    if rendered || !has_task(s) { return false }
+    let t = s.active.to_u64()
+    for turn in s.tasks[t].turns {
+        if turn.role == "user" && !turn.images.is_empty() { return true }
+    }
+    false
+}
+
 fn draft_path(s: App) -> str {
     if s.model_family == MODEL_FAMILY_MUSE { s.prefs.muse_draft_model.clone() } else { s.prefs.draft_model.clone() }
 }
@@ -50,6 +121,7 @@ fn request_line(s: App, rendered: str) -> str {
     if count < 2 || s.tasks[ix].turns[count - 2].role != "user" ||
         s.tasks[ix].turns[count - 1].role != "assistant" { return "".clone() }
     let req = std.json.object()
+    let vision = request_has_images(s, !rendered.is_empty())
     req.push("type", wire_str("generate"))
     req.push("request_id", wire_str(s.request_id))
     if model_family_uses_sharded_weights(s.model_family) {
@@ -59,13 +131,21 @@ fn request_line(s: App, rendered: str) -> str {
         s.model_family == MODEL_FAMILY_QWEN4 || s.model_family == MODEL_FAMILY_LFM3 {
         let id = s.tasks[ix].id
         let reuse = !s.prefs.memory_saver && !id.trim().is_empty() && id.len() <= 512u64 &&
-            !s.compacting && (s.last_turn_images.is_empty() || s.model_family == MODEL_FAMILY_QWEN4)
+            !s.compacting && (!vision || s.model_family == MODEL_FAMILY_QWEN4)
         if reuse { req.push("conversation_id", wire_str(id)) }
         // LFM3 retains its legacy per-process cache when both fields are absent.
         req.push("reuse_prompt_cache", std.json.Value.Bool { value: reuse })
     }
-    if !s.compacting && s.last_turn_images.len() > 0u64 {
+    if vision {
         let img_items = std.buf.new<std.json.Value>()
+        if rendered.is_empty() {
+            for i in 0..(count - 2) {
+                if s.tasks[ix].turns[i].role != "user" { continue }
+                for image in s.tasks[ix].turns[i].images {
+                    img_items.push(wire_str(image.data_url))
+                }
+            }
+        }
         for i in 0..s.last_turn_images.len() {
             img_items.push(wire_str(s.last_turn_images[i].data_url.clone()))
         }
@@ -93,7 +173,11 @@ fn request_line(s: App, rendered: str) -> str {
         for i in 0..(count - 1) {
             let role = s.tasks[ix].turns[i].role
             let body = turn_prompt_content(s, i)
-            if role == "user" || (role == "assistant" && !body.is_empty()) {
+            if role == "user" {
+                let images = if !vision { 0u64 } else if i == count - 2 { s.last_turn_images.len() }
+                    else { s.tasks[ix].turns[i].images.len() }
+                items.push(wire_user_message(body, images))
+            } else if role == "assistant" && !body.is_empty() {
                 items.push(wire_message(role, body))
             }
         }
@@ -259,6 +343,7 @@ fn start_turn(mut s: App, retry: bool) -> bool {
         let t = s.active.to_u64()
         let n = s.tasks[t].turns.len()
         if n < 2 || s.tasks[t].turns[n - 1].role != "assistant" || s.tasks[t].turns[n - 2].role != "user" { return false }
+        if !can_send_turn_images(mut s, true) { return false }
         s.tasks[t].turns[n - 1] = Turn { role: "assistant", was_streaming: true }
         s.last_turn_images = s.tasks[t].turns[n - 2].images.clone()
         s.transcript = s.tasks[t].transcript.clone()
@@ -266,6 +351,7 @@ fn start_turn(mut s: App, retry: bool) -> bool {
         s.plan_draft = false
     } else {
         if s.draft.trim().is_empty() && s.draft_images.is_empty() { return false }
+        if !can_send_turn_images(mut s, false) { return false }
         if !has_task(s) {
             let stamp = std.perf.now_ns()
             s.active = s.tasks.len().to_i64()

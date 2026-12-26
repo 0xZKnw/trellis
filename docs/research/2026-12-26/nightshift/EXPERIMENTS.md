@@ -613,3 +613,9 @@ Sur le texte, le chargement varie de +0,49 % et +1,66 %, le premier texte de +1,
 **Défaut reproduit sur 2b969bb, origine non datée.** Échap agissait sur l’inspecteur, la recherche ou la génération de la conversation alors que Données était au premier plan. Deux échecs de parcours avant correction. Le raccourci ferme maintenant Données et retrouve la discussion sans modifier les autres états.
 
 **Vérification après intégration.** `blood check --frozen` et 38/38 tests de raccourcis, stockage, branches et cycle de vie en guard puis release, avec profil et base temporaires, 0.0.23. Évènements de fenêtre synthétiques et transport vers un vrai sous-processus de test. L’identifiant du processus reste le même et le tour partiel continue. Le lint ciblé est inchangé par rapport à la base, qui présente déjà des avertissements.
+
+## N74 — Restaurer les médias du bon brouillon
+
+**Défaut reproduit sur 2b969bb, origine non datée.** Lorsqu’une conversation interrompue devenait active au démarrage, le texte provenait de cette conversation mais les images et le mode Plan avaient été lus avant la sélection. Le test recevait l’image de l’accueil. Le chargement des médias a été déplacé après la récupération de la tâche active.
+
+**Vérification.** Régression rouge sur le code précédent, 38/38 tests du même ensemble que N73 sous 0.0.23 en guard et release. Sonde complémentaire sur 48 combinaisons de sélection, interruption, reprise, images et Plan dans une copie jetable. Le format du stockage reste inchangé.

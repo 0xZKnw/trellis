@@ -607,3 +607,9 @@ Sur le texte, le chargement varie de +0,49 % et +1,66 %, le premier texte de +1,
 **Correction et limites.** Le contrôle commun à la CLI et au bureau vérifie la taille déclarée des exports LFM3 EXL3 monofichiers identifiés, Trellis Blood actuel et antérieur au champ de schéma, ou `mlxl3 convert-model` schéma 1. Les autres producteurs et l’index Hugging Face peuvent compter uniquement les données des tenseurs et ne servent pas à cette comparaison. Ce contrôle ne détecte pas une altération de même longueur.
 
 **Essais.** Test de processus rouge avant correctif. Après assemblage 0.0.23 signé et audité, `tools/cli/test_parity_cli.py` et `tools/cli/test_quantize_cli.py` passent pour les deux exécutables. Données de test temporaires, registre inchangé après refus, inscription réussie après restauration. 16/16 au compteur Studio, Hub et registre en ASan puis UBSan, dont l’export BF16 complet conditionnel. Six tailles ou types × trois producteurs, cas antérieur sans schéma, troncature et index de taille différente. Ruff et mypy sur le test CLI.
+
+## N73 — Échap dans Données pendant une génération
+
+**Défaut reproduit sur 2b969bb, origine non datée.** Échap agissait sur l’inspecteur, la recherche ou la génération de la conversation alors que Données était au premier plan. Deux échecs de parcours avant correction. Le raccourci ferme maintenant Données et retrouve la discussion sans modifier les autres états.
+
+**Vérification après intégration.** `blood check --frozen` et 38/38 tests de raccourcis, stockage, branches et cycle de vie en guard puis release, avec profil et base temporaires, 0.0.23. Évènements de fenêtre synthétiques et transport vers un vrai sous-processus de test. L’identifiant du processus reste le même et le tour partiel continue. Le lint ciblé est inchangé par rapport à la base, qui présente déjà des avertissements.

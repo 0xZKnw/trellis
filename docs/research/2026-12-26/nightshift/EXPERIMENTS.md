@@ -767,3 +767,9 @@ Vérification statique, 5/5 tests MCP avec garde et 5/5 contrôles de rejeu sous
 Sur `9e32111`, une obligation d’outil déjà satisfaite persistait dans les tours internes, jusqu’à une requête finale sans outils où elle devenait invalide. La première demande garde son obligation et les tours suivant un appel exécuté peuvent produire une réponse. Une annulation reçue entre deux appels arrête la boucle, vide le propriétaire du cache et évite un deuxième envoi. Un RPC synchrone déjà parti reste soumis à sa propre échéance. Le correctif ne l’interrompt pas en cours de route.
 
 `blood check`, 6/6 tests MCP avec garde et 6/6 sous ASan, politique initiale et finale, conservation de la configuration de génération, surveillance des signaux, compteur de requêtes du processus de test et reprise sur la même connexion.
+
+## N97 — Désactivation de la réutilisation en économie de mémoire
+
+Parent `194d210`. La sélection du propriétaire de cache ignorait `memory_saver` si la requête activait aussi la réutilisation. La priorité va à la désactivation, même pour le mode privé historique de LFM3. Les valeurs non booléennes sont rejetées. Cette règle concerne le droit de réutiliser un préfixe. Elle ne revendique pas la libération de tous les buffers GPU ni de nouvelles capacités mémoire pour les modèles.
+
+Vérification statique, deux tests dédiés sous ASan, treize contrôles de cache sous garde et trois contrôles de propriétaire sous UBSan. Présence ou absence d’un identifiant, réutilisation explicite, mode privé, préfixe Qwen4 et drapeaux mal formés.

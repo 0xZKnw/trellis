@@ -1,0 +1,142 @@
+namespace lfm3
+
+test "Qwen MTP checks the anchor, proposals and remaining context before verification" {
+    for capacity in 0u64..10u64 {
+        for pos in 0u64..12u64 {
+            for rows in 0u64..8u64 {
+                let fits = rows >= 2 && rows <= 4 && pos + rows <= capacity
+                assert q4mtp_rows_fit(pos, capacity, rows) == fits
+            }
+        }
+    }
+    let top = 18446744073709551615u64
+    assert !q4mtp_rows_fit(top - 1, top, 2)
+    assert !q4mtp_rows_fit(top, 0, 3)
+    assert q4mtp_rows_fit(top - 4, top, 4)
+}
+
+priv fn q4_test_bytes(b: metal.Buffer, start: u64, n: u64) -> Vec<u8> needs { metal.MetalSys } fails { metal.Error } {
+    let v = Vec.filled<u8>(n, 0u8)
+    if n > 0 {
+        let dst = v.slice_mut(0, n)
+        b.read(start, mut dst)?
+    }
+    v
+}
+
+// Include only live cache rows. Rejected rows beyond m.pos can be overwritten
+// in place, and the spare convolution row is not part of its three-tap history.
+priv fn q4_test_state(m: Q4Model, hidden: metal.Buffer, base: u64) -> Vec<Vec<u8>> needs { metal.MetalSys } fails { metal.Error } {
+    let state = Vec.new<Vec<u8>>()
+    state.push(q4_test_bytes(hidden, 0, Q4MD_WIDTH * 4)?)
+    state.push(q4_test_bytes(m.ple.hist0, 0, Q4PLE_HISTORY_BYTES)?)
+    state.push(q4_test_bytes(m.ple.hist1, 0, Q4PLE_HISTORY_BYTES)?)
+    for layer in 0..Q4MD_LAYERS {
+        let key = "q4.l$layer"
+        if q4md_gdn_layer(layer) {
+            state.push(q4_test_bytes(m.bank.get("$key.state")?, 0, Q4MD_STATE_ELEMS * 4)?)
+            state.push(q4_test_bytes(m.bank.get("$key.history")?, 0, Q4MTP_HISTORY_BYTES)?)
+        } else {
+            let stride = if m.long is .Some(_) { 512u64 } else { 1024u64 }
+            for head in 0..2u64 {
+                let start = (head * m.capacity + base) * stride
+                let size = (m.pos - base) * stride
+                state.push(q4_test_bytes(m.bank.get("$key.kcache")?, start, size)?)
+                state.push(q4_test_bytes(m.bank.get("$key.vcache")?, start, size)?)
+            }
+            if m.long is .Some(_) {
+                state.push(q4_test_bytes(m.bank.get("$key.itail")?, 0, (m.pos % 4) * QL_INDEX_DIM * 4)?)
+                let bytes = QL_INDEX_DIM * 2
+                state.push(q4_test_bytes(m.bank.get("$key.blocks")?, (base / 4) * bytes, (m.pos / 4 - base / 4) * bytes)?)
+            }
+        }
+    }
+    state
+}
+
+priv fn q4_test_scores(expected: [f32], actual: [f32], pos: u64) fails { metal.Error } {
+    if actual.len() != Q4MD_VOCAB || expected.len() != actual.len() {
+        fail metal.Error { message: "incomplete Qwen4 logits" }
+    }
+    for i in 0..actual.len() {
+        if actual[i] != expected[i] {
+            fail metal.Error { message: "Qwen4 logit $i at position $pos differs from sequential decode" }
+        }
+    }
+}
+
+// Compare every retained prediction, then append a different token in place
+// of the rejected suffix. This also tests the full (no rollback) commit.
+priv fn q4_test_commit(mut m: Q4Model, mut mt: Q4Mtp, base: u64, rows: u64, kept: u64)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, metal.MetalSys } fails { metal.Error } {
+    let prefix = Vec.new<u32>()
+    for i in 0..base { prefix.push(((i * 397 + 31) % Q4MD_VOCAB).to_u32()) }
+    let tokens: [u32; 4] = [2345, 6543, 34999, 123]
+    m.reset()?
+    let _ = m.prefill(prefix.view_of(), false)?
+    let scores = Vec.new<Vec<f32>>()
+    for i in 0..kept { scores.push(m.step(tokens[i], true)?) }
+    let serial = q4_test_state(m, m.bank.get("q4.streams")?, base)?
+    let prev = m.ple.previous
+    let cur = m.ple.history_cur
+    let next = m.step(991, true)?
+
+    m.reset()?
+    let _ = m.prefill(prefix.view_of(), false)?
+    let (_, prevs, curs) = q4mtp_verify_rows(mut m, mut mt, tokens[0..rows])?
+    let logits = Vec.filled<f32>(Q4MD_VOCAB, 0.0f32)
+    for i in 0..kept {
+        let dst = logits.slice_mut(0, Q4MD_VOCAB)
+        mt.verify_logits.read_f32(i * Q4MD_VOCAB, mut dst)?
+        q4_test_scores(scores[i].view_of(), logits.view_of(), base + i)?
+    }
+    q4mtp_commit_verified(mut m, mut mt, base, rows, kept, tokens[0..rows], prevs[0], curs[0])?
+    assert m.pos == base + kept
+    assert m.ple.history_cur == cur
+    assert m.ple.previous[0] == prev[0] && m.ple.previous[1] == prev[1]
+    let actual = q4_test_state(m, mt.last_hidden, base)?
+    assert actual.len() == serial.len()
+    for i in 0..serial.len() {
+        let a = actual[i].view_of()
+        let b = serial[i].view_of()
+        assert a.len() == b.len()
+        for j in 0..a.len() {
+            if a[j] != b[j] {
+                fail metal.Error { message: "Qwen4 state $i byte $j differs after retaining $kept of $rows rows at $base" }
+            }
+        }
+    }
+    let continuation = m.step(991, true)?
+    q4_test_scores(next.view_of(), continuation.view_of(), base + kept)?
+}
+
+test "Qwen MTP full logits and committed state match sequential decode" {
+    provide { std.sys.Host, std.os.Libc, metal.MetalSys } {
+        let .Some(dir) = std.sys.Env.var("TB_QWEN4_CHECKPOINT") else { return }
+        let capacity = if std.sys.Env.var("TB_QWEN4_SHORT") == .Some("1") { 2048u64 } else { 8192u64 }
+        try {
+            let dev = metal.Device.system_default()?
+            defer dev.close()
+            let m = Q4Model.load(dev, dir, capacity)?
+            defer m.close()
+            let .Some(mt) = Q4Mtp.try_load_opts(dev, dir, mut m.bank, capacity, m.long is .Some(_), true, 3) else {
+                fail metal.Error { message: "Qwen4 MTP unavailable" }
+            }
+            defer mt.close()
+            for rows in 2u64..Q4MTP_MAX_VERIFY + 1 {
+                for kept in 1u64..rows + 1 {
+                    let base = if kept == rows { 127u64 } else { 16u64 + kept }
+                    q4_test_commit(mut m, mut mt, base, rows, kept)?
+                }
+            }
+            if capacity > QL_LEGACY_CONTEXT && std.sys.Env.var("TB_QWEN4_SPARSE") == .Some("1") {
+                q4_test_commit(mut m, mut mt, 2050, 4, 2)?
+            }
+        } catch {
+            metal.Error { message } => {
+                std.sys.Stdio.eprintln("verifier error $message")
+                fail metal.Error { message }
+            }
+        }
+    }
+}

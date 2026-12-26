@@ -136,6 +136,9 @@ def verify(binary: Path, model: Path, draft: Path | None) -> None:
     cases = [(t, text, 75 if family == "lfm3" else 16) for t, text in prompts]
     if family == "lfm3":
         cases.append((0.0, Case("code", 453, 128, 0).prompt(), 128))
+    if family == "qwen4_moe":
+        # A 523-token prefill exposed a verification-only reduction mismatch.
+        cases.append((0.0, Case("text", 454, 128, 0).prompt(), 128))
     with bridge(binary, model, *options) as process:
         for index, (temperature, text, limit) in enumerate(cases):
             baseline = None

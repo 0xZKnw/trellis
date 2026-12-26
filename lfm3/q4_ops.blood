@@ -14,6 +14,14 @@
 /// [Q4Ops] after all queued work has completed.
 namespace lfm3
 
+/// Prefill can use tensor-core tiles. The target verifier must reproduce
+/// single-token decode, including its rounding and reduction order.
+@derive(Copy, Eq)
+pub enum Q4BatchMode {
+    Prefill,
+    Verify,
+}
+
 const Q4_HIDDEN: u64 = 2048u64
 const Q4_STREAMS: u64 = 4u64
 const Q4_WIDTH: u64 = 8192u64
@@ -126,10 +134,13 @@ kernel void q4_hc_norm(device const float* x [[buffer(0)]],
 kernel void q4_hc_down(device const float* normalized [[buffer(0)]],
                        device const half* weight [[buffer(1)]],
                        device float* active [[buffer(2)]],
-                       uint row [[threadgroup_position_in_grid]],
+                       uint2 group [[threadgroup_position_in_grid]],
                        uint tid [[thread_index_in_threadgroup]],
                        uint lane [[thread_index_in_simdgroup]],
                        uint sg [[simdgroup_index_in_threadgroup]]) {
+    const uint row = group.x;
+    normalized += group.y * Q4_WIDTH;
+    active += group.y * Q4_LOWRANK;
     threadgroup float partial[8];
     const ulong base = ulong(row) * ulong(Q4_WIDTH);
     float acc = 0.0f;
@@ -165,11 +176,16 @@ kernel void q4_hc_up_mix(device const float* active [[buffer(0)]],
                          device float* mixed [[buffer(3)]],
                          device const half* inject [[buffer(4)]],
                          device float* gate [[buffer(5)]],
-                         uint group [[threadgroup_position_in_grid]],
+                         uint2 grid [[threadgroup_position_in_grid]],
                          uint tid [[thread_index_in_threadgroup]],
                          uint lane [[thread_index_in_simdgroup]],
                          uint sg [[simdgroup_index_in_threadgroup]]) {
 #pragma clang fp contract(off)
+    const uint group = grid.x;
+    active += grid.y * Q4_LOWRANK;
+    normalized += grid.y * Q4_WIDTH;
+    mixed += grid.y * Q4_DIM;
+    gate += grid.y * Q4_STREAMS;
     if (group < 256u) {
         const uint h = group * 8u + sg;
         float total = 0.0f;
@@ -1515,28 +1531,39 @@ pub fn Q4Ops.read(
     enc.dispatch(Q4_STREAMS, 1u64, 1u64, 512u64, 1u64, 1u64)?
     enc.memory_barrier(.Buffers)?
 
+    o.mix_rows(enc, o.normalized, o.active, down, up, inject, gate, y, final_layer, 1u64)?
+}
+
+// Run the original per-token reductions with one grid row per target token.
+// The vectorized prefill up-mix emulates simd_sum using shuffle_xor and
+// rounds differently on M5. Verification must use the decode tree instead.
+priv fn Q4Ops.mix_rows(
+    o: Q4Ops, enc: metal.Encoder, normalized: metal.Buffer, active: metal.Buffer,
+    down: metal.Buffer, up: metal.Buffer, inject: metal.Buffer, gate: metal.Buffer,
+    y: metal.Buffer, final_layer: bool, count: u64,
+) needs { metal.MetalSys } fails { metal.Error } {
     enc.set_pipeline(o.hc_down_pipe)?
-    enc.set_buffer(0u64, o.normalized, 0u64)?
+    enc.set_buffer(0u64, normalized, 0u64)?
     enc.set_buffer(1u64, down, 0u64)?
-    enc.set_buffer(2u64, o.active, 0u64)?
-    enc.dispatch(Q4_LOWRANK, 1u64, 1u64, Q4_THREADS, 1u64, 1u64)?
+    enc.set_buffer(2u64, active, 0u64)?
+    enc.dispatch(Q4_LOWRANK, count, 1u64, Q4_THREADS, 1u64, 1u64)?
     enc.memory_barrier(.Buffers)?
 
     enc.set_pipeline(o.hc_up_mix_pipe)?
-    enc.set_buffer(0u64, o.active, 0u64)?
+    enc.set_buffer(0u64, active, 0u64)?
     enc.set_buffer(1u64, up, 0u64)?
-    enc.set_buffer(2u64, o.normalized, 0u64)?
+    enc.set_buffer(2u64, normalized, 0u64)?
     enc.set_buffer(3u64, y, 0u64)?
     if final_layer {
         // The gate groups are never launched for the final readout; bind valid
         // buffers so Metal validation is satisfied without touching inject/gate.
         enc.set_buffer(4u64, up, 0u64)?
         enc.set_buffer(5u64, y, 0u64)?
-        enc.dispatch(Q4_HIDDEN / 8u64, 1u64, 1u64, Q4_THREADS, 1u64, 1u64)?
+        enc.dispatch(Q4_HIDDEN / 8u64, count, 1u64, Q4_THREADS, 1u64, 1u64)?
     } else {
         enc.set_buffer(4u64, inject, 0u64)?
         enc.set_buffer(5u64, gate, 0u64)?
-        enc.dispatch(Q4_HIDDEN / 8u64 + Q4_STREAMS, 1u64, 1u64, Q4_THREADS, 1u64, 1u64)?
+        enc.dispatch(Q4_HIDDEN / 8u64 + Q4_STREAMS, count, 1u64, Q4_THREADS, 1u64, 1u64)?
     }
     enc.memory_barrier(.Buffers)?
 }
@@ -1810,6 +1837,7 @@ pub fn Q4Ops.read_batch(
     y: metal.Buffer,
     final_readout: bool,
     t: u64,
+    mode: Q4BatchMode,
 ) needs { metal.MetalSys } fails { metal.Error } {
     let count = q4_ops_batch_count(t, "read_batch")?
     q4_ops_need(streams, count * Q4_WIDTH * 4u64, "read_batch streams")?
@@ -1829,33 +1857,7 @@ pub fn Q4Ops.read_batch(
     enc.dispatch(Q4_STREAMS, count, 1u64, 512u64, 1u64, 1u64)?
     enc.memory_barrier(.Buffers)?
 
-    enc.set_pipeline(o.hc_down_batch_pipe)?
-    enc.set_buffer(0u64, o.batch_normalized, 0u64)?
-    enc.set_buffer(1u64, down, 0u64)?
-    enc.set_buffer(2u64, o.batch_active, 0u64)?
-    enc.set_u32s(3u64, [count.to_u32()])?
-    enc.dispatch(Q4_LOWRANK / Q4_DOWN_ROWS, (count + Q4_BATCH_CHUNK - 1u64) / Q4_BATCH_CHUNK, 1u64, Q4_THREADS, 1u64, 1u64)?
-    enc.memory_barrier(.Buffers)?
-
-    enc.set_pipeline(o.hc_up_mix_batch_pipe)?
-    enc.set_buffer(0u64, o.batch_active, 0u64)?
-    enc.set_buffer(1u64, up, 0u64)?
-    enc.set_buffer(2u64, o.batch_normalized, 0u64)?
-    enc.set_buffer(3u64, y, 0u64)?
-    enc.set_u32s(6u64, [count.to_u32()])?
-    let up_tiles = (count + Q4_UP_TILE - 1u64) / Q4_UP_TILE
-    if final_readout {
-        // Gate groups are never launched for the final readout; bind valid
-        // buffers so Metal validation is satisfied without touching inject/gate.
-        enc.set_buffer(4u64, up, 0u64)?
-        enc.set_buffer(5u64, y, 0u64)?
-        enc.dispatch(Q4_HIDDEN / 8u64, up_tiles, 1u64, Q4_THREADS, 1u64, 1u64)?
-    } else {
-        enc.set_buffer(4u64, inject, 0u64)?
-        enc.set_buffer(5u64, gate, 0u64)?
-        enc.dispatch(Q4_HIDDEN / 8u64 + Q4_STREAMS, up_tiles, 1u64, Q4_THREADS, 1u64, 1u64)?
-    }
-    enc.memory_barrier(.Buffers)?
+    o.mix_batch(enc, down, up, inject, gate, y, final_readout, count, mode)?
 }
 
 /// Fused hyper-connection write + batch read for T tokens (1 <= T <= 128):
@@ -1880,6 +1882,7 @@ pub fn Q4Ops.read_batch_write(
     y: metal.Buffer,
     final_readout: bool,
     t: u64,
+    mode: Q4BatchMode,
 ) needs { metal.MetalSys } fails { metal.Error } {
     let count = q4_ops_batch_count(t, "read_batch_write")?
     q4_ops_need(streams, count * Q4_WIDTH * 4u64, "read_batch_write streams")?
@@ -1903,6 +1906,18 @@ pub fn Q4Ops.read_batch_write(
     enc.dispatch(Q4_STREAMS, count, 1u64, 512u64, 1u64, 1u64)?
     enc.memory_barrier(.Buffers)?
 
+    o.mix_batch(enc, down, up, inject, gate, y, final_readout, count, mode)?
+}
+
+priv fn Q4Ops.mix_batch(
+    o: Q4Ops, enc: metal.Encoder, down: metal.Buffer, up: metal.Buffer,
+    inject: metal.Buffer, gate: metal.Buffer, y: metal.Buffer, final_readout: bool,
+    count: u64, mode: Q4BatchMode,
+) needs { metal.MetalSys } fails { metal.Error } {
+    if mode == .Verify {
+        o.mix_rows(enc, o.batch_normalized, o.batch_active, down, up, inject, gate, y, final_readout, count)?
+        return
+    }
     enc.set_pipeline(o.hc_down_batch_pipe)?
     enc.set_buffer(0u64, o.batch_normalized, 0u64)?
     enc.set_buffer(1u64, down, 0u64)?
@@ -1919,6 +1934,8 @@ pub fn Q4Ops.read_batch_write(
     enc.set_u32s(6u64, [count.to_u32()])?
     let up_tiles = (count + Q4_UP_TILE - 1u64) / Q4_UP_TILE
     if final_readout {
+        // Gate groups are never launched for the final readout; bind valid
+        // buffers so Metal validation is satisfied without touching inject/gate.
         enc.set_buffer(4u64, up, 0u64)?
         enc.set_buffer(5u64, y, 0u64)?
         enc.dispatch(Q4_HIDDEN / 8u64, up_tiles, 1u64, Q4_THREADS, 1u64, 1u64)?

@@ -81,3 +81,17 @@ Les contrôles hôtes de la [CI](../../../../.github/workflows/ci.yml) n’ont b
 ## Indexeur Qwen4
 
 `sh tools/verify_qwen_tail.sh` exécute le test scalaire sur le code d’indexation extrait du Metal. `sh tools/verify_qwen_tail.sh --cbmc` ajoute les contrôles symboliques des indices et de la couverture. La variable `CBMC` permet d’indiquer le vérificateur. Le test M5 sans poids s’exécute avec la commande `TB_METAL_RECOVERY=1` de la section précédente.
+
+## Scores et reprise Qwen4
+
+Choisir un seul modèle à la fois, sans autre client GPU. Dans `CYBER` indiquer le chemin Cyber-Frost. Utiliser le pont de production et le moteur de test compilés depuis la même révision. La variable `TB_QWEN4_SPARSE` ajoute une vérification qui atteint la sélection des blocs à partir de la position 2 051.
+
+```sh
+TB_QWEN4_CHECKPOINT="$QWEN" TB_QWEN4_SPARSE=1 BLOOD_NO_VERDICT_CACHE=1 \
+  python3 -B tools/build_lfm3.py --test
+TB_QWEN4_CHECKPOINT="$CYBER" TB_QWEN4_SHORT=1 BLOOD_NO_VERDICT_CACHE=1 \
+  python3 -B tools/build_lfm3.py --test
+python3 -B tools/check_acceleration.py --engine "$ENGINE" "$QWEN" "$CYBER"
+```
+
+Pour isoler le test sur un espace de compilation préparé par `build_lfm3.stage_workspace`, employer `blood test lfm3 -k 'Qwen MTP full logits' --release --timeout 220 --show-output` avec les mêmes variables. C’est le mode utilisé pour la qualification des scores.

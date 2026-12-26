@@ -1310,18 +1310,30 @@ priv fn q4mtp_draft_one(mut mt: Q4Mtp, mut m: Q4Model, hidden_buf: metal.Buffer,
     (tok_id, lp)
 }
 
+priv fn q4mtp_rows_fit(pos: u64, capacity: u64, rows: u64) -> bool {
+    rows >= 2 && rows <= Q4MTP_MAX_VERIFY && pos <= capacity && rows <= capacity - pos
+}
+
 /// Verify `t` in 2..=4 tokens on the trunk in one batched pass, returning greedy
 /// argmax IDs per row and saving GDN/PLE/QSA snapshots for partial rollback.
 priv fn q4mtp_verify_rows(mut m: Q4Model, mut mt: Q4Mtp, tokens: [u32]) -> (Vec<u32>, Vec<[u32; 2]>, Vec<u64>)
     needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, metal.MetalSys } fails { metal.Error } {
     let t = tokens.len()
+    if !q4mtp_rows_fit(m.pos, m.capacity, t) {
+        fail metal.Error { message: "lfm3: invalid Qwen4 verification batch" }
+    }
+    for id in tokens {
+        if id >= Q4MD_VOCAB.to_u32() {
+            fail metal.Error { message: "lfm3: Qwen4 verification token outside vocabulary" }
+        }
+    }
     let base_pos = m.pos
     let pf = m.batch
     let tok_bytes = std.bytes.Bytes.with_capacity(t * 4u64)
     for tok in tokens { tok_bytes.push_u32_le(tok) }
     pf.tokens.write(0u64, tok_bytes.view_of())?
 
-    // Run layer 0, then PLE token-by-token saving snapshot after every row.
+    // Save the initial PLE state once. Partial commits replay the retained prefix.
     let t_v_start = std.perf.now_ns()
     let (ple_prev0, ple_cur0) = m.ple.snapshot(m.bank.queue, mt.ple_h0_snaps[0u64], mt.ple_h1_snaps[0u64])?
     let cb0 = m.bank.queue.new_command_buffer()?
@@ -1332,8 +1344,8 @@ priv fn q4mtp_verify_rows(mut m: Q4Model, mut mt: Q4Mtp, tokens: [u32]) -> (Vec<
     let qsa_idx = 0u64
     let l0_s = mt.gdn_state_snaps[0u64]
     let l0_h = mt.gdn_hist_snaps[0u64]
-    q4mtp_route_verify(m, pf, mt.copy_pipe, e0, 0u64, base_pos, t, l0_s, l0_h, mt.qsa_pre_itails[0u64], mt.qsa_raw_snaps[0u64], false)?
-    q4pf_experts(m.bank, m.ops, m.grouped, pf, e0, 0u64, 0u64, t)?
+    q4mtp_route_verify(m, pf, mt, e0, 0u64, base_pos, t, l0_s, l0_h, mt.qsa_pre_itails[0u64], mt.qsa_raw_snaps[0u64], false)?
+    q4pf_experts(m.bank, m.ops, m.grouped, pf, e0, 0u64, 0u64, t, mt.lm_batch, .Verify)?
     // Save exact layer-0 streams so commit_verified can replay PLE on partial accept.
     e0.set_pipeline(mt.copy_pipe)?
     e0.set_buffer(0u64, pf.streams, 0u64)?
@@ -1368,19 +1380,19 @@ priv fn q4mtp_verify_rows(mut m: Q4Model, mut mt: Q4Mtp, tokens: [u32]) -> (Vec<
                 let gh = if is_g { mt.gdn_hist_snaps[gdn_idx] } else { mt.gdn_hist_snaps[0u64] }
                 let qi = if is_g { mt.qsa_pre_itails[0u64] } else { mt.qsa_pre_itails[qsa_idx] }
                 let qr = if is_g { mt.qsa_raw_snaps[0u64] } else { mt.qsa_raw_snaps[qsa_idx] }
-                q4mtp_route_verify(m, pf, mt.copy_pipe, route, i, base_pos, t, gs, gh, qi, qr, !is_g && mt.long_mode)?
-                q4pf_experts(m.bank, m.ops, m.grouped, pf, route, i, i, t)?
+                q4mtp_route_verify(m, pf, mt, route, i, base_pos, t, gs, gh, qi, qr, !is_g && mt.long_mode)?
+                q4pf_experts(m.bank, m.ops, m.grouped, pf, route, i, i, t, mt.lm_batch, .Verify)?
                 if is_g { gdn_idx += 1u64 } else { qsa_idx += 1u64 }
             }
         } else {
-            q4pf_experts(m.bank, m.ops, m.grouped, pf, route, layer - 1u64, m.resident, t)?
+            q4pf_experts(m.bank, m.ops, m.grouped, pf, route, layer - 1u64, m.resident, t, mt.lm_batch, .Verify)?
         }
         let is_g = q4md_gdn_layer(layer)
         let gs = if is_g { mt.gdn_state_snaps[gdn_idx] } else { mt.gdn_state_snaps[0u64] }
         let gh = if is_g { mt.gdn_hist_snaps[gdn_idx] } else { mt.gdn_hist_snaps[0u64] }
         let qi = if is_g { mt.qsa_pre_itails[0u64] } else { mt.qsa_pre_itails[qsa_idx] }
         let qr = if is_g { mt.qsa_raw_snaps[0u64] } else { mt.qsa_raw_snaps[qsa_idx] }
-        q4mtp_route_verify(m, pf, mt.copy_pipe, route, layer, base_pos, t, gs, gh, qi, qr, !is_g && mt.long_mode)?
+        q4mtp_route_verify(m, pf, mt, route, layer, base_pos, t, gs, gh, qi, qr, !is_g && mt.long_mode)?
         if is_g { gdn_idx += 1u64 } else { qsa_idx += 1u64 }
         route.end()?
         part.commit()?
@@ -1393,7 +1405,7 @@ priv fn q4mtp_verify_rows(mut m: Q4Model, mut mt: Q4Mtp, tokens: [u32]) -> (Vec<
     let enc = cb.compute_encoder()?
     defer enc.close()
     if first == Q4MD_LAYERS {
-        q4pf_experts(m.bank, m.ops, m.grouped, pf, enc, Q4MD_LAYERS - 1u64, m.resident, t)?
+        q4pf_experts(m.bank, m.ops, m.grouped, pf, enc, Q4MD_LAYERS - 1u64, m.resident, t, mt.lm_batch, .Verify)?
     }
     let layer = first
     while layer < Q4MD_LAYERS {
@@ -1402,8 +1414,8 @@ priv fn q4mtp_verify_rows(mut m: Q4Model, mut mt: Q4Mtp, tokens: [u32]) -> (Vec<
         let gh = if is_g { mt.gdn_hist_snaps[gdn_idx] } else { mt.gdn_hist_snaps[0u64] }
         let qi = if is_g { mt.qsa_pre_itails[0u64] } else { mt.qsa_pre_itails[qsa_idx] }
         let qr = if is_g { mt.qsa_raw_snaps[0u64] } else { mt.qsa_raw_snaps[qsa_idx] }
-        q4mtp_route_verify(m, pf, mt.copy_pipe, enc, layer, base_pos, t, gs, gh, qi, qr, !is_g && mt.long_mode)?
-        q4pf_experts(m.bank, m.ops, m.grouped, pf, enc, layer, layer, t)?
+        q4mtp_route_verify(m, pf, mt, enc, layer, base_pos, t, gs, gh, qi, qr, !is_g && mt.long_mode)?
+        q4pf_experts(m.bank, m.ops, m.grouped, pf, enc, layer, layer, t, mt.lm_batch, .Verify)?
         if is_g { gdn_idx += 1u64 } else { qsa_idx += 1u64 }
         layer += 1u64
     }
@@ -1423,7 +1435,7 @@ priv fn q4mtp_verify_rows(mut m: Q4Model, mut mt: Q4Mtp, tokens: [u32]) -> (Vec<
         m.bank.get("$root.hc_norm.weight")?,
         m.bank.get("$root.input_mix_weight_down.weight")?,
         m.bank.get("$root.input_mix_weight_up.weight")?,
-        pf.gate_attn, pf.gate_mlp, mt.verify_final, true, t)?
+        pf.gate_attn, pf.gate_mlp, mt.verify_final, true, t, .Verify)?
     // Commit layer 1..39 first when profiling so we measure lm_head separately.
     let prof = (std.sys.Env.var("TB_QWEN4_MTP_PROF") ?? "") == "1"
     let t_lm0 = t_mid0
@@ -1488,7 +1500,7 @@ priv fn q4mtp_verify_rows(mut m: Q4Model, mut mt: Q4Mtp, tokens: [u32]) -> (Vec<
 }
 
 priv fn q4mtp_route_verify(
-    m: Q4Model, pf: Q4Batch, copy_pipe: metal.Pipeline, enc: metal.Encoder, layer: u64,
+    m: Q4Model, pf: Q4Batch, mt: Q4Mtp, enc: metal.Encoder, layer: u64,
     base_pos: u64, t: u64,
     gdn_state_snap: metal.Buffer, gdn_hist_snap: metal.Buffer,
     qsa_pre_itail: metal.Buffer, qsa_raw_snap: metal.Buffer,
@@ -1505,28 +1517,28 @@ priv fn q4mtp_route_verify(
         m.bank.get("$ha.input_mix_weight_down.weight")?,
         m.bank.get("$ha.input_mix_weight_up.weight")?,
         m.bank.get("$ha.block_inject_weight.weight")?,
-        pf.gate_attn, pf.mixed_attn, false, t)?
+        pf.gate_attn, pf.mixed_attn, false, t, .Verify)?
     if q4md_gdn_layer(layer) {
         let a = "$p.linear_attn"
-        q4pf_project(m.bank, pf, enc, "$a.in_proj_qkv", pf.mixed_attn, pf.qkv, t)?
-        q4pf_project(m.bank, pf, enc, "$a.in_proj_z", pf.mixed_attn, pf.z, t)?
+        q4pf_project(m.bank, pf, enc, "$a.in_proj_qkv", pf.mixed_attn, pf.qkv, t, mt.lm_batch, .Verify)?
+        q4pf_project(m.bank, pf, enc, "$a.in_proj_z", pf.mixed_attn, pf.z, t, mt.lm_batch, .Verify)?
         m.ops.dense_batch(enc, pf.mixed_attn, m.bank.get("$a.in_proj_a.weight")?, pf.ab_a, Q4MD_GDN_AB, t)?
         m.ops.dense_batch(enc, pf.mixed_attn, m.bank.get("$a.in_proj_b.weight")?, pf.ab_b, Q4MD_GDN_AB, t)?
         m.mixer.gdn_batch_verify(enc, pf.qkv, pf.z, pf.ab_a, pf.ab_b,
             m.bank.get("$a.conv1d.weight")?, m.bank.get("$a.A_log")?, m.bank.get("$a.dt_bias")?,
             m.bank.get("$a.norm.weight")?, m.bank.get("q4.l$layer.history")?, m.bank.get("q4.l$layer.state")?,
             gdn_state_snap, gdn_hist_snap, pf.mix_y, t)?
-        q4pf_project(m.bank, pf, enc, "$a.out_proj", pf.mix_y, pf.branch, t)?
+        q4pf_project(m.bank, pf, enc, "$a.out_proj", pf.mix_y, pf.branch, t, mt.lm_batch, .Verify)?
     } else {
         let a = "$p.self_attn"
-        q4pf_project(m.bank, pf, enc, "$a.q_proj", pf.mixed_attn, pf.q, t)?
-        q4pf_project(m.bank, pf, enc, "$a.k_proj", pf.mixed_attn, pf.k, t)?
-        q4pf_project(m.bank, pf, enc, "$a.v_proj", pf.mixed_attn, pf.v, t)?
+        q4pf_project(m.bank, pf, enc, "$a.q_proj", pf.mixed_attn, pf.q, t, mt.lm_batch, .Verify)?
+        q4pf_project(m.bank, pf, enc, "$a.k_proj", pf.mixed_attn, pf.k, t, mt.lm_batch, .Verify)?
+        q4pf_project(m.bank, pf, enc, "$a.v_proj", pf.mixed_attn, pf.v, t, mt.lm_batch, .Verify)?
         match m.long {
             .Some(ql) => {
                 if save_qsa_snap {
                     let it = m.bank.get("q4.l$layer.itail")?
-                    enc.set_pipeline(copy_pipe)?
+                    enc.set_pipeline(mt.copy_pipe)?
                     enc.set_buffer(0u64, it, 0u64)?
                     enc.set_buffer(1u64, qsa_pre_itail, 0u64)?
                     enc.set_u32s(2u64, [0u32])?
@@ -1543,7 +1555,7 @@ priv fn q4mtp_route_verify(
                     m.bank.get("q4.l$layer.blocks")?, m.bank.get("q4.l$layer.itail")?,
                     ql, pf.mix_y, base_pos, t)?
                 if save_qsa_snap {
-                    enc.set_pipeline(copy_pipe)?
+                    enc.set_pipeline(mt.copy_pipe)?
                     enc.set_buffer(0u64, ql.raw, 0u64)?
                     enc.set_buffer(1u64, qsa_raw_snap, 0u64)?
                     enc.set_u32s(2u64, [0u32])?
@@ -1560,14 +1572,14 @@ priv fn q4mtp_route_verify(
                     pf.mix_y, base_pos, t)?
             }
         }
-        q4pf_project(m.bank, pf, enc, "$a.o_proj", pf.mix_y, pf.branch, t)?
+        q4pf_project(m.bank, pf, enc, "$a.o_proj", pf.mix_y, pf.branch, t, mt.lm_batch, .Verify)?
     }
     m.ops.read_batch_write(enc, pf.streams, pf.gate_attn, pf.branch,
         m.bank.get("$hm.hc_norm.weight")?,
         m.bank.get("$hm.input_mix_weight_down.weight")?,
         m.bank.get("$hm.input_mix_weight_up.weight")?,
         m.bank.get("$hm.block_inject_weight.weight")?,
-        pf.gate_mlp, pf.mixed_mlp, false, t)?
+        pf.gate_mlp, pf.mixed_mlp, false, t, .Verify)?
     let f = "$p.mlp"
     m.ops.dense_router_batch(enc, pf.mixed_mlp, m.bank.get("$f.gate.weight")?,
         m.bank.get("$f.shared_expert_gate.weight")?, pf.scores, pf.shared_gate, t)?
@@ -1585,6 +1597,10 @@ priv fn q4mtp_commit_verified(
     ple_prev0: [u32; 2],
     ple_cur0: u64,
 ) needs { std.sys.Fs, std.os.Libc, metal.MetalSys } fails { metal.Error } {
+    if base_pos != m.pos || !q4mtp_rows_fit(base_pos, m.capacity, total)
+        || retained == 0 || retained > total || tokens.len() != total {
+        fail metal.Error { message: "lfm3: invalid Qwen4 verification commit" }
+    }
     if retained < total {
         let snap = retained - 1u64
         let cb = m.bank.queue.new_command_buffer()?

@@ -255,6 +255,7 @@ kernel void q4pf_moe_accumulate_write(
     device const float* shared_down [[buffer(3)]],
     device const float* gate_mlp [[buffer(4)]],
     device float* streams [[buffer(5)]],
+    constant uint& verifying [[buffer(6)]],
     uint token [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]]) {
 #pragma clang fp contract(off)
@@ -279,7 +280,10 @@ kernel void q4pf_moe_accumulate_write(
         for (uint slot = 1u; slot < 8u; ++slot) {
             const float4 d = d4[dbase + qo + ulong(slot) * 512ul];
             const float4 product = d * weights[token * 8u + slot];
-            total = total + product;
+            // Decode accumulates the routed slots with contraction enabled.
+            // Keep the prefill and shared-expert additions uncontracted.
+            total = verifying ? fma(d, float4(weights[token * 8u + slot]), total)
+                              : total + product;
         }
         const float4 sd = sd4[hbase + qo];
         const float4 shared_product = sd * scale;
@@ -643,12 +647,15 @@ pub fn Q4Batch.close(move m: Q4Batch) needs { metal.MetalSys } {
 priv fn q4pf_project(
     b: MoeBank, pf: Q4Batch, enc: metal.Encoder, key: str,
     x: metal.Buffer, y: metal.Buffer, batch: u64,
+    proj: MoeProjectionBatch, mode: Q4BatchMode,
 ) needs { metal.MetalSys } fails { metal.Error } {
     let m = b.weights.matrix(key)?
     let rate = m.rate2
     if batch == 0u64 || batch > Q4PF_MAX_T {
         fail metal.Error { message: "lfm3: Q4 prefill projection batch $batch must be in 1..=128" }
     }
+    // A tensor-core tile and one-token decode use different dot products.
+    // Reuse the verifier's SIMT pipelines and the batch scratch allocations.
     let mpp_rate_ok = match pf.mul1_mpp {
         .Some(accelerator) => accelerator.supports(rate)
             && q4pf_mpp_instance_ok_pref(
@@ -658,7 +665,7 @@ priv fn q4pf_project(
                 accelerator.ext_bucket_pref(), batch),
         .None => false,
     }
-    let route = q4pf_projection_route(batch, mpp_rate_ok, pf.proj.supports(rate))
+    let route = q4pf_projection_route(batch, mode == .Prefill && mpp_rate_ok, proj.supports(rate))
     if route == Q4PF_ROUTE_MPP {
         let accelerator = match pf.mul1_mpp {
             .Some(v) => v,
@@ -670,7 +677,7 @@ priv fn q4pf_project(
         return
     }
     if route == Q4PF_ROUTE_SIMT {
-        pf.proj.project_batch(enc, m,
+        proj.project_batch(enc, m,
             b.get("$key.trellis")?, b.get("$key.suh")?, b.get("$key.svh")?,
             x, y, pf.tmp_in, pf.tmp_out, batch)?
         return
@@ -703,7 +710,7 @@ priv fn q4pf_layer(
     long: Option<QwenLong>,
 ) needs { metal.MetalSys } fails { metal.Error } {
     q4pf_route(b, o, mixer, pf, enc, layer, base_pos, t, long)?
-    q4pf_experts(b, o, g, pf, enc, layer, layer, t)?
+    q4pf_experts(b, o, g, pf, enc, layer, layer, t, pf.proj, .Prefill)?
 }
 
 priv fn q4pf_route(
@@ -742,23 +749,23 @@ priv fn q4pf_route(
         b.get("$ha.input_mix_weight_down.weight")?,
         b.get("$ha.input_mix_weight_up.weight")?,
         b.get("$ha.block_inject_weight.weight")?,
-        pf.gate_attn, pf.mixed_attn, false, t)?
+        pf.gate_attn, pf.mixed_attn, false, t, .Prefill)?
     if q4md_gdn_layer(layer) {
         let a = "$p.linear_attn"
-        q4pf_project(b, pf, enc, "$a.in_proj_qkv", pf.mixed_attn, pf.qkv, t)?
-        q4pf_project(b, pf, enc, "$a.in_proj_z", pf.mixed_attn, pf.z, t)?
+        q4pf_project(b, pf, enc, "$a.in_proj_qkv", pf.mixed_attn, pf.qkv, t, pf.proj, .Prefill)?
+        q4pf_project(b, pf, enc, "$a.in_proj_z", pf.mixed_attn, pf.z, t, pf.proj, .Prefill)?
         o.dense_batch(enc, pf.mixed_attn, b.get("$a.in_proj_a.weight")?, pf.ab_a, Q4MD_GDN_AB, t)?
         o.dense_batch(enc, pf.mixed_attn, b.get("$a.in_proj_b.weight")?, pf.ab_b, Q4MD_GDN_AB, t)?
         mixer.gdn_batch(enc, pf.qkv, pf.z, pf.ab_a, pf.ab_b,
             b.get("$a.conv1d.weight")?, b.get("$a.A_log")?, b.get("$a.dt_bias")?,
             b.get("$a.norm.weight")?, b.get("q4.l$layer.history")?, b.get("q4.l$layer.state")?,
             pf.mix_y, t)?
-        q4pf_project(b, pf, enc, "$a.out_proj", pf.mix_y, pf.branch, t)?
+        q4pf_project(b, pf, enc, "$a.out_proj", pf.mix_y, pf.branch, t, pf.proj, .Prefill)?
     } else {
         let a = "$p.self_attn"
-        q4pf_project(b, pf, enc, "$a.q_proj", pf.mixed_attn, pf.q, t)?
-        q4pf_project(b, pf, enc, "$a.k_proj", pf.mixed_attn, pf.k, t)?
-        q4pf_project(b, pf, enc, "$a.v_proj", pf.mixed_attn, pf.v, t)?
+        q4pf_project(b, pf, enc, "$a.q_proj", pf.mixed_attn, pf.q, t, pf.proj, .Prefill)?
+        q4pf_project(b, pf, enc, "$a.k_proj", pf.mixed_attn, pf.k, t, pf.proj, .Prefill)?
+        q4pf_project(b, pf, enc, "$a.v_proj", pf.mixed_attn, pf.v, t, pf.proj, .Prefill)?
         match long {
             .Some(ql) => {
                 q4pf_project_indexer(b, pf, enc, "$a.indexer.index_qk_proj", pf.mixed_attn, ql.idx, t, ql.index_proj)?
@@ -776,14 +783,14 @@ priv fn q4pf_route(
                     pf.mix_y, base_pos, t)?
             }
         }
-        q4pf_project(b, pf, enc, "$a.o_proj", pf.mix_y, pf.branch, t)?
+        q4pf_project(b, pf, enc, "$a.o_proj", pf.mix_y, pf.branch, t, pf.proj, .Prefill)?
     }
     o.read_batch_write(enc, pf.streams, pf.gate_attn, pf.branch,
         b.get("$hm.hc_norm.weight")?,
         b.get("$hm.input_mix_weight_down.weight")?,
         b.get("$hm.input_mix_weight_up.weight")?,
         b.get("$hm.block_inject_weight.weight")?,
-        pf.gate_mlp, pf.mixed_mlp, false, t)?
+        pf.gate_mlp, pf.mixed_mlp, false, t, .Prefill)?
     let f = "$p.mlp"
     o.dense_router_batch(enc, pf.mixed_mlp, b.get("$f.gate.weight")?,
         b.get("$f.shared_expert_gate.weight")?, pf.scores, pf.shared_gate, t)?
@@ -794,17 +801,19 @@ priv fn q4pf_route(
 priv fn q4pf_experts(
     b: MoeBank, o: Q4Ops, g: Grouped, pf: Q4Batch, enc: metal.Encoder,
     layer: u64, pool: u64, t: u64,
+    proj: MoeProjectionBatch, mode: Q4BatchMode,
 ) needs { metal.MetalSys } fails { metal.Error } {
     let f = "model.language_model.layers.$layer.mlp"
     let pairs = t * Q4MD_TOP
     let records = b.get("pool.$pool.records")?
     let slot_map = b.get("pool.$pool.slots")?
-    g.prepare_records_batch_lists(enc, pairs, pf.ids)?
+    let verifying = mode == .Verify
+    if !verifying { g.prepare_records_batch_lists(enc, pairs, pf.ids)? }
     let use_gmpp = match pf.grouped_mpp {
         .Some(_) => true,
         .None => false,
     }
-    if use_gmpp {
+    if use_gmpp && !verifying {
         let gm = match pf.grouped_mpp { .Some(v) => v, .None => fail metal.Error { message: "unreachable" } }
         g.project_records_batch_mpp_prepared(gm, enc, Q4MD_HIDDEN, Q4MD_EXPERT_DIM, pairs,
             records, QWEN_PF_STRIDE, QWEN_PF_GATE_SUH, QWEN_PF_GATE_SVH, QWEN_PF_GATE_TRELLIS,
@@ -819,21 +828,21 @@ priv fn q4pf_experts(
     } else {
         g.project_records_batch_prepared(enc, Q4MD_HIDDEN, Q4MD_EXPERT_DIM, pairs,
             records, QWEN_PF_STRIDE, QWEN_PF_GATE_SUH, QWEN_PF_GATE_SVH, QWEN_PF_GATE_TRELLIS,
-            slot_map, pf.ids, pf.mixed_mlp, pf.e_gate, 8u64)?
+            slot_map, pf.ids, pf.mixed_mlp, pf.e_gate, 8u64, verifying)?
         g.project_records_batch_prepared(enc, Q4MD_HIDDEN, Q4MD_EXPERT_DIM, pairs,
             records, QWEN_PF_STRIDE, QWEN_PF_UP_SUH, QWEN_PF_UP_SVH, QWEN_PF_UP_TRELLIS,
-            slot_map, pf.ids, pf.mixed_mlp, pf.e_up, 8u64)?
+            slot_map, pf.ids, pf.mixed_mlp, pf.e_up, 8u64, verifying)?
         o.swiglu_batch(enc, pf.e_gate, pf.e_up, t)?
         g.project_records_batch_prepared(enc, Q4MD_EXPERT_DIM, Q4MD_HIDDEN, pairs,
             records, QWEN_PF_STRIDE, QWEN_PF_DOWN_SUH, QWEN_PF_DOWN_SVH, QWEN_PF_DOWN_TRELLIS,
-            slot_map, pf.ids, pf.e_gate, pf.e_down, 1u64)?
+            slot_map, pf.ids, pf.e_gate, pf.e_down, 1u64, verifying)?
     }
 
     let se = "$f.shared_expert"
-    q4pf_project(b, pf, enc, "$se.gate_proj", pf.mixed_mlp, pf.sh_gate, t)?
-    q4pf_project(b, pf, enc, "$se.up_proj", pf.mixed_mlp, pf.sh_up, t)?
+    q4pf_project(b, pf, enc, "$se.gate_proj", pf.mixed_mlp, pf.sh_gate, t, proj, mode)?
+    q4pf_project(b, pf, enc, "$se.up_proj", pf.mixed_mlp, pf.sh_up, t, proj, mode)?
     o.swiglu_flat(enc, pf.sh_gate, pf.sh_up, t * Q4MD_EXPERT_DIM)?
-    q4pf_project(b, pf, enc, "$se.down_proj", pf.sh_gate, pf.sh_down, t)?
+    q4pf_project(b, pf, enc, "$se.down_proj", pf.sh_gate, pf.sh_down, t, proj, mode)?
 
     enc.set_pipeline(pf.accum_write_pipe)?
     enc.set_buffer(0u64, pf.e_down, 0u64)?
@@ -842,6 +851,7 @@ priv fn q4pf_experts(
     enc.set_buffer(3u64, pf.sh_down, 0u64)?
     enc.set_buffer(4u64, pf.gate_mlp, 0u64)?
     enc.set_buffer(5u64, pf.streams, 0u64)?
+    enc.set_u32s(6u64, [if verifying { 1u32 } else { 0u32 }])?
     enc.dispatch(t, 1u64, 1u64, 256u64, 1u64, 1u64)?
     enc.memory_barrier(.Buffers)?
 }
@@ -880,7 +890,7 @@ priv fn q4pf_chunk(
                 q4pf_layer(m.bank, m.ops, m.mixer, m.grouped, pf, route, i, base_pos, t, m.long)?
             }
         } else {
-            q4pf_experts(m.bank, m.ops, m.grouped, pf, route, layer - 1u64, m.resident, t)?
+            q4pf_experts(m.bank, m.ops, m.grouped, pf, route, layer - 1u64, m.resident, t, pf.proj, .Prefill)?
         }
         q4pf_route(m.bank, m.ops, m.mixer, pf, route, layer, base_pos, t, m.long)?
         route.end()?
@@ -894,7 +904,7 @@ priv fn q4pf_chunk(
     let enc = cb.compute_encoder()?
     defer enc.close()
     if first == Q4MD_LAYERS {
-        q4pf_experts(m.bank, m.ops, m.grouped, pf, enc, Q4MD_LAYERS - 1u64, m.resident, t)?
+        q4pf_experts(m.bank, m.ops, m.grouped, pf, enc, Q4MD_LAYERS - 1u64, m.resident, t, pf.proj, .Prefill)?
     }
     let layer = first
     while layer < Q4MD_LAYERS {
@@ -907,7 +917,7 @@ priv fn q4pf_chunk(
             m.bank.get("$root.hc_norm.weight")?,
             m.bank.get("$root.input_mix_weight_down.weight")?,
             m.bank.get("$root.input_mix_weight_up.weight")?,
-            pf.gate_attn, pf.gate_mlp, pf.final_y, true, t)?
+            pf.gate_attn, pf.gate_mlp, pf.final_y, true, t, .Prefill)?
         let row = t - 1u64
         enc.set_pipeline(pf.copy_row_pipe)?
         enc.set_buffer(0u64, pf.final_y, 0u64)?
@@ -1034,14 +1044,14 @@ priv fn q4pf_superchunk(
             let enc = cb_in.compute_encoder()?
             defer enc.close()
             q4pf_route(m.bank, m.ops, m.mixer, pf, enc, layer, pos_s, t, m.long)?
-            q4pf_experts(m.bank, m.ops, m.grouped, pf, enc, layer, m.resident, t)?
+            q4pf_experts(m.bank, m.ops, m.grouped, pf, enc, layer, m.resident, t, pf.proj, .Prefill)?
             if is_final_logits {
                 let root = Q4MD_MIXER_ROOT
                 m.ops.read_batch(enc, pf.streams,
                     m.bank.get("$root.hc_norm.weight")?,
                     m.bank.get("$root.input_mix_weight_down.weight")?,
                     m.bank.get("$root.input_mix_weight_up.weight")?,
-                    pf.gate_attn, pf.gate_mlp, pf.final_y, true, t)?
+                    pf.gate_attn, pf.gate_mlp, pf.final_y, true, t, .Prefill)?
                 let row = t - 1u64
                 enc.set_pipeline(pf.copy_row_pipe)?
                 enc.set_buffer(0u64, pf.final_y, 0u64)?
@@ -1202,7 +1212,7 @@ pub fn Q4Model.warmup_scratch(mut m: Q4Model) -> () needs { metal.MetalSys } fai
     defer enc.close()
     for i in 0..Q4PF_WARMUP_BATCH_COUNT {
         let t = q4pf_warmup_batch(i)
-        q4pf_project(b, pf, enc, Q4PF_WARMUP_PROJ, pf.mixed_attn, pf.branch, t)?
+        q4pf_project(b, pf, enc, Q4PF_WARMUP_PROJ, pf.mixed_attn, pf.branch, t, pf.proj, .Prefill)?
         enc.memory_barrier(.Buffers)?
     }
     let records = b.get("pool.$Q4PF_WARMUP_LAYER.records")?
@@ -1217,7 +1227,7 @@ pub fn Q4Model.warmup_scratch(mut m: Q4Model) -> () needs { metal.MetalSys } fai
         .None => {
             m.grouped.project_records_batch_prepared(enc, Q4MD_HIDDEN, Q4MD_EXPERT_DIM, Q4PF_WARMUP_PAIRS,
                 records, QWEN_PF_STRIDE, QWEN_PF_GATE_SUH, QWEN_PF_GATE_SVH, QWEN_PF_GATE_TRELLIS,
-                slots, pf.ids, pf.mixed_mlp, pf.e_gate, 8u64)?
+                slots, pf.ids, pf.mixed_mlp, pf.e_gate, 8u64, false)?
         }
     }
     enc.end()?

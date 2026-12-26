@@ -27,3 +27,28 @@ Le [rejeu sur GPU](reference-acceleration.jsonl) de `tools/check_acceleration.py
 Quatre tests Python dont un processus de test réel sans poids, contrôle des compteurs, de l'ordre et des paires incomplètes. Ruff et mypy passent. CrossHair confirme les bornes et la définition du rang p95 pour n entier positif. Le calcul du rang est aussi vérifié jusqu'à 10 000. Ces propriétés ne couvrent ni les mesures système ni les calculs GPU.
 
 Prochaines vérifications prioritaires — ordre de réduction du vérificateur LFM3, état des couches de Qwen4 après rejet, coût par projection et par synchronisation.
+
+### N02 — Corriger le vérificateur de LFM3 sans changer la cible
+
+**Correctif retenu pour l’exactitude** · départ `41377d7`, banc `b9ae2c4` · 02 h 31–02 h 54 CET. Cas `code:453:128:0` à 5 bpw. Une instrumentation temporaire qui retourne chaque ID retrouve 122 jetons identiques. Au 123e, l'AR émet 5176, le vérificateur 2373. Écart aux largeurs 1, 2, 3, 4, 6, 9 et 15.
+
+| Essai sur le même prompt | Observation | Décision |
+|---|---|---|
+| Tête FP16 complète en vérification, puis en AR | Toujours 2373 et 5176 respectivement. Une première sonde AR omettait la sélection, rejetée par le contrôle de finitude puis remplacée. | Écarter cette explication pour ce cas |
+| Attention ligne par ligne | Même désaccord | Écarter |
+| Désactiver la projection fusionnée AR des matrices larges | Les deux modes émettent 2373. Le calcul parallèle additionnait les tuiles dans un ordre différent. | Rejeter le changement de cible |
+| Une grille de projections AR indépendantes | 128/128 IDs conformes pour les six largeurs testées, mais seulement 126,6 jetons/s à largeur 3 sur cette sonde | Rejeter le surcoût des relectures |
+| Réutiliser les poids en conservant la réduction AR dans chaque ligne du lot | 128/128 IDs aux six largeurs. Puis 32/32 comparaisons à 5 bpw sur huit entrées de 27 à 2 040 jetons, sorties de 128 à 256 ou EOS, largeurs 1, 3, 6 et 15, en mode glouton ou échantillonné | Retenir |
+| Désactiver le déroulage de la boucle, puis fusionner la dernière rotation | Sur deux sondes, environ 118 et 185 jetons/s en texte et code, dans le bruit du candidat exact. | Rejeter la complexité supplémentaire |
+
+Le changement est limité aux projections qui utilisent déjà la réduction fusionnée en décodage unitaire. Le préremplissage, ses derniers petits lots et le chemin AR gardent leur calcul. La compilation du nouveau noyau est réservée au modèle cible chargé avec un draft. La tête rapide à présélection Q4 sur 16 candidats reste une limite séparée. Ces résultats ne prouvent pas qu’elle retient toujours le meilleur mot.
+
+**Test de régression.** En début de bloc à la position 255, 127 998 des 128 000 logits de la première ligne différaient avant correction, écart absolu maximal 0,012154579. [Le test Metal](../../../../lfm3/verify_parity_tests.blood) compare les 27 lignes de six lots de tailles 2 à 7 et les six continuations après rejet forcé. Égalité stricte de 4 224 000 scores par checkpoint après correction. Le [contrôle du pont](../../../../tools/check_acceleration.py) échouait sur le cas 3 à largeur 1. Il passe désormais 64 comparaisons sur 72 générations incluant 8 témoins, avec empreinte des ID, longueur, arrêt et texte. Cache 0, 13, 0, 0, 0.
+
+**Contrôle des accès.** [CBMC 6.11.0](../../../../tools/verify_dflash_projection.sh) sur les expressions d’adressage extraites du Metal, formes 2 048 × {6 144, 7 680}, K de 4 à 8, 2 à 7 lignes, indices de tuile, SIMD et voie symboliques. Après correction du nom de la source non déterministe dans le harnais, 12 propriétés vérifiées et cinq cibles de couverture atteintes. Cela couvre les adresses et la séparation des écritures, pas l’arithmétique flottante ni l'ordonnancement Metal. Vérifications Blood release, gardes, ASan et UBSan sur les tests ciblés. Le test des poids a également tourné en mode gardé à 5 bpw et en release aux deux précisions. La vérification statique passe. Le linter signale encore des avertissements préexistants.
+
+**Biais de mesure éliminé.** Dans les premières séries, un moteur isolé comparé au moteur d'une application signée semblait coûter 32 Mio et 40 à 50 ms de plus. Le témoin déplacé hors de son paquet reproduit l'écart, le candidat replacé dans le même type de paquet le résorbe. Garder les deux exécutables dans des paquets signés ad hoc identiques pour les comparaisons produit. Les sondes isolées restent locales dans `logs/verify2-*`, `logs/verifyfinal-*` et `logs/layout.*`.
+
+**Mesures dans deux paquets signés.** Candidat `47c5a58d` avant signature, `4e26c430` après signature du moteur ad hoc. Trois paires AB/BA/AB, exactement les trois premiers cas de N01. [En AR](ordered-0.jsonl), 18/18 paires identiques, deltas médians de débit entre −0,34 et +0,73 %. [Avec DFlash2 à largeur 3](ordered-3.jsonl), la correction du code à 5 bpw change les trois réponses de ce cas, exclues des ratios. Les 15 autres paires concordent. La réduction conforme coûte de 1,13 à 3,38 % de débit selon le cas. Le pic d’empreinte physique médian varie de moins de 1 Mio par cas. Gains de vitesse non revendiqués. Chercher à récupérer le coût dans les soumissions et la vérification, tout en conservant l'ordre exact.
+
+Prochaines vérifications prioritaires — divergence des scores dès la première couche de Qwen4, coûts par étape sur M5, fermeture sûre d'un encodeur Metal en erreur.

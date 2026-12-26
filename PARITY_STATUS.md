@@ -34,6 +34,8 @@ Cette grille mesure la présence des parcours et les contrôles décrits ici. Un
 
 ## Inférence et accélération
 
+**Mise à jour du 26 décembre.** Le [contrôle sur des tours plus longs](docs/research/2026-12-26/nightshift/EXPERIMENTS.md) a trouvé une divergence au 123e jeton sur du code avec LFM3 5 bpw. Le vérificateur DFlash2 reproduit désormais l'ordre de sommation des projections fusionnées du décodage unitaire. Les quatre cas par modèle aux largeurs 1, 2, 3, 6, 7, 8, 14 et 15 passent sur les deux précisions (64 comparaisons de texte, empreinte des ID, longueur et arrêt). Les lots de 2 à 7 et leurs continuations après rejet passent aussi le test des logits complets sur les deux checkpoints. Ces cas ne garantissent pas la couverture de tous les prompts par la présélection Q4. Un cas de texte de 523 jetons avec Qwen4 MTP1 diverge encore du témoin à 128 jetons de sortie.
+
 Sur le paquet signé du build 2, **50 comparaisons sur 50 ont donné le même texte**, pour 64 générations dont 14 témoins sans accélération. Aucune mesure de vitesse n’en est déduite.
 
 Les tests de [check_acceleration.py](tools/check_acceleration.py) utilisent une graine de 42, `top_p=1`, une pénalité de répétition de 1 et un contexte de 2 048 jetons. Chaque cas compare le texte complet renvoyé dans `assistant_context` avec la génération sans spéculation. Il vérifie aussi que le moteur a réellement émis des propositions.

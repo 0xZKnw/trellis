@@ -31,3 +31,23 @@ Réglages communs de `qualify_stock.request` pour ces cas synthétiques, graine 
 - `first_ms` mesure le premier delta de texte non vide vu par le client et `wall_ms` la réponse complète. `ttft_ms`, `prefill_tps` et `decode_tps` proviennent du moteur. `answer_sha` et `stream_sha` sont des SHA-256. `token_hash` est l'empreinte du moteur, vérifiée en plus du texte et du motif d'arrêt.
 - `phys_mib` et `process_peak_mib` utilisent `proc_pid_rusage` v4 (empreinte physique instantanée puis maximum sur la vie du processus). `rss_peak_mib` est échantillonné pendant la requête. `read_mib` est le delta du compteur d'octets disque imputés par macOS, distinct du volume logique de poids lus. Le pic de swap et la pression sont ceux du système depuis le lancement. L'utilisation GPU avant lancement est la dernière valeur fournie par le pilote, qui peut encore refléter la charge précédente.
 - Les p95 utilisent le rang supérieur. La variation est la médiane des variations individuelles appariées. L'outil l'omet si une paire diffère ou si le dénominateur est nul. Aucun filtrage d'une valeur lente. Un registre interrompu ou un changement d'alimentation invalide la série entière.
+
+## Ordre de réduction EXL3
+
+Les fichiers `ordered-0.jsonl` et `ordered-3.jsonl` viennent chacun de deux séries, une par quantification LFM3. Employer des copies neuves du paquet de référence, y placer le moteur à tester, signer ce moteur et le paquet avec `codesign --force --sign -`, contrôler avec `codesign --verify --deep --strict`. Les autres fichiers de la copie restent identiques. Les deux variables d'exécutables ci-dessous désignent chacune le chemin `Contents/MacOS/lfm3_blood` dans le paquet correspondant. Aucun processus du bureau ne tourne pendant ces essais.
+
+```sh
+for w in 3 0; do
+  python3 -B tools/bench_trellis.py --model "$LFM" --draft "$DRAFT" \
+    --variant prior "$w" "$REFERENCE" --variant ordered "$w" "$CANDIDATE" \
+    --context-length 8192 --pairs 3 --output "ordered-$w.jsonl" \
+    --case text:454:128:0 --case code:453:128:0 --case count:0:128:0.6
+  python3 -B tools/bench_pairs.py "ordered-$w.jsonl" prior ordered
+done
+python3 -B tools/check_acceleration.py --draft "$DRAFT" --engine "$CANDIDATE" "$LFM"
+TB_LFM3_CHECKPOINT="$LFM" TB_LFM3_DRAFT="$DRAFT" BLOOD_NO_VERDICT_CACHE=1 \
+  python3 -B tools/build_lfm3.py --test
+sh tools/verify_dflash_projection.sh
+```
+
+La commande Blood effectue le contrôle matériel uniquement si les deux répertoires sont fournis, et échoue s'il en manque un seul. Réserver le GPU pendant le test. Le script de vérification des adresses utilise CBMC 6.11.0 dans le PATH ou la variable `CBMC`, indépendamment du GPU.

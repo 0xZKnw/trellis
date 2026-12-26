@@ -14,6 +14,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
+from bench_trellis import Case
+
 ROOT = Path(__file__).resolve().parents[1]
 BINARY = ROOT / "desktop/dist/Trellis Blood.app/Contents/MacOS/lfm3_blood"
 LOCK = ROOT.parent / "mix-stq1_0/build/lfm3-dflash2/gpu.lock"
@@ -104,7 +106,7 @@ def verify(binary: Path, model: Path, draft: Path | None) -> None:
         if not draft:
             raise ValueError("--draft is required with LFM3")
         options = ["--dflash2", str(draft), "--draft-width", "15"]
-        widths = [0, 6, 7, 8, 14, 15]
+        widths = [0, 1, 2, 3, 6, 7, 8, 14, 15]
         mode = "dflash"
     elif family in ("qwen4_moe", "nemochonk"):
         options = ["--mtp", "--mtp-depth", "1"]
@@ -129,8 +131,13 @@ def verify(binary: Path, model: Path, draft: Path | None) -> None:
         prompts.append(
             (0.0, "What is the capital of Portugal? Answer in one sentence.")
         )
+    # On LFM3 v2 5 bpw the different reduction order of wide EXL3 projections
+    # first changed ID 123 of a 516-token code prompt. Keep the whole turn.
+    cases = [(t, text, 75 if family == "lfm3" else 16) for t, text in prompts]
+    if family == "lfm3":
+        cases.append((0.0, Case("code", 453, 128, 0).prompt(), 128))
     with bridge(binary, model, *options) as process:
-        for index, (temperature, text) in enumerate(prompts):
+        for index, (temperature, text, limit) in enumerate(cases):
             baseline = None
             for width in widths:
                 option = {"width" if mode == "dflash" else "depth": max(1, width)}
@@ -151,7 +158,8 @@ def verify(binary: Path, model: Path, draft: Path | None) -> None:
                     seed=42,
                     top_p=1,
                     repetition_penalty=1,
-                    max_tokens=75 if family == "lfm3" else 16,
+                    max_tokens=limit,
+                    reuse_prompt_cache=False,
                     messages=[{"role": "user", "content": text}],
                 )
                 stats = result["stats"]
@@ -163,11 +171,18 @@ def verify(binary: Path, model: Path, draft: Path | None) -> None:
                 assert (proposed > 0) == bool(width) and 0 <= accepted <= proposed, (
                     stats
                 )
+                signature = (
+                    result["token_hash"],
+                    result["stop_reason"],
+                    stats["generated_tokens"],
+                    result["assistant_context"],
+                )
+                assert signature[0] and signature[1]
                 if width == 0:
-                    baseline = result["assistant_context"]
-                else:
-                    assert result["assistant_context"] == baseline, (
-                        model, text, temperature, width, baseline, result["assistant_context"]
+                    baseline = signature
+                elif signature != baseline:
+                    raise ValueError(
+                        f"{model.name} case {index}, width {width}: token, stop or text mismatch"
                     )
         if family != "nemochonk":
             exchange(

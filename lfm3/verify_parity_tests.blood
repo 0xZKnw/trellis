@@ -1,0 +1,97 @@
+namespace lfm3
+
+// Keep prompt chunking identical on the two paths. Cross the circular KV
+// boundary and start at different positions in the seven-tap convolution.
+priv fn verify_test_prefill(mut m: Model, count: u64) needs { metal.MetalSys } fails { metal.Error } {
+    m.valid = false
+    let _ = m.prepare([])?
+    let chunk = Vec.with_capacity<u32>(PREFILL_CHUNK)
+    for i in 0..count {
+        chunk.push(((i * 197 + 35) % MODEL_VOCAB_SIZE).to_u32())
+        if chunk.len() == PREFILL_CHUNK || i + 1 == count {
+            let _ = m.forward(chunk.view_of(), .Hidden)?
+            chunk.clear()
+        }
+    }
+}
+
+priv fn verify_test_equal(a: [f32], b: [f32], row: u64, base: u64) fails { metal.Error } {
+    if a.len() != MODEL_VOCAB_SIZE || a.len() != b.len() {
+        fail metal.Error { message: "incomplete verifier logits" }
+    }
+    let different = 0u64
+    let worst = 0.0f32
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            let d = (a[i] - b[i]).abs()
+            if d > worst { worst = d }
+            different += 1
+        }
+    }
+    if different > 0 {
+        fail metal.Error { message: "at $base row $row: $different logits differ, max abs $worst" }
+    }
+}
+
+test "DFlash2 full logits match sequential rows and a continuation after rollback" {
+    provide { std.sys.Host, std.os.Libc, metal.MetalSys } {
+        let checkpoint = std.sys.Env.var("TB_LFM3_CHECKPOINT")
+        let proposal = std.sys.Env.var("TB_LFM3_DRAFT")
+        assert (checkpoint is .Some(_)) == (proposal is .Some(_))
+        let .Some(dir) = checkpoint else { return }
+        let .Some(draft) = proposal else { return }
+        try {
+            let dev = metal.Device.system_default()?
+            defer dev.close()
+            let m = Model.load_with_options(dev, std.path.join(dir, "model.safetensors"), 1024, .Full)?
+            defer m.close()
+            m.speculation = .Some(load_speculation(dev, draft, 1024, 6, m.bundle.lm_head)?)
+            m.drafting = true
+            let opts = TurnOptions {
+                sampling_options: sampling.Options { temperature: 0.0, repetition_penalty: 1.0 },
+                presence: 0.0, seed: 42, limit: 32,
+            }
+            for rows in 2u64..MAX_VERIFY_ROWS + 1u64 {
+                let base = if rows <= 4 { SLIDING_ROWS - 1 } else { 2u64 * SLIDING_ROWS + rows }
+                let kept = rows / 2
+                verify_test_prefill(mut m, base)?
+                // Build an accepted prefix, force the next proposal to be wrong,
+                // then include unused rows that must disappear after rollback.
+                let tokens = Vec.new<u32>()
+                tokens.push(2345)
+                for i in 0..kept {
+                    let serial = m.forward([tokens[i]], .Logits)?
+                    let id = sampling.greedy(serial.view_of())?
+                    assert id != CLI_EOS_ID
+                    tokens.push(if i + 1 == kept { (id + 1u32) % MODEL_VOCAB_SIZE.to_u32() } else { id })
+                }
+                while tokens.len() < rows { tokens.push(637) }
+                let serial_next = m.forward([991], .Logits)?
+                verify_test_prefill(mut m, base)?
+                let .Some(s) = m.speculation else { fail metal.Error { message: "no draft" } }
+                let rng = TargetDraw.new(opts)
+                let accepted = verify_logits(s, m, tokens.view_of(), mut rng)?
+                assert accepted.len() == kept
+                let scores = Vec.filled<f32>(rows * MODEL_VOCAB_SIZE, 0.0f32)
+                let target = scores.slice_mut(0, scores.len())
+                s.scores.read_f32(0, mut target)?
+                m.pos += kept
+                for i in 0..kept { m.history.push(tokens[i]) }
+                let next = m.forward([991], .Logits)?
+                verify_test_prefill(mut m, base)?
+                for i in 0..rows {
+                    let serial = m.forward([tokens[i]], .Logits)?
+                    let lo = i * MODEL_VOCAB_SIZE
+                    verify_test_equal(serial.view_of(), scores[lo..lo + MODEL_VOCAB_SIZE], i, base)?
+                }
+                verify_test_equal(serial_next.view_of(), next.view_of(), rows, base)?
+            }
+        } catch {
+            metal.Error { message } => {
+                std.sys.Stdio.eprintln("verifier error $message")
+                fail metal.Error { message }
+            }
+            _ => ?
+        }
+    }
+}

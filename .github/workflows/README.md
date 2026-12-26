@@ -9,10 +9,11 @@ the same pull request. Pushes to `main` keep separate results.
 | Workflows and scripts | actionlint, ShellCheck and Python syntax |
 | Desktop and server | Pinned API sources, frozen workspaces, guarded Blood suites, targeted ASan and UBSan, Python fixtures and native macOS integrations |
 | Engine | Release tests, Metal encoder lifetimes on the host, diagnostic build and Qwen4 allocation failures |
-| Bounded checks | CBMC 6.11.0, extracted integer expressions and CPU oracles for the converter, embeddings, image processing, LFM3, Muse, Qwen4 and EXL3 |
+| Bounded checks | CBMC 6.11.0 verifies 17 registered harnesses, including image byte limits. Each coverage goal must be reachable. |
+| Python contracts | CrossHair checks 27 contracts. Z3 checks the ranking function and binary64 comparison laws. See [formal checks and limits](../../tools/proofs/README.md). |
 | Signed application | Bundle and resource audit, read-only DMG mount, executable comparison, both CLIs, local HTTP, update, relaunch and rollback |
 
-**Trellis CI** is the aggregate check for branch rules. It requires all five
+**Trellis CI** is the aggregate check for branch rules. It requires all six
 jobs to succeed. The [suite runner](../../tools/build/ci_suite.py) rejects
 empty or skipped suites, stale Blood verdicts, malformed results and nonzero
 exits. It records counts in the job summary. The hosted jobs have read-only

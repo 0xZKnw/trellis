@@ -26,9 +26,12 @@ HERE = Path(__file__).resolve().parent
 DESKTOP = HERE.parent
 NAME = "Trellis Blood.app"
 MAIN = Path("Contents/MacOS/trellis")
+# Upgrade a disposable previous Blood install to this checkout's release.
+INFO = plistlib.loads((HERE / "Info.plist").read_bytes())
 OLD = "0.1.0"
-NEW = "0.2.0"
-ENGINE = "0.2.1"
+NEW = INFO["CFBundleShortVersionString"]
+BUILD = int(INFO["CFBundleVersion"])
+ENGINE = NEW
 
 
 def run(*args: str | Path, cwd: Path | None = None) -> None:
@@ -66,10 +69,10 @@ def build(workspace: Path, identifier: str, version: str, number: int) -> Path:
     executable = bundle / MAIN
     executable.parent.mkdir(parents=True)
     metadata = workspace / "app/updater/updater.blood"
-    declaration = f'UPDATER_CURRENT_VERSION: str = "{OLD}"'
+    declaration = f'UPDATER_CURRENT_VERSION: str = "{NEW}"'
     source = metadata.read_text()
-    assert declaration in source
-    metadata.write_text(source.replace(declaration, declaration.replace(OLD, version)))
+    assert source.count(declaration) == 1
+    metadata.write_text(source.replace(declaration, declaration.replace(NEW, version)))
     run(
         "blood",
         "build",
@@ -80,6 +83,7 @@ def build(workspace: Path, identifier: str, version: str, number: int) -> Path:
         executable,
         cwd=workspace,
     )
+    metadata.write_text(source)
     for tool in ("lfm3_blood", "trellis-server"):
         shutil.copy("/usr/bin/true", executable.parent / tool)
     info = {
@@ -208,10 +212,10 @@ def main() -> None:
         root = Path(tmp).resolve()
         identifier = f"org.trellis.updater.test-{uuid.uuid4().hex}"
         workspace = stage(root, identifier)
-        old = build(workspace, identifier, OLD, 1)
-        new = build(workspace, identifier, NEW, 12)
+        old = build(workspace, identifier, OLD, 8)
+        new = build(workspace, identifier, NEW, BUILD)
         assert digest(old / MAIN) != digest(new / MAIN)
-        dmg = root / f"Trellis-Blood-v{NEW}-b12-Apple-Silicon.dmg"
+        dmg = root / f"Trellis-Blood-v{NEW}-b{BUILD}-Apple-Silicon.dmg"
         run(
             "hdiutil",
             "create",

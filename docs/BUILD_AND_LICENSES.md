@@ -44,7 +44,7 @@ make -C desktop audit
 codesign --verify --deep --strict "desktop/dist/Trellis Blood.app"
 
 # DMG signé (ad-hoc par défaut, ou Developer ID via SIGN_IDENTITY) + SHA-256
-SIGN_IDENTITY="-" bash desktop/packaging/build_dmg.sh "desktop/dist/Trellis Blood.app" 0.1.0 3 "desktop/dist"
+SIGN_IDENTITY="-" bash desktop/packaging/build_dmg.sh
 ```
 
 ## Contrôles supplémentaires

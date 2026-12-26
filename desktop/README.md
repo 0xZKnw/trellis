@@ -32,12 +32,18 @@ The [compact view](../docs/desktop/workbench/thinking.png) shows the
 last three lines, including any tool calls in that part of the turn.
 Click it to [expand the whole turn](../docs/desktop/workbench/thinking-open.png).
 The final reply stays below it. Reopening a saved turn never runs its tools again.
+If a model puts a command in the name of an empty XML function call,
+the agent asks it to correct the format once. It never runs the malformed
+name as a command. A second invalid attempt stops the turn and leaves
+completed tool results available.
 
 The right sidebar contains generation controls and measurements from the
 last completed reply in that chat. It docks on wide windows and floats over
 the conversation in narrow ones. macOS supplies the sidebar material. Menus
 and floating panels blur the underlying scene in Metal. Reduce Transparency
-selects opaque surfaces.
+selects opaque surfaces. The sidebar, reading column and composer move
+together on wide windows. Clicking the activity preview reveals the full
+turn in place. Reduce Motion keeps these transitions instantaneous.
 
 The [expanded sidebar](../docs/desktop/workbench/sidebar.png),
 [search palette](../docs/desktop/workbench/search.png) and

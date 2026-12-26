@@ -141,3 +141,9 @@ Serveur release de `c1591e9` (sources inchangées à `0230bf7`), deux clients. [
 [Vrai moteur Metal](http-metal.jsonl) de `a788215`, LFM3 v2 5 bpw sans brouillon, limite de 32 jetons, batterie. 60/60 réussites réparties à égalité entre OpenAI, Anthropic et Ollama, 30/30 réponses appariées correspondant entre flux et réponse complète. Médiane 424,60 ms et p95 885,54 ms incluant la file. Déconnexion après un delta suivie d’une réponse en 118,86 ms. À chaque relevé, dix descripteurs serveur et huit pour le moteur, empreinte du pont entre 2 328 201 400 et 2 330 970 296 octets. Aucun enfant après arrêt. Série courte de 22,36 s. Le test d’endurance reste distinct.
 
 Quatre tests unitaires, mypy, Ruff et actionlint réussis. Quatre contrats de planification soumis à CrossHair. Ajout du banc sans poids à la CI sur le paquet signé.
+
+## N14 — Reprise locale d’une mise à jour et relance différée
+
+Sur le code de `ea5b36a`, deux cas reproduits. Une archive .part déjà complète repartait en téléchargement et l’autorisation de quitter pouvait être donnée pendant une génération d’image. Le bureau compare taille, type de fichier, nombre de liens et empreinte avant de publier une archive locale complète. Il garde le partiel si le renommage échoue et diffère la relance pour sept autres travaux actifs.
+
+`blood check app` et deux exécutions de `blood test app/updater_tests.blood --guard` dans le bureau, 10/10 à chaque passage. Deux tests ciblés réussis sous ASan et UBSan. Contrôle du worker avec paquet jetable signé et ouverture simulée, réussite, retour arrière, fichier corrompu et taille incorrecte. Aucun paquet installé chez l’utilisateur.

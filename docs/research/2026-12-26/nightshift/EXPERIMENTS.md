@@ -557,3 +557,11 @@ Sur le texte, le chargement varie de +0,49 % et +1,66 %, le premier texte de +1,
 **Correction.** Raccourcis des pièces jointes, des données, de l’activité et des images corrigés. Le lanceur, la recherche, les pièces jointes et l’activité gèrent localement Échap et une deuxième frappe du même raccourci. Affichage reçoit aussi Échap. Les raccourcis de la fenêtre derrière le panneau restent neutralisés.
 
 **Vérification.** Deux tests rouges avant le correctif. 22/22 tests de raccourcis, recherche et conversation avec garde, 7/7 raccourcis et recherche en release. Évènements macOS synthétiques sur l’arbre de vues, largeurs de 820 et 1 140 points, champ sélectionné et brouillon conservé. Typage figé et aucun nouveau diagnostic du lint. Ce contrôle ne simule pas un clavier physique.
+
+## N67 — Terminer l’état du Studio lors de l’arrêt d’une conversion
+
+**Reproduction.** Sur 2b969bb, demander l’arrêt ou fermer la fenêtre laissait le fichier de suivi à `running`. Même erreur reproduite séparément quand le processus quitte sans résultat. La tâche d’export n’était plus active et une conversion ultérieure utilisait un nouveau dossier.
+
+**Correction.** Le Studio récupère une annonce de tâche déjà en attente, ferme le processus et attend sa sortie avant de marquer `interrupted` son seul enregistrement encore actif. Contrôles sur le dossier canonique, la destination et le statut. Aucune inscription des fichiers partiels, aucune modification des exports terminés, en erreur ou d’une autre tâche. L’écriture atomique reste de meilleur effort si le stockage est indisponible.
+
+**Vérification.** Typage figé 0.0.23 puis `blood test app/quantize/quantize_tests.blood --frozen` en ASan, UBSan, guard et release. Sept tests au compteur dont six actifs ici, le septième requiert un export BF16 explicite. Processus enfant réel de test et vérification `waitpid` après arrêt et fermeture. Évènement en attente, fin sans résultat, erreur explicite, état déjà final, chemin divergent, liens, sonde et publication simulée couverts sur dossier jetable.

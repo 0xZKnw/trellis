@@ -62,6 +62,11 @@ pub struct Q4Model {
     resident: u64,
     capacity: u64,
     pos: u64,
+    prefix_ids: Vec<u32>,
+    prefix_owner: str,
+    prefix_mtp: bool,
+    prefix_images: Vec<str>,
+    prefix_spans: Vec<Q4ImageSpan>,
     batch: Q4Batch,
     long: Option<QwenLong>,
     argmax: GpuArgmax,
@@ -281,7 +286,7 @@ pub fn Q4Model.load(dev: metal.Device, dir: str, capacity: u64) -> Q4Model
         .None
     }
     let argmax = GpuArgmax.new(dev)?
-    let model = Q4Model { bank: b, ops, mixer, ple, grouped, cache, resident, capacity, pos: 0, batch, long: long_scratch, argmax }
+    let model = Q4Model { bank: b, ops, mixer, ple, grouped, cache, resident, capacity, pos: 0, prefix_ids: [], prefix_owner: "", prefix_mtp: false, prefix_images: [], prefix_spans: [], batch, long: long_scratch, argmax }
     let warm_level = q4pf_warmup_level(std.sys.Env.var("TB_QWEN_LOAD_WARMUP"))
     if warm_level > 0u64 {
         let _ = try {
@@ -324,8 +329,43 @@ pub fn Q4Model.close(move m: Q4Model) needs { std.sys.Fs, metal.MetalSys } {
     m.bank.close()
 }
 
+// GDN and PLE cannot be rewound by shortening the KV cursor. Reuse only
+// the complete committed state, for a strict extension by the same owner.
+priv fn q4_reuse_prefix(cached: [u32], incoming: [u32], pos: u64, previous: str,
+    owner: str, image_mismatch: bool, mtp_aligned: bool) -> u64 {
+    if image_mismatch || !mtp_aligned || owner.is_empty() || owner != previous || pos != cached.len() {
+        return 0u64
+    }
+    kv_cache.reusable_prefix(cached, incoming)
+}
+
+// A run of image-pad tokens cannot identify an image. Require byte-exact
+// data URLs in order and the same absolute patch placement for each cached
+// image. A newly appended image may not touch the retained prefix.
+priv fn q4_image_prefix_ok(previous: [str], old_spans: [Q4ImageSpan], incoming: [str],
+    new_spans: [Q4ImageSpan], pos: u64) -> bool {
+    if previous.len() != old_spans.len() || incoming.len() != new_spans.len() || previous.len() > incoming.len() {
+        return false
+    }
+    for i in 0..previous.len() {
+        let a = old_spans[i]
+        let b = new_spans[i]
+        if previous[i] != incoming[i] || a.first != b.first || a.rows != b.rows || a.cols != b.cols
+            || a.first > pos || a.tokens() > pos - a.first { return false }
+    }
+    for j in previous.len()..new_spans.len() {
+        if new_spans[j].first < pos { return false }
+    }
+    true
+}
+
 /// Clear every recurrent cache and PLE state, then restart at position 0.
 pub fn Q4Model.reset(mut m: Q4Model) needs { std.sys.Fs, metal.MetalSys } fails { metal.Error } {
+    m.prefix_owner = ""
+    m.prefix_ids.clear()
+    m.prefix_images.clear()
+    m.prefix_spans.clear()
+    m.prefix_mtp = false
     for layer in 0..Q4MD_LAYERS {
         if q4md_gdn_layer(layer) {
             m.bank.zero("q4.l$layer.history")?

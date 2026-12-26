@@ -755,3 +755,9 @@ Blood 0.0.23, profil jetable, vérification statique, 486/486 tests du bureau so
 Sur `03c5232`, si les n dernières propositions sont correctes et qu’il reste exactement n tokens à générer, la file conservait aussi un bonus impossible à émettre. La divergence entre file et budget invalidait le cache après un tour réussi. Conserver au plus le nombre de décisions à rendre et n’évaluer le dernier token qu’au tour suivant. La même analyse de `dflash_draft_path` sert maintenant à la configuration et à la génération. Un objet ou un nombre ne peut plus passer pour un chemin absent.
 
 Blood 0.0.23, vérification statique et 36/36 tests Muse sous ASan. Le test couvre 270 couples budget/première divergence aux largeurs 1 à 15, le dernier emplacement du contexte de 1 048 576 positions, chaque budget trop court et les types d’entrée de la configuration. Les jetons publics étaient déjà bornés. Aucun gain de vitesse déduit de ces contrôles.
+
+## N95 — Rejeu unique des appels MCP
+
+Parent `c12a15a`. Le bridge renvoyait le texte brut de l’assistant pour le tour suivant alors qu’il fournissait aussi la liste structurée des appels. L’assistant émettait alors deux représentations et pouvait réintroduire un appel écarté par la politique. Le contexte de cache garde ses octets d’origine. La conversation reçoit le commentaire extrait et les seuls appels admis.
+
+Vérification statique, 5/5 tests MCP avec garde et 5/5 contrôles de rejeu sous ASan. Les gabarits Qwen4, Nano et Muse préservent la partie textuelle et l’identifiant d’appel. Deux cas Muse avec et sans commentaire contrôlent le rendu ATEM final, la conservation de l’argument accentué, l’absence de l’appel refusé et une seule enveloppe par échange.

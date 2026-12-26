@@ -76,3 +76,95 @@ test "EXL3 K=8 rates and bounded loader cap cover the real 8 bpw header and keep
     assert 2_518_073_115u64 <= WT_MODEL_MAX_BYTES
     assert WT_MODEL_MAX_BYTES < 3_000_000_000u64
 }
+
+test "converted LFM3 retains every finite BF16 source projected to F16" {
+    let source = std.bytes.Bytes.with_capacity(131072)
+    for bits in 0u32..65536u32 {
+        let half = std.f32.from_bits(bits << 16u32).to_f16()
+        if half.to_f32().is_finite() { source.push_u16_le(half.to_bits()) }
+    }
+    let restored = wt_restore_bf16(source.view_of())?
+    assert restored.len() == source.len() && source.len() > 0
+    let src = std.bytes.Reader.new(source.view_of())
+    let dst = std.bytes.Reader.new(restored.view_of())
+    while src.u16_le() is .Some(word) {
+        let .Some(out) = dst.u16_le() else { assert false; return }
+        assert std.f32.from_bits(out.to_u32() << 16u32).to_bits() == std.f16.from_bits(word).to_f32().to_bits()
+    }
+    for high in [0x7cu8, 0x7eu8, 0x3cu8] {
+        let bad = try { let _ = wt_restore_bf16([1u8, high])?; false } catch { metal.Error { .. } => true }
+        assert bad
+    }
+    let bad = try { let _ = wt_restore_bf16([0u8])?; false } catch { metal.Error { .. } => true }
+    assert bad
+}
+
+test "converted LFM3 requires complete MCG report, BF16 tied embeddings and an exact shard index" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("lfm3_mcg")?
+        defer td.close_quiet()
+        let root = td.path()
+        let original = "$root/model.safetensors"
+        let shard = "$root/$WT_CONVERTED_SHARD"
+        let index = "$root/model.safetensors.index.json"
+        let cfg = LAYOUT_FIVE_CONFIG.replace("\"quantization_config\"", "\"dtype\":\"bfloat16\",\"tie_word_embeddings\":true,\"unused\"")
+        std.sys.write_text("$root/config.json", cfg)?
+        std.sys.write_text("$root/tokenizer.json", "{}")?
+        std.sys.write_text(shard, "fixture")?
+        std.sys.write_text("$root/quantization_config.json", "{\"quant_method\":\"exl3\"}")?
+        let map = "{\"weight_map\":{\"a\":\"$WT_CONVERTED_SHARD\",\"b\":\"$WT_CONVERTED_SHARD\"}}"
+        std.sys.write_text(index, map)?
+        let missing = try { let _ = wt_source(original)?; false } catch { metal.Error { .. } => true }
+        assert missing
+        std.sys.write_text("$root/mlxl3_convert_report.json", "{\"status\":\"complete\",\"family\":\"lfm3\",\"codebook\":1,\"bits\":5,\"shards\":[\"$WT_CONVERTED_SHARD\"]}")?
+        let (path, converted) = wt_source(original)?
+        assert converted && path == shard
+        assert quantization_bits(root) == .Some(5.0)
+        wt_check_index(index, ["a", "b"])?
+        for bad in [map.replace("\"a\"", "\"c\""), map.replace(WT_CONVERTED_SHARD, "other.safetensors"), map.replace("\"b\"", "\"a\""), "{\"weight_map\":{}}"] {
+            std.sys.write_text(index, bad)?
+            let invalid = try { wt_check_index(index, ["a", "b"])?; false } catch { metal.Error { .. } => true }
+            assert invalid
+        }
+        for bad in [cfg.replace("bfloat16", "float16"), cfg.replace("true", "false"), cfg.replace("unused", "quantization_config")] {
+            std.sys.write_text("$root/config.json", bad)?
+            let invalid = try { let _ = wt_source(original)?; false } catch { metal.Error { .. } => true }
+            assert invalid
+        }
+        std.sys.write_text(original, "fixture")?
+        let (path, converted) = wt_source(original)?
+        assert !converted && path == original
+    }
+}
+
+test "converted LFM3 validates U16 tiles and requires the MCG scalar" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("lfm3_tiles")?
+        defer td.close_quiet()
+        let path = std.path.join(td.path(), WT_CONVERTED_SHARD)
+        let header = r#"{"p.mcg":{"dtype":"I32","shape":[],"data_offsets":[0,4]},"p.suh":{"dtype":"F16","shape":[16],"data_offsets":[4,36]},"p.svh":{"dtype":"F16","shape":[16],"data_offsets":[36,68]},"p.trellis":{"dtype":"U16","shape":[1,1,80],"data_offsets":[68,228]}}"#
+        for scenario in ["valid", "marker", "signed"] {
+            let bytes = std.bytes.Bytes.with_capacity(512)
+            bytes.push_u64_le(header.len())
+            if scenario == "signed" { bytes.push_str(header.replace("U16", "I16")) }
+            else { bytes.push_str(header) }
+            bytes.push_u32_le(if scenario == "marker" { 0u32 } else { 0xcbac1fedu32 })
+            for _ in 0..112 { bytes.push_u16_le(0u16) }
+            std.sys.Fs.write(path, bytes.into_vec())?
+            let reader = safetensors.Reader.open(path, 512)?
+            defer safetensors.Reader.close(move reader)
+            let matrices: Vec<exl3.Matrix> = []
+            let ids = std.Map.new<str, u64>()
+            let count = 0u64
+            let ok = try {
+                expect_quantized(mut reader, "p", 16, 16, mut matrices, mut ids, mut count, safetensors.DType.U16, false)?
+                true
+            } catch { metal.Error { .. } => false }
+            assert ok == (scenario == "valid")
+            if ok {
+                assert count == 4 && matrices.len() == 1 && matrices[0].rate2 == 10
+                assert ids.lookup_str("p") == .Some(0u64)
+            }
+        }
+    }
+}

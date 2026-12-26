@@ -1,10 +1,5 @@
-/// GPU weight loader for real LFM3-1.7B EXL3 checkpoints: the mixed-rate
-/// 5 bpw v2 checkpoint and the uniform 8 bpw checkpoint (K=8, rate2=16).
-///
-/// Tensors are copied verbatim from the Safetensors payload into shared Metal
-/// buffers (F16, BF16, I16, I32 stay in their original dtype). EXL3 matrices
-/// are exposed as `exl3.Matrix` values with the `Mcg` codebook; their packed
-/// data is the raw `.trellis` buffer returned by `Weights.get`.
+/// LFM3-1.7B EXL3 MCG checkpoints, including the official converter's
+/// single-shard layout. Packed EXL3 matrices always retain their raw bits.
 namespace lfm3
 
 const WT_HIDDEN: u64 = HIDDEN
@@ -28,6 +23,7 @@ pub struct Weights {
     buffers: Vec<metal.Buffer>,
     matrix_index: std.Map<str, u64>,
     matrices: Vec<exl3.Matrix>,
+    dense_pipe: Option<metal.Pipeline> = .None,
 }
 
 priv fn describe_shape(shape: [u64]) -> str {
@@ -102,7 +98,17 @@ priv fn expect_quantized(
     mut matrices: Vec<exl3.Matrix>,
     mut matrix_index: std.Map<str, u64>,
     mut expected_count: u64,
+    tile_dtype: safetensors.DType,
+    dense: bool,
 ) needs { std.sys.Fs } fails { metal.Error } {
+    // A dense source or a projection explicitly kept in F16 by the converter.
+    if dense || (tile_dtype == .U16 && reader.contains("$prefix.weight")) {
+        require_tensor(reader, "$prefix.weight", if dense { .BF16 } else { .F16 }, [cols, rows])?
+        matrix_index.insert(prefix.clone(), matrices.len())
+        matrices.push(exl3.Matrix.new(rows, cols, 16, .Mcg)?)
+        expected_count += 1
+        return
+    }
     // Marker scalar: I32 [] whose bits must be the EXL3 MCG magic.
     let mcg_name = "$prefix.mcg"
     require_tensor(reader, mcg_name, safetensors.DType.I32, [])?
@@ -127,12 +133,12 @@ priv fn expect_quantized(
     require_tensor(reader, svh_name, safetensors.DType.F16, [cols])?
     expected_count += 1
 
-    // Trellis tiles: I16 [rows/16, cols/16, 8 * rate2].
+    // Trellis tiles: I16 (published) or U16 (converted), [rows/16, cols/16, 8 * rate2].
     let trellis_name = "$prefix.trellis"
     let trellis_dtype = get_dtype(reader, trellis_name)?
-    if trellis_dtype != safetensors.DType.I16 {
+    if trellis_dtype != tile_dtype {
         fail metal.Error {
-            message: "$trellis_name: expected dtype I16, got ${trellis_dtype.name()}",
+            message: "$trellis_name: expected dtype ${tile_dtype.name()}, got ${trellis_dtype.name()}",
         }
     }
     if rows % 16 != 0 || cols % 16 != 0 {
@@ -165,47 +171,104 @@ priv fn expect_quantized(
     expected_count += 1
 }
 
-priv fn validate_checkpoint(mut reader: safetensors.Reader) -> (Vec<exl3.Matrix>, std.Map<str, u64>) needs { std.sys.Fs } fails { metal.Error } {
-    require_tensor(reader, "model.embed_tokens.weight", safetensors.DType.BF16, [WT_VOCAB, WT_HIDDEN])?
-    require_tensor(reader, "model.embedding_norm.weight", safetensors.DType.BF16, [WT_HIDDEN])?
-    require_tensor(reader, "lm_head.weight", safetensors.DType.F16, [WT_VOCAB, WT_HIDDEN])?
-    let expected_count = 3u64
+const WT_CONVERTED_SHARD: str = "model-00001-of-00001.safetensors"
+
+/// Never follow a filename from the index. The official converter produces
+/// one fixed shard, with no separate head when word embeddings are tied.
+priv fn wt_source(requested: str) -> (str, bool) needs { std.sys.Fs } fails { metal.Error } {
+    let dir = std.path.parent(requested) ?? "."
+    let name = std.path.file_name(requested) ?? ""
+    if name != WT_CONVERTED_SHARD {
+        if name != "model.safetensors" || (std.sys.Fs.exists(requested) ?? true) {
+            return (requested.clone(), false)
+        }
+    }
+    let cfg = read_checkpoint_config(dir)?
+    // The converter keeps the original unquantized config. Only the EXL3
+    // sidecar and the completed MCG report can establish its bit width.
+    if cfg.get_view("quantization_config") is .Some(_) || quantization_bits(dir) is .None {
+        fail metal.Error { message: "expected model.safetensors or a complete single-shard LFM3 EXL3 MCG conversion" }
+    }
+    validate_config(cfg, 1u64)?
+    wt_check_tied(cfg)?
+    (std.path.join(dir, WT_CONVERTED_SHARD), true)
+}
+
+fn wt_check_tied(cfg: std.json.Value) fails { metal.Error } {
+    config_text(cfg, "dtype", "bfloat16")?
+    if cfg.get_view("tie_word_embeddings") is .Some(v) && v.as_bool() == .Some(true) { return }
+    fail metal.Error { message: "converted LFM3 checkpoint requires tie_word_embeddings=true" }
+}
+
+priv fn wt_check_index(index_path: str, names: [str]) needs { std.sys.Fs } fails { metal.Error } {
+    let (entries, name_index, shards) = ns_load_index(index_path)?
+    if shards.len() != 1 || shards[0].name != WT_CONVERTED_SHARD || entries.len() != names.len() {
+        fail metal.Error { message: "LFM3 shard does not match model.safetensors.index.json" }
+    }
+    for name in names {
+        if !name_index.contains_str(name) {
+            fail metal.Error { message: "tensor missing from LFM3 shard index: $name" }
+        }
+    }
+}
+
+priv fn validate_checkpoint(mut reader: safetensors.Reader, path: str, converted: bool) -> (Vec<exl3.Matrix>, std.Map<str, u64>) needs { std.sys.Fs } fails { metal.Error } {
+    validate_layout(mut reader, path, converted, false)?
+}
+
+fn validate_layout(mut reader: safetensors.Reader, path: str, converted: bool, dense: bool) -> (Vec<exl3.Matrix>, std.Map<str, u64>) needs { std.sys.Fs } fails { metal.Error } {
+    let plain_dtype = if converted { safetensors.DType.F16 } else { safetensors.DType.BF16 }
+    let tile_dtype = if converted { safetensors.DType.U16 } else { safetensors.DType.I16 }
+    require_tensor(reader, "model.embed_tokens.weight", plain_dtype, [WT_VOCAB, WT_HIDDEN])?
+    require_tensor(reader, "model.embedding_norm.weight", plain_dtype, [WT_HIDDEN])?
+    let expected_count = 2u64
+    if converted {
+        let dir = std.path.parent(path) ?? "."
+        let names = reader.names()
+        wt_check_index(std.path.join(dir, "model.safetensors.index.json"), names.view_of())?
+    } else if !dense {
+        require_tensor(reader, "lm_head.weight", safetensors.DType.F16, [WT_VOCAB, WT_HIDDEN])?
+        expected_count += 1
+    }
     let matrices: Vec<exl3.Matrix> = Vec.with_capacity(142)
     let matrix_index: std.Map<str, u64> = std.Map.with_capacity(160)
 
     for layer in 0..WT_NUM_LAYERS {
         let base = "model.layers.${layer}"
-        require_tensor(reader, "${base}.operator_norm.weight", safetensors.DType.BF16, [WT_HIDDEN])?
-        require_tensor(reader, "${base}.post_operator_norm.weight", safetensors.DType.BF16, [WT_HIDDEN])?
-        require_tensor(reader, "${base}.ffn_norm.weight", safetensors.DType.BF16, [WT_HIDDEN])?
-        require_tensor(reader, "${base}.post_ffn_norm.weight", safetensors.DType.BF16, [WT_HIDDEN])?
+        require_tensor(reader, "${base}.operator_norm.weight", plain_dtype, [WT_HIDDEN])?
+        require_tensor(reader, "${base}.post_operator_norm.weight", plain_dtype, [WT_HIDDEN])?
+        require_tensor(reader, "${base}.ffn_norm.weight", plain_dtype, [WT_HIDDEN])?
+        require_tensor(reader, "${base}.post_ffn_norm.weight", plain_dtype, [WT_HIDDEN])?
         expected_count += 4
 
         if is_conv_layer(layer) {
             // Conv/operator layers: 0 and all odd layers.
-            require_tensor(reader, "${base}.conv.conv.weight", safetensors.DType.BF16, [WT_HIDDEN, 1, WT_CONV_WIDTH])?
+            require_tensor(reader, "${base}.conv.conv.weight", plain_dtype, [WT_HIDDEN, 1, WT_CONV_WIDTH])?
             expected_count += 1
-            expect_quantized(mut reader, "${base}.conv.in_proj", WT_HIDDEN, WT_CONV_IN, mut matrices, mut matrix_index, mut expected_count)?
-            expect_quantized(mut reader, "${base}.conv.out_proj", WT_HIDDEN, WT_HIDDEN, mut matrices, mut matrix_index, mut expected_count)?
-            expect_quantized(mut reader, "${base}.feed_forward.w1", WT_HIDDEN, WT_FFN_DIM, mut matrices, mut matrix_index, mut expected_count)?
-            expect_quantized(mut reader, "${base}.feed_forward.w2", WT_FFN_DIM, WT_HIDDEN, mut matrices, mut matrix_index, mut expected_count)?
-            expect_quantized(mut reader, "${base}.feed_forward.w3", WT_HIDDEN, WT_FFN_DIM, mut matrices, mut matrix_index, mut expected_count)?
+            expect_quantized(mut reader, "${base}.conv.in_proj", WT_HIDDEN, WT_CONV_IN, mut matrices, mut matrix_index, mut expected_count, tile_dtype, dense)?
+            expect_quantized(mut reader, "${base}.conv.out_proj", WT_HIDDEN, WT_HIDDEN, mut matrices, mut matrix_index, mut expected_count, tile_dtype, dense)?
+            expect_quantized(mut reader, "${base}.feed_forward.w1", WT_HIDDEN, WT_FFN_DIM, mut matrices, mut matrix_index, mut expected_count, tile_dtype, dense)?
+            expect_quantized(mut reader, "${base}.feed_forward.w2", WT_FFN_DIM, WT_HIDDEN, mut matrices, mut matrix_index, mut expected_count, tile_dtype, dense)?
+            expect_quantized(mut reader, "${base}.feed_forward.w3", WT_HIDDEN, WT_FFN_DIM, mut matrices, mut matrix_index, mut expected_count, tile_dtype, dense)?
         } else {
             // Attention layers: even layers 2..22.
-            require_tensor(reader, "${base}.self_attn.k_norm.weight", safetensors.DType.BF16, [WT_ATTN_HEAD_DIM])?
-            require_tensor(reader, "${base}.self_attn.q_norm.weight", safetensors.DType.BF16, [WT_ATTN_HEAD_DIM])?
-            require_tensor(reader, "${base}.self_attn.gate_proj.weight", safetensors.DType.F16, [WT_GATE_ROWS, WT_HIDDEN])?
+            require_tensor(reader, "${base}.self_attn.k_norm.weight", plain_dtype, [WT_ATTN_HEAD_DIM])?
+            require_tensor(reader, "${base}.self_attn.q_norm.weight", plain_dtype, [WT_ATTN_HEAD_DIM])?
+            require_tensor(reader, "${base}.self_attn.gate_proj.weight", if dense { .BF16 } else { .F16 }, [WT_GATE_ROWS, WT_HIDDEN])?
             expected_count += 3
-            expect_quantized(mut reader, "${base}.self_attn.q_proj", WT_HIDDEN, WT_HIDDEN, mut matrices, mut matrix_index, mut expected_count)?
-            expect_quantized(mut reader, "${base}.self_attn.k_proj", WT_HIDDEN, WT_ATTN_KV, mut matrices, mut matrix_index, mut expected_count)?
-            expect_quantized(mut reader, "${base}.self_attn.v_proj", WT_HIDDEN, WT_ATTN_KV, mut matrices, mut matrix_index, mut expected_count)?
-            expect_quantized(mut reader, "${base}.self_attn.o_proj", WT_HIDDEN, WT_HIDDEN, mut matrices, mut matrix_index, mut expected_count)?
-            expect_quantized(mut reader, "${base}.feed_forward.w1", WT_HIDDEN, WT_FFN_DIM, mut matrices, mut matrix_index, mut expected_count)?
-            expect_quantized(mut reader, "${base}.feed_forward.w2", WT_FFN_DIM, WT_HIDDEN, mut matrices, mut matrix_index, mut expected_count)?
-            expect_quantized(mut reader, "${base}.feed_forward.w3", WT_HIDDEN, WT_FFN_DIM, mut matrices, mut matrix_index, mut expected_count)?
+            expect_quantized(mut reader, "${base}.self_attn.q_proj", WT_HIDDEN, WT_HIDDEN, mut matrices, mut matrix_index, mut expected_count, tile_dtype, dense)?
+            expect_quantized(mut reader, "${base}.self_attn.k_proj", WT_HIDDEN, WT_ATTN_KV, mut matrices, mut matrix_index, mut expected_count, tile_dtype, dense)?
+            expect_quantized(mut reader, "${base}.self_attn.v_proj", WT_HIDDEN, WT_ATTN_KV, mut matrices, mut matrix_index, mut expected_count, tile_dtype, dense)?
+            expect_quantized(mut reader, "${base}.self_attn.o_proj", WT_HIDDEN, WT_HIDDEN, mut matrices, mut matrix_index, mut expected_count, tile_dtype, dense)?
+            expect_quantized(mut reader, "${base}.feed_forward.w1", WT_HIDDEN, WT_FFN_DIM, mut matrices, mut matrix_index, mut expected_count, tile_dtype, dense)?
+            expect_quantized(mut reader, "${base}.feed_forward.w2", WT_FFN_DIM, WT_HIDDEN, mut matrices, mut matrix_index, mut expected_count, tile_dtype, dense)?
+            expect_quantized(mut reader, "${base}.feed_forward.w3", WT_HIDDEN, WT_FFN_DIM, mut matrices, mut matrix_index, mut expected_count, tile_dtype, dense)?
         }
     }
 
+    if converted && expected_count == 2 + 4 * LAYERS + CONV_LAYERS + 3 * ATTENTION_LAYERS + matrices.len() {
+        fail metal.Error { message: "conversion contains no EXL3 projection" }
+    }
     if reader.len() != expected_count {
         fail metal.Error {
             message: "checkpoint tensor count mismatch: expected $expected_count, got ${reader.len()}",
@@ -220,10 +283,28 @@ priv fn close_buffers(move buffers: Vec<metal.Buffer>) needs { metal.MetalSys } 
     }
 }
 
-/// Load and validate the full LFM3-1.7B EXL3 checkpoint (5 bpw v2 or 8 bpw) onto `dev`.
+/// The converter stores BF16 source values as F16. Restore their numeric
+/// values in the BF16 representation expected by the embedding, norm and
+/// convolution kernels. Reject non-finite or lossy conversions.
+priv fn wt_restore_bf16(data: [u8]) -> std.bytes.Bytes fails { metal.Error } {
+    if data.len() % 2 != 0 { fail metal.Error { message: "unaligned F16 weight data" } }
+    let out = std.bytes.Bytes.with_capacity(data.len())
+    let rd = std.bytes.Reader.new(data)
+    while rd.u16_le() is .Some(word) {
+        let x = std.f16.from_bits(word).to_f32()
+        let bits = x.to_bits()
+        if !x.is_finite() || (bits & 65535u32) != 0u32 {
+            fail metal.Error { message: "converted LFM3 F16 weight is not a finite BF16 value" }
+        }
+        out.push_u16_le((bits >> 16u32).to_u16())
+    }
+    out
+}
+
+/// Load and validate the full LFM3-1.7B EXL3 checkpoint onto `dev`.
 ///
 /// The host file is opened and validated through a bounded `safetensors.Reader`
-/// (2.2 GB cap) without staging the tensor payload in host memory. The complete
+/// (2.7 GB cap) without staging the tensor payload in host memory. The complete
 /// header, layout and checkpoint schema are validated before any GPU buffer is
 /// allocated, then each tensor is copied directly into its shared buffer with
 /// `Buffer.write` in bounded chunks of at most `safetensors.READ_CHUNK_BYTES`
@@ -231,17 +312,24 @@ priv fn close_buffers(move buffers: Vec<metal.Buffer>) needs { metal.MetalSys } 
 /// error, every buffer already created is closed before the `metal.Error` is
 /// returned; the reader is closed on every exit path.
 pub fn Weights.load(dev: metal.Device, model_path: str) -> Weights needs { metal.MetalSys, std.sys.Fs } fails { metal.Error } {
+    Weights.load_mode(dev, model_path, 0)?
+}
+
+fn Weights.load_mode(dev: metal.Device, model_path: str, capture_rows: u64) -> Weights needs { metal.MetalSys, std.sys.Fs } fails { metal.Error } {
+    let dense = capture_rows > 0
+    if capture_rows > QC_MAX_ROWS { fail metal.Error { message: "too many calibration rows" } }
+    let (path, converted) = if dense { (model_path.clone(), false) } else { wt_source(model_path)? }
     let reader = try {
-        safetensors.Reader.open(model_path, WT_MODEL_MAX_BYTES)?
+        safetensors.Reader.open(path, if dense || converted { QC_SOURCE_MAX } else { WT_MODEL_MAX_BYTES })?
     } catch {
         safetensors.Error { message } => fail metal.Error { message: "safetensors: $message" },
     }
     defer safetensors.Reader.close(move reader)
-    let (matrices, matrix_index) = validate_checkpoint(mut reader)?
+    let (matrices, matrix_index) = validate_layout(mut reader, path, converted, dense)?
     let names = reader.names()
-    let buffers: Vec<metal.Buffer> = Vec.with_capacity(names.len())
-    let name_index: std.Map<str, u64> = std.Map.with_capacity(names.len())
-    let next = 0u64
+    let buffers: Vec<metal.Buffer> = Vec.with_capacity(names.len() + 1)
+    let name_index: std.Map<str, u64> = std.Map.with_capacity(names.len() + 1)
+    let dense_pipe: Option<metal.Pipeline> = .None
     try {
         for name in move names {
             let byte_len = try {
@@ -251,6 +339,12 @@ pub fn Weights.load(dev: metal.Device, model_path: str) -> Weights needs { metal
             }
             buffers.push(dev.new_buffer(byte_len)?)
             let slot = buffers.len() - 1
+            let tied = (dense || converted) && name == "model.embed_tokens.weight"
+            let restore = converted && name.ends_with(".weight") && !name.ends_with(".self_attn.gate_proj.weight")
+            if tied {
+                buffers.push(dev.new_buffer(byte_len)?)
+                name_index.insert("lm_head.weight", slot + 1)
+            }
             let at = 0u64
             while at < byte_len {
                 let chunk = try {
@@ -261,14 +355,34 @@ pub fn Weights.load(dev: metal.Device, model_path: str) -> Weights needs { metal
                 if chunk.len() == 0 {
                     fail metal.Error { message: "$name: truncated tensor data" }
                 }
-                buffers[slot].write(at, chunk)?
+                if dense && (tied || name.ends_with(".self_attn.gate_proj.weight")) {
+                    let half = qc_half(chunk)?
+                    if tied { buffers[slot + 1].write(at, half.view_of())? }
+                    else { buffers[slot].write(at, half.view_of())?; at += chunk.len(); continue }
+                } else if tied { buffers[slot + 1].write(at, chunk)? }
+                if restore {
+                    let bf16 = wt_restore_bf16(chunk)?
+                    buffers[slot].write(at, bf16.view_of())?
+                } else {
+                    buffers[slot].write(at, chunk)?
+                }
                 at += chunk.len()
             }
-            name_index.insert(name, next)
-            next += 1
+            if name.ends_with(".weight") {
+                let key = name[0..name.len() - 7]
+                if matrix_index.lookup_str(key) is .Some(i) {
+                    if dense_pipe is .None { dense_pipe = .Some(qc_pipeline(dev)?) }
+                    if dense {
+                        name_index.insert("$key.capture", buffers.len())
+                        buffers.push(dev.new_buffer(capture_rows * matrices[i].rows * 2)?)
+                    }
+                }
+            }
+            name_index.insert(name, slot)
         }
     } catch {
         metal.Error { message } => {
+            if move dense_pipe is .Some(pipe) { pipe.close() }
             close_buffers(move buffers)
             fail metal.Error { message }
         }
@@ -278,11 +392,13 @@ pub fn Weights.load(dev: metal.Device, model_path: str) -> Weights needs { metal
         buffers,
         matrix_index,
         matrices,
+        dense_pipe,
     }
 }
 
 /// Close every GPU buffer owned by this checkpoint.
 pub fn Weights.close(move w: Weights) needs { metal.MetalSys } {
+    if move w.dense_pipe is .Some(pipe) { pipe.close() }
     close_buffers(move w.buffers)
 }
 
@@ -290,8 +406,8 @@ pub fn Weights.close(move w: Weights) needs { metal.MetalSys } {
 /// `model.layers.0.operator_norm.weight`.
 ///
 /// The returned `metal.Buffer` is a handle to the same `MTLBuffer` owned by
-/// `Weights`; callers must not close it. All tensor dtypes stay as stored in
-/// the checkpoint (F16, BF16, I16, I32).
+/// `Weights`; callers must not close it. Converted checkpoints expose the same kernel
+/// dtypes and F16 output head as the published checkpoints.
 pub fn Weights.get(w: Weights, name: str) -> metal.Buffer fails { metal.Error } {
     match w.name_index.lookup_str(name) {
         .Some(i) => w.buffers[i].clone(),

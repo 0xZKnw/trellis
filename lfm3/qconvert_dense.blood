@@ -1,0 +1,118 @@
+/// BF16 source projections for calibration. The rest of the forward pass,
+/// including convolution state, attention and the tied head, stays in Model.
+namespace lfm3
+
+const QC_SOURCE_MAX: u64 = 3_500_000_000
+const QC_MAX_ROWS: u64 = 8192
+
+priv const QC_DENSE_MSL: str = """
+#include <metal_stdlib>
+using namespace metal;
+kernel void qc_dense(device const ushort *w [[buffer(0)]],
+                     device const float *x [[buffer(1)]],
+                     device float *y [[buffer(2)]],
+                     device half *trace [[buffer(3)]],
+                     constant uint4 &p [[buffer(4)]],
+                     uint2 group [[threadgroup_position_in_grid]],
+                     uint lane [[thread_index_in_simdgroup]],
+                     uint simd [[simdgroup_index_in_threadgroup]]) {
+    uint out = group.x * 8 + simd;
+    uint start = group.y * 4;
+    float4 sum = 0;
+    for (uint j = lane; j < p.x; j += 32) {
+        float a = as_type<float>(uint(w[out * p.x + j]) << 16);
+        for (uint r = 0; r < 4 && start + r < p.z; ++r) {
+            uint at = (start + r) * p.x + j;
+            float b = x[at];
+            if (out == 0 && p.w) trace[at] = half(b);
+            sum[r] = fma(a, b, sum[r]);
+        }
+    }
+    sum = simd_sum(sum);
+    if (lane == 0)
+        for (uint r = 0; r < 4 && start + r < p.z; ++r)
+            y[(start + r) * p.y + out] = sum[r];
+}
+"""
+
+fn qc_pipeline(dev: metal.Device) -> metal.Pipeline needs { metal.MetalSys } fails { metal.Error } {
+    let lib = dev.new_library(QC_DENSE_MSL)?
+    defer lib.close()
+    let func = lib.new_function("qc_dense")?
+    defer func.close()
+    dev.new_pipeline(func)?
+}
+
+fn qc_project(pipe: metal.Pipeline, enc: metal.Encoder, w: Exl3Weight, x: metal.Buffer,
+    y: metal.Buffer, batch: u64, capture: Option<u64>) needs { metal.MetalSys } fails { metal.Error } {
+    let rows = w.matrix.rows
+    let cols = w.matrix.cols
+    if batch == 0 || batch > PREFILL_CHUNK || cols % 8 != 0 || w.trellis.length() != rows * cols * 2
+        || x.length() < batch * rows * 4 || y.length() < batch * cols * 4 {
+        fail metal.Error { message: "invalid dense projection" }
+    }
+    let offset = capture ?? 0u64
+    if capture.is_some() && (offset > QC_MAX_ROWS || w.suh.length() < (offset + batch) * rows * 2) {
+        fail metal.Error { message: "calibration capture would exceed buffer" }
+    }
+    enc.set_pipeline(pipe)?
+    enc.set_buffer(0, w.trellis, 0)?
+    enc.set_buffer(1, x, 0)?
+    enc.set_buffer(2, y, 0)?
+    enc.set_buffer(3, w.suh, offset * rows * 2)?
+    let params: [u32; 4] = [rows.to_u32(), cols.to_u32(), batch.to_u32(), if capture.is_some() { 1u32 } else { 0u32 }]
+    enc.set_u32s(4, params)?
+    enc.dispatch(cols / 8, (batch + 3) / 4, 1, 256, 1, 1)?
+    enc.memory_barrier(.Buffers)?
+}
+
+fn qc_half(data: [u8]) -> std.bytes.Bytes fails { metal.Error } {
+    if data.len() % 2 != 0 { fail metal.Error { message: "unaligned BF16 weight data" } }
+    let out = std.bytes.Bytes.with_capacity(data.len())
+    let rd = std.bytes.Reader.new(data)
+    while rd.u16_le() is .Some(word) {
+        let v = std.f32.from_bits(word.to_u32() << 16u32)
+        let h = v.to_f16()
+        if !h.to_f32().is_finite() {
+            fail metal.Error { message: "plain BF16 weight is outside the finite F16 range" }
+        }
+        out.push_u16_le(h.to_bits())
+    }
+    out
+}
+
+fn qc_unpack(buf: metal.Buffer, bf16: bool) -> Vec<f32> needs { metal.MetalSys } fails { metal.Error } {
+    let n = buf.length() / 2
+    let words = std.Vec.filled<u16>(n, 0u16)
+    buf.read_u16(0, mut words.slice_mut(0, n))?
+    let out: Vec<f32> = Vec.with_capacity(n)
+    for word in words {
+        let v = if bf16 { std.f32.from_bits(word.to_u32() << 16u32) } else { std.f16.from_bits(word).to_f32() }
+        if !v.is_finite() { fail metal.Error { message: "non-finite weight or calibration activation" } }
+        out.push(v)
+    }
+    out
+}
+
+fn qc_capture(mut model: Model, tokens: [u32], rows: u64, sequence: u64)
+    needs { metal.MetalSys } fails { metal.Error } {
+    if tokens.len() == 0 || rows == 0 || rows > QC_MAX_ROWS || sequence == 0 || sequence > model.capacity {
+        fail metal.Error { message: "invalid calibration corpus or dimensions" }
+    }
+    let at = 0u64
+    while at < rows {
+        model.valid = false
+        let _ = model.prepare([])?
+        let stop = if at + sequence < rows { at + sequence } else { rows }
+        while at < stop {
+            let count = if stop - at < PREFILL_CHUNK { stop - at } else { PREFILL_CHUNK }
+            let ids: Vec<u32> = Vec.with_capacity(count)
+            for i in 0..count { ids.push(tokens[(at + i) % tokens.len()]) }
+            model.capture = .Some(at)
+            let _ = model.forward(ids.view_of(), .Hidden)?
+            at += count
+        }
+    }
+    model.capture = .None
+    model.valid = false
+}

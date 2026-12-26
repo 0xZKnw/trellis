@@ -224,7 +224,7 @@ def tree_rss_bytes(root_pid: int):
         return None
     if result.returncode != 0:
         return None
-    children = {}
+    children: dict[int, list[int]] = {}
     rss = {}
     for line in result.stdout.splitlines():
         parts = line.split()
@@ -677,8 +677,16 @@ def main(argv=None):
             raise CheckError(f"Rust binary not found or not executable: {rust_bin}")
         if not model_dir.is_dir():
             raise CheckError(f"model directory not found: {model_dir}")
-        if not (model_dir / "model.safetensors").is_file():
-            raise CheckError(f"model.safetensors not found in {model_dir}")
+        converted = (
+            "model-00001-of-00001.safetensors",
+            "model.safetensors.index.json",
+            "mlxl3_convert_report.json",
+            "quantization_config.json",
+        )
+        if not (model_dir / "model.safetensors").is_file() and not all(
+            (model_dir / name).is_file() for name in converted
+        ):
+            raise CheckError(f"missing LFM3 weights or incomplete Studio conversion in {model_dir}")
         if not args.reference_only and (not blood_bin.is_file() or not os.access(blood_bin, os.X_OK)):
             raise CheckError(
                 f"Blood binary not found or not executable: {blood_bin} "

@@ -53,6 +53,7 @@ priv struct Exl3Weight {
     trellis: metal.Buffer,
     suh: metal.Buffer,
     svh: metal.Buffer,
+    dense: Option<metal.Pipeline> = .None,
 }
 
 /// The TensorOps kernels decode MCG rates K=4..8, including the uniform
@@ -72,7 +73,12 @@ priv fn Exl3Weight.project(
     tmp_in: metal.Buffer,
     tmp_out: metal.Buffer,
     batch: u64,
+    capture: Option<u64>,
 ) needs { metal.MetalSys } fails { metal.Error } {
+    if w.dense is .Some(pipe) {
+        qc_project(pipe, enc, w, input, output, batch, capture)?
+        return
+    }
     if batch == 1u64 && w.matrix.cols >= 6144u64
         && exl3.Matrix.project_fused_supported(w.matrix) {
         match mpp {
@@ -181,6 +187,11 @@ priv fn close_state_buffers(move buffers: Vec<metal.Buffer>) needs { metal.Metal
 
 priv fn load_exl3(w: Weights, prefix: str) -> Exl3Weight needs { metal.MetalSys } fails { metal.Error } {
     let matrix = w.matrix(prefix)?
+    if w.name_index.contains_str("$prefix.weight") {
+        let data = w.get("$prefix.weight")?
+        let capture = if w.name_index.contains_str("$prefix.capture") { w.get("$prefix.capture")? } else { data.clone() }
+        return Exl3Weight { matrix, trellis: data.clone(), suh: capture, svh: data, dense: w.dense_pipe.clone() }
+    }
     let packed = w.get("$prefix.trellis")?
     let suh = w.get("$prefix.suh")?
     let svh = w.get("$prefix.svh")?
@@ -327,6 +338,7 @@ pub enum MppMode {
 
 pub struct Model {
     weights: Weights,
+    capture: Option<u64> = .None,
     bundle: WeightBundle,
     kernels: exl3.Kernels,
     mpp: Option<exl3.Mpp>,
@@ -377,6 +389,12 @@ pub fn Model.load_with_options(
     capacity: u64,
     mpp_mode: MppMode,
 ) -> Model needs { metal.MetalSys, std.sys.Fs } fails { metal.Error } {
+    Model.load_mode(dev, model_path, capacity, mpp_mode, 0)?
+}
+
+fn Model.load_mode(
+    dev: metal.Device, model_path: str, capacity: u64, mpp_mode: MppMode, capture_rows: u64,
+) -> Model needs { metal.MetalSys, std.sys.Fs } fails { metal.Error } {
     let with_mpp = match mpp_mode { .Full => true, .Exl3Only => false, .Off => false }
     let with_exl3_mpp = match mpp_mode { .Off => false, .Exl3Only => true, .Full => true }
     if capacity == 0 || capacity > MAX_CAPACITY {
@@ -384,7 +402,7 @@ pub fn Model.load_with_options(
     }
 
     check_config(model_path, capacity)?
-    let weights = Weights.load(dev, model_path)?
+    let weights = Weights.load_mode(dev, model_path, capture_rows)?
     errdefer weights.close()
     let bundle = load_bundle(weights)?
 
@@ -538,17 +556,17 @@ priv fn encode_rows(m: Model, enc: metal.Encoder, tokens: [u32]) needs { metal.M
         if is_conv_layer(layer) {
             let cs = conv_slot(layer)
             // input: normed -> output: conv_proj (conv.in_proj)
-            m.bundle.conv[cs].in_proj.project(m.kernels, m.mpp, enc, m.normed, m.conv_proj, m.tmp_in, m.tmp_out, batch)?
+            m.bundle.conv[cs].in_proj.project(m.kernels, m.mpp, enc, m.normed, m.conv_proj, m.tmp_in, m.tmp_out, batch, m.capture)?
             m.ops.conv_batch(enc, m.conv_proj, m.bundle.conv[cs].filter,
                 m.state.conv_states[cs], m.op_out, m.pos, batch)?
             // input: conv output -> output: branch (conv.out_proj)
-            m.bundle.conv[cs].out_proj.project(m.kernels, m.mpp, enc, m.op_out, m.branch, m.tmp_in, m.tmp_out, batch)?
+            m.bundle.conv[cs].out_proj.project(m.kernels, m.mpp, enc, m.op_out, m.branch, m.tmp_in, m.tmp_out, batch, m.capture)?
         } else {
             let aslot = attention_slot(layer)
             // input: normed -> outputs: q, k, v
-            m.bundle.attention[aslot].q.project(m.kernels, m.mpp, enc, m.normed, m.q, m.tmp_in, m.tmp_out, batch)?
-            m.bundle.attention[aslot].k.project(m.kernels, m.mpp, enc, m.normed, m.k, m.tmp_in, m.tmp_out, batch)?
-            m.bundle.attention[aslot].v.project(m.kernels, m.mpp, enc, m.normed, m.v, m.tmp_in, m.tmp_out, batch)?
+            m.bundle.attention[aslot].q.project(m.kernels, m.mpp, enc, m.normed, m.q, m.tmp_in, m.tmp_out, batch, m.capture)?
+            m.bundle.attention[aslot].k.project(m.kernels, m.mpp, enc, m.normed, m.k, m.tmp_in, m.tmp_out, batch, m.capture)?
+            m.bundle.attention[aslot].v.project(m.kernels, m.mpp, enc, m.normed, m.v, m.tmp_in, m.tmp_out, batch, m.capture)?
             let sliding_layer = layer % 4 == 0
             if batch == 1 {
                 for row in 0..batch {
@@ -581,7 +599,7 @@ priv fn encode_rows(m: Model, enc: metal.Encoder, tokens: [u32]) needs { metal.M
                 )?
             }
             // input: gated attention -> output: branch (o_proj)
-            m.bundle.attention[aslot].o.project(m.kernels, m.mpp, enc, m.op_out, m.branch, m.tmp_in, m.tmp_out, batch)?
+            m.bundle.attention[aslot].o.project(m.kernels, m.mpp, enc, m.op_out, m.branch, m.tmp_in, m.tmp_out, batch, m.capture)?
         }
 
         m.ops.residual_norm_batch(
@@ -594,11 +612,11 @@ priv fn encode_rows(m: Model, enc: metal.Encoder, tokens: [u32]) needs { metal.M
             batch,
         )?
         // input: normed -> outputs: ff_gate, ff_up
-        m.bundle.common[layer].w1.project(m.kernels, m.mpp, enc, m.normed, m.ff_gate, m.tmp_in, m.tmp_out, batch)?
-        m.bundle.common[layer].w3.project(m.kernels, m.mpp, enc, m.normed, m.ff_up, m.tmp_in, m.tmp_out, batch)?
+        m.bundle.common[layer].w1.project(m.kernels, m.mpp, enc, m.normed, m.ff_gate, m.tmp_in, m.tmp_out, batch, m.capture)?
+        m.bundle.common[layer].w3.project(m.kernels, m.mpp, enc, m.normed, m.ff_up, m.tmp_in, m.tmp_out, batch, m.capture)?
         m.ops.swiglu_batch(enc, m.ff_gate, m.ff_up, m.ff_act, batch)?
         // input: swiglu activation -> output: branch (down projection)
-        m.bundle.common[layer].w2.project(m.kernels, m.mpp, enc, m.ff_act, m.branch, m.tmp_in, m.tmp_out, batch)?
+        m.bundle.common[layer].w2.project(m.kernels, m.mpp, enc, m.ff_act, m.branch, m.tmp_in, m.tmp_out, batch, m.capture)?
         if layer + 1 < LAYERS {
             m.ops.residual_norm_batch(
                 enc,

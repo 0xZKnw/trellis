@@ -7,9 +7,9 @@ the same pull request. Pushes to `main` keep separate results.
 | Job | What it checks |
 | --- | --- |
 | Workflows and scripts | actionlint, ShellCheck and Python syntax |
-| Desktop and server | Pinned API sources, frozen workspaces, guarded Blood suites, targeted ASan and UBSan, Python fixtures and native macOS integrations |
+| Desktop and server | Pinned API sources, frozen workspaces, guarded Blood suites, ASan and UBSan for imports, updates, transport and tool recovery, Python fixtures and native macOS integrations |
 | Engine | Release tests, Metal encoder lifetimes on the host, diagnostic build and Qwen4 allocation failures |
-| Bounded checks | CBMC 6.11.0 checks every registered harness, including image byte limits and Muse DFlash2 token budgets. Each coverage goal must be reachable. |
+| Bounded checks | CBMC 6.11.0 checks every registered harness, including resuming batches of up to eight tool calls, image byte limits and Muse DFlash2 token budgets. Each coverage goal must be reachable. |
 | Python contracts | CrossHair checks 27 contracts. Z3 checks the ranking function and binary64 comparison laws. See [formal checks and limits](../../tools/proofs/README.md). |
 | Signed application | Bundle and resource audit, read-only DMG mount, executable comparison, both CLIs, local HTTP, update, relaunch and rollback |
 

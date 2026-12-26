@@ -16,6 +16,7 @@ ROOT = HERE.parents[1]
 # Minimum assertion count per CBMC invocation and minimum coverage goals per
 # witness pass, in script order. Reducing a bound needs a reviewed change here.
 BOUNDS = {
+    "agent_batch": ((25,), (32,)),
     "dflash_projection": ((12,), (5,)),
     "embed_attention": ((46,), (3,)),
     "embed_gemm": ((31, 32), (3, 4)),
@@ -51,6 +52,11 @@ CONTRACTS = {
 
 def bounded_counts(name: str, log: str) -> tuple[int, int]:
     checks, goals = BOUNDS[name]
+    if (
+        name == "agent_batch"
+        and log.splitlines().count("resume mutation rejected") != 1
+    ):
+        raise ValueError("agent_batch: missing or duplicate resume mutation verdict")
     rows = re.findall(r"^\*\* (\d+) of (\d+) (failed|covered)\b", log, re.MULTILINE)
     verified = [int(n) for failures, n, k in rows if k == "failed" and failures == "0"]
     covered = [int(n) for reached, n, k in rows if k == "covered" and reached == n]

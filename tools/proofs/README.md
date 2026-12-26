@@ -20,10 +20,11 @@ for each invocation and required witnesses for each coverage pass. It checks
 the inventory against every `verify_*.sh` and enables optional CBMC modes.
 Each run must reach **all** its cover goals. A witness shows that an input is
 reachable. It does not replace an assertion. Deliberately faulty variants in
-the Muse harness must fail as expected.
+the Muse and desktop batch harnesses must fail as expected.
 
 | Harnesses | What is checked |
 | --- | --- |
+| [Desktop tool batch](verify_agent_batch.sh) | One ordered visit per call with valid approval, matching result counts across Bash suspensions and rejection of stale or inconsistent resumes. |
 | [Chat and vision](verify_vision.sh) | Extracted Blood guards for the queued line, newline, 8,000,000-byte text and 16 MiB vision limits, plus one step of the 8-picture, 8 MiB cumulative check under its induction invariant. |
 | [Native conversion](verify_qconvert_codec.sh) | C slice adapter with BLAS/LAPACK contracts and address expressions for the seven codec variants. |
 | [LFM3](verify_dflash_projection.sh), [embeddings](verify_embed_gemm.sh), [attention](verify_embed_attention.sh), [image](verify_qimg_attention.sh) | Projection, tile, head and vector offsets under the shapes in each harness. |
@@ -31,6 +32,21 @@ the Muse harness must fail as expected.
 | [Muse DFlash2 votes](verify_muse_votes.sh) | Extract the proposal count, matching loop and truncation rule from Blood. Check row bounds, the first mismatching vote and the exact output budget. |
 | [Mul1](verify_mul1.sh) | Four rates and six column counts in separate CBMC passes. |
 | Qwen4 | [Argmax](verify_qwen_argmax.sh), [MTP verification](verify_qwen_bt4.sh), [tail](verify_qwen_tail.sh), [ID bounds](verify_qwen_bounds.sh), [Hadamard](verify_qwen_hc.sh) and [projection](verify_qwen_projection.sh). |
+
+The desktop batch check extracts the preflight, approval, iteration and
+shell resume decisions from Blood. For 1–8 parsed calls it checks the entry
+and poll guards with arbitrary 64-bit cursors and result counts. It then
+unrolls the batch with bound 9, including synchronous errors, spawn failures,
+timeouts and completed commands. Every visited index must be next in order
+and contribute exactly one result. A mutation that saves the current index
+must fail the resume assertion. Witnesses include a suspension at every index
+and an error at every synchronous call for each batch length.
+
+Progress assumes stable approval, supported calls and eventual shell
+completion. A pending poll leaves the saved prefix intact. The model treats
+parsing, history capacity, policy, identity checks and I/O as predicates.
+It excludes tool internals, external effects, other dispatch paths, storage,
+and retries across different model responses.
 
 The Muse vote check allows arbitrary 32-bit token IDs, 64-bit widths and
 remaining budgets, and any position up to a context limit of 1,048,576.

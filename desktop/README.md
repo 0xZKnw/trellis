@@ -30,10 +30,21 @@ The [compact view](../docs/desktop/workbench/thinking.png) shows the
 last three lines, including any tool calls in that part of the turn.
 Click it to [expand the whole turn](../docs/desktop/workbench/thinking-open.png).
 The final reply stays below it. Reopening a saved turn never runs its tools again.
-If a model puts a command in the name of an empty XML function call,
-the agent asks it to correct the format once. It never runs the malformed
-name as a command. A second invalid attempt stops the turn and leaves
-completed tool results available.
+A failed operation stays on its own row. For example, a binary read is
+labelled **Binary file** and the agent can read the next source file.
+Each tool returns a success or a diagnostic to the model in call order.
+The app validates the batch and project grants before running it. Stopping
+a task or revoking a permission takes precedence over recovery.
+Under context pressure older exchanges are removed as groups. The latest
+call and a result per operation remain together. If those cannot fit,
+the desktop reports the limit before sending another request.
+If a tool request hits the model's output limit, the entire batch is
+discarded before execution. The agent can ask for one fresh response per
+step after a cut request or an empty reply following tool use. An unknown
+tool, a command used as a function name or invalid shell parameters can
+trigger one correction per turn. The app never runs the malformed batch,
+replays a saved result or raises the configured tool limit. A second failed
+attempt leaves completed results available for review.
 
 The right sidebar contains generation controls and measurements from the
 last completed reply in that chat. It docks on wide windows and floats over
@@ -264,7 +275,7 @@ entry point and shared state live in `package.blood`, `main.blood` and
   cut. A request that still exceeds the budget after fitting is refused before
   sending with a readable context error. Composer and attachment limits start
   at 64 KiB and grow with the negotiated context up to 1 MiB. The default tools
-  (`read`, `list`, `search`) run in the selected folder. The menu offers **Agent**
+  (`read`, `list`, `search`, `grep`, `find`, `ls`) run in the selected folder. The menu offers **Agent**
   and the one-shot **Plan · next message without tools** (stored on that user
   turn as `Turn.plan`, re-read from Rune `trellisPlan`, kept when editing or
   retrying, and offering no tools for that turn only; an interrupted Plan can
@@ -370,6 +381,9 @@ For a real desktop round trip, run `blood test app/engine/agent_live_tests.blood
 `TB_REASONING_MODEL` and `TB_REASONING_ENGINE` set to absolute local
 paths. Set `TB_REASONING_DRAFT` to test a matching assistant. The test
 asks a question in French and reads a file from a disposable project.
+Set `TB_AGENT_RECOVERY=1` to ask the same model for three ordered reads.
+The middle one targets a synthetic binary. The test checks the diagnosis,
+both references and the delivery day, and rejects leaking the binary marker.
 It skips model execution when the model path is unset.
 
 Real snapshots **use the GPU**, even without a visible window. The fixture

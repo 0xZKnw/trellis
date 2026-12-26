@@ -95,3 +95,14 @@ python3 -B tools/check_acceleration.py --engine "$ENGINE" "$QWEN" "$CYBER"
 ```
 
 Pour isoler le test sur un espace de compilation préparé par `build_lfm3.stage_workspace`, employer `blood test lfm3 -k 'Qwen MTP full logits' --release --timeout 220 --show-output` avec les mêmes variables. C’est le mode utilisé pour la qualification des scores.
+
+## Coût du vérificateur Qwen4
+
+Les données N00 à N06 ont été relevées sur secteur. Pour N10, utiliser trois bras dans une même série, tous sur batterie avec économie d’énergie désactivée. L’option `--power-source` vaut `AC` par défaut. Ne pas agréger plusieurs sources d’alimentation. `OLD` et `NEW` sont les moteurs empaquetés de `41377d7` et `a788215`.
+
+```sh
+python3 -B tools/bench_trellis.py --model "$QWEN" --context-length 2048 \
+  --variant prev 1 "$OLD" --variant exact 1 "$NEW" --variant ar 0 "$NEW" \
+  --power-source Battery --case count:0:64:0 --case code:0:64:0 \
+  --pairs 3 --output "$OUT/qwen-order-cost.jsonl"
+```

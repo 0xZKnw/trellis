@@ -359,6 +359,11 @@ def request(case: Case, arm: Arm, family: str, seed: int, rid: str) -> dict[str,
     return b
 
 
+def check_power(state: dict[str, Any], expected: str) -> None:
+    if state["source"] != expected or state["lowpowermode"] != 0:
+        raise qb.ContaminationError(f"requires {expected} and normal power")
+
+
 def block(cfg: argparse.Namespace, arm: Arm, pair: int, pos: int, f: Any) -> None:
     with tempfile.TemporaryDirectory(prefix="tb-bench-") as work:
         argv, env = launch(cfg, arm, Path(work))
@@ -371,8 +376,7 @@ def block(cfg: argparse.Namespace, arm: Arm, pair: int, pos: int, f: Any) -> Non
         else:
             raise qb.ContaminationError("busy host")
         power = probes.power()
-        if power["source"] != "AC" or power["lowpowermode"] != 0:
-            raise qb.ContaminationError("requires AC and normal power")
+        check_power(power, cfg.power_source)
         gpu = probes.gpu()
         start = time.monotonic()
         proc = Meter(argv, env, arm.label, cfg.context_length)
@@ -389,6 +393,8 @@ def block(cfg: argparse.Namespace, arm: Arm, pair: int, pos: int, f: Any) -> Non
                 "order": pos,
                 "context": cfg.context_length,
                 "seed": cfg.seed,
+                "power_source": power["source"],
+                "battery_start": power["battery_percent"],
                 "gpu_before": gpu["utilization_percent"],
                 "metal_before_mib": gpu["in_use_mib"],
                 "load_ms": round(1000 * load, 3),
@@ -410,8 +416,12 @@ def block(cfg: argparse.Namespace, arm: Arm, pair: int, pos: int, f: Any) -> Non
                 rid = f"b-{i}"
                 b = request(case, arm, cfg.family, cfg.seed, rid)
                 row = proc.turn(b, cfg.timeout)
+                # Sample outside the timed interval, before publishing a row.
+                after = probes.power()
+                check_power(after, cfg.power_source)
                 out = {
                     **common,
+                    "battery_after": after["battery_percent"],
                     "phase": phase,
                     "case": case.name,
                     "pad": case.pad,
@@ -455,9 +465,6 @@ def block(cfg: argparse.Namespace, arm: Arm, pair: int, pos: int, f: Any) -> Non
             raise
         finally:
             proc.close()
-        power_after = probes.power()
-        if power_after["source"] != "AC" or power_after["lowpowermode"] != 0:
-            raise qb.ContaminationError("power state changed")
 
 
 def main() -> None:
@@ -476,6 +483,7 @@ def main() -> None:
     )
     p.add_argument("--context-length", type=int, default=2048)
     p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--power-source", choices=("AC", "Battery"), default="AC")
     p.add_argument("--pairs", type=int, default=1)
     p.add_argument("--repeat", type=int, default=1)
     p.add_argument("--cold", action="store_true")

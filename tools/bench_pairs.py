@@ -65,6 +65,7 @@ def paired(a: Row, b: Row) -> tuple[bool, bool]:
         )
     )
     comparable &= a["cached"] == 0 and a["evaluated"] == a["in"]
+    comparable &= a.get("power_source") == b.get("power_source")
     exact = all(
         bool(a[k]) and a[k] == b[k] for k in ("token_hash", "answer_sha", "stream_sha")
     )
@@ -75,6 +76,13 @@ def paired(a: Row, b: Row) -> tuple[bool, bool]:
 
 
 def summarize(rows: list[Row], a: str, b: str, phase: str = "warm") -> list[Row]:
+    sources = {
+        r.get("power_source")
+        for r in rows
+        if r["phase"] == phase and r["label"] in (a, b)
+    }
+    if len(sources) > 1:
+        raise ValueError("cannot pool power sources or mix unknown and labelled runs")
     groups: dict[tuple[Any, ...], dict[str, dict[tuple[int, int], Row]]] = defaultdict(
         lambda: {a: {}, b: {}}
     )

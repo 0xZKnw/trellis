@@ -39,6 +39,26 @@ def measured(which, i, ms):
 
 
 class Benchmark(unittest.TestCase):
+    def test_require_stable_power_across_arms_and_pairs(self):
+        state = {"source": "Battery", "lowpowermode": 0}
+        bt.check_power(state, "Battery")
+        with self.assertRaises(bt.qb.ContaminationError):
+            bt.check_power(state, "AC")
+        with self.assertRaises(bt.qb.ContaminationError):
+            bt.check_power({**state, "lowpowermode": 1}, "Battery")
+        rows = [measured(arm, i, 8) for i in [0, 1] for arm in ["a", "b"]]
+        for row in rows:
+            row["power_source"] = "Battery"
+        self.assertEqual(bp.summarize(rows, "a", "b")[0]["identical"], 2)
+        del rows[-1]["power_source"]
+        self.assertFalse(bp.paired(rows[2], rows[3])[0])
+        with self.assertRaises(ValueError):
+            bp.summarize(rows, "a", "b")
+        for row in rows[2:]:
+            row["power_source"] = "AC"
+        with self.assertRaises(ValueError):
+            bp.summarize(rows, "a", "b")
+
     def test_orders_balance_and_keep_inputs_separate(self):
         arms = [bt.Arm("ar", 0, Path("engine")), bt.Arm("df", 3, Path("engine"))]
         self.assertEqual(

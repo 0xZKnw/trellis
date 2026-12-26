@@ -735,3 +735,9 @@ Sur l’intégration courante, `blood check lfm3` puis 325/325 tests sous garde,
 ## N91 — Sélection de la famille et de la largeur dans trellis-server
 
 Après `d3b6719`, le serveur lit le type du modèle depuis un config.json ordinaire borné à 1 Mio. Il accepte jusqu’à 1 048 576 positions pour Muse, préserve la borne antérieure hors Muse, et transmet une largeur explicite ou la valeur de famille avec un assistant. MTP et DFlash restent exclusifs. Le moteur valide les poids et choisit le mode effectif par requête. Validation sous Blood 0.0.23 dans un profil temporaire, `blood check --frozen` et 84/84 tests serveur avec garde, dont les cas de contexte au plafond, dépassement et configuration absente. La matrice sur les modèles teste le bridge directement. Les tests du serveur avec trafic HTTP sont distincts.
+
+## N92 — Muse dans l’application et dans la commande de gestion des assistants
+
+Parent `796b3e7`. Le catalogue, la configuration, le stockage et le transport distinguent les assistants Muse et LFM3. Le Hub utilise la révision `0bf84e090e902fe40e99c3c269f50bad18e38456` de l’assistant Muse. La sélection gloutonne est proposée à l’utilisateur, sans changer ses pénalités ni sa température en arrière-plan. Largeur maximale de 15. Le modèle chargé, les paramètres d’échantillonnage et les statistiques de réponse restent distincts. Lancement du serveur avec les paramètres de sa propre requête.
+
+Contrôles dans un profil vierge, Blood 0.0.23. Vérification statique, dix tests Muse sous ASan, 69 contrôles du moteur du bureau et 77 du shell sous garde. Deux requêtes réelles dans une discussion par le transport du bureau avec la cible et l’assistant locaux, température 0, pénalité de répétition 1, contexte de 4 096 et budget de 256. Les deux réponses visibles non vides et les compteurs d’activité spéculative sont vérifiés. Le budget originel de 20 était consommé avant la réponse visible. Aucun téléchargement de cible ni changement du profil courant.

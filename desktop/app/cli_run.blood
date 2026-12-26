@@ -1,0 +1,110 @@
+namespace trellis
+
+/// All CLI turns share one resident bridge, isolated from the user's saved tasks.
+fn cli_run_event(mut t: Transport, wait_for: str) -> Result<std.json.Value, str> needs { std.os.Libc, std.sys.ProcSys, std.sys.Clock } {
+    loop {
+        if transport_poll(mut t) is .Some(line) {
+            let evt = try { std.json.Value.parse(line)? } catch { std.json.Bad { .. } => return .Err("invalid bridge event") }
+            let kind = wire_text(evt, "type")
+            if kind == "error" { return .Err(wire_text(evt, "message")) }
+            if kind == wait_for { return .Ok(evt) }
+        } else {
+            if !t.running { return .Err(if t.error.is_empty() { "bridge exited" } else { t.error.clone() }) }
+            std.time.sleep(std.time.millis(5))
+        }
+    }
+}
+
+fn cli_run(args: [str], engine: str) -> u8 needs { std.sys.Host, std.os.Libc, std.sys.ProcSys } {
+    if args.len() < 2 { return cli_error("run MODEL [-p PROMPT] [--image PATH] [--max-tokens N]") }
+    let prompt: Option<str> = .None
+    let limit = 128u64
+    let context = 0u64
+    let images: Vec<std.json.Value> = []
+    let i = 2u64
+    while i < args.len() {
+        let key = args[i]
+        if i + 1 >= args.len() { return cli_error("missing value for $key") }
+        let value = args[i + 1]
+        if key == "-p" || key == "--prompt" {
+            if prompt.is_some() || value.trim().is_empty() { return cli_error("expected one non-empty prompt") }
+            prompt = .Some(value.clone())
+        } else if key == "--max-tokens" || key == "--generate" || key == "-n" {
+            limit = stg_parse_u64(value) ?? 0u64
+            if limit == 0 || limit > 262144 { return cli_error("invalid token limit") }
+        } else if key == "--context-length" {
+            let .Some(n) = stg_parse_u64(value) else { return cli_error("invalid context length") }
+            context = n
+        } else if key == "--image" {
+            if images.len() >= 8 { return cli_error("too many images") }
+            let path = try { std.sys.Fs.resolve(value)? } catch { std.sys.IoError { .. } => return cli_error("image not found") }
+            if attach_image_mime(path).is_empty() { return cli_error("expected PNG, JPEG or WebP") }
+            let s = App {}
+            attach_file(mut s, path)
+            if s.draft_images.len() != 1 { return cli_error(s.error) }
+            images.push(wire_str(s.draft_images[0].data_url))
+        } else { return cli_error("unknown run option $key") }
+        i += 2
+    }
+    if !images.is_empty() && prompt.is_none() { return cli_error("--image requires --prompt") }
+    // Resolve in the CLI process. The child deliberately inherits only the
+    // minimal transport environment, without overrides or credentials.
+    let model = args[1].clone()
+    if registry_valid_name(model) {
+        let (home, custom) = registry_home_values()
+        let scan = registry_scan(registry_path(home, custom))
+        if !scan.valid { return cli_error(scan.error) }
+        for item in scan.entries {
+            if item.name == model { model = item.path.clone(); break }
+        }
+        let external = std.sys.Env.var("TRELLIS_BLOOD_MODEL") ?? ""
+        if !external.is_empty() && registry_folder_name(external) == model { model = external }
+    }
+    let t = Transport {}
+    if !transport_open(mut t, engine, model, "", context) { return cli_error(t.error) }
+    defer transport_close(mut t)
+    let ready = match cli_run_event(mut t, "ready") {
+        .Err(reason) => return cli_error(reason),
+        .Ok(evt) => evt,
+    }
+    if !images.is_empty() && !(ready.get_view("images_supported") is .Some(v) && v.as_bool() == .Some(true)) {
+        return cli_error("this model does not accept images")
+    }
+    let history: Vec<std.json.Value> = []
+    let reader = std.io.StdinLineReader.new(std.io.Options { max_line_bytes: 1048576u64, buffer_bytes: 8192u64 })
+    loop {
+        let body = if prompt is .Some(text) { text.clone() }
+        else {
+            let line = try { reader.next_line()? } catch {
+                std.io.TooLong { .. } => return cli_error("input too long"),
+                std.Malformed { .. } => return cli_error("expected UTF-8"),
+                std.sys.IoError { .. } => return cli_error("cannot read stdin"),
+            }
+            let .Some(text) = line else { break }
+            if text == "/exit" || text == "/quit" { break }
+            if text.trim().is_empty() { continue }
+            if text == "/clear" { history.clear(); continue }
+            text
+        }
+        history.push(wire_message("user", body))
+        let req = std.json.object()
+        req.push("type", wire_str("generate"))
+        req.push("request_id", wire_str("cli-${history.len()}"))
+        req.push("conversation_id", wire_str("cli"))
+        req.push("reuse_prompt_cache", .Bool { value: true })
+        req.push("messages", list_value(history))
+        req.push("max_tokens", std.json.Value.from_u64(limit))
+        req.push("temperature", std.json.Value.from_f64(0.0))
+        if !images.is_empty() { req.push("images", list_value(images)) }
+        if !transport_send(mut t, std.json.encode<std.json.Value>(req.finish())) { return cli_error(t.error) }
+        let evt = match cli_run_event(mut t, "complete") {
+            .Err(reason) => return cli_error(reason),
+            .Ok(result) => result,
+        }
+        let answer = wire_text(evt, "assistant_context")
+        try { std.sys.Stdio.write_out(std.bytes.of_str("$answer\n").view_of())? } catch { std.sys.IoError { .. } => return 1u8 }
+        if prompt.is_some() { break }
+        history.push(wire_message("assistant", answer))
+    }
+    0u8
+}

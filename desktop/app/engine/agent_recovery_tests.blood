@@ -1,0 +1,228 @@
+namespace trellis
+
+// Wire-level recovery: the bridge must receive exactly one result per item
+// and the next request must have a fresh id. The file is never executed.
+priv const RECOVERY_WIRE: str = r#"#!/bin/sh
+set -eu
+answer() {
+    printf '{"type":"delta","request_id":"turn-%s","text":"%s"}\n' "$1" "$2"
+    printf '{"type":"complete","request_id":"turn-%s","assistant_context":"%s","stats":{"generated_tokens":8}}\n' "$1" "$2"
+}
+echo '{"type":"ready","bridge_protocol":1,"backend":"metal","mlx_enabled":false}'
+IFS= read -r line
+case "$line" in *'"request_id":"turn-1"'*) ;; *) exit 20;; esac
+answer 1 '<tool_call><function=read><parameter=path>build/results.txt</parameter></function></tool_call><tool_call><function=read><parameter=path>build/probe</parameter></function></tool_call><tool_call><function=read><parameter=path>Makefile</parameter></function></tool_call>'
+IFS= read -r line
+case "$line" in *'NEVER-EMIT'*) exit 21;; esac
+case "$line" in *'"request_id":"turn-2"'*'REF-A93'*'Error (read)'*'binary'*'REF-B07'*) ;; *) exit 22;; esac
+answer 1 'stale'
+answer 2 '<tool_call><function=read><parameter=path>missing.txt</parameter></function></tool_call>'
+IFS= read -r line
+case "$line" in *'"request_id":"turn-3"'*'REF-A93'*'Error (read)'*'REF-B07'*'Error (read)'*) ;; *) exit 23;; esac
+answer 3 'Résultat REF-A93 et cible REF-B07.'
+while IFS= read -r line; do exit 24; done
+"#
+
+test "Agent recovery: the bridge sees a failed binary read between two successes and continues after a second failed call" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("agent-recovery")?
+        defer td.close_quiet()
+        let root = std.path.resolve(td.path())?
+        let exe = "$root/bridge"
+        std.sys.write_text(exe, RECOVERY_WIRE)?
+        let chmod = std.sys.command("/bin/chmod")
+        chmod.args = ["700", exe.clone()]
+        chmod.timeout_ns = 2_000_000_000u64
+        let _ = std.sys.Process.run(chmod)?
+        let _ = std.sys.Fs.make_dir_all("$root/build")?
+        std.sys.write_text("$root/build/results.txt", "REF-A93")?
+        std.sys.write_text("$root/Makefile", "REF-B07")?
+        std.sys.write_text("$root/build/probe", "MACH\0NEVER-EMIT")?
+        let s = App { engine_path: exe, store_path: "$root/workspace.json", prefs: Prefs { model: "/local" }, draft: "Explique ce projet" }
+        let t = Transport {}
+        defer transport_close(mut t)
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut s, mut t, .Set { key: "project", value: root.clone() }, mut cmds)
+        update(mut s, mut t, .Send, mut cmds)
+        fixture_drain(mut s, mut t)
+        assert s.error.is_empty() && s.serial == 3u64 && !s.busy && !s.stopping
+        let turn = s.tasks[0].turns[1]
+        assert turn.content == "Résultat REF-A93 et cible REF-B07." && !turn.interrupted
+        assert turn.tools.len() == 4u64
+        assert turn.tools[0].status == "done" && turn.tools[1].status == "error"
+        assert turn.tools[1].issue == "binary" && turn.tools[3].issue == "missing"
+        assert turn.tools[2].status == "done" && turn.tools[3].status == "error"
+        assert !s.transcript.contains("NEVER-EMIT") && att_msgs(s.transcript).len() == 6u64
+        save_store(mut s)
+        let back = App { store_path: s.store_path.clone() }
+        load_store(mut back)
+        assert !back.busy && !back.readonly && back.pending_call.is_empty()
+        assert back.tasks[0].transcript == s.transcript
+        assert std.json.encode<Turn>(back.tasks[0].turns[1]) == std.json.encode<Turn>(turn)
+    }
+}
+
+test "Agent recovery: a command before a failed read is never replayed and the next read still runs" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("agent-recovery-shell")?
+        defer td.close_quiet()
+        let root = std.path.resolve(td.path())?
+        let first = att_call("bash", [("command", "printf X >> attempts.txt")])
+        let second = att_call("read", [("path", "absent.txt")])
+        let third = att_call("read", [("path", "attempts.txt")])
+        let s = tool_fixture(root, "$first\n$second\n$third")
+        let t = Transport {}
+        defer agent_bash_kill(mut s.bash_proc)
+        handle_complete(mut s)
+        approve_call(mut s, mut t)
+        let deadline = std.perf.now_ns() + 3_000_000_000u64
+        while s.bash_proc.active && std.perf.now_ns() < deadline { driver_pump_bash(mut s, mut t) }
+        assert !s.bash_proc.active && s.busy && s.error.is_empty() && s.pending_call.is_empty()
+        assert s.tool_round == 1u64 && s.request_id != "one"
+        let messages = att_msgs(s.transcript)
+        assert messages.len() == 4u64 && messages[2].1.contains("Error (read)")
+        assert messages[3].1.contains("1| X")
+        approve_call(mut s, mut t)
+        driver_pump_bash(mut s, mut t)
+        assert std.sys.Fs.read_text("$root/attempts.txt")? == "X"
+        finish_turn(mut s, "")
+        save_store(mut s)
+        let back = App { store_path: s.store_path.clone() }
+        load_store(mut back)
+        assert !back.readonly && back.tasks[0].transcript == s.transcript && !back.busy
+        assert std.sys.Fs.read_text("$root/attempts.txt")? == "X"
+    }
+}
+
+test "Agent recovery: invalid transcripts cannot trigger side effects" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("agent-bad-history")?
+        defer td.close_quiet()
+        let root = std.path.resolve(td.path())?
+        let s = tool_fixture(root, att_call("write", [("path", "never.txt"), ("content", "never")]))
+        assert agent_set_allowed_tool(mut s, "write", true)
+        assert agent_transcript_decode(r#"[{"role":"assistant","content":"ok"},{"role":"system","content":"bogus"},{"role":"tool","content":"bad"}]"#).is_none()
+        s.transcript = "broken"
+        let t = Transport {}
+        handle_complete(mut s)
+        assert s.busy && !s.pending_call.is_empty()
+        approve_call(mut s, mut t)
+        assert !std.sys.Fs.exists("$root/never.txt")?
+        assert !s.busy && !s.error.is_empty() && s.pending_call.is_empty()
+    }
+}
+
+test "Agent recovery: an edit rejected against an existing file leaves it intact and returns control to the model" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("agent-edit-recovery")?
+        defer td.close_quiet()
+        let root = std.path.resolve(td.path())?
+        std.sys.write_text("$root/protected.txt", "keep me")?
+        let write = att_call("write", [("path", "protected.txt"), ("content", "changes without expected hash")])
+        let outside = att_call("read", [("path", "../outside")])
+        let read = att_call("read", [("path", "protected.txt")])
+        let s = tool_fixture(root, "$write\n$outside\n$read")
+        assert agent_set_allowed_tool(mut s, "write", true)
+        let t = Transport {}
+        handle_complete(mut s)
+        approve_call(mut s, mut t)
+        assert s.busy && s.error.is_empty() && s.tool_round == 1u64 && s.pending_call.is_empty()
+        assert std.sys.Fs.read_text("$root/protected.txt")? == "keep me"
+        let msgs = att_msgs(s.transcript)
+        assert msgs.len() == 4u64 && msgs[1].1.starts_with("Error (write)") && msgs[2].1.starts_with("Error (read)")
+        assert msgs[3].1.contains("keep me") && !msgs[2].1.contains(root)
+        let tools = s.tasks[0].turns[1].tools
+        assert tools.len() == 3u64 && tools[0].issue == "edit" && tools[1].issue == "path" && tools[2].status == "done"
+    }
+}
+
+test "Agent recovery: nonzero exit is one failed command with useful output, not a failed turn" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("agent-exit")?
+        defer td.close_quiet()
+        let root = std.path.resolve(td.path())?
+        let s = tool_fixture(root, att_call("bash", [("command", "printf diagnostic >&2; exit 7")]))
+        let t = Transport {}
+        defer agent_bash_kill(mut s.bash_proc)
+        handle_complete(mut s)
+        approve_call(mut s, mut t)
+        let deadline = std.perf.now_ns() + 3_000_000_000u64
+        while s.bash_proc.active && std.perf.now_ns() < deadline { driver_pump_bash(mut s, mut t) }
+        assert !s.bash_proc.active && s.busy && s.error.is_empty() && s.pending_call.is_empty()
+        let msgs = att_msgs(s.transcript)
+        assert msgs.len() == 2u64 && msgs[1].1.starts_with("Error (bash)") && msgs[1].1.contains("diagnostic")
+        assert s.tasks[0].turns[1].tools[0].issue == "exit"
+    }
+}
+
+test "Agent recovery: repeat guard compares ordered operations, every result and error state" {
+    let a = att_call("read", [("path", "a")])
+    let b = att_call("read", [("path", "b")])
+    let .Some(calls) = agent_parse_answer("Je regarde.\n$a\n$b") else { assert false; return }
+    let .Some(same) = agent_parse_answer("Autre texte.\n$a\n$b") else { assert false; return }
+    let .Some(reversed) = agent_parse_answer("$b\n$a") else { assert false; return }
+    let out: Vec<AgentToolOutcome> = [
+        AgentToolOutcome { text: "A", is_error: false },
+        AgentToolOutcome { text: "B", is_error: false },
+    ]
+    let hash = driver_batch_fingerprint(calls, out)
+    assert driver_batch_fingerprint(same, out) == hash
+    assert driver_batch_fingerprint(reversed, out) != hash
+    out[0].is_error = true
+    assert driver_batch_fingerprint(calls, out) != hash
+    out[0].is_error = false
+    out[0].text = "A!"
+    assert driver_batch_fingerprint(calls, out) != hash
+}
+
+test "Agent recovery: escaped bytes and message limits evict whole old batches, never individual results" {
+    let read = att_call("read", [("path", "été")])
+    let .Some(calls) = agent_parse_answer(read) else { assert false; return }
+    let out: Vec<AgentToolOutcome> = [AgentToolOutcome { text: "not found", is_error: true }]
+    let kept = driver_tool_history("", read, calls, out, 256u64)
+    assert !kept.is_empty() && kept.len() < 1024u64
+    assert driver_tool_history("", read, calls, [], 256u64).is_empty()
+    assert driver_tool_history("", read, calls, out, 0u64).is_empty()
+    assert !driver_batch_fits(read, 0u64) && !driver_batch_fits(read, AGENT_PROTO_CALLS_MAX + 1u64)
+    assert !driver_batch_fits(std.text.repeat("\n", AGENT_PROTO_TRANSCRIPT_MAX / 2u64), 1u64)
+    let past: Vec<AgentProtoMsg> = [
+        AgentProtoMsg { role: "assistant", content: "OLD" },
+        AgentProtoMsg { role: "tool", content: "ancien" },
+        AgentProtoMsg { role: "tool", content: "autre" },
+        AgentProtoMsg { role: "assistant", content: "plus récent" },
+        AgentProtoMsg { role: "tool", content: "é\t😀\n\"" },
+    ]
+    let base = agent_transcript_encode(past).len()
+    past[1].content = std.text.repeat("\n", (AGENT_PROTO_TRANSCRIPT_MAX - base) / 2u64)
+    let big = agent_transcript_encode(past)
+    assert big.len() <= AGENT_PROTO_TRANSCRIPT_MAX && big.len() + 10u64 > AGENT_PROTO_TRANSCRIPT_MAX
+    let msgs = att_msgs(driver_tool_history(big, read, calls, out, 256u64))
+    assert msgs.len() == 4u64 && msgs[0].1 == "plus récent" && msgs[1].1 == "é\t😀\n\""
+    assert msgs[2].1 == read && msgs[3].1 == "Error (read): not found"
+    past[1].content = "small"
+    for i in 5u64..AGENT_PROTO_MESSAGES_MAX {
+        past.push(AgentProtoMsg { role: if i % 2u64 == 1u64 && i + 1u64 < AGENT_PROTO_MESSAGES_MAX { "assistant" } else { "tool" }, content: "m" })
+    }
+    let messages = att_msgs(driver_tool_history(agent_transcript_encode(past), read, calls, out, 256u64))
+    assert messages.len() == AGENT_PROTO_MESSAGES_MAX - 1u64 && messages[0].1 == "plus récent"
+    assert messages[messages.len() - 2u64].1 == read && messages[messages.len() - 1u64].1.starts_with("Error (read)")
+}
+
+test "Agent recovery: dense control characters leave enough room for every result in the latest exchange" {
+    let read = att_call("read", [("path", "src")])
+    let answer = std.text.repeat(read, AGENT_PROTO_CALLS_MAX)
+    let .Some(calls) = agent_parse_answer(answer) else { assert false; return }
+    let out: Vec<AgentToolOutcome> = []
+    let controls = std.text.repeat("\u{0001}", 30000u64)
+    for i in 0..AGENT_PROTO_CALLS_MAX {
+        out.push(AgentToolOutcome { text: "item-$i $controls END-$i", is_error: true })
+    }
+    let encoded = driver_tool_history("", answer, calls, out, AGENT_OUTPUT_TOKENS_MAX)
+    assert encoded.len() <= AGENT_PROTO_TRANSCRIPT_MAX
+    let messages = att_msgs(encoded)
+    assert messages.len() == AGENT_PROTO_CALLS_MAX + 1u64 && messages[0].1 == answer
+    for i in 0..AGENT_PROTO_CALLS_MAX {
+        let text = messages[i + 1u64].1
+        assert text.starts_with("Error (read): item-$i") && text.ends_with("END-$i")
+    }
+}

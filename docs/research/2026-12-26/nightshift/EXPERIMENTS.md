@@ -793,3 +793,9 @@ Sur `f866f69`, l’essai court précédent avec `--requests 1 --seconds 0.75` la
 Révision `6ede8c2`. Deux défaillances reproduites avant le correctif. Au démarrage, le bureau forçait le cache Hugging Face du dossier personnel. Même une fois l’image découverte, le processus Qwen Image ne recevait plus le chemin des poids auxiliaires. Réutilisation de la résolution du stockage et transmission des seuls chemins nécessaires à la commande image. SVG reçoit le chemin explicite de son modèle.
 
 `blood check`, 47/47 tests ciblés sous ASan et UBSan, 489/489 tests du bureau sous garde. 16 combinaisons de priorités, tilde et espaces, détection de deux instantanés synthétiques et contrôle de l’environnement du processus avec des valeurs factices. Aucun nouveau diagnostic de lint. Ces contrôles CPU vérifient le chargement des chemins et le lancement du processus, sans mesurer la génération sur GPU.
+
+## N101 — Vérification d’un serveur fraîchement cloné
+
+Sur `43ba161`, après `blood pkg fetch`, `make -C server check` échouait sans magasin de travail ou sans tête acceptée. Blood 0.0.23 exige une première synchronisation avant `check --frozen`. La cible charge maintenant le paquet courant par `blood load .` avant la vérification figée. La CI appelle cette cible sur un nouveau checkout et vérifie ensuite le verrou.
+
+Reproduction à froid dans une archive Git et un magasin temporaire. Deux passages de la cible après correction, verrou octet par octet identique et 101/101 tests du workspace serveur avec verdicts non mis en cache et magasin figé. Une erreur de syntaxe ajoutée à la copie temporaire de `app/main.blood` a été refusée lors du chargement. Aucune modification du binaire de production.

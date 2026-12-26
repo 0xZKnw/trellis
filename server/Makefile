@@ -5,6 +5,7 @@ UPSTREAM_LLM_API ?= ../../blood-llm-api/llm_api
 .PHONY: check lint test test-frozen verify-vendor sync-vendor build build-release clean
 
 check:
+	$(BLOOD) load .
 	$(BLOOD) check --frozen
 
 lint:

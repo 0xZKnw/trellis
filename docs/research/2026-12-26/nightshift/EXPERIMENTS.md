@@ -339,3 +339,9 @@ Les différences en largeur 3 sont faibles et non uniformes. Le temps total du c
 Sur le bureau de `1d7d48c`, quand un modèle disparaissait, son contexte de 16 384 restait actif sur le modèle de repli configuré pour 4 096. Échec reproduit au redémarrage. L’import, le choix dans la bibliothèque, le projet et la redécouverte suivent la même logique de sauvegarde et de restauration des réglages. Un nouveau scan du même modèle préserve les modifications en cours.
 
 Cas d’absence, de retour et d’ajout manuel sous un HOME jetable, avec contexte et top-k différents. Typage du bureau, 19/19 tests ciblés du catalogue, des profils, projets et branches sous garde, 3/3 ciblés sous ASan, 4/4 sous UBSan. Le lot inclut le parcours CPU décrit ensuite. Aucun poids réel déplacé.
+
+## N41 — Reprise d’un profil du bureau après arrêt et retrait d’un modèle
+
+Le nouveau parcours `cd desktop && BLOOD_NO_VERDICT_CACHE=1 blood test app/profile_journey_tests.blood -k 'Desktop profile:' --guard` utilise un profil et deux modèles factices temporaires, deux processus enfants réels et des messages de synchronisation après `ready` et le premier fragment. Il suit une conversation, un projet et ses pièces jointes, le signal d’interruption, la sauvegarde, une relance après retrait du premier modèle puis une nouvelle tentative sur le second. La branche, le document et le brouillon sont relus du disque.
+
+Contrôles communs de N40 et test spécifique sous garde, ASan et UBSan. `blood check app` réussi. `blood lint app` remonte 1 639 avis antérieurs hors lignes modifiées. L’image factice sert à vérifier la conservation du brouillon uniquement, sans test de décodage. Aucun GPU, modèle réel, accès aux conversations de l’utilisateur ou affichage AppKit dans ce scénario.

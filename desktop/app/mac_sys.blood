@@ -257,11 +257,12 @@ priv fn mac_hf_split_repo_rev(raw: str) -> (str, str) {
     (t[0..at].trim().clone(), t[at + 1u64..].trim().clone())
 }
 
-priv fn mac_hf_write_manifest(s: App) needs { std.sys.Fs } {
-    if s.hf_dl.stage.is_empty() { return }
+priv fn mac_hf_write_manifest(s: App) -> bool needs { std.sys.Fs } {
+    if s.hf_dl.stage.is_empty() { return false }
     let o = std.json.object()
     o.push("repo", std.json.Value.Str { value: s.hf_dl.repo.clone() })
     o.push("revision", std.json.Value.Str { value: s.hf_dl.revision.clone() })
+    o.push("variant", wire_str(s.hf_dl.variant.clone()))
     o.push("index", std.json.Value.from_u64(s.hf_dl.index))
     o.push("total_bytes", std.json.Value.from_u64(s.hf_dl.total_bytes))
     let fitems = std.buf.new<std.json.Value>()
@@ -277,7 +278,7 @@ priv fn mac_hf_write_manifest(s: App) needs { std.sys.Fs } {
     o.push("files", std.json.Value.List { items: fitems })
     let txt = std.json.encode<std.json.Value>(o.finish())
     let p = "${s.hf_dl.stage}/.hf-state.json"
-    let _ = try { std.sys.Fs.write_atomic(p, std.bytes.of_str(txt).view_of())?; true } catch { std.sys.IoError { .. } => false }
+    try { std.sys.Fs.write_atomic(p, std.bytes.of_str(txt).view_of())?; true } catch { std.sys.IoError { .. } => false }
 }
 
 priv fn mac_hf_file_part_size(path: str) -> u64 needs { std.sys.Fs } {
@@ -319,17 +320,19 @@ fn mac_hf_pause(mut s: App) needs { MacSys, std.sys.Fs } {
     }
     s.hf_dl.active = false
     s.hf_dl.paused = true
-    mac_hf_write_manifest(s)
+    let _ = mac_hf_write_manifest(s)
+    s.hub.initialized = false
     s.hf_download_status = tr(s, "Téléchargement en pause (partiels conservés).", "Download paused (partial bytes kept).")
 }
 
 fn mac_hf_cancel(mut s: App) needs { MacSys, std.sys.Fs } {
     if !s.hf_dl.active && !s.hf_dl.paused { return }
     mac_hf_cleanup(mut s)
+    s.hub.initialized = false
     s.hf_download_status = tr(s, "Téléchargement annulé (partiels supprimés).", "Download cancelled (partial files removed).")
 }
 
-priv fn mac_hf_start_next_file(mut s: App) -> bool needs { MacSys, std.sys.Fs } {
+priv fn mac_hf_start_next_file(mut s: App) -> bool needs { MacSys, std.sys.Fs, std.sys.Env } {
     while s.hf_dl.index < s.hf_dl.files.len() {
         let rel = s.hf_dl.files[s.hf_dl.index].clone()
         let dst = "${s.hf_dl.stage}/$rel"
@@ -349,9 +352,17 @@ priv fn mac_hf_start_next_file(mut s: App) -> bool needs { MacSys, std.sys.Fs } 
             let _ = try { std.sys.Fs.make_dir_all(parent)?; true } catch { std.sys.IoError { .. } => false }
         }
         let offset = mac_hf_file_part_size("$dst.part")
-        let rev = if s.hf_dl.revision.is_empty() { "main".clone() } else { s.hf_dl.revision.clone() }
-        let url = "https://huggingface.co/${s.hf_dl.repo}/resolve/$rev/$rel"
-        let h = MacSys.https_start_range(url, s.hf_token, dst, MAC_HF_FILE_MAX, offset)
+        if exp_sz > 0u64 && offset >= exp_sz {
+            if offset == exp_sz && mac_hf_verify_file("$dst.part", exp_sz, exp_sha.clone()) {
+                let ready = try { std.sys.Fs.rename("$dst.part", dst.clone())?; true } catch { std.sys.IoError { .. } => false }
+                if ready { s.hf_dl.index += 1u64; continue }
+            }
+            offset = 0u64
+        }
+        let rev = s.hf_dl.revision.clone()
+        let source = s.hf_dl.sources[s.hf_dl.index].clone()
+        let url = "https://huggingface.co/${s.hf_dl.repo}/resolve/$rev/$source"
+        let h = MacSys.https_start_range(url, hub_token(s), dst, if exp_sz > 0u64 { exp_sz } else { MAC_HF_FILE_MAX }, offset)
         if h == 0u32 {
             mac_hf_pause(mut s)
             s.hf_download_status = tr(s, "Échec de démarrage sur $rel (partiels conservés).", "Failed starting download for $rel (partials kept).")
@@ -361,7 +372,8 @@ priv fn mac_hf_start_next_file(mut s: App) -> bool needs { MacSys, std.sys.Fs } 
         s.hf_dl.handle = h
         s.hf_dl.received = offset
         s.hf_dl.expected = exp_sz
-        mac_hf_write_manifest(s)
+        let _ = mac_hf_write_manifest(s)
+    s.hub.initialized = false
         s.hf_download_status = mac_hf_progress_status(s)
         return false
     }
@@ -369,66 +381,165 @@ priv fn mac_hf_start_next_file(mut s: App) -> bool needs { MacSys, std.sys.Fs } 
 }
 
 fn mac_hf_start(mut s: App, repo_raw: str) needs { MacSys, std.sys.Fs, std.sys.Env } {
-    if s.hf_dl.active { return }
-    let (repo, req_rev) = mac_hf_split_repo_rev(repo_raw)
-    if !mac_hf_repo_valid(repo) {
-        s.hf_download_status = tr(s, "Identifiant Hugging Face invalide (attendu : auteur/modèle[@révision]).", "Invalid Hugging Face repo ID (expected: owner/model[@revision]).")
+    let (repo, rev) = mac_hf_split_repo_rev(repo_raw)
+    if s.hf_dl.paused && s.hf_dl.repo == repo && (rev.is_empty() || rev == s.hf_dl.revision) {
+        let pinned = s.hf_dl.revision.clone()
+        let folder = s.hf_dl.variant.clone()
+        hub_install(mut s, repo, pinned, folder)
+    } else {
+        hub_install(mut s, repo, rev, "")
+    }
+}
+
+priv fn hub_temp_path(s: App) -> str needs { std.sys.Fs, std.sys.Env } {
+    let (managed, _, _) = storage_roots_for_app(s)
+    let parent = "$managed/.downloads"
+    let ok = try { std.sys.Fs.make_dir_all(parent.clone())?; true } catch { std.sys.IoError { .. } => false }
+    if !ok || !storage_is_dir(parent.clone()) { return "" }
+    "$parent/.query-${std.perf.now_ns()}.json"
+}
+
+priv fn hub_install(mut s: App, repo: str, rev: str, variant: str) needs { MacSys, std.sys.Fs, std.sys.Env } {
+    if s.hf_dl.active || s.readonly || s.busy || s.serving { return }
+    s.hub.installed = RegistryEntry {}
+    if !mac_hf_repo_valid(repo) || (!rev.is_empty() && !mac_hf_rev_valid(rev)) || variant.len() > 256u64 {
+        s.hf_download_status = tr(s, "Dépôt ou révision Hugging Face invalide.", "Invalid Hugging Face repository or revision.")
         return
     }
-    if !req_rev.is_empty() && !mac_hf_rev_valid(req_rev) {
-        s.hf_download_status = tr(s, "Révision Hugging Face invalide.", "Invalid Hugging Face revision.")
-        return
-    }
-    let home = std.sys.Env.var("HOME") ?? ""
-    if home.is_empty() { return }
-    let parts = repo.split("/")
-    let folder = parts[1].clone()
-    let models_root = "$home/Library/Application Support/io.mlxl3.desktop/Models"
-    let stage = "$models_root/$folder.part"
-    let target = "$models_root/$folder"
-    let exists = try { std.sys.Fs.exists(target.clone())? } catch { std.sys.IoError { .. } => false }
+    let folder = hub_download_name(repo, variant)
+    let (root, _, _) = storage_roots_for_app(s)
+    let target = "$root/$folder"
+    let exists = try { std.sys.Fs.exists(target.clone())? } catch { std.sys.IoError { .. } => true }
     if exists {
         s.hf_download_status = tr(s, "Le dossier $folder existe déjà dans Modèles.", "Folder $folder already exists in Models.")
         return
     }
-    // Resume from existing paused state with matching repo+revision if present.
-    if s.hf_dl.paused && s.hf_dl.repo == repo && (req_rev.is_empty() || s.hf_dl.revision == req_rev) && !s.hf_dl.files.is_empty() {
-        s.hf_dl.paused = false
-        s.hf_dl.active = true
-        if mac_hf_start_next_file(mut s) {
-            let _ = try { std.sys.Fs.rename(stage.clone(), target)?; true } catch { std.sys.IoError { .. } => false }
-            s.hf_dl = HfDownloadState {}
-            discover(mut s, home)
-            s.hf_download_status = tr(s, "Modèle $folder prêt.", "Model $folder ready.")
-        }
-        return
-    }
-    let _ = try { std.sys.Fs.make_dir_all(stage.clone())?; true } catch { std.sys.IoError { .. } => false }
-    let api_path = "$stage/.hf-meta.json"
-    let api_url = if req_rev.is_empty() {
-        "https://huggingface.co/api/models/$repo?blobs=true"
-    } else {
-        "https://huggingface.co/api/models/$repo/revision/$req_rev?blobs=true"
-    }
-    let h = MacSys.https_start(api_url, s.hf_token, api_path, MAC_HF_API_MAX)
+    let api_path = hub_temp_path(s)
+    let h = MacSys.https_start(hub_info_url(repo, rev), hub_token(s), api_path, MAC_HF_API_MAX)
     if h == 0u32 {
-        let _ = try { std.sys.Fs.remove_tree(stage)?; true } catch { std.sys.IoError { .. } => false }
         s.hf_download_status = tr(s, "Impossible de lancer la requête Hugging Face.", "Could not start Hugging Face request.")
         return
     }
-    s.hf_dl = HfDownloadState {
-        active: true,
-        paused: false,
-        phase: "meta",
-        handle: h,
-        repo,
-        revision: req_rev,
-        folder,
-        stage,
-        target,
-        api_path,
-    }
+    s.hf_dl = HfDownloadState { active: true, phase: "meta", handle: h, repo: repo.clone(), revision: rev.clone(), variant: variant.clone(), folder, target, api_path }
     s.hf_download_status = tr(s, "Lecture des métadonnées de ${s.hf_dl.repo}…", "Reading metadata for ${s.hf_dl.repo}…")
+}
+
+priv fn hub_resume(mut s: App, id: str) -> bool needs { MacSys, std.sys.Fs, std.sys.Env } {
+    let (managed, _, _) = storage_roots_for_app(s)
+    for job in hub_jobs(managed) {
+        if job.id == id {
+            hub_install(mut s, job.repo.clone(), job.commit.clone(), job.variant.clone())
+            return true
+        }
+    }
+    false
+}
+
+priv fn hub_stage_matches(stage: str, id: str, files: [str]) -> bool needs { std.sys.Fs } {
+    let .Some(job) = hub_read_job(stage.clone()) else { return false }
+    if job.id != id { return false }
+    let entries = try { std.sys.Fs.list(stage.clone())? } catch { std.sys.IoError { .. } => return false }
+    for e in entries {
+        let name = e.name.clone()
+        let meta = try { std.sys.Fs.lstat("$stage/$name")? } catch { std.sys.IoError { .. } => return false }
+        if !(meta.kind is .File) || meta.nlink != 1u64 { return false }
+        if name == ".hf-state.json" { continue }
+        let base = if name.ends_with(".part") { name[0..name.len() - 5u64].clone() } else { name.clone() }
+        if name != base {
+            let duplicate = try { std.sys.Fs.exists("$stage/$base")? } catch { std.sys.IoError { .. } => true }
+            if duplicate { return false }
+        }
+        let expected = false
+        for file in files { if file == base { expected = true; break } }
+        if !expected { return false }
+    }
+    true
+}
+
+priv fn hub_plan(mut s: App, doc: std.json.Value) -> str needs { MacSys, std.sys.Fs } {
+    let commit = std.text.lower(wire_text(doc, "sha"))
+    let requested = std.text.lower(s.hf_dl.revision.clone())
+    if !img_is_lower_hex(commit, 40u64) || (img_is_lower_hex(requested, 40u64) && commit != requested) {
+        return tr(s, "Révision Hugging Face non vérifiée.", "Could not verify the Hugging Face revision.")
+    }
+    let variants = hub_variants(doc)
+    for v in variants {
+        if v.id != s.hf_dl.variant { continue }
+        for f in v.files {
+            if f.size > MAC_HF_FILE_MAX {
+                return tr(s, "Fichier trop volumineux : ${f.source}", "File too large: ${f.source}")
+            }
+            s.hf_dl.files.push(f.name.clone())
+            s.hf_dl.sources.push(f.source.clone())
+            s.hf_dl.file_sizes.push(f.size)
+            s.hf_dl.file_sha256.push(f.sha.clone())
+        }
+        s.hf_dl.total_bytes = v.size
+        break
+    }
+    if s.hf_dl.files.is_empty() {
+        return tr(s, "Aucun checkpoint pour cette variante. Choisissez une variante depuis le Hub.", "No checkpoint for this variant. Select a variant in the Hub.")
+    }
+    s.hf_dl.revision = commit.clone()
+    let id = hub_id(s.hf_dl.repo, commit, s.hf_dl.variant)
+    let stage = "${mac_parent_dir(s.hf_dl.api_path.clone())}/$id"
+    let exists = try { std.sys.Fs.exists(stage.clone())? } catch { std.sys.IoError { .. } => true }
+    if exists && !hub_stage_matches(stage, id, s.hf_dl.files.view_of()) {
+        return tr(s, "Le dossier de reprise est incohérent. Vérifiez-le dans Stockage.", "Inconsistent resume folder. Check it in Storage.")
+    }
+    let ok = try { std.sys.Fs.make_dir_all(stage.clone())?; true } catch { std.sys.IoError { .. } => false }
+    if !ok || !storage_is_dir(stage.clone()) { return tr(s, "Création du dossier impossible.", "Could not create download directory.") }
+    s.hf_dl.stage = stage.clone()
+    if !mac_hf_write_manifest(s) {
+        return tr(s, "Enregistrement de la reprise impossible.", "Could not save the resume manifest.")
+    }
+    let retained = 0u64
+    for i in 0..s.hf_dl.files.len() {
+        retained = std.u64.saturating_add(retained, hub_retained(stage, s.hf_dl.files[i], s.hf_dl.file_sizes[i]))
+    }
+    let need = hub_required(s.hf_dl.total_bytes, retained)
+    let free = MacSys.disk_free_bytes(stage)
+    if free > 0u64 && free < need {
+        let need_s = mac_format_bytes(need)
+        let free_s = mac_format_bytes(free)
+        return tr(s, "Espace disque insuffisant ($free_s libre, $need_s requis).", "Insufficient disk space ($free_s free, $need_s required).")
+    }
+    ""
+}
+
+priv fn hub_finalize(mut s: App) needs { MacSys, std.sys.Fs, std.sys.Env } {
+    let stage = s.hf_dl.stage.clone()
+    let target = s.hf_dl.target.clone()
+    let folder = s.hf_dl.folder.clone()
+    let count = s.hf_dl.files.len()
+    let renamed = try {
+        if std.sys.Fs.exists(target.clone())? { false }
+        else { std.sys.Fs.rename(stage.clone(), target.clone())?; true }
+    } catch { std.sys.IoError { .. } => false }
+    if !renamed {
+        mac_hf_pause(mut s)
+        s.hf_download_status = tr(s, "Finalisation impossible. Fichiers conservés.", "Could not finalize. Files retained.")
+        return
+    }
+    let (home, mlxl3_home) = registry_home_values()
+    let path = registry_path(home.clone(), mlxl3_home)
+    match registry_import_folder(path, target.clone(), false, home.clone()) {
+        .Ok(entry) => {
+            s.hub.installed = entry
+            let _ = try { std.sys.Fs.remove("$target/.hf-state.json")? } catch { std.sys.IoError { .. } => () }
+            s.hf_dl = HfDownloadState {}
+            discover(mut s, home)
+            registry_refresh_app(mut s)
+            s.hf_download_status = tr(s, "Modèle $folder vérifié et enregistré ($count fichiers).", "Verified and registered $folder ($count files).")
+        }
+        .Err(reason) => {
+            let restored = try { std.sys.Fs.rename(target.clone(), stage.clone())?; true } catch { std.sys.IoError { .. } => false }
+            if restored { mac_hf_pause(mut s) } else { s.hf_dl = HfDownloadState {} }
+            s.hf_download_status = tr(s, "Enregistrement impossible. $reason", "Registration failed. $reason")
+        }
+    }
+    s.hub.initialized = false
+    s.storage_ready = false
 }
 
 fn mac_hf_poll(mut s: App) needs { MacSys, std.sys.Fs, std.sys.Env } {
@@ -438,137 +549,41 @@ fn mac_hf_poll(mut s: App) needs { MacSys, std.sys.Fs, std.sys.Env } {
         s.hf_dl.received = MacSys.https_received(s.hf_dl.handle)
         let exp = MacSys.https_expected(s.hf_dl.handle)
         if exp > 0u64 { s.hf_dl.expected = exp }
-        if s.hf_dl.phase == "file" {
-            s.hf_download_status = mac_hf_progress_status(s)
-        }
+        if s.hf_dl.phase == "file" { s.hf_download_status = mac_hf_progress_status(s) }
         return
     }
     MacSys.https_release(s.hf_dl.handle)
     s.hf_dl.handle = 0u32
     if s.hf_dl.phase == "meta" {
-        if code != 200i32 {
-            let repo = s.hf_dl.repo.clone()
-            mac_hf_cleanup(mut s)
-            s.hf_download_status = if code > 0i32 {
-                tr(s, "Téléchargement refusé par Hugging Face (HTTP $code).", "Hugging Face request failed (HTTP $code).")
-            } else {
-                tr(s, "Erreur réseau lors de la lecture de $repo.", "Network error while reading $repo.")
+        let raw = mac_read_bounded_str(s.hf_dl.api_path.clone(), MAC_HF_API_MAX) ?? ""
+        let _ = try { std.sys.Fs.remove(s.hf_dl.api_path.clone())? } catch { std.sys.IoError { .. } => () }
+        let err = if code == 200i32 {
+            try { hub_plan(mut s, std.json.decode_value_bytes(raw, 32)?) } catch {
+                std.json.Bad { .. } => tr(s, "Métadonnées Hugging Face invalides.", "Invalid Hugging Face metadata."),
             }
+        } else { hub_network_error(s, code) }
+        if !err.is_empty() {
+            if s.hf_dl.stage.is_empty() { s.hf_dl = HfDownloadState {} } else { mac_hf_pause(mut s) }
+            s.hf_download_status = err
             return
         }
-        let .Some(meta_text) = mac_read_bounded_str(s.hf_dl.api_path.clone(), MAC_HF_API_MAX) else {
-            mac_hf_cleanup(mut s)
-            s.hf_download_status = tr(s, "Métadonnées Hugging Face illisibles.", "Unreadable Hugging Face metadata.")
-            return
-        }
-        let _ = try { std.sys.Fs.remove(s.hf_dl.api_path.clone())?; true } catch { std.sys.IoError { .. } => false }
-        let doc = try { std.json.decode_value_bytes(meta_text, 32)? } catch {
-            std.json.Bad { .. } => {
-                mac_hf_cleanup(mut s)
-                s.hf_download_status = tr(s, "JSON Hugging Face invalide.", "Invalid Hugging Face JSON.")
-                return
-            }
-        }
-        // Pin the immutable commit SHA returned by the API when present.
-        if doc.get_view("sha") is .Some(sv) && sv.as_str() is .Some(sha) && mac_hf_rev_valid(sha) {
-            s.hf_dl.revision = sha.clone()
-        }
-        let files: Vec<str> = []
-        let sizes: Vec<u64> = []
-        let shas: Vec<str> = []
-        let total_b = 0u64
-        if doc.get_view("siblings") is .Some(sibs) && sibs.is_array() {
-            for i in 0..sibs.len() {
-                if sibs.at_view(i) is .Some(item) && item.get_view("rfilename") is .Some(rv) {
-                    if rv.as_str() is .Some(rel) && mac_hf_filename_allowed(rel) {
-                        let fsz = match item.get_view("size") { .Some(v) => v.as_u64() ?? 0u64, .None => 0u64 }
-                        let fsha = "".clone()
-                        if item.get_view("lfs") is .Some(lfs) && lfs.is_object() {
-                            if fsz == 0u64 {
-                                fsz = match lfs.get_view("size") { .Some(v) => v.as_u64() ?? 0u64, .None => 0u64 }
-                            }
-                            fsha = match lfs.get_view("sha256") { .Some(v) => v.as_str() ?? "", .None => "" }
-                        }
-                        files.push(rel.clone())
-                        sizes.push(fsz)
-                        shas.push(fsha)
-                        total_b = std.u64.saturating_add(total_b, fsz)
-                    }
-                }
-            }
-        }
-        if files.is_empty() {
-            let repo = s.hf_dl.repo.clone()
-            mac_hf_cleanup(mut s)
-            s.hf_download_status = tr(s, "Aucun fichier compatible trouvé dans $repo.", "No compatible files found in $repo.")
-            return
-        }
-        // Disk-space preflight with 64 MiB safety margin.
-        if total_b > 0u64 {
-            let free_b = MacSys.disk_free_bytes(mac_parent_dir(s.hf_dl.stage.clone()))
-            let need_b = std.u64.saturating_add(total_b, 64u64 * 1024u64 * 1024u64)
-            if free_b > 0u64 && free_b < need_b {
-                let need_s = mac_format_bytes(need_b)
-                let free_s = mac_format_bytes(free_b)
-                mac_hf_cleanup(mut s)
-                s.hf_download_status = tr(s, "Espace disque insuffisant ($free_s libre, $need_s requis).", "Insufficient disk space ($free_s free, $need_s required).")
-                return
-            }
-        }
-        s.hf_dl.files = files
-        s.hf_dl.file_sizes = sizes
-        s.hf_dl.file_sha256 = shas
-        s.hf_dl.total_bytes = total_b
-        s.hf_dl.index = 0u64
-        mac_hf_write_manifest(s)
-        let _ = mac_hf_start_next_file(mut s)
-        return
-    }
-    if code != 200i32 && code != 206i32 {
-        let rel = if s.hf_dl.index < s.hf_dl.files.len() { s.hf_dl.files[s.hf_dl.index].clone() } else { "".clone() }
-        if code == -4i32 {
-            // Keep partial file on transient network drop so user can Resume.
+    } else {
+        let rel = s.hf_dl.files[s.hf_dl.index].clone()
+        if code != 200i32 && code != 206i32 {
             mac_hf_pause(mut s)
-            s.hf_download_status = tr(s, "Réseau interrompu sur $rel (Reprendre disponible).", "Network interrupted on $rel (Resume available).")
-        } else {
-            mac_hf_cleanup(mut s)
-            s.hf_download_status = if code > 0i32 {
-                tr(s, "Échec sur $rel (HTTP $code).", "Failed downloading $rel (HTTP $code).")
-            } else {
-                tr(s, "Erreur sur $rel ($code).", "Error downloading $rel ($code).")
-            }
+            s.hf_download_status = hub_network_error(s, code)
+            return
         }
-        return
+        let path = "${s.hf_dl.stage}/$rel"
+        if !mac_hf_verify_file(path.clone(), s.hf_dl.file_sizes[s.hf_dl.index], s.hf_dl.file_sha256[s.hf_dl.index]) {
+            let _ = try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { .. } => () }
+            mac_hf_pause(mut s)
+            s.hf_download_status = tr(s, "Échec de vérification de $rel. Reprenez pour réessayer.", "Verification failed for $rel. Resume to retry.")
+            return
+        }
+        s.hf_dl.index += 1u64
     }
-    let rel_done = s.hf_dl.files[s.hf_dl.index].clone()
-    let exp_sz = if s.hf_dl.index < s.hf_dl.file_sizes.len() { s.hf_dl.file_sizes[s.hf_dl.index] } else { 0u64 }
-    let exp_sha = if s.hf_dl.index < s.hf_dl.file_sha256.len() { s.hf_dl.file_sha256[s.hf_dl.index].clone() } else { "".clone() }
-    if !mac_hf_verify_file("${s.hf_dl.stage}/$rel_done", exp_sz, exp_sha) {
-        let _ = try { std.sys.Fs.remove("${s.hf_dl.stage}/$rel_done")?; true } catch { std.sys.IoError { .. } => false }
-        mac_hf_cleanup(mut s)
-        s.hf_download_status = tr(s, "Vérification taille/SHA-256 échouée sur $rel_done.", "Size/SHA-256 check failed for $rel_done.")
-        return
-    }
-    s.hf_dl.index += 1u64
-    if s.hf_dl.index < s.hf_dl.files.len() {
-        let _ = mac_hf_start_next_file(mut s)
-        return
-    }
-    let stage = s.hf_dl.stage.clone()
-    let target = s.hf_dl.target.clone()
-    let folder = s.hf_dl.folder.clone()
-    let count = s.hf_dl.files.len()
-    let _ = try { std.sys.Fs.remove("$stage/.hf-state.json")?; true } catch { std.sys.IoError { .. } => false }
-    let renamed = try { std.sys.Fs.rename(stage.clone(), target)?; true } catch { std.sys.IoError { .. } => false }
-    s.hf_dl = HfDownloadState {}
-    if !renamed {
-        let _ = try { std.sys.Fs.remove_tree(stage)?; true } catch { std.sys.IoError { .. } => false }
-        s.hf_download_status = tr(s, "Impossible de finaliser $folder.", "Could not finalize $folder.")
-        return
-    }
-    let home = std.sys.Env.var("HOME") ?? ""
-    if !home.is_empty() { discover(mut s, home) }
-    s.hf_download_status = tr(s, "Modèle $folder téléchargé et vérifié ($count fichier(s)).", "Downloaded and verified $folder ($count file(s)).")
+    if mac_hf_start_next_file(mut s) { hub_finalize(mut s) }
 }
 
 // ---------------------------------------------------------------------------
@@ -988,7 +1003,7 @@ fn mac_attach_audio(mut s: App, path: str) needs { MacSys, std.sys.Fs, std.sys.E
 }
 
 fn mac_sys_has_active_net(s: App) -> bool {
-    s.update_checking || s.hf_dl.active || s.pkg_dl.active || s.dictating || !s.pending_attach_audio.is_empty()
+    s.update_checking || s.hub.handle != 0u32 || s.hf_dl.active || s.pkg_dl.active || s.dictating || !s.pending_attach_audio.is_empty()
 }
 
 fn mac_poll_os_events(mut s: App) -> bool needs { MacSys } {

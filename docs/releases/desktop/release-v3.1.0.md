@@ -7,7 +7,7 @@ Trellis Desktop 3.0.9 can now find and install the new Blood version through Set
 - **Updating 3.0.9** on Apple silicon with macOS 26.2 or later? Use **Settings → Updates**. The app selects the MLXL3 upgrade image automatically.
 - **Installing from scratch** on Apple silicon with macOS 15 or later? Choose the smaller Trellis Desktop image.
 
-Both apps are ad hoc signed, without Apple notarization. macOS may block them. Verify the SHA-256 below first.
+Both images contain an ad hoc signed app without Apple notarization. macOS may block it. Verify the SHA-256 below first.
 
 [Native download](https://github.com/0xZKnw/trellis/releases/download/v3.1.0/Trellis-Desktop-v3.1.0-b147-arm64.dmg) · [Upgrade from 3.0.9](https://github.com/0xZKnw/trellis/releases/download/v3.1.0/MLXL3-Desktop-v3.1.0-b147-Apple-Silicon.dmg) · [Windows 3.0.9](https://github.com/0xZKnw/trellis/releases/tag/v3.0.9)
 
@@ -43,9 +43,9 @@ Both builds used temperature 0, seed 42, no prefix reuse and a limit of 1,048,57
 
 ## Verification and limits
 
-The original 3.0.9 updater reproduced the missing update with the previous feed. With the new release metadata it selected build 147 and validated the disk image, signature, architecture, version, application identity and runtime manifest. The native updater selected the smaller image. Both mounted images passed integrity checks. No user installation was replaced during testing.
+A test using the original 3.0.9 updater reproduced the missing update with the previous feed. Against the public GitHub release, the same code detected build 147, downloaded the upgrade image and verified its signature, architecture, version, application identity and runtime manifest. The native updater selected the smaller image and correctly reported no update when already on 3.1.0. Both mounted images passed integrity checks.
 
-35 focused desktop tests and 17 packaging tests passed locally. The [release CI](https://github.com/0xZKnw/trellis/actions/runs/52012763073) covers model-free tests, installer probes, rollback and [bounded checks](https://github.com/0xZKnw/trellis/blob/dc8db352d7d61585bc774ae6321638530f9f13c9/tools/proofs/README.md). These checks cover selected properties only.
+35 focused desktop tests and 17 packaging tests passed locally. Both downloads were built with the macOS 27.2 SDK. The [first CI build](https://github.com/0xZKnw/trellis/actions/runs/52012763073) exposed a missing Apple11 enum on SDK 26. [PR #333](https://github.com/0xZKnw/trellis/pull/333) restores the SDK 26 fallback and tests the device family mapping without a physical GPU. The [PR checks](https://github.com/0xZKnw/trellis/pull/333/checks) include model-free tests, installer probes, rollback and [bounded checks](https://github.com/0xZKnw/trellis/blob/dc8db352d7d61585bc774ae6321638530f9f13c9/tools/proofs/README.md). These checks cover selected properties only.
 
 ## Artifacts
 

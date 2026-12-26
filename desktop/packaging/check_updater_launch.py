@@ -147,7 +147,10 @@ def check(folder: Path, old: Path, new: Path, dmg: Path, engine: Path) -> None:
     root.mkdir(parents=True)
     (folder / "scenario").write_text(scenario)
     installed = folder / NAME
-    shutil.copytree(old, installed)
+    # A dereferenced CLI alias changes the sealed bundle before the updater sees it.
+    shutil.copytree(old, installed, symlinks=True)
+    assert os.readlink(installed / MAIN.with_name("trellis")) == MAIN.name
+    run("codesign", "--verify", "--deep", "--strict", installed)
     if scenario == "engine":
         payload = root / f"Trellis-Blood-Engine-v{ENGINE}-arm64.tar.gz"
         with tarfile.open(payload, "w:gz") as archive:
@@ -163,6 +166,7 @@ def check(folder: Path, old: Path, new: Path, dmg: Path, engine: Path) -> None:
     expected = "restored" if scenario == "rollback" else "installed"
     wait_for(folder, expected)
     assert event(folder, "start")[0] == event(folder, "handoff")[0] == OLD
+    assert os.readlink(installed / MAIN.with_name("trellis")) == MAIN.name
     assert digest(installed / MAIN) == digest(
         (new if scenario == "app" else old) / MAIN
     )

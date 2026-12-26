@@ -68,6 +68,7 @@ pub struct PkgDownloadState {
     pub handle: u32 = 0u32
     pub destination: str = ""
     pub stage: str = ""
+    pub stage_fd: i32 = -1i32
     pub temp_path: str = ""
     pub pkg: ImagePackage = ImagePackage {}
     pub pending: Vec<ImageFile> = []
@@ -651,59 +652,39 @@ priv fn mac_pkg_set_progress(mut s: App, kind: str, done: u64, total: u64, label
     }
 }
 
-priv fn mac_pkg_finalize(mut s: App) -> str needs { std.sys.Fs } {
-    let dest = s.pkg_dl.destination.clone()
-    let stage = s.pkg_dl.stage.clone()
-    let pkg = s.pkg_dl.pkg.clone()
-    let pending = s.pkg_dl.pending.clone()
-    let dest_exists = try { std.sys.Fs.exists(dest.clone())? } catch { std.sys.IoError { .. } => true }
-    if !dest_exists {
-        let entries = try { std.sys.Fs.list(stage.clone())? } catch { std.sys.IoError { .. } => return "Dossier de reprise illisible." }
-        let names = Vec.new<str>()
-        for e in entries {
-            if e.name.starts_with(".") { continue }
-            names.push(e.name.clone())
-        }
-        if names.len() != pkg.files.len() { return "Le dossier de reprise contient des fichiers inattendus." }
-        for f in pkg.files {
-            if !names.contains(f.name) { return "Le dossier de reprise contient des fichiers inattendus." }
-        }
-        try { std.sys.Fs.rename(stage.clone(), dest.clone())? } catch { std.sys.IoError { .. } => return "Publication du modèle impossible." }
-    } else {
-        for f in pending.clone() {
-            let name = f.name.clone()
-            if name == IMG_TURBO_MANIFEST || name == IMG_BASE_MANIFEST { continue }
-            let ok = try { std.sys.Fs.rename(img_join(stage.clone(), name.clone()), img_join(dest.clone(), name.clone()))?; true } catch { std.sys.IoError { .. } => false }
-            if !ok { return "Réparation du modèle impossible." }
-        }
-        for f in pending {
-            let name = f.name.clone()
-            if name != IMG_TURBO_MANIFEST && name != IMG_BASE_MANIFEST { continue }
-            let ok = try { std.sys.Fs.rename(img_join(stage.clone(), name.clone()), img_join(dest.clone(), name.clone()))?; true } catch { std.sys.IoError { .. } => false }
-            if !ok { return "Réparation du modèle impossible." }
-        }
-    }
-    let _ = try { std.sys.Fs.remove_tree(stage)?; true } catch { std.sys.IoError { .. } => false }
-    ""
+priv fn mac_pkg_reset(mut s: App) needs { std.sys.Fs } {
+    if s.pkg_dl.stage_fd >= 0i32 { std.sys.Fs.close_quiet(std.os.from_raw(s.pkg_dl.stage_fd)) }
+    s.pkg_dl = PkgDownloadState {}
 }
 
 priv fn mac_pkg_start_file(mut s: App) -> bool needs { MacSys, std.sys.Fs } {
     let kind = s.pkg_dl.kind.clone()
+    if !stage_directory_current(s.pkg_dl.stage, s.pkg_dl.stage_fd) {
+        mac_pkg_reset(mut s)
+        mac_pkg_set_error(mut s, kind, "Dossier de reprise modifié.")
+        return false
+    }
     while s.pkg_dl.file_index < s.pkg_dl.pending.len() {
         let f = s.pkg_dl.pending[s.pkg_dl.file_index].clone()
         let cached = img_join(s.pkg_dl.stage.clone(), f.name.clone())
         if img_regular_size(cached.clone()) is .Some(_) {
-            if img_file_matches(cached.clone(), f.clone()) {
+            if mac_hf_verify_file(cached.clone(), f.size, f.sha256) {
                 s.pkg_dl.base_completed += f.size
                 s.pkg_dl.file_index += 1u64
                 continue
             }
             let _ = try { std.sys.Fs.remove(cached)?; true } catch { std.sys.IoError { .. } => false }
         }
+        let available = MacSys.disk_free_bytes(s.pkg_dl.stage)
+        if available < f.size {
+            mac_pkg_reset(mut s)
+            mac_pkg_set_error(mut s, kind, "Espace disque insuffisant.")
+            return false
+        }
         let temp = img_join(s.pkg_dl.stage.clone(), ".incoming")
         let h = MacSys.https_start(f.url.clone(), "", temp.clone(), f.size)
         if h == 0u32 {
-            s.pkg_dl = PkgDownloadState {}
+            mac_pkg_reset(mut s)
             mac_pkg_set_error(mut s, kind, "Impossible de lancer le téléchargement de ${f.name}.")
             return false
         }
@@ -719,10 +700,10 @@ priv fn mac_pkg_start_file(mut s: App) -> bool needs { MacSys, std.sys.Fs } {
         mac_pkg_set_progress(mut s, kind, done, tot, label)
         return true
     }
-    let err = mac_pkg_finalize(mut s)
+    let err = image_stage_publish(s.pkg_dl.pkg, s.pkg_dl.destination, s.pkg_dl.stage_fd, s.pkg_dl.pending.view_of())
     let dest = s.pkg_dl.destination.clone()
     let total = s.pkg_dl.total
-    s.pkg_dl = PkgDownloadState {}
+    mac_pkg_reset(mut s)
     if !err.is_empty() {
         mac_pkg_set_error(mut s, kind, err)
         return false
@@ -768,17 +749,16 @@ fn mac_pkg_start(mut s: App, kind: str) needs { MacSys, std.sys.Fs } {
     }
     let (total, bad) = image_package_validate(pkg.clone())
     if !bad.is_empty() { mac_pkg_set_error(mut s, kind, bad); return }
-    let parent = img_dirname(dest.clone())
-    if parent.is_empty() { mac_pkg_set_error(mut s, kind, "Dossier de modèle invalide."); return }
-    let _ = try { std.sys.Fs.make_dir_all(parent)?; true } catch { std.sys.IoError { .. } => false }
-    let stage = image_staging_directory(dest.clone())
-    let mk = try { std.sys.Fs.make_dir_all(stage.clone())?; true } catch { std.sys.IoError { .. } => false }
-    if !mk { mac_pkg_set_error(mut s, kind, "Dossier de reprise inaccessible."); return }
+    let stage_fd = match image_stage_open(pkg, dest) {
+        .Ok(fd) => fd,
+        .Err(reason) => { mac_pkg_set_error(mut s, kind, reason); return }
+    }
+    let stage = image_staging_directory(dest)
     let pending = Vec.new<ImageFile>()
     let base_done = 0u64
     for f in pkg.files {
         let installed = img_join(dest.clone(), f.name.clone())
-        if img_file_matches(installed, f.clone()) {
+        if mac_hf_verify_file(installed, f.size, f.sha256) {
             base_done += f.size
         } else {
             pending.push(f.clone())
@@ -790,6 +770,7 @@ fn mac_pkg_start(mut s: App, kind: str) needs { MacSys, std.sys.Fs } {
         handle: 0u32,
         destination: dest,
         stage,
+        stage_fd,
         pkg,
         pending,
         file_index: 0u64,
@@ -806,10 +787,10 @@ fn mac_pkg_cancel(mut s: App) needs { MacSys, std.sys.Fs } {
         MacSys.https_cancel(s.pkg_dl.handle)
         s.pkg_dl.handle = 0u32
     }
-    if !s.pkg_dl.temp_path.is_empty() {
+    if stage_directory_current(s.pkg_dl.stage, s.pkg_dl.stage_fd) && s.pkg_dl.temp_path == img_join(s.pkg_dl.stage, ".incoming") {
         let _ = try { std.sys.Fs.remove(s.pkg_dl.temp_path.clone())?; true } catch { std.sys.IoError { .. } => false }
     }
-    s.pkg_dl = PkgDownloadState {}
+    mac_pkg_reset(mut s)
     if kind == "svg" {
         s.svg.availability = "missing"
         s.svg.download_cancel = false
@@ -826,6 +807,11 @@ fn mac_pkg_cancel(mut s: App) needs { MacSys, std.sys.Fs } {
 fn mac_pkg_poll(mut s: App) needs { MacSys, std.sys.Fs } {
     if !s.pkg_dl.active || s.pkg_dl.handle == 0u32 { return }
     let kind = s.pkg_dl.kind.clone()
+    if !stage_directory_current(s.pkg_dl.stage, s.pkg_dl.stage_fd) {
+        mac_pkg_cancel(mut s)
+        mac_pkg_set_error(mut s, kind, "Dossier de reprise modifié.")
+        return
+    }
     let code = MacSys.https_poll(s.pkg_dl.handle)
     if code == 0i32 {
         let rx = MacSys.https_received(s.pkg_dl.handle)
@@ -845,13 +831,13 @@ fn mac_pkg_poll(mut s: App) needs { MacSys, std.sys.Fs } {
     let temp = s.pkg_dl.temp_path.clone()
     if code != 200i32 {
         let _ = try { std.sys.Fs.remove(temp)?; true } catch { std.sys.IoError { .. } => false }
-        s.pkg_dl = PkgDownloadState {}
+        mac_pkg_reset(mut s)
         mac_pkg_set_error(mut s, kind, if code > 0i32 { "Échec sur ${f.name} (HTTP $code)." } else { "Erreur réseau sur ${f.name}." })
         return
     }
-    if !img_file_matches(temp.clone(), f.clone()) {
+    if !mac_hf_verify_file(temp.clone(), f.size, f.sha256) {
         let _ = try { std.sys.Fs.remove(temp)?; true } catch { std.sys.IoError { .. } => false }
-        s.pkg_dl = PkgDownloadState {}
+        mac_pkg_reset(mut s)
         mac_pkg_set_error(mut s, kind, "Le fichier ${f.name} est incomplet ou endommagé.")
         return
     }
@@ -859,7 +845,7 @@ fn mac_pkg_poll(mut s: App) needs { MacSys, std.sys.Fs } {
     let mv = img_move_item(temp.clone(), cached)
     if !mv.is_empty() {
         let _ = try { std.sys.Fs.remove(temp)?; true } catch { std.sys.IoError { .. } => false }
-        s.pkg_dl = PkgDownloadState {}
+        mac_pkg_reset(mut s)
         mac_pkg_set_error(mut s, kind, mv)
         return
     }

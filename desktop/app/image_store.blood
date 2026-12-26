@@ -482,11 +482,26 @@ pub fn image_has_partial_download(pkg: ImagePackage, models_root: str) -> bool n
 }
 
 pub fn img_file_matches(path: str, file: ImageFile) -> bool needs { std.sys.Fs } {
-    let .Some(size) = img_regular_size(path.clone()) else { return false }
-    if size != file.size { return false }
-    let .Some(bytes) = img_read_bounded(path, file.size + 1u64) else { return false }
-    if bytes.len() != file.size { return false }
-    img_sha256_hex(bytes.view_of()) == file.sha256
+    // Installation verifies multi-GiB shards. Hash only the opened regular
+    // file, one chunk at a time, and reject changed or redirected paths.
+    let fd = try { std.sys.Fs.open(path, .ReadNonBlockNoFollow)? } catch { std.sys.IoError { .. } => return false }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = try { std.sys.Fs.stat_fd(fd)? } catch { std.sys.IoError { .. } => return false }
+    if !(st.kind is .File) || st.len != file.size { return false }
+    let digest = std.crypto.Sha256.new()
+    let chunk = std.bytes.Bytes.new()
+    let left = file.size
+    loop {
+        chunk.clear()
+        let got = try { std.sys.Fs.read_some(fd, mut chunk)? } catch { std.sys.IoError { .. } => return false }
+        if got == 0u64 { break }
+        if got > left { return false }
+        digest.update(chunk.view_of())
+        left -= got
+    }
+    let current = try { std.sys.Fs.lstat(path)? } catch { std.sys.IoError { .. } => return false }
+    left == 0u64 && st.file_id() == current.file_id() && st.changed.ns == current.changed.ns
+        && std.enc.hex_32(digest.finish()) == file.sha256
 }
 
 
@@ -974,12 +989,126 @@ pub fn image_package_validate(pkg: ImagePackage) -> (u64, str) {
         names.push(image_lower(name.clone()))
         if f.size == 0u64 || !img_is_lower_hex(f.sha256.clone(), 64u64) { return (0u64, "Catalogue de téléchargement invalide.") }
         if !f.url.starts_with("https://") { return (0u64, "Catalogue de téléchargement invalide.") }
-        let sum = total + f.size
-        if sum < total { return (0u64, "Catalogue de téléchargement invalide.") }
-        total = sum
+        if f.size > std.u64.MAX - total { return (0u64, "Catalogue de téléchargement invalide.") }
+        total += f.size
     }
     if total == 0u64 { return (0u64, "Catalogue vide.") }
     (total, "")
+}
+
+priv fn image_stage_safe(pkg: ImagePackage, dest: str, stage: str, opening: bool) -> bool needs { std.sys.Fs } {
+    let dest_exists = try { std.sys.Fs.exists(dest)? } catch { std.sys.IoError { .. } => return false }
+    if dest_exists {
+        let st = try { std.sys.Fs.lstat(dest)? } catch { std.sys.IoError { .. } => return false }
+        if !(st.kind is .Dir) { return false }
+    }
+    let names = Vec.new<str>()
+    for f in pkg.files {
+        names.push(f.name.clone())
+        if !dest_exists { continue }
+        let path = img_join(dest, f.name)
+        if try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => return false } {
+            let st = try { std.sys.Fs.lstat(path)? } catch { std.sys.IoError { .. } => return false }
+            if !(st.kind is .File) { return false }
+        }
+    }
+    let listing = try { std.sys.Fs.list_lossless(stage)? } catch { std.sys.IoError { .. } => return false }
+    if !listing.invalid.is_empty() { return false }
+    for item in listing.entries {
+        if !(item.kind is .File) { return false }
+        if opening && (item.name == ".incoming" || item.name == ".incoming.part") { continue }
+        if !names.contains(item.name) { return false }
+    }
+    true
+}
+
+priv fn image_stage_open(pkg: ImagePackage, dest: str) -> std.Result<i32, str> needs { std.sys.Fs } {
+    let parent = img_dirname(dest)
+    if parent.is_empty() { return .Err("Dossier de modèle invalide.") }
+    let stage = image_staging_directory(dest)
+    try {
+        std.sys.Fs.make_dir_all(parent)?
+        if !std.sys.Fs.exists(stage)? { std.sys.Fs.create_dir_mode(stage, 0o700u32)? }
+    } catch { std.sys.IoError { .. } => return .Err("Dossier de reprise inaccessible.") }
+    let raw = hub_stage_lock(stage)
+    if raw < 0i32 { return .Err("Dossier de reprise inaccessible ou déjà utilisé.") }
+    if !image_stage_safe(pkg, dest, stage, true) {
+        std.sys.Fs.close_quiet(std.os.from_raw(raw))
+        return .Err("Le dossier de reprise ou le modèle contient des fichiers inattendus.")
+    }
+    // Only reserved transfer files may survive a previous interrupted copy.
+    for name in [".incoming", ".incoming.part"] {
+        let path = img_join(stage, name)
+        try {
+            if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? }
+        } catch { std.sys.IoError { .. } => {
+            std.sys.Fs.close_quiet(std.os.from_raw(raw))
+            return .Err("Dossier de reprise inaccessible.")
+        } }
+    }
+    .Ok(raw)
+}
+
+/// Keep replaced files in staging until all swaps have succeeded. Roll back
+/// in reverse order on failure, including files absent before this repair.
+priv fn image_repair(dest: str, stage: str, names: [str]) -> str needs { std.sys.Fs } {
+    let swapped = Vec.new<bool>()
+    for name in names {
+        let src = img_join(stage, name)
+        let dst = img_join(dest, name)
+        let existed = false
+        let ok = try {
+            existed = std.sys.Fs.exists(dst)?
+            if existed { std.sys.Fs.exchange(src, dst)? } else { std.sys.Fs.rename(src, dst)? }
+            true
+        } catch { std.sys.IoError { .. } => false }
+        if ok { swapped.push(existed); continue }
+        let i = swapped.len()
+        let intact = true
+        while i > 0u64 {
+            i -= 1u64
+            let old = img_join(stage, names[i])
+            let installed = img_join(dest, names[i])
+            try {
+                if swapped[i] { std.sys.Fs.exchange(old, installed)? } else { std.sys.Fs.rename(installed, old)? }
+            } catch { std.sys.IoError { .. } => { intact = false } }
+        }
+        if !intact { return "Réparation interrompue. Restauration incomplète." }
+        return "Réparation du modèle impossible."
+    }
+    ""
+}
+
+priv fn image_stage_publish(pkg: ImagePackage, dest: str, raw: i32, pending: [ImageFile]) -> str needs { std.sys.Fs } {
+    let stage = image_staging_directory(dest)
+    if !stage_directory_current(stage, raw) || !image_stage_safe(pkg, dest, stage, false) {
+        return "Le dossier de reprise ou le modèle a changé."
+    }
+    let names = Vec.new<str>()
+    for manifest in [false, true] {
+        for f in pending {
+            if (f.name == IMG_TURBO_MANIFEST || f.name == IMG_BASE_MANIFEST) == manifest { names.push(f.name.clone()) }
+        }
+    }
+    for f in pkg.files {
+        let dir = if names.contains(f.name) { stage.clone() } else { dest.clone() }
+        if img_regular_size(img_join(dir, f.name)) != .Some(f.size) { return "Le modèle est incomplet." }
+    }
+    let exists = try { std.sys.Fs.exists(dest)? } catch { std.sys.IoError { .. } => return "Dossier de modèle invalide." }
+    if !exists {
+        try { std.sys.Fs.rename(stage, dest)? } catch { std.sys.IoError { .. } => return "Publication du modèle impossible." }
+        return ""
+    }
+    let err = image_repair(dest, stage, names.view_of())
+    if !err.is_empty() { return err }
+    if stage_directory_current(stage, raw) {
+        for f in pkg.files {
+            let _ = try { std.sys.Fs.remove(img_join(stage, f.name))? } catch { std.sys.IoError { .. } => () }
+        }
+        // Never recursively delete an unexpected entry.
+        let _ = try { std.sys.Fs.remove(stage)? } catch { std.sys.IoError { .. } => () }
+    }
+    ""
 }
 
 /// Installe des fichiers depuis un dossier source local (fixtures, copie vérifiée),
@@ -993,11 +1122,12 @@ pub fn image_install_from_source(
 ) -> (bool, u64, u64, str) needs { std.sys.Fs } {
     let (total, bad) = image_package_validate(pkg)
     if !bad.is_empty() { return (false, 0u64, 0u64, bad) }
-    let parent = img_dirname(destination.clone())
-    if parent.is_empty() { return (false, 0u64, total, "Dossier de modèle invalide.") }
-    try { std.sys.Fs.make_dir_all(parent.clone())? } catch { std.sys.IoError { .. } => return (false, 0u64, total, "Dossier de modèle invalide.") }
-    let stage = image_staging_directory(destination.clone())
-    try { std.sys.Fs.make_dir_all(stage.clone())? } catch { std.sys.IoError { .. } => return (false, 0u64, total, "Dossier de reprise inaccessible.") }
+    let raw = match image_stage_open(pkg, destination) {
+        .Ok(fd) => fd,
+        .Err(reason) => return (false, 0u64, total, reason),
+    }
+    defer std.sys.Fs.close_quiet(std.os.from_raw(raw))
+    let stage = image_staging_directory(destination)
     let completed = 0u64
     let pending = Vec.new<ImageFile>()
     for f in pkg.files {
@@ -1010,7 +1140,7 @@ pub fn image_install_from_source(
         } else {
             let cached_size = img_regular_size(cached.clone())
             if cached_size is .Some(_) && !img_file_matches(cached.clone(), f) {
-                let _ = try { std.sys.Fs.remove(cached.clone())? } catch { std.sys.IoError { .. } => () }
+                try { std.sys.Fs.remove(cached.clone())? } catch { std.sys.IoError { .. } => return (false, completed, total, "Dossier de reprise inaccessible.") }
                 cached_size = .None
             }
             if cached_size is .None {
@@ -1031,38 +1161,8 @@ pub fn image_install_from_source(
         }
         completed += f.size
     }
-    if pending.is_empty() { return (true, total, total, "") }
-    let dest_exists = try { std.sys.Fs.exists(destination.clone())? } catch { std.sys.IoError { .. } => true }
-    if !dest_exists {
-        // Le dossier de reprise doit contenir exactement les fichiers du paquet.
-        let staged_entries = try { std.sys.Fs.list(stage.clone())? } catch { std.sys.IoError { .. } => return (false, completed, total, "Dossier de reprise illisible.") }
-        let staged_names = Vec.new<str>()
-        for e in staged_entries {
-            if e.name.starts_with(".") { continue }
-            staged_names.push(e.name.clone())
-        }
-        if staged_names.len() != pkg.files.len() { return (false, completed, total, "Le dossier de reprise contient des fichiers inattendus.") }
-        for f in pkg.files {
-            if !staged_names.contains(f.name) { return (false, completed, total, "Le dossier de reprise contient des fichiers inattendus.") }
-        }
-        try { std.sys.Fs.rename(stage.clone(), destination.clone())? } catch { std.sys.IoError { .. } => return (false, completed, total, "Publication du modèle impossible.") }
-    } else {
-        // Réparation en place : le manifeste publié en dernier.
-        for f in pending.clone() {
-            let name = f.name.clone()
-            if name == IMG_TURBO_MANIFEST || name == IMG_BASE_MANIFEST { continue }
-            let replaced = try { std.sys.Fs.rename(img_join(stage.clone(), name.clone()), img_join(destination.clone(), name.clone()))?; true } catch { std.sys.IoError { .. } => false }
-            if !replaced { return (false, completed, total, "Réparation du modèle impossible.") }
-        }
-        for f in pending {
-            let name = f.name.clone()
-            if name != IMG_TURBO_MANIFEST && name != IMG_BASE_MANIFEST { continue }
-            let replaced = try { std.sys.Fs.rename(img_join(stage.clone(), name.clone()), img_join(destination.clone(), name.clone()))?; true } catch { std.sys.IoError { .. } => false }
-            if !replaced { return (false, completed, total, "Réparation du modèle impossible.") }
-        }
-    }
-    let _ = try { std.sys.Fs.remove_tree(stage.clone())? } catch { std.sys.IoError { .. } => () }
-    (true, total, total, "")
+    let err = image_stage_publish(pkg, destination, raw, pending.view_of())
+    (err.is_empty(), completed, total, err)
 }
 
 
@@ -1095,11 +1195,12 @@ fn image_curl_fetch(file: ImageFile, target: str, curl_path: str) -> str needs {
 pub fn image_install_remote(pkg: ImagePackage, destination: str, curl_path: str) -> (bool, u64, u64, str) needs { std.sys.Fs, std.sys.Process } {
     let (total, bad) = image_package_validate(pkg)
     if !bad.is_empty() { return (false, 0u64, 0u64, bad) }
-    let parent = img_dirname(destination.clone())
-    if parent.is_empty() { return (false, 0u64, total, "Dossier de modèle invalide.") }
-    try { std.sys.Fs.make_dir_all(parent.clone())? } catch { std.sys.IoError { .. } => return (false, 0u64, total, "Dossier de modèle invalide.") }
-    let stage = image_staging_directory(destination.clone())
-    try { std.sys.Fs.make_dir_all(stage.clone())? } catch { std.sys.IoError { .. } => return (false, 0u64, total, "Dossier de reprise inaccessible.") }
+    let raw = match image_stage_open(pkg, destination) {
+        .Ok(fd) => fd,
+        .Err(reason) => return (false, 0u64, total, reason),
+    }
+    defer std.sys.Fs.close_quiet(std.os.from_raw(raw))
+    let stage = image_staging_directory(destination)
     let completed = 0u64
     let pending = Vec.new<ImageFile>()
     for f in pkg.files {
@@ -1112,9 +1213,10 @@ pub fn image_install_remote(pkg: ImagePackage, destination: str, curl_path: str)
         } else {
             let cached_size = img_regular_size(cached.clone())
             if cached_size is .Some(_) && !img_file_matches(cached.clone(), f) {
-                let _ = try { std.sys.Fs.remove(cached.clone())? } catch { std.sys.IoError { .. } => () }
+                try { std.sys.Fs.remove(cached.clone())? } catch { std.sys.IoError { .. } => return (false, completed, total, "Dossier de reprise inaccessible.") }
+                cached_size = .None
             }
-            if img_regular_size(cached.clone()) is .None {
+            if cached_size is .None {
                 let temp = img_join(stage.clone(), ".incoming")
                 let ferr = image_curl_fetch(f.clone(), temp.clone(), curl_path.clone())
                 if !ferr.is_empty() {
@@ -1135,34 +1237,6 @@ pub fn image_install_remote(pkg: ImagePackage, destination: str, curl_path: str)
         }
         completed += f.size
     }
-    if pending.is_empty() { return (true, total, total, "") }
-    let dest_exists = try { std.sys.Fs.exists(destination.clone())? } catch { std.sys.IoError { .. } => true }
-    if !dest_exists {
-        let staged_entries = try { std.sys.Fs.list(stage.clone())? } catch { std.sys.IoError { .. } => return (false, completed, total, "Dossier de reprise illisible.") }
-        let staged_names = Vec.new<str>()
-        for e in staged_entries {
-            if e.name.starts_with(".") { continue }
-            staged_names.push(e.name.clone())
-        }
-        if staged_names.len() != pkg.files.len() { return (false, completed, total, "Le dossier de reprise contient des fichiers inattendus.") }
-        for f in pkg.files {
-            if !staged_names.contains(f.name) { return (false, completed, total, "Le dossier de reprise contient des fichiers inattendus.") }
-        }
-        try { std.sys.Fs.rename(stage.clone(), destination.clone())? } catch { std.sys.IoError { .. } => return (false, completed, total, "Publication du modèle impossible.") }
-    } else {
-        for f in pending.clone() {
-            let name = f.name.clone()
-            if name == IMG_TURBO_MANIFEST || name == IMG_BASE_MANIFEST { continue }
-            let replaced = try { std.sys.Fs.rename(img_join(stage.clone(), name.clone()), img_join(destination.clone(), name.clone()))?; true } catch { std.sys.IoError { .. } => false }
-            if !replaced { return (false, completed, total, "Réparation du modèle impossible.") }
-        }
-        for f in pending {
-            let name = f.name.clone()
-            if name != IMG_TURBO_MANIFEST && name != IMG_BASE_MANIFEST { continue }
-            let replaced = try { std.sys.Fs.rename(img_join(stage.clone(), name.clone()), img_join(destination.clone(), name.clone()))?; true } catch { std.sys.IoError { .. } => false }
-            if !replaced { return (false, completed, total, "Réparation du modèle impossible.") }
-        }
-    }
-    let _ = try { std.sys.Fs.remove_tree(stage.clone())? } catch { std.sys.IoError { .. } => () }
-    (true, total, total, "")
+    let err = image_stage_publish(pkg, destination, raw, pending.view_of())
+    (err.is_empty(), completed, total, err)
 }

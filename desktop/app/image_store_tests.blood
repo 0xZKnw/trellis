@@ -53,6 +53,168 @@ priv fn ist_publish(source: str, pkg: ImagePackage, at: str) needs { std.sys.Fs 
     }
 }
 
+test "Image staging: foreign files remain private both on install and repair" {
+    provide { std.sys.Host } {
+        for repair in [false, true] {
+            let td = std.r#test.TempDir.with_prefix("trellis-image-foreign")?
+            defer td.close_quiet()
+            let src = td.join("source")?
+            let dest = td.join("destination")?
+            let pkg = ist_pkg(IMG_VARIANT_BASE, td.path(), src)
+            let stage = image_staging_directory(dest)
+            if repair { ist_publish(src, pkg, dest) }
+            std.sys.Fs.make_dir_all(stage)?
+            std.sys.write_text("$stage/.unrelated", "retain")?
+            let result = image_install_from_source(pkg, dest, "$src/${pkg.variant}")
+            assert !result.0 && !result.3.is_empty()
+            assert std.sys.Fs.read_text("$stage/.unrelated")? == "retain" && !std.sys.Fs.exists("$dest/.unrelated")?
+            assert image_package_is_installed(pkg, dest) == repair
+        }
+    }
+}
+
+test "Image staging: a second installer cannot reuse an active directory" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("trellis-image-lock")?
+        defer td.close_quiet()
+        let src = td.join("source")?
+        let dest = td.join("destination")?
+        let pkg = ist_pkg(IMG_VARIANT_BASE, td.path(), src)
+        let stage = image_staging_directory(dest)
+        std.sys.Fs.make_dir_all(stage)?
+        let held = std.sys.Fs.open(stage, .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move held)
+        std.sys.Fs.lock(held, .ExclusiveNonBlocking)?
+        let result = image_install_from_source(pkg, dest, "$src/${pkg.variant}")
+        assert !result.0 && !std.sys.Fs.exists(dest)?
+        assert std.sys.Fs.list(stage)?.is_empty()
+    }
+}
+
+test "Image staging: symlink aliases cannot redirect install or repair" {
+    provide { std.sys.Host } {
+        for alias in ["stage", "destination", "item"] {
+            let td = std.r#test.TempDir.with_prefix("trellis-image-alias")?
+            defer td.close_quiet()
+            let src = td.join("source")?
+            let dest = td.join("destination")?
+            let other = td.join("other")?
+            let pkg = ist_pkg(IMG_VARIANT_BASE, td.path(), src)
+            let stage = image_staging_directory(dest)
+            std.sys.Fs.make_dir_all(other)?
+            if alias == "stage" { std.sys.Fs.symlink(other, stage)? }
+            if alias == "destination" { std.sys.Fs.symlink(other, dest)? }
+            if alias == "item" {
+                std.sys.Fs.make_dir_all(stage)?
+                std.sys.Fs.symlink("$src/${pkg.variant}/weights.safetensors", "$stage/weights.safetensors")?
+            }
+            let result = image_install_from_source(pkg, dest, "$src/${pkg.variant}")
+            assert !result.0 && std.sys.Fs.list(other)?.is_empty() && !image_package_is_installed(pkg, dest)
+        }
+    }
+}
+
+test "Image staging: failed final rename rolls back both replacements and new files" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("trellis-image-rollback")?
+        defer td.close_quiet()
+        let dest = td.join("destination")?
+        let stage = image_staging_directory(dest)
+        std.sys.Fs.make_dir_all(dest)?
+        std.sys.Fs.make_dir_all(stage)?
+        std.sys.write_text("$dest/existing", "original")?
+        std.sys.write_text("$stage/existing", "verified")?
+        std.sys.write_text("$stage/added", "new")?
+        let order: Vec<str> = ["existing", "added", "missing"]
+        assert !image_repair(dest, stage, order.view_of()).is_empty()
+        assert std.sys.Fs.read_text("$dest/existing")? == "original" && !std.sys.Fs.exists("$dest/added")?
+        assert std.sys.Fs.read_text("$stage/existing")? == "verified" && std.sys.Fs.read_text("$stage/added")? == "new"
+    }
+}
+
+test "Image staging: cancelling a moved session preserves alien files and releases the lock" {
+    provide { MacSys, std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("trellis-image-cancel")?
+        defer td.close_quiet()
+        let src = td.join("source")?
+        let dest = td.join("destination")?
+        let moved = td.join("moved")?
+        let pkg = ist_pkg(IMG_VARIANT_BASE, td.path(), src)
+        let stage = image_staging_directory(dest)
+        let .Ok(raw) = image_stage_open(pkg, dest) else { assert false; return }
+        let s = App { pkg_dl: PkgDownloadState { active: true, stage: stage.clone(), stage_fd: raw,
+            destination: dest.clone(), pkg, kind: "image", temp_path: "$stage/.incoming" } }
+        defer mac_pkg_reset(mut s)
+        std.sys.Fs.rename(stage, moved)?
+        std.sys.Fs.make_dir_all(stage)?
+        std.sys.write_text("$stage/.incoming", "alien")?
+        mac_pkg_cancel(mut s)
+        mac_pkg_cancel(mut s)
+        assert !s.pkg_dl.active && s.pkg_dl.stage_fd < 0i32 && std.sys.Fs.read_text("$stage/.incoming")? == "alien"
+        let again = hub_stage_lock(moved)
+        assert again >= 0i32
+        std.sys.Fs.close_quiet(std.os.from_raw(again))
+    }
+}
+
+test "Image staging: native cached install verifies all files and never needs a transfer" {
+    provide { MacSys, std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("trellis-image-native")?
+        defer td.close_quiet()
+        let src = td.join("source")?
+        let dest = td.join("destination")?
+        let pkg = ist_pkg(IMG_VARIANT_BASE, td.path(), src)
+        let stage = image_staging_directory(dest)
+        ist_publish(src, pkg, stage)
+        let pending = pkg.files.clone()
+        for i in 0..pending.len() { pending[i].url = "" }
+        let .Ok(raw) = image_stage_open(pkg, dest) else { assert false; return }
+        let s = App { pkg_dl: PkgDownloadState { active: true, stage, stage_fd: raw, destination: dest.clone(),
+            pkg: pkg.clone(), pending, kind: "image", total: image_package_total(pkg) } }
+        defer mac_pkg_reset(mut s)
+        assert !mac_pkg_start_file(mut s) && !s.pkg_dl.active && s.pkg_dl.stage_fd < 0i32
+        assert s.image.availability == "installed" && image_package_is_installed(pkg, dest)
+    }
+}
+
+test "Image staging: remote installer resumes verified files after a failed transfer" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("trellis-image-resume")?
+        defer td.close_quiet()
+        let src = td.join("source")?
+        let dest = td.join("destination")?
+        let pkg = ist_pkg(IMG_VARIANT_BASE, td.path(), src)
+        let stage = image_staging_directory(dest)
+        ist_publish(src, pkg, stage)
+        std.sys.Fs.remove("$stage/weights.safetensors")?
+        let failed = image_install_remote(pkg, dest, "/usr/bin/false")
+        assert !failed.0 && !std.sys.Fs.exists(dest)? && std.sys.Fs.list(stage)?.len() == 1u64
+        let _ = std.sys.Fs.copy_file("$src/${pkg.variant}/weights.safetensors", "$stage/weights.safetensors")?
+        let resumed = image_install_remote(pkg, dest, "/usr/bin/false")
+        assert resumed.0 && !std.sys.Fs.exists(stage)? && image_package_is_installed(pkg, dest)
+    }
+}
+
+test "Image staging: verified reads span chunks and reject a same-size change" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("trellis-image-hash")?
+        defer td.close_quiet()
+        let path = td.join("shard")?
+        let chunk = "0123456789abcdef"
+        for _ in 0..14 { chunk.push(chunk.clone()) }
+        let file = ImageFile { name: "shard", size: chunk.len(), sha256: img_sha256_hex(std.bytes.of_str(chunk).view_of()), url: "https://fixture.invalid/shard" }
+        std.sys.write_text(path, chunk)?
+        assert img_file_matches(path, file)
+        std.sys.write_text(path, "x${chunk[1u64..chunk.len()]}")?
+        assert !img_file_matches(path, file)
+        let huge = file.clone()
+        huge.name = "too-large"
+        huge.size = std.u64.MAX
+        let (_, err) = image_package_validate(ImagePackage { files: [file, huge] })
+        assert !err.is_empty()
+    }
+}
+
 test "image_store: catalogue embarqué Qwen-Image-2.1 conforme à l'audit" {
     let cat = image_catalog_bundled()
     let .Some(base) = image_catalog_package(cat.clone(), IMG_VARIANT_BASE) else { assert false; return }
@@ -121,6 +283,7 @@ test "image_store: paquet installé, 4bit Turbo, cache HF et reprise" {
         assert !image_package_is_installed(base.clone(), dest.clone())
         let (ok2, _, _, err2) = image_install_from_source(base.clone(), dest.clone(), img_join(source.clone(), IMG_VARIANT_BASE.clone()))
         assert ok2 && err2 == "" && image_package_is_installed(base.clone(), dest.clone())
+        assert !std.sys.Fs.exists(stage)?
 
         // Une source endommagée ne publie rien.
         let bad_source = img_join(root, "bad")

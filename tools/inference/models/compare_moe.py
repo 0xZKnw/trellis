@@ -143,7 +143,7 @@ def main():
         print(exe, hashlib.sha256(exe.read_bytes()).hexdigest(), flush=True)
     with (
         tempfile.TemporaryDirectory(prefix="tb-compare-") as tmp,
-        cf.acquire_lock(check_moe.LOCK),
+        cf.acquire_lock(qb.default_gpu_lock_path()),
     ):
         root = Path(tmp)
         registry = root / "registry.json"

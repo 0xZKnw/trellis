@@ -665,7 +665,7 @@ def main():
         opts.candidate.resolve(strict=True),
         model,
         opts.output,
-        check_moe.LOCK,
+        qb.default_gpu_lock_path(),
         control_draft=draft,
         candidate_draft=draft,
         context_length=opts.context_length

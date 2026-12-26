@@ -187,3 +187,9 @@ Huit tests CPU ciblés réussis en release, garde, ASan et UBSan. Contrôle de t
 Avant correction sur `61d1e90`, une fixture UTF-8 de 3 Mio produisait 3 146 880 octets à l’écran pour 3 145 728 émis. Le flux continuait de grossir au-delà du plafond de la transcription et un caractère multioctet pouvait être coupé. Le lecteur garde le suffixe incomplet entre deux lectures, limite chaque flux à 2 Mio avec indication de troncature et continue de vider le tube. La fermeture du bureau récolte également le processus de commande encore actif.
 
 `blood check app`, neuf tests sous garde et cinq tests de commande sous ASan puis UBSan, tous réussis. Fichier temporaire, toutes les coupures UTF-8 du jeu d’essai, processus local d’attente récolté, double fermeture idempotente et reprise vérifiée. Aucune commande externe du modèle ni projet utilisateur exécutés.
+
+## N21 — Qwen-Image Turbo sur le vrai pipeline natif
+
+[Quatre paires](image-paired.jsonl) de processus neufs entre `41377d7` et `a788215`, batterie, même modèle EXL3 4 bits, même encodeur de texte et VAE de la révision `746a5855`. Huit étapes, 512 × 512 pixels, seed 42. Sur douze essais, dix PNG terminés et deux annulations propres sans résultat publié. Une seule empreinte PNG et zéro écart entre les pixels rendus. Vérification visuelle de la reprise du candidat, théière en céramique bleue, anse et bec complets, sur une table de bois clair. Délai du signal à la sortie de 38,25 et 38,90 ms.
+
+Première génération 41,44 et 40,87 s. Médiane des trois relances 42,19 et 41,68 s. Plus haut pic physique du processus 3 970,74 Mio. Chargement, premier pas avec texte, étapes 2 à 8 et décodage VAE avec écriture PNG restent séparés dans les lignes. Le code de ce pipeline est commun aux deux moteurs Blood. Contrôle de non-régression uniquement, sans conclusion sur les latents ni comparaison au worker externe de Rust.

@@ -6,6 +6,8 @@ For a bounded soak add --seconds 1800. Only --metal MODEL opts into real
 inference and the shared GPU lock. Add --cache-check to require a cache hit on
 a follow-up and a miss when switching owners. The crash probe is fixture-only.
 The main request count excludes startup, cache, cancellation and health probes.
+Timed runs satisfy both minima and complete the final 12-request replay block.
+RSS and physical memory are bytes. Sampled peaks can miss short-lived spikes.
 """
 
 from __future__ import annotations
@@ -40,6 +42,11 @@ HOST = "127.0.0.1"
 CHAT, MESSAGES, OLLAMA = "/v1/chat/completions", "/v1/messages", "/api/chat"
 ROUTES = CHAT, MESSAGES, OLLAMA
 JSON = dict[str, Any]
+CYCLE = 48  # Both clients, three routes, four prompt lengths and both stream modes.
+FIRST_SAMPLE = 0.01
+SAMPLE_INTERVAL = 0.25
+METRICS = ("rss", "phys", "fds")
+PROCESSES = ("server", "bridge")
 
 
 def require(ok: bool, label: str) -> None:
@@ -65,6 +72,54 @@ def resources(pid: int) -> JSON:
     n = ct.CDLL(None).proc_pidinfo(pid, 1, 0, fds, ct.sizeof(fds))
     require(0 < n < ct.sizeof(fds) and n % 8 == 0, "cannot count descriptors")
     return {"rss": stats["rss"], "phys": stats["phys"], "fds": n // 8}
+
+
+def window_size(n: int) -> int:
+    """Compare disjoint complete schedule cycles after one cycle of warm-up.
+
+    pre: n >= 0
+    post: 0 <= __return__ <= 480 and __return__ % 48 == 0
+    post: (__return__ == 0) == (n < 144)
+    post: __return__ == 0 or 48 + 2 * __return__ <= n - n % 48
+    """
+    cycles = n // CYCLE
+    return CYCLE * min(10, max(0, (cycles - 1) // 2))
+
+
+def latency_windows(samples: list[float]) -> JSON | None:
+    width = window_size(len(samples))
+    if not width:
+        return None
+    end = len(samples) // CYCLE * CYCLE
+
+    def window(offset: int) -> JSON:
+        values = samples[offset : offset + width]
+        return {
+            "index": offset,
+            "p50_ms": round(median(values), 3),
+            "p95_ms": bench_pairs.p95(values),
+        }
+
+    first, last = window(CYCLE), window(end - width)
+    return {
+        "requests_per_window": width,
+        "first": first,
+        "last": last,
+        "p95_delta_ms": round(last["p95_ms"] - first["p95_ms"], 3),
+    }
+
+
+def growth(start: JSON, end: JSON, peak: JSON) -> JSON:
+    """Compare two idle snapshots, with separate observed maxima under load."""
+    result = {}
+    for name in PROCESSES:
+        result[name] = {
+            "start": start[name],
+            "end": end[name],
+            "delta": {k: end[name][k] - start[name][k] for k in METRICS},
+            "sampled_peak": {k: max(peak[name][k], end[name][k]) for k in METRICS},
+        }
+    return result
 
 
 def chat(prompt: Any, **settings: Any) -> JSON:
@@ -202,6 +257,12 @@ class Run:
         self.swap = bench.system_memory()[1]
         self.measured: list[float] = []
         self.matched = 0
+        self.restarts = 0
+        self.seen: set[int] = set()
+        self.bridge_change: str | None = None
+        self.active_samples = 0
+        self.peak = {name: dict.fromkeys(METRICS, 0) for name in PROCESSES}
+        self.load: JSON = {}
 
     def record(self, kind: str, **fields: Any) -> None:
         row = dict(kind=kind, t_ms=ms(self.start), **fields)
@@ -212,17 +273,34 @@ class Run:
         require(level < 4 and swap - self.swap < 3072, "critical memory pressure or swap growth")
         return level, swap
 
-    def sample(self) -> JSON:
+    def check_children(self) -> None:
+        observed = children(self.pid)
+        self.seen.update(observed)
+        if hasattr(self, "child") and observed != [self.child] and not self.bridge_change:
+            if not observed:
+                self.bridge_change = "exited"
+            elif self.child not in observed:
+                self.bridge_change = "replaced"
+            else:
+                self.bridge_change = "extra_child"
+            self.record(
+                "bridge_change",
+                reason=self.bridge_change,
+                children=len(observed),
+                completed=len(self.measured),
+            )
+            raise RuntimeError("unexpected bridge exit, restart or extra child")
+
+    def sample(self, *, detailed: bool = True) -> JSON:
         level, swap = self.pressure()
-        (child,) = children(self.pid)
-        require(child == self.child, "unexpected bridge restart")
+        self.check_children()
         snapshot = {
             "pressure": level,
             "swap_mib": swap,
             "server": resources(self.pid),
-            "bridge": resources(child),
+            "bridge": resources(self.child),
         }
-        if self.live:
+        if self.live and detailed:
             probes = qb.SystemProbes()
             power = probes.power()
             bench.check_power(power, self.cfg.power_source)
@@ -231,6 +309,17 @@ class Run:
                 battery=power["battery_percent"],
                 metal_mib=probes.gpu()["in_use_mib"],
             )
+        return snapshot
+
+    def observe(self, completed: int, *, active: bool = False) -> JSON:
+        # Avoid spawning pmset and ioreg while requests are in progress.
+        snapshot = self.sample(detailed=not active)
+        for name in PROCESSES:
+            for key, peak in self.peak[name].items():
+                self.peak[name][key] = max(peak, snapshot[name][key])
+        if active:
+            self.active_samples += 1
+        self.record("inflight" if active else "sample", completed=completed, **snapshot)
         return snapshot
 
     def submit(
@@ -540,7 +629,9 @@ class Run:
             self.wait(ready=True)
             (self.child,) = children(self.pid)
             require(self.child != old, "bridge not replaced")
-            require_gone(old)
+            require(not alive(old) and not alive(old, group=True), "old bridge still alive")
+            self.seen.discard(old)
+            self.restarts += 1
             result = self.probe(CHAT, chat("recovered"))
             require(text(result, CHAT) == fixture.reply("recovered"), "restart did not recover")
             self.record("restart", active=502, waiting=503, recovery_ms=ms(start), **self.sample())
@@ -589,15 +680,27 @@ class Run:
         if self.cfg.cache_check:
             self.cache_check()
         self.disconnect()
+        initial = self.observe(0)
+        warm = None
         start = time.monotonic()
         n = 0
         pairs: dict[int, tuple[Any, ...]] = {}
-        while n < self.cfg.requests or time.monotonic() - start < self.cfg.seconds:
+        # Do not stop a timed run until all stream/nonstream replays are checked.
+        while (
+            n < self.cfg.requests
+            or time.monotonic() - start < self.cfg.seconds
+            or (self.cfg.seconds > 0 and n % 12 != 0)
+        ):
             count = 1 if n + 1 == self.cfg.requests and not self.cfg.seconds else 2
             futures = [pool.submit(self.turn, i) for i in range(n, n + count)]
             deadline = time.monotonic() + self.timeout
-            while wait(futures, timeout=0.5).not_done:
-                self.pressure()
+            interval = FIRST_SAMPLE if self.cfg.seconds else 0.5
+            while wait(futures, timeout=interval).not_done:
+                if self.cfg.seconds:
+                    self.observe(n, active=True)
+                    interval = SAMPLE_INTERVAL
+                else:
+                    self.pressure()
                 if time.monotonic() > deadline:
                     raise TimeoutError("request pair deadline")
             for f in futures:
@@ -621,9 +724,25 @@ class Run:
                     require(pairs.pop(i - 6) == result, f"stream/nonstream divergence at {i}")
                     self.matched += 1
             n += count
-            self.record("sample", completed=n, **self.sample())
+            snapshot = self.observe(n)
+            if n == CYCLE:
+                warm = snapshot
         self.wait(ready=True)
-        self.record("healthy", requests=n, workload_ms=ms(start), **self.sample())
+        end = self.sample()
+        elapsed = ms(start)
+        self.record("healthy", requests=n, workload_ms=elapsed, **end)
+        baseline = 0
+        if warm is not None and n >= 2 * CYCLE:
+            baseline, initial = CYCLE, warm
+        self.load = {
+            "workload_ms": elapsed,
+            "timed_seconds": self.cfg.seconds,
+            "inflight_samples": self.active_samples,
+            "baseline_completed": baseline,
+            "resources": growth(initial, end, self.peak),
+            "latency_windows": latency_windows(self.measured),
+            "unpaired_requests": len(pairs),
+        }
 
     @contextmanager
     def server(self) -> Iterator[None]:
@@ -687,6 +806,7 @@ class Run:
                     os.read(proc.stdout.fileno(), 4096) == b'{"type":"ready"}\n', "startup failed"
                 )
                 (self.child,) = children(proc.pid)
+                self.seen.add(self.child)
                 self.record(
                     "ready",
                     backend="metal" if self.live else "fixture",
@@ -698,32 +818,48 @@ class Run:
                 )
                 yield
             finally:
-                start = time.monotonic()
-                if proc.poll() is None:
-                    proc.terminate()
                 try:
-                    proc.wait(5)
-                except subprocess.TimeoutExpired:
-                    for child in children(proc.pid):
-                        os.kill(child, signal.SIGKILL)
-                    proc.kill()
-                    proc.wait(5)
-                    raise
-                if hasattr(self, "child"):
-                    require_gone(self.child)
+                    if proc.poll() is None:
+                        self.check_children()
+                finally:
+                    self.shutdown(proc)
                 log.seek(0)
                 require(not any(self.secret.encode() in line for line in log), "credential in log")
             require(proc.returncode == 0, "server did not stop cleanly")
             require(self.live or (home / "eof").exists(), "no bridge EOF")
-            self.record("shutdown", elapsed_ms=ms(start), children=0)
+
+    def shutdown(self, proc: subprocess.Popen[bytes]) -> None:
+        start = time.monotonic()
+        if proc.poll() is None:
+            proc.terminate()
+        try:
+            proc.wait(5)
+        except subprocess.TimeoutExpired:
+            for child in children(proc.pid):
+                os.kill(child, signal.SIGKILL)
+            proc.kill()
+            proc.wait(5)
+            raise
+        finally:
+            # The bridge is in its own group, distinct from the server session leader.
+            survivors = sum(alive(pid) for pid in self.seen)
+            groups = sum(alive(pid, group=True) for pid in self.seen | {proc.pid})
+            self.record(
+                "shutdown",
+                elapsed_ms=ms(start),
+                children=survivors,
+                orphan_groups=groups,
+                exit_code=proc.returncode,
+            )
+        require(not survivors and not groups, "server or bridge process still alive")
 
 
-def require_gone(pid: int) -> None:
+def alive(pid: int, *, group: bool = False) -> bool:
     try:
-        os.kill(pid, 0)
+        (os.killpg if group else os.kill)(pid, 0)
     except ProcessLookupError:
-        return
-    raise RuntimeError("bridge process still alive")
+        return False
+    return True
 
 
 def main() -> None:
@@ -748,6 +884,7 @@ def main() -> None:
     cfg.server = cfg.server.resolve(strict=True)
     with cfg.output.open("x") as out, tempfile.TemporaryDirectory(prefix="api-") as tmp:
         lock = qb.acquire_shared_lock(qb.default_gpu_lock_path(), timeout=10) if cfg.metal else None
+        run = None
         try:
             run = Run(cfg, out, Path(tmp))
             with ThreadPoolExecutor(max_workers=2) as pool, run.server():
@@ -760,11 +897,23 @@ def main() -> None:
                 "p95_ms": bench_pairs.p95(sample),
                 "probes": run.statuses,
                 "failures": 0,
+                "fixture_restarts": run.restarts,
+                "unexpected_bridge_change": run.bridge_change,
+                **run.load,
             }
             run.record("summary", **report)
             print(json.dumps(report))
         except BaseException as exc:
-            print(json.dumps({"kind": "failure", "error": type(exc).__name__}), file=out)
+            # Never include exceptions, bodies or credentials in the persisted result.
+            failure: JSON = {"kind": "failure", "failures": 1, "error": type(exc).__name__}
+            if run is not None:
+                failure.update(
+                    requests=len(run.measured),
+                    matched_pairs=run.matched,
+                    fixture_restarts=run.restarts,
+                    unexpected_bridge_change=run.bridge_change,
+                )
+            print(json.dumps(failure), file=out)
             raise
         finally:
             qb.release_lock(lock)

@@ -2,8 +2,12 @@
 
 import io
 import itertools
+import json
+import tempfile
 import unittest
 from argparse import Namespace
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from http.client import HTTPResponse
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -34,8 +38,128 @@ class StressAPI(unittest.TestCase):
                 self.assertEqual(body, other)
                 self.assertEqual(body.get("max_tokens") or body["options"]["num_predict"], 17)
 
+    def test_latency_windows_skip_warmup_and_incomplete_cycles(self):
+        for size in (0, 48, 96, 143):
+            self.assertIsNone(api.latency_windows([1.0] * size))
+        samples = [90.0] * 48 + [1.0] * 45 + [2.0] * 3 + [3.0] * 45 + [7.0] * 3
+        self.assertEqual(
+            api.latency_windows(samples + [99.0] * 47),
+            {
+                "requests_per_window": 48,
+                "first": {"index": 48, "p50_ms": 1.0, "p95_ms": 2.0},
+                "last": {"index": 96, "p50_ms": 3.0, "p95_ms": 7.0},
+                "p95_delta_ms": 5.0,
+            },
+        )
+        self.assertEqual(api.window_size(100000), 480)
+        # Repetition of the complete schedule makes the windows comparable.
+        for i in range(48):
+            self.assertEqual(api.workload(i, 32), api.workload(i + 48, 32))
+
+    def test_duration_closes_pairs_and_samples_outstanding_requests(self):
+        def turn(i):
+            path, body, prompt = api.workload(i, 8)
+            return {
+                "index": i,
+                "route": path,
+                "stream": body["stream"],
+                "prompt_sha": prompt,
+                "answer_sha": prompt,
+                "prompt_tokens": 4,
+                "completion_tokens": 2,
+                "stop": "length",
+                "wall_ms": 2.0,
+            }
+
+        def snapshot(*, detailed=True):
+            state = {"rss": 20, "phys": 30, "fds": 2 if detailed else 5}
+            return {"server": state, "bridge": state}
+
+        real_wait = api.wait
+        for timed, count, unmatched in [(0.0, 13, 1), (1e-9, 24, 0)]:
+            config = Namespace(metal=True, requests=13, seconds=timed, cache_check=False)
+            with patch.object(api.bench, "system_memory", return_value=(1, 200)):
+                run = api.Run(config, io.StringIO(), Path("."))
+
+            def wait_once(futures, timeout):
+                if timeout == api.FIRST_SAMPLE:
+                    return Mock(not_done=futures)
+                return real_wait(futures, timeout=timeout)
+
+            with (
+                ThreadPoolExecutor(max_workers=2) as pool,
+                patch.object(run, "probe"),
+                patch.object(run, "wait"),
+                patch.object(run, "disconnect"),
+                patch.object(run, "turn", side_effect=turn),
+                patch.object(run, "sample", side_effect=snapshot),
+                patch.object(api, "wait", side_effect=wait_once),
+            ):
+                run.exercise(pool)
+            self.assertEqual(len(run.measured), count)
+            self.assertEqual(2 * run.matched + unmatched, count)
+            self.assertEqual(run.load["unpaired_requests"], unmatched)
+            self.assertEqual(run.load["inflight_samples"], 12 if timed else 0)
+            for name in ("server", "bridge"):
+                report = run.load["resources"][name]
+                self.assertEqual(report["sampled_peak"]["fds"], 5 if timed else 2)
+                self.assertEqual(report["delta"]["fds"], 0)
+
+    def test_growth_separates_signed_idle_deltas_from_transient_peaks(self):
+        def both(rss, phys, fds):
+            return {name: {"rss": rss, "phys": phys, "fds": fds} for name in api.PROCESSES}
+
+        report = api.growth(both(100, 200, 3), both(90, 215, 4), both(125, 210, 8))
+        for name in api.PROCESSES:
+            self.assertEqual(report[name]["delta"], {"rss": -10, "phys": 15, "fds": 1})
+            self.assertEqual(report[name]["sampled_peak"], {"rss": 125, "phys": 215, "fds": 8})
+
+    def test_unexpected_children_and_orphan_groups_fail_closed(self):
+        for observed, reason in [([], "exited"), ([3], "replaced"), ([2, 3], "extra_child")]:
+            log = io.StringIO()
+            with patch.object(api.bench, "system_memory", return_value=(1, 200)):
+                run = api.Run(Namespace(metal=None), log, Path("."))
+            run.pid, run.child = 1, 2
+            run.seen.add(2)
+            with (
+                patch.object(api, "children", return_value=observed),
+                self.assertRaises(RuntimeError),
+            ):
+                run.check_children()
+            self.assertEqual(json.loads(log.getvalue())["reason"], reason)
+            self.assertEqual(run.seen, set(observed) | {2})
+
+            # The original bridge exited, but its process group still has a member.
+            proc = Mock(pid=run.pid, returncode=0)
+            with (
+                patch.object(api, "alive", side_effect=lambda pid, group=False: pid == 2 and group),
+                self.assertRaisesRegex(ValueError, "still alive"),
+            ):
+                run.shutdown(proc)
+            shutdown = json.loads(log.getvalue().splitlines()[-1])
+            self.assertEqual((shutdown["children"], shutdown["orphan_groups"]), (0, 1))
+
+    def test_failure_records_progress_without_exception_text(self):
+        with tempfile.TemporaryDirectory() as work:
+            dest = Path(work) / "failure.jsonl"
+            argv = ["stress_api", "--server", __file__, "--output", str(dest)]
+            with (
+                patch.object(api.sys, "argv", argv),
+                patch.object(api.bench, "system_memory", return_value=(1, 200)),
+                patch.object(api.Run, "server", return_value=nullcontext()),
+                patch.object(api.Run, "exercise", side_effect=ValueError("private response")),
+                self.assertRaises(ValueError),
+            ):
+                api.main()
+            contents = dest.read_text()
+            self.assertNotIn("private response", contents)
+            result = json.loads(contents)
+            self.assertEqual(
+                (result["kind"], result["failures"], result["requests"]), ("failure", 1, 0)
+            )
+
     def test_reject_inconsistent_counts_finish_reasons_and_too_many_tokens(self):
-        row = {
+        row: api.JSON = {
             "usage": {
                 "prompt_tokens": 2,
                 "completion_tokens": 3,
@@ -45,7 +169,7 @@ class StressAPI(unittest.TestCase):
             "choices": [{"finish_reason": "stop"}],
         }
         self.assertEqual(api.accounting([row], api.CHAT, 3), (2, 3, "stop", 1))
-        for bad in [
+        invalid_usage: list[api.JSON] = [
             {"total_tokens": 6},
             {"completion_tokens": 0, "total_tokens": 2},
             {"completion_tokens": 4, "total_tokens": 6},
@@ -53,7 +177,8 @@ class StressAPI(unittest.TestCase):
             {"prompt_tokens_details": {"cached_tokens": 3}},
             {"prompt_tokens_details": {"cached_tokens": True}},
             {"prompt_tokens_details": {}},
-        ]:
+        ]
+        for bad in invalid_usage:
             with self.assertRaises(ValueError):
                 api.accounting([{**row, "usage": {**row["usage"], **bad}}], api.CHAT, 3)
         for reasons in [[], ["stop", "stop"], ["unknown"]]:
@@ -71,7 +196,7 @@ class StressAPI(unittest.TestCase):
             },
             "choices": [{"finish_reason": "tool_calls"}],
         }
-        anthropic = {
+        anthropic: api.JSON = {
             "type": "message_delta",
             "usage": {
                 "input_tokens": 0,
@@ -89,11 +214,12 @@ class StressAPI(unittest.TestCase):
             api.accounting(
                 [{**anthropic, "delta": {"stop_reason": "tool_calls"}}], api.MESSAGES, 3, tool=True
             )
-        for bad in [
+        invalid_usage: list[api.JSON] = [
             {"input_tokens": -1},
             {"cache_read_input_tokens": True},
             {"cache_creation_input_tokens": 2},
-        ]:
+        ]
+        for bad in invalid_usage:
             with self.assertRaises(ValueError):
                 api.accounting(
                     [{**anthropic, "usage": {**anthropic["usage"], **bad}}],

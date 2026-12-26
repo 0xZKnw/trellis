@@ -1,0 +1,114 @@
+namespace lfm3
+
+test "Target law never accepts an underflowed tail when the uniform draw rounds to one" {
+    let opts = TurnOptions { sampling_options: sampling.Options { top_k: 3 }, presence: 0.0, seed: 9517730387980008806u64, limit: 3u64 }
+    let draw = TargetDraw.new(opts)
+    let row: Vec<f32> = [0.0, -0.3, -1000.0]
+    let id = target_pick(mut draw, mut row, [])?
+    assert draw.random == 18446744073709551614u64
+    assert id == 1u32
+    let ranked = TargetDraw.new(opts)
+    let decision = ranked_decision([0, 1, 2], row.view_of(), mut ranked, .Some(2u32))?
+    assert decision.token == id && !decision.matched && decision.done
+    assert ranked.random == draw.random
+}
+
+test "Target law direct and speculative samples follow the analytic 4:2:1 distribution" {
+    // A deterministic proposal of token 1 has acceptance probability 2/7.
+    // On rejection the normalized residual puts masses 4/5 and 1/5 on 0 and 2.
+    let counts = Vec.filled<u64>(3u64, 0u64)
+    for seed in 0..16384u64 {
+        let opts = TurnOptions { sampling_options: sampling.Options { top_k: 3 }, presence: 0.0, seed, limit: 1u64 }
+        let direct = TargetDraw.new(opts)
+        let ranked = TargetDraw.new(opts)
+        let row: Vec<f32> = [0.0, -0.6931472, -1.3862944, -1.5]
+        let id = target_pick(mut direct, mut row, [])?
+        let decision = ranked_decision([2, 0, 1], [-1.3862944, 0.0, -0.6931472], mut ranked, .Some(1u32))?
+        let u = direct.random.to_f64() / 18446744073709551615.0f64
+        let expected = if 7.0f64 * u <= 4.0f64 { 0u32 } else if 7.0f64 * u <= 6.0f64 { 1u32 } else { 2u32 }
+        assert id == expected && decision.token == expected
+        assert decision.matched == (id == 1u32) && decision.done == (id != 1u32)
+        assert ranked.random == direct.random
+        counts[id.to_u64()] += 1u64
+    }
+    // Independent SplitMix64 + xorshift64 fixture at the exact 4/7 and 6/7
+    // cutoffs. TV distances are 0.00526 overall and 0.00180 after rejection.
+    assert counts[0] == 9410u64 && counts[1] == 4595u64 && counts[2] == 2379u64
+}
+
+test "Target law applies min-p before nucleus mass and rejects invalid rows before drawing" {
+    let opts = TurnOptions { sampling_options: sampling.Options { top_p: 0.6, min_p: 0.25, repetition_penalty: 1.1 }, presence: 0.0, seed: 0u64, limit: 1u64 }
+    let draw = TargetDraw.new(opts)
+    let initial = draw.random
+    let row: Vec<f32> = []
+    for i in 0..4u64 {
+        if i == 1u64 { row.push(std.f32.NAN) }
+        if i == 2u64 { row[0] = std.f32.INFINITY }
+        if i == 3u64 { row[0] = 0.0f32 }
+        let valid = try { let _ = target_pick(mut draw, mut row, [1u32])?; true } catch { metal.Error { .. } => false }
+        assert !valid && draw.random == initial
+    }
+    // exp(-1.6) < 0.25. Excluding these two candidates leaves the first
+    // token alone above 60% of the remaining mass (1 + exp(-0.7)).
+    for seed in 0..128u64 {
+        opts.seed = seed
+        let sample = TargetDraw.new(opts)
+        let logits: Vec<f32> = [0.0, -0.7, -1.6, -1.6]
+        assert target_pick(mut sample, mut logits, [])? == 0u32
+    }
+}
+
+test "Target law consumes only committed draws through every DFlash2 rejection and bonus row" {
+    for seed in 0..32u64 {
+        let opts = TurnOptions { sampling_options: sampling.Options { top_k: 2 }, presence: 0.0, seed, limit: 16u64 }
+        let direct = TargetDraw.new(opts)
+        let expected = Vec.new<u32>()
+        let states = Vec.new<u64>()
+        for i in 0..16u64 {
+            let u = target_uniform(mut direct)
+            expected.push(if u <= 0.5f64 { 0u32 } else { 1u32 })
+            states.push(direct.random)
+        }
+        for width in 1..16u64 {
+            for reject in 0..width + 1u64 {
+                let tokens: Vec<u32> = [3u32]
+                for i in 0..width { tokens.push(if i == reject { 1u32 - expected[i] } else { expected[i] }) }
+                let draw = TargetDraw.new(opts)
+                let row = 0u64
+                while row < tokens.len() {
+                    let end = draft_chunk_end(row, tokens.len())
+                    while row < end {
+                        let proposal = if row + 1u64 < end { Option<u32>.Some(tokens[row + 1u64]) } else { Option<u32>.None }
+                        let decision = ranked_decision([0, 1], [0.0, 0.0], mut draw, proposal)?
+                        assert decision.token == expected[row] && draw.random == states[row]
+                        assert decision.done == (row == reject || row + 1u64 == end)
+                        if width <= 3u64 {
+                            assert q4mtp_accept_row(tokens[1u64..], row, decision.token) == (row < reject)
+                        }
+                        row += 1u64
+                        if decision.done { break }
+                    }
+                    if !draft_continue(tokens.view_of(), row, expected[row - 1u64]) { break }
+                }
+                assert row == reject + 1u64 && draw.random == states[reject]
+            }
+        }
+    }
+}
+
+test "Target law terminates on accepted EOS without consuming point RNG" {
+    let opts = TurnOptions { sampling_options: sampling.Options { top_k: 1 }, presence: 0.0, seed: 42u64, limit: 8u64 }
+    let draw = TargetDraw.new(opts)
+    let initial = draw.random
+    let decision = ranked_decision([CLI_EOS_ID], [1.0], mut draw, .Some(CLI_EOS_ID))?
+    assert decision.done && decision.matched && draw.random == initial
+    assert !draft_continue([0, CLI_EOS_ID], 1u64, decision.token)
+    for eos in [NB_QWEN_CHAT_EOS, NB_QWEN_BASE_EOS, NB_NANO_EOS] {
+        let arch = if eos == NB_NANO_EOS { "nemochonk" } else { "qwen4_moe" }
+        if arch == "qwen4_moe" { assert !q4mtp_accept_row([eos], 0u64, eos) }
+        let budget = nb_make_budget(arch, 4u64, 8u64, 16u64)?
+        assert nb_accept_token(mut budget, arch, 5u32)?
+        assert !nb_accept_token(mut budget, arch, eos)?
+        assert budget.done() && budget.count() == 2u64
+    }
+}

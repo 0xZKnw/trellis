@@ -173,3 +173,11 @@ Deux exécutions de `blood test app/hub_tests.blood app/storage_tests.blood --gu
 Deux scénarios en échec avant correction sur `1cf0c81`. Des fragments arrivés en retard repoussaient l’échéance d’arrêt de 15 secondes et une panne de moteur laissait une réponse partielle présentée comme terminée. Le délai part désormais de la demande d’arrêt. Un tour soumis interrompu reste reprenable et une erreur persistante de stockage reste visible.
 
 `blood check app`, 30/30 tests de pont, protocole et cycle de vie sous garde, dix tests ciblés « Desktop » réussis sous ASan et UBSan. Les fixtures injectent notamment 128 fragments retardés, un acquittement d’annulation sans déchargement, une rupture et une fin normale. Le rendu de l’application reste à revalider dans son ensemble.
+
+## N19 — Masse nulle en fin de distribution
+
+Sur `e4e13df`, avec logits `[0, -0.3, -1000]`, température 1 et seed 9517730387980008806, un uniforme arrondi à 1 sélectionnait le troisième jeton malgré son poids numériquement nul. La liste de choix écarte désormais les zéros même quand min-p est désactivé. Les autres tirages conservent leur ordre. Le comportement erroné était également possible dans la référence Rust.
+
+LFM3 et Qwen4 vérifient des propositions déterministes avec un tirage de la cible par position consommée. L’égalité avec la proposition donne l’acceptation, la différence fournit déjà un tirage dans la distribution conditionnelle de rejet. Les tests exercent les 135 positions de rejet et bonus des largeurs 1 à 15 sur 32 graines, l’arrêt EOS et les pénalités. Sur la loi 4/7, 2/7, 1/7, les 16 384 graines donnent 9 410, 4 595 et 2 379 tirages. Distance en variation totale 0,00526, et 0,00180 après rejet de la proposition centrale.
+
+Huit tests CPU ciblés réussis en release, garde, ASan et UBSan. Contrôle de typage réussi, aucun avis de lint supplémentaire. L’expérience mesure la décision de tirage et ne prouve pas l’équivalence de tous les logits sur GPU.

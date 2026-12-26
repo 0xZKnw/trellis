@@ -29,3 +29,5 @@ Début à 02 h 17 CET, Europe/Paris. Premier bilan prévu vers 10 h, avec prolon
 5. **P1/P2** — Qualifier les autres familles et leurs chemins réels, lancer un essai d’endurance borné, reconstruire le paquet final, contrôler les CI et publier le bilan reproductible dans ce dossier.
 
 Les [expériences](EXPERIMENTS.md) évoluent au fil des profils. Les journaux détaillés et les binaires locaux restent sous `.bench/nightshift-20261226/`. Seules les mesures filtrées sur entrées synthétiques sont versionnées.
+
+Le [volet Muse](../muse-blood.md) ajouté à la demande du 26 décembre utilise un seul assistant EXL3 de 1,39 Go dans un dossier de test séparé. Les autres poids restent ceux de la campagne initiale.

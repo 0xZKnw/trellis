@@ -16,7 +16,6 @@ else:
 
 ROOT = Path(__file__).resolve().parents[3]
 ENGINE = ROOT / "desktop/dist/Trellis Blood.app/Contents/MacOS/lfm3_blood"
-LOCK = qb.default_gpu_lock_path()
 FRANCE = "Quelle est la capitale de la France ?"
 PORTUGAL = "Quelle est la capitale du Portugal ?"
 
@@ -244,7 +243,7 @@ def main():
     )
     parser.add_argument("models", type=Path, nargs="+")
     args = parser.parse_args()
-    lock = qb.acquire_shared_lock(LOCK, 0)
+    lock = qb.acquire_shared_lock(qb.default_gpu_lock_path(), 0)
     try:
         digest = hashlib.sha256(args.engine.read_bytes()).hexdigest()
         print("Functional test only. Engine:", digest, flush=True)

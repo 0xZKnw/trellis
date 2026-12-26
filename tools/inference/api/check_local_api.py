@@ -15,8 +15,13 @@ from pathlib import Path
 from runpy import run_path
 
 SERVER = Path(__file__).resolve().parents[3] / "desktop/dist/Trellis Blood.app/Contents/MacOS/trellis-server"
-LOCK = run_path(str(Path(__file__).resolve().parents[2] / "build/gpu_lock.py"))["default_lock_path"]()
 REAL = None
+
+
+def default_gpu_lock_path() -> Path:
+    helper = Path(__file__).resolve().parents[2] / "build/gpu_lock.py"
+    return Path(run_path(str(helper))["default_lock_path"]())
+
 
 FIXTURE = r'''
 import json
@@ -107,7 +112,7 @@ class LocalAPI(unittest.TestCase):
 
     def test_auth_generation_stream_and_shutdown(self):
         if REAL:
-            lock = LOCK.open("a")
+            lock = default_gpu_lock_path().open("a")
             self.addCleanup(lock.close)
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         self.token = secrets.token_hex(32)

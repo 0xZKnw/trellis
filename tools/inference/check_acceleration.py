@@ -20,7 +20,6 @@ from models import qualify_bridge as qb
 
 ROOT = Path(__file__).resolve().parents[2]
 BINARY = ROOT / "desktop/dist/Trellis Blood.app/Contents/MacOS/lfm3_blood"
-LOCK = qb.default_gpu_lock_path()
 
 
 def timeout(*_: object) -> None:
@@ -213,7 +212,7 @@ if __name__ == "__main__":
     parser.add_argument("models", nargs="+", type=Path)
     parser.add_argument("--draft", type=Path)
     parser.add_argument("--engine", type=Path, default=BINARY)
-    parser.add_argument("--lock", type=Path, default=LOCK)
+    parser.add_argument("--lock", type=Path, default=qb.default_gpu_lock_path())
     args = parser.parse_args()
     signal.signal(signal.SIGALRM, timeout)
     args.lock.parent.mkdir(parents=True, exist_ok=True)

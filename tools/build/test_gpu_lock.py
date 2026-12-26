@@ -19,6 +19,40 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 class SharedGpuLock(unittest.TestCase):
+    def test_inference_imports_do_not_probe_for_a_writable_directory(self) -> None:
+        # CrossHair loads the API workload in an interpreter where writes are
+        # forbidden. Include the standalone layout without a legacy GPU lock.
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work) / "repo"
+            shutil.copytree(
+                ROOT / "tools/inference",
+                root / "tools/inference",
+                ignore=shutil.ignore_patterns("__pycache__"),
+            )
+            (root / "tools/build").mkdir()
+            shutil.copyfile(
+                ROOT / "tools/build/gpu_lock.py", root / "tools/build/gpu_lock.py"
+            )
+            subprocess.run(
+                [
+                    sys.executable,
+                    "-IB",
+                    "-c",
+                    """
+import sys, tempfile
+sys.path.insert(0, "tools/inference")
+def forbidden():
+    raise AssertionError("probing a writable temporary directory during import")
+tempfile.gettempdir = forbidden
+import stress_api, check_acceleration, bench_muse
+""",
+                ],
+                cwd=root,
+                env={},
+                check=True,
+                timeout=10,
+            )
+
     def test_existing_legacy_location_and_explicit_overrides(self) -> None:
         with (
             tempfile.TemporaryDirectory() as work,
@@ -65,8 +99,9 @@ import json, runpy, sys
 sys.path.insert(0, "tools/inference/models")
 import qualify_bridge as qb
 lock = qb.default_gpu_lock_path()
+if runpy.run_path('tools/inference/api/check_local_api.py')['default_gpu_lock_path']() != lock:
+    raise ValueError("local API")
 for script, name in [
-    ('tools/inference/api/check_local_api.py', 'LOCK'),
     ('desktop/packaging/check_native.py', 'DEFAULT_LOCK'),
     ('tools/desktop_smoke/run_desktop_smoke.py', 'DEFAULT_GPU_LOCK'),
 ]:

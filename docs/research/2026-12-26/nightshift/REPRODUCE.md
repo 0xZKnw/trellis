@@ -106,3 +106,16 @@ python3 -B tools/bench_trellis.py --model "$QWEN" --context-length 2048 \
   --power-source Battery --case count:0:64:0 --case code:0:64:0 \
   --pairs 3 --output "$OUT/qwen-order-cost.jsonl"
 ```
+
+## Vecteurs LFM2.5
+
+```sh
+python3 -B tools/bench_media.py embed --model "$EMB" --power-source Battery \
+  --variant baseline "$OLD" --variant candidate "$NEW" --context-length 512 \
+  --pairs 3 --repeat 1 --pad 20 --cancel --output "$OUT/embeddings.jsonl"
+python3 -B tools/bench_media.py embed --model "$EMB" --power-source Battery \
+  --variant rust "$RUST" --variant blood "$NEW" --context-length 512 \
+  --pairs 1 --repeat 1 --pad 20 --diagnose --output "$OUT/embeddings-rust.jsonl"
+```
+
+Le premier moteur sert de référence pour chaque entrée. Un écart hors tolérance entre les deux moteurs fait échouer la seconde commande, même en mode diagnostic. Les empreintes restent dans le rapport sans les vecteurs ni les textes.

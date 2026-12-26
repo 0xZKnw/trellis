@@ -263,3 +263,7 @@ TB_NANO_COUPLED_TEST_CHECKPOINT="$NANO" BLOOD_NO_VERDICT_CACHE=1 \
   blood test lfm3 -k 'Nano coupled Metal' --release --timeout 360 --show-output
 MLXL3_NEMO_MTP_COUPLED=1 python3 -B tools/check_acceleration.py --engine "$ENGINE" "$NANO"
 ```
+
+## N31 — Démarrage reproductible de la fixture MCP
+
+[CI sur 1a606c8](https://github.com/0xZKnw/trellis-blood/actions/runs/51939050875) en échec sur l’initialisation de la fixture activée par N27. 266/267 côté moteur, serveur et bureau réussis. L’erreur d’origine n’était pas affichée. L’interpréteur Python est maintenant choisi dans le PATH du runner, en mode isolé sans packages externes. Le démarrage à froid a un budget séparé de dix secondes. L’appel volontairement bloqué conserve son délai d’une seconde et doit fermer la connexion. Les erreurs d’initialisation sont affichées. Test réussi en local sous garde et en release après `blood check`. À vérifier au prochain passage hébergé.

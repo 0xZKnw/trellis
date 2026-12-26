@@ -1,6 +1,24 @@
 # Trellis sur Apple M5, bilan de la migration Blood
 
-## Lecture en 30 secondes
+## Build 8 du 26 décembre 2026
+
+**L’agent continue après une erreur de lecture.** Sur le build 7, ouvrir un exécutable avec l’outil texte mettait fin au tour et faisait perdre au modèle les résultats du lot. Le pilote conserve maintenant un résultat par appel, dans l’ordre. Le [détail de l’erreur](../../../desktop/workbench/agent-recovery.png) reste sur la ligne de l’outil. L’image illustre une scène synthétique.
+
+- **Avec LFM3 v2 5 bpw** sur `f5b94a4`, le modèle a lu un texte, rencontré un fichier binaire, puis lu le second texte. Il a retrouvé les deux références et le jour demandés en signalant le binaire. C’est un essai réel du correctif avec le moteur du build 7. Les derniers changements du pilote ont été vérifiés sur CPU.
+- **À la limite par défaut**, sept lectures réussissent et la huitième porte sur un fichier binaire. Le [pont de test](../../../../desktop/app/engine/agent_recovery_tests.blood) vérifie que la neuvième requête contient les sept résultats et le diagnostic, sans déclaration d’outil. Il renvoie une réponse de test. L’enregistrement et la réouverture préservent les huit lignes et la réponse.
+- Si le moteur signale un lot tronqué, **aucun appel de ce lot ne part**. Une réponse vide après un outil ou un appel coupé peut entraîner une nouvelle demande par étape. Un mauvais nom ou des paramètres de commande mal formés peuvent être corrigés une fois par tour. L’arrêt manuel, les autorisations, la garde des répétitions et le nombre maximal de tours restent prioritaires.
+- Le **flou de la barre latérale** suit le trait pendant l’animation. Sur le processus de test qui écrit encore 2 120 000 octets après fermeture de son entrée, les huit sorties aboutissent dans le délai de deux secondes, contre zéro sur huit auparavant. [Mesures individuelles](data/transport/graceful-eof.jsonl).
+- Les [19 contrôles CBMC](../../../../tools/proofs/README.md) totalisent 4 904 propriétés et 413 objectifs de couverture atteints. Le nouveau contrôle vérifie l’ordre des appels et la position de reprise après une commande asynchrone, pour des lots d’un à huit appels et un déroulage de neuf. Il suppose des permissions stables et la fin des commandes. Il ne garantit pas les effets externes d’une commande ni l’absence d’une nouvelle demande du modèle dans un autre message.
+
+Le candidat `f0a44b82` de Blood est intégré à Trellis `fdce143f`. Le clone isolé a compilé le bureau, le serveur et le moteur avec Blood 0.0.23 et les dépendances épinglées. Validation locale sur CPU en priorité basse, sans lancement de l’application.
+
+- 589/589 tests du bureau sous garde, 101/101 du serveur, 11/11 de la mise à jour sous ASan, 11 tests du paquet et 4 tests couvrant les 91 fichiers de référence. Les tests optatifs avec matériel et poids réels restent désactivés dans ces suites. Les 12 scénarios de reprise, dont la réouverture, passent sous garde, ASan et UBSan.
+- Les trois exécutables de l’application signée localement ne lient que des bibliothèques système, 30 dépendances au total. Comparaison exacte des exécutables après montage en lecture seule et après installation à 20 h 14 UTC. Le code du moteur et du serveur est identique au build 7, les différences de fichiers se limitent à l’identifiant Mach-O et à la signature. L’icône du build 7 est réutilisée. Les cinq polices générées diffèrent uniquement par l’horodatage et la somme de contrôle.
+- Image disque locale `Trellis-Blood-v0.1.0-b8-Apple-Silicon.dmg`, 11 969 656 octets, SHA-256 `d7bd9c1c3813e2fe874b801736b4a712e7179f6efdadfbf12f6588d477ce7ee5`. Exécutable `trellis`, 6 395 440 octets, SHA-256 `2d3b2455b380dc5aa17c866d0f43ea9f053854438dfbd937ebdb31d04019cd72`. L’image est destinée aux essais locaux. Aucune version n’a été publiée.
+
+Les [essais N117 à N119](EXPERIMENTS.md#n117--synchronisation-de-la-largeur-envoyée-à-appkit) donnent les régressions reproduites et les bornes. Le bilan qui suit conserve les mesures du build 7 et de ses prédécesseurs.
+
+## Bilan du build 7 en 30 secondes
 
 - **Application** — le build local 7 réunit le bureau, le serveur, la conversion native et le moteur Metal sous Blood 0.0.23. Les deux historiques sont réunis dans [la PR Trellis #331](https://github.com/0xZKnw/trellis/pull/331). L’import d’un ancien profil est facultatif. Les deux applications ont des identifiants distincts. Aucune release n’a été publiée.
 - **Muse Glimmer** — avec le même prompt de 642 jetons, TensorOps ramène le premier jeton de **14,50 à 4,72 s** et le tour de **32,13 à 22,57 s**. Sur un autre test de 508 jetons, le travail précédent sur Mul1 porte le décodage ordinaire de **3,86 à 6,93 jetons/s**. Ces deux changements ont été testés séparément. DFlash2 est disponible avec le brouillon compatible.

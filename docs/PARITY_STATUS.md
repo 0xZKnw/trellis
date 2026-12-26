@@ -1,5 +1,13 @@
 # Trellis Blood 0.1.0 — parité fonctionnelle sur Mac
 
+## Build 8, reprise des outils
+
+Le [complément au bilan](research/2026-12-26/nightshift/MORNING_REPORT.md#build-8-du-26-décembre-2026)
+couvre la reprise après une erreur locale, les appels tronqués et la limite
+de huit étapes par défaut. Le modèle reçoit chaque résultat dans l’ordre.
+La [vue compacte](desktop/workbench/agent-recovery.png) montre le diagnostic
+sur la ligne de l’outil et la réponse finale au-dessous.
+
 ## Build 7, qualification du 26 décembre 2026
 
 Le [bilan de migration](research/2026-12-26/nightshift/MORNING_REPORT.md)

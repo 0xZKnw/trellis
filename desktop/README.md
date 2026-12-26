@@ -33,7 +33,8 @@ last three lines, including any tool calls in that part of the turn.
 Click it to [expand the whole turn](../docs/desktop/workbench/thinking-open.png).
 The final reply stays below it. Reopening a saved turn never runs its tools again.
 A failed operation stays on its own row. For example, a binary read is
-labelled **Binary file** and the agent can read the next source file.
+labelled [**Binary file**](../docs/desktop/workbench/agent-recovery.png)
+and the agent can read the next source file.
 Each tool returns a success or a diagnostic to the model in call order.
 The app validates the batch and project grants before running it. Stopping
 a task or revoking a permission takes precedence over recovery.

@@ -181,3 +181,9 @@ Sur `e4e13df`, avec logits `[0, -0.3, -1000]`, température 1 et seed 9517730387
 LFM3 et Qwen4 vérifient des propositions déterministes avec un tirage de la cible par position consommée. L’égalité avec la proposition donne l’acceptation, la différence fournit déjà un tirage dans la distribution conditionnelle de rejet. Les tests exercent les 135 positions de rejet et bonus des largeurs 1 à 15 sur 32 graines, l’arrêt EOS et les pénalités. Sur la loi 4/7, 2/7, 1/7, les 16 384 graines donnent 9 410, 4 595 et 2 379 tirages. Distance en variation totale 0,00526, et 0,00180 après rejet de la proposition centrale.
 
 Huit tests CPU ciblés réussis en release, garde, ASan et UBSan. Contrôle de typage réussi, aucun avis de lint supplémentaire. L’expérience mesure la décision de tirage et ne prouve pas l’équivalence de tous les logits sur GPU.
+
+## N20 — Sortie de commande et fermeture du bureau
+
+Avant correction sur `61d1e90`, une fixture UTF-8 de 3 Mio produisait 3 146 880 octets à l’écran pour 3 145 728 émis. Le flux continuait de grossir au-delà du plafond de la transcription et un caractère multioctet pouvait être coupé. Le lecteur garde le suffixe incomplet entre deux lectures, limite chaque flux à 2 Mio avec indication de troncature et continue de vider le tube. La fermeture du bureau récolte également le processus de commande encore actif.
+
+`blood check app`, neuf tests sous garde et cinq tests de commande sous ASan puis UBSan, tous réussis. Fichier temporaire, toutes les coupures UTF-8 du jeu d’essai, processus local d’attente récolté, double fermeture idempotente et reprise vérifiée. Aucune commande externe du modèle ni projet utilisateur exécutés.

@@ -210,6 +210,8 @@ pub struct AgentBashProc {
     pub err_eof: bool = false,
     pub stdout_buf: str = "",
     pub stderr_buf: str = "",
+    priv out_pending: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv err_pending: std.bytes.Bytes = std.bytes.Bytes.new(),
     pub deadline_ns: u64 = 0u64,
     pub started_ns: u64 = 0u64,
     pub timeout_s: u64 = AGENT_BASH_TIMEOUT_DEFAULT_S,
@@ -294,8 +296,11 @@ pub fn agent_bash_spawn(root: str, command: str, timeout_s: u64) -> std.Result<A
         return .Err("Error: could not init spawn attrs.".clone())
     }
     defer { let _ = std.sys.ProcSys.attrs_destroy(mut attrs) }
-    let _ = std.sys.ProcSys.attrs_flags(mut attrs, std.sys.SPAWN_SETPGROUP)
-    let _ = std.sys.ProcSys.attrs_pgroup(mut attrs, 0i32)
+    if std.sys.ProcSys.attrs_flags(mut attrs, std.sys.SPAWN_SETPGROUP) != 0i32
+        || std.sys.ProcSys.attrs_pgroup(mut attrs, 0i32) != 0i32 {
+        ab_close_pipes(out_p, err_p)
+        return .Err("Error: could not configure bash process group.".clone())
+    }
 
     let argv: Vec<str> = ["/bin/sh", "-c", command.clone()]
     let envp = agent_bash_env(root.clone())
@@ -325,7 +330,39 @@ pub fn agent_bash_spawn(root: str, command: str, timeout_s: u64) -> std.Result<A
     })
 }
 
-priv fn ab_drain_fd(fd: i32, mut eof: bool, mut acc: str, mut delta: str, prefix_stderr: bool) needs { std.os.Libc } {
+priv const AB_OUTPUT_LIMIT: u64 = 2_097_152u64
+priv const AB_TRUNCATED: str = "\n[output truncated]\n"
+
+/// Keep an incomplete UTF-8 suffix for the next poll. Cap both the transcript
+/// and the live stream, while still draining the pipe so the child can exit.
+priv fn ab_emit(mut pending: std.bytes.Bytes, eof: bool, mut acc: str, mut delta: str, prefix_stderr: bool) {
+    let end = pending.len()
+    if end == 0u64 { return }
+    let limit = AB_OUTPUT_LIMIT - AB_TRUNCATED.len()
+    if acc.len() > limit { pending.clear(); return }
+    let bytes = pending.view_of()
+    if !eof {
+        let last = agent_utf8_cut(bytes, end - 1u64)
+        let lead = bytes[last]
+        if lead >= 194u8 && lead <= 244u8 && end - last < ctx_utf8_width(lead) { end = last }
+    }
+    if end == 0u64 { return }
+    let chunk = std.text.from_utf8_lossy(bytes[0..end])
+    pending.consume(end)
+    let room = limit - acc.len()
+    if chunk.len() > room {
+        let cut = room
+        while cut > 0u64 && (chunk.byte(cut) & 192u8) == 128u8 { cut -= 1u64 }
+        chunk = chunk[0..cut].clone()
+        chunk.push(AB_TRUNCATED)
+        pending.clear()
+    }
+    if prefix_stderr && delta.is_empty() { delta.push("[stderr] ") }
+    acc.push(chunk.clone())
+    delta.push(chunk)
+}
+
+priv fn ab_drain_fd(fd: i32, mut eof: bool, mut pending: std.bytes.Bytes, mut acc: str, mut delta: str, prefix_stderr: bool) needs { std.os.Libc } {
     if fd < 0i32 || eof { return }
     let scratch: [u8; 8192] = [0u8; 8192]
     for _ in 0..8 {
@@ -334,13 +371,7 @@ priv fn ab_drain_fd(fd: i32, mut eof: bool, mut acc: str, mut delta: str, prefix
             .Ok(n) => {
                 if n == 0i64 { eof = true; break }
                 if n < 0i64 { continue }
-                let got = n.to_u64()
-                let chunk = std.text.from_utf8_lossy(scratch[0..got])
-                if !chunk.is_empty() {
-                    if acc.len() < 2_097_152u64 { acc.push(chunk.clone()) }
-                    if prefix_stderr && delta.is_empty() { delta.push("[stderr] ") }
-                    delta.push(chunk)
-                }
+                pending.push_bytes(scratch[0..n.to_u64()])
             }
             .Err(code) => {
                 if code == std.os.EINTR { continue }
@@ -350,6 +381,7 @@ priv fn ab_drain_fd(fd: i32, mut eof: bool, mut acc: str, mut delta: str, prefix
             }
         }
     }
+    ab_emit(mut pending, eof, mut acc, mut delta, prefix_stderr)
 }
 
 /// Tue immédiatement le groupe de processus (`-pid`), récolte le fils et ferme
@@ -397,8 +429,8 @@ pub fn agent_bash_poll(mut p: AgentBashProc) -> AgentBashPoll needs { std.os.Lib
     let delta = ""
     let out_eof = p.out_eof
     let err_eof = p.err_eof
-    ab_drain_fd(p.out_fd, mut out_eof, mut p.stdout_buf, mut delta, false)
-    ab_drain_fd(p.err_fd, mut err_eof, mut p.stderr_buf, mut delta, true)
+    ab_drain_fd(p.out_fd, mut out_eof, mut p.out_pending, mut p.stdout_buf, mut delta, false)
+    ab_drain_fd(p.err_fd, mut err_eof, mut p.err_pending, mut p.stderr_buf, mut delta, true)
     p.out_eof = out_eof
     p.err_eof = err_eof
 
@@ -424,8 +456,8 @@ pub fn agent_bash_poll(mut p: AgentBashProc) -> AgentBashPoll needs { std.os.Lib
             // Drain final bytes emitted right before exit.
             let oe2 = p.out_eof
             let ee2 = p.err_eof
-            ab_drain_fd(p.out_fd, mut oe2, mut p.stdout_buf, mut delta, false)
-            ab_drain_fd(p.err_fd, mut ee2, mut p.stderr_buf, mut delta, true)
+            ab_drain_fd(p.out_fd, mut oe2, mut p.out_pending, mut p.stdout_buf, mut delta, false)
+            ab_drain_fd(p.err_fd, mut ee2, mut p.err_pending, mut p.stderr_buf, mut delta, true)
             p.pid = 0u32
             ab_close_fd(p.out_fd); p.out_fd = -1i32
             ab_close_fd(p.err_fd); p.err_fd = -1i32

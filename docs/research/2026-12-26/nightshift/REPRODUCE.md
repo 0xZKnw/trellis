@@ -1,0 +1,33 @@
+# Rejouer les mesures de la campagne
+
+## Moteur texte
+
+Utiliser le Mac décrit dans [le plan](PLAN.md) sur secteur, sans compilation ou seconde charge GPU. La [procédure de compilation](../../../../README.md) fournit le binaire release. Les fichiers de mesure sont créés en mode exclusif. Laisser le verrou par défaut, commun aux outils de qualification. Ne jamais purger le cache disque ni injecter le profil utilisateur. Chaque bras de chaque paire est un processus distinct sous profil temporaire. Un même processus traite la série de cas dans l'ordre indiqué, avec `reuse_prompt_cache=false` et un identifiant de conversation distinct pour chaque requête.
+
+Fournir dans `ENGINE`, `LFM`, `DRAFT`, `QWEN` et `NANO` les chemins du moteur et des répertoires des modèles. Les noms complets de chaque checkpoint figurent dans [baseline.jsonl](baseline.jsonl). Rejouer la première commande avec LFM3 5 puis 8 bpw et un nom de sortie neuf. Les valeurs de `--case` désignent le corpus, le nombre de mots de remplissage, le plafond de sortie et la température. Lire les vrais comptes dans `in`, `evaluated` et `out`.
+
+```sh
+python3 -B tools/bench_trellis.py --model "$LFM" --draft "$DRAFT" \
+  --variant base 0 "$ENGINE" --variant draft3 3 "$ENGINE" \
+  --cold --context-length 8192 --pairs 2 --output lfm.jsonl \
+  --case text:454:128:0 --case code:453:128:0 \
+  --case count:0:128:0.6 --case text:4038:32:0
+python3 -B tools/bench_trellis.py --model "$QWEN" \
+  --variant base 0 "$ENGINE" --variant mtp1 1 "$ENGINE" \
+  --cold --context-length 8192 --pairs 1 --output qwen.jsonl \
+  --case text:454:128:0 --case code:0:128:0 --case count:0:128:0.6
+python3 -B tools/bench_trellis.py --model "$NANO" \
+  --variant base 0 "$ENGINE" --variant mtp1 1 "$ENGINE" \
+  --cold --context-length 8192 --pairs 1 --output nano.jsonl \
+  --case text:454:128:0 --case code:0:128:0
+python3 -B tools/bench_pairs.py lfm.jsonl base draft3 --strict
+```
+
+Le contrôle strict doit échouer sur le cas code de LFM3 5 bpw et le cas texte de Qwen4 de la référence. Utiliser `--model NOM_COMPLET` pour filtrer un registre mixte, `--phase cold` pour la première requête, `--warm-shapes` pour préchauffer chaque longueur (important pour Rust). Réserver le nom de variante `rust` au programme original `mlxl3`, avec `MLXL3_LFM3_BACKEND=rust`. L’absence de compteurs ou d'empreintes comparables interdit de conclure à un gain. Pour les comparaisons entre versions, conserver la même largeur pour les deux exécutables. L'alternance AB/BA s'applique aux paires successives. Les premières sondes de la référence servent au diagnostic. La confirmation d'une optimisation importante se fait sur au moins cinq paires.
+
+Réglages communs de `qualify_stock.request` pour ces cas synthétiques, graine 42, top-k 40, top-p 1, min-p 0, pénalité de répétition 1, autres pénalités nulles, effort de raisonnement demandé `none`. Le moteur peut imposer son propre gabarit. La température 0,6 sert uniquement au comptage. Le préchauffage séparé est conservé dans le fichier, exclu des calculs.
+
+- `load_ms` mesure la création du processus jusqu'à `ready`. `cold` désigne la première requête d'un nouveau processus. macOS peut conserver les pages du modèle et les bibliothèques Metal.
+- `first_ms` mesure le premier delta de texte non vide vu par le client et `wall_ms` la réponse complète. `ttft_ms`, `prefill_tps` et `decode_tps` proviennent du moteur. `answer_sha` et `stream_sha` sont des SHA-256. `token_hash` est l'empreinte du moteur, vérifiée en plus du texte et du motif d'arrêt.
+- `phys_mib` et `process_peak_mib` utilisent `proc_pid_rusage` v4 (empreinte physique instantanée puis maximum sur la vie du processus). `rss_peak_mib` est échantillonné pendant la requête. `read_mib` est le delta du compteur d'octets disque imputés par macOS, distinct du volume logique de poids lus. Le pic de swap et la pression sont ceux du système depuis le lancement. L'utilisation GPU avant lancement est la dernière valeur fournie par le pilote, qui peut encore refléter la charge précédente.
+- Les p95 utilisent le rang supérieur. La variation est la médiane des variations individuelles appariées. L'outil l'omet si une paire diffère ou si le dénominateur est nul. Aucun filtrage d'une valeur lente. Un registre interrompu ou un changement d'alimentation invalide la série entière.

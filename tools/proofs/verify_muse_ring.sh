@@ -11,7 +11,12 @@ import sys
 
 source = Path("engine/src/models/muse/muse_model.blood").read_text()
 assert "MUSE_RING_ROWS: u64 = MUSE_SLIDING_WINDOW - 1 + MUSE_BATCH" in source
-assert "if sliding && limit > MUSE_RING_ROWS { MUSE_RING_ROWS } else { limit }" in source
+assert "if !sliding { return muse_initial_capacity(limit) }" in source
+assert "if limit > MUSE_RING_ROWS { MUSE_RING_ROWS } else { limit }" in source
+assert "m.reserve(m.pos + count)?" in source and "m.reserve(at + count)?" in source
+growth = Path("engine/src/models/muse/muse_capacity.blood").read_text()
+assert "if target < limit { target } else { limit }" in growth
+assert "m.global_rows = target" in growth
 assert "uint n=p.y?min(pos+1,2048u):(pos+1), start=pos+1-n;" in source
 assert "#define MUSE_RING_ROWS ${MUSE_RING_ROWS}u" in source
 write, read = re.findall(r"uint slot=(.*?);", source)
@@ -28,7 +33,8 @@ typedef uint32_t uint;
 #define MUSE_RING_ROWS (MUSE_SLIDING_WINDOW - 1u + MUSE_BATCH)
 static void check(uint limit, uint first, uint count, uint sliding, uint pos, uint abs_t) {
     struct { uint y; } p = {sliding};
-    uint cap = sliding && limit > MUSE_RING_ROWS ? MUSE_RING_ROWS : limit;
+    // At dispatch the global layer has reserved at least the last write + 1.
+    uint cap = !sliding ? first + count : limit > MUSE_RING_ROWS ? MUSE_RING_ROWS : limit;
     uint begin = sliding && first >= MUSE_SLIDING_WINDOW ? first - (MUSE_SLIDING_WINDOW - 1) : 0;
     assert(begin <= abs_t && abs_t < first + count);
     assert(first <= pos && pos < first + count);
@@ -53,6 +59,8 @@ int main(void) {
     __CPROVER_cover(first == 2047 && sliding && count == 64 && rd == 0 && wr == 2110);
     __CPROVER_cover(first + count == 32768 && !sliding && wr == rd);
     __CPROVER_cover(first + count == 32768 && sliding && wr == 32767 && rd == 30657);
+    __CPROVER_cover(first + count == 1048576 && sliding && wr == 1048575 && rd == 1046465);
+    __CPROVER_cover(first + count == 1048576 && !sliding && wr == 1048575 && rd == 0);
 #endif
 }
 #else

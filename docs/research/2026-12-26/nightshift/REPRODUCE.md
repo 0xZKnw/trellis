@@ -230,3 +230,16 @@ python3 -B tools/inference/bench_muse.py \
 ```
 
 Utiliser le SHA des sources de l’exécutable s’il diffère du commit courant. Refaire la comparaison des assistants avec `--arms dflash --pairs 5` et un autre fichier. Tester `--case doc127` à part, d’abord avec `--arms rust-ar` puis avec `--arms blood`. La référence de la PR en DFlash2 s’interrompt à la vérification de ce document. Un fichier sans ligne finale `finished` est une tentative incomplète. Le statut de chaque réponse, la présence du texte attendu, le flux et les empreintes des jetons doivent être contrôlés avant la vitesse. Le cas xhigh à 64 tokens peut ne produire que de la réflexion. Conserver cette absence de réponse visible dans le bilan.
+
+## Endurance HTTP avec le moteur Metal
+
+Utiliser un dossier de mesures neuf sur secteur. Définir `SERVER` et `ENGINE` sur les exécutables signés du même paquet et `LFM` sur le modèle v2 à 5 bpw. Le banc tient lui-même le verrou. La durée est un minimum, car la boucle termine chaque cycle de douze requêtes et attend la disponibilité du serveur avant de le fermer.
+
+```sh
+python3 -B tools/inference/stress_api.py \
+  --server "$SERVER" --metal "$LFM" --engine "$ENGINE" \
+  --cache-check --requests 144 --tokens 32 --seconds 1800 --power-source AC \
+  --output "$OUT/http-soak-30min.jsonl"
+```
+
+Le client alterne flux et réponse complète pour deux connexions et les trois routes. Comparer les signatures, les comptes de jetons et la cause d’arrêt. Le contrôle distinct de réutilisation exige une reprise pour le même propriétaire, puis zéro jeton repris lors d’un changement. Observer les échantillons sous charge, les ressources après chauffe, le nombre de processus survivants et le code de sortie. Les temps de cette épreuve de stabilité ne servent pas à classer les moteurs.

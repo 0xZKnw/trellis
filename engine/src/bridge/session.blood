@@ -1,10 +1,10 @@
-/// Shared rendered-prompt, no-thinking LFM3 template. Message bodies are data,
+/// Shared LFM3 template with optional reasoning. Message bodies are data,
 /// never template source. The full checkpoint template also has tool and media
 /// modes which this runner does not run itself: the desktop renders the Agent
 /// prompt (system, tools, transcript) and sends it verbatim as rendered_prompt.
 namespace lfm3
 
-const CHAT_FORMAT: str = "<|startoftext|>{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}<|im_start|>assistant\n<think></think>"
+const CHAT_FORMAT: str = "<|startoftext|>{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}<|im_start|>assistant\n<think>"
 
 priv fn js_text(s: str) -> std.json.Value {
     std.json.Value.Str { value: s.clone() }
@@ -17,7 +17,7 @@ priv fn chat_message(role: str, content: str) -> std.json.Value {
     m.finish()
 }
 
-priv fn format_chat(move items: buf<std.json.Value>) -> str fails { CliError } {
+priv fn format_chat(move items: buf<std.json.Value>, thinking: bool) -> str fails { CliError } {
     // Keep the generic interpreter's 256 KiB output bound intact. For long
     // documents, concatenate the same fixed delimiters with literal data.
     let messages = std.json.Value.List { items }
@@ -36,18 +36,21 @@ priv fn format_chat(move items: buf<std.json.Value>) -> str fails { CliError } {
             text.push(req_string(m, "content")?)
             text.push("<|im_end|>\n")
         }
-        text.push("<|im_start|>assistant\n<think></think>")
+        text.push("<|im_start|>assistant\n<think>")
+        if !thinking { text.push("</think>") }
         return text
     }
     let context = std.json.object()
     context.push("messages", messages)
-    try { jinja.render(CHAT_FORMAT, context.finish())? } catch {
+    let text = try { jinja.render(CHAT_FORMAT, context.finish())? } catch {
         jinja.Error { message } => fail CliError { message: "chat template: $message" },
     }
+    if !thinking { text.push("</think>") }
+    text
 }
 
 priv fn render_prompt(text: str) -> str fails { CliError } {
-    format_chat(std.buf.one(chat_message("user", text)))?
+    format_chat(std.buf.one(chat_message("user", text)), false)?
 }
 
 priv fn prefill_plan(start: u64, end: u64) -> Vec<compute_graph.Chunk> fails { CliError } {
@@ -272,7 +275,7 @@ priv fn render_turn(request: std.json.Value) -> str fails { CliError } {
             fail CliError { message: "expected a final user or tool message" }
         }
     }
-    format_chat(move items)?
+    format_chat(move items, lfm3_thinking_requested(request)?)?
 }
 
 @derive(Copy)
@@ -556,7 +559,7 @@ priv fn lfm3_turn_draft(request: std.json.Value, loaded: bool, enabled: bool, wi
     (use_draft, proposal_width)
 }
 
-priv fn bridge_generate(mut model: Model, tokenizer: tokenizers.Tokenizer, request: std.json.Value, capacity: u64, watcher: std.sys.SignalWatcher, dflash_enabled: bool, width: u64)
+priv fn bridge_generate(mut model: Model, tokenizer: tokenizers.Tokenizer, think_ids: Lfm3ThinkIds, request: std.json.Value, capacity: u64, watcher: std.sys.SignalWatcher, dflash_enabled: bool, width: u64)
     needs { std.sys.Stdio, metal.MetalSys, std.sys.Signals } fails { CliError, metal.Error, tokenizers.Error, std.sys.IoError, sampling.Error } {
     let begin = std.perf.now_ns()
     let rid = req_string(request, "request_id")?
@@ -585,6 +588,7 @@ priv fn bridge_generate(mut model: Model, tokenizer: tokenizers.Tokenizer, reque
     let stops = turn_stops(request)?
     let rendered = render_request(prompt_req)?
     if rendered.len() > bridge_MAX_LINE_BYTES { fail CliError { message: "rendered prompt exceeds byte limit" } }
+    let channels = lfm3_channels(think_ids, rendered, has_tools, json_constrained)?
     let ids = tokenizer.encode(rendered)?
     if ids.len() >= capacity { fail CliError { message: "prompt fills the available context" } }
     let settings = turn_options(request, capacity - ids.len())?
@@ -651,29 +655,25 @@ priv fn bridge_generate(mut model: Model, tokenizer: tokenizers.Tokenizer, reque
             if !logit_bias.is_empty() { apply_logit_bias(mut logits, logit_bias.view_of()) }
             choose_token(model, mut logits, mode, mut rng)?
         }
-        emitted.push(id)
-        last = std.perf.now_ns()
-        if budget.count() == 0 { first = last }
-        let more = accept_token(mut budget, id)?
-        if id != CLI_EOS_ID {
-            let piece = stops.feed(decoder.push(tokenizer, id)?)
-            raw_answer.push(piece)
-            let vis_piece = tsf.feed(piece)
-            send_delta(rid, vis_piece, mut emitted_answer)?
-        }
-        if !more || stops.stopped() {
-            if cursor < pending.len() {
-                model.valid = false
-                if block_rng_active && sampled_draws {
-                    // Unconsumed pending rows must not advance the turn RNG.
-                    rng = block_rng_start
-                    let draws: u64 = 0
-                    while draws < cursor {
-                        let _ = target_uniform(mut rng)
-                        draws += 1
-                    }
+        let more = channels.accept(id, mut budget, mut emitted)?
+        if !channels.stopped {
+            last = std.perf.now_ns()
+            if budget.count() == 1 { first = last }
+            if id != CLI_EOS_ID {
+                let (thinking, text) = channels.fragment(.Some(id), decoder.push(tokenizer, id)?, tsf.suppressing || tsf.in_fence)
+                if thinking {
+                    muse_thinking_delta(rid, text)?
+                } else {
+                    let piece = stops.feed(text)
+                    raw_answer.push(piece)
+                    send_delta(rid, tsf.feed(piece), mut emitted_answer)?
                 }
             }
+        }
+        if !more || stops.stopped() {
+            let reusable = lfm3_finish_pending(mut model.counters, channels.stopped, cursor, pending.len(),
+                block_rng_active && sampled_draws, block_rng_start, mut rng)
+            if !reusable { model.valid = false }
             break
         }
         if cursor == pending.len() {
@@ -699,7 +699,9 @@ priv fn bridge_generate(mut model: Model, tokenizer: tokenizers.Tokenizer, reque
             }
         }
     }
-    let tail1 = stops.feed(decoder.finish())
+    let (hidden, tail) = channels.fragment(.None, decoder.finish(), false)
+    if hidden { muse_thinking_delta(rid, tail)? }
+    let tail1 = if hidden { "" } else { stops.feed(tail) }
     raw_answer.push(tail1)
     send_delta(rid, tsf.feed(tail1), mut emitted_answer)?
     let tail2 = stops.finish()
@@ -747,7 +749,7 @@ priv fn bridge_generate(mut model: Model, tokenizer: tokenizers.Tokenizer, reque
     complete.push("stats", stats.finish())
     complete.push("token_hash", js_text(bridge_token_hash(emitted.view_of())))
     if stops.matched() is .Some(seq) { complete.push("stop_sequence", js_text(seq)) }
-    let stop_str = if has_parsed_calls { "tool_calls" } else if stops.stopped() { "stop" } else { budget.reason() }
+    let stop_str = if has_parsed_calls { "tool_calls" } else if stops.stopped() || channels.stopped { "stop" } else { budget.reason() }
     complete.push("stop_reason", js_text(stop_str))
     complete.push("assistant_context", js_text(emitted_answer))
     complete.push("cache_context", js_text(raw_answer))

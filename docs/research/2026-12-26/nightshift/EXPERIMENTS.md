@@ -787,3 +787,9 @@ Sur `f866f69`, l’essai court précédent avec `--requests 1 --seconds 0.75` la
 [Serveur release et pont synthétique](data/api/n99-live.jsonl), SHA-256 serveur `6d3f77b1c477183bde362cadb9db7eae7c45f6ed7b115c54aa9432a35f91be04`, secteur, `--cache-check --requests 144 --tokens 32 --seconds 1.75`. 192 requêtes, 96 paires comparées, 96 relevés actifs, zéro échec imprévu. Un redémarrage provoqué. Après 48 requêtes, variation de RSS serveur 0 octet, pont +32 768 octets et variation des descripteurs 0. Arrêt propre sans groupe survivant. Les deux premiers essais de lancement du script local n’ont pas démarré le serveur, la fonction de préparation du profil temporaire manquait dans le shell.
 
 12/12 tests sous Python 3.9 et 3.12, Ruff et mypy ciblés, sept contrats CrossHair sur la planification et les fenêtres. La vérification symbolique ne porte ni sur les sockets ni sur les processus. Garder le contrôle. Cet essai qualifie le banc, la tenue sous charge prolongée avec Metal reste à mesurer.
+
+## N100 — Retrouver les caches image et SVG déplacés
+
+Révision `6ede8c2`. Deux défaillances reproduites avant le correctif. Au démarrage, le bureau forçait le cache Hugging Face du dossier personnel. Même une fois l’image découverte, le processus Qwen Image ne recevait plus le chemin des poids auxiliaires. Réutilisation de la résolution du stockage et transmission des seuls chemins nécessaires à la commande image. SVG reçoit le chemin explicite de son modèle.
+
+`blood check`, 47/47 tests ciblés sous ASan et UBSan, 489/489 tests du bureau sous garde. 16 combinaisons de priorités, tilde et espaces, détection de deux instantanés synthétiques et contrôle de l’environnement du processus avec des valeurs factices. Aucun nouveau diagnostic de lint. Ces contrôles CPU vérifient le chargement des chemins et le lancement du processus, sans mesurer la génération sur GPU.

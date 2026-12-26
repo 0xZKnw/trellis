@@ -49,6 +49,8 @@ def main() -> None:
         cancelled = True
 
     signal.signal(signal.SIGUSR1, cancel)
+    owner = ""
+    history: list[dict] = []
     send(
         type="ready",
         bridge_protocol=1,
@@ -62,6 +64,8 @@ def main() -> None:
         rid = body["request_id"]
         last = body["messages"][-1]
         prompt = last["content"]
+        same = owner == body["conversation_id"] and body["messages"][: len(history)] == history
+        cached = 3 if same or last["role"] == "tool" else 0
         extra = {}
         if prompt in ("prefill", "decode", "restart"):
             (home / prompt).touch()
@@ -107,6 +111,8 @@ def main() -> None:
             answer = prompt[0]["text"] + prompt[2]["text"]
         else:
             answer = reply(prompt)
+        owner = body["conversation_id"]
+        history = body["messages"] + [{"role": "assistant", "content": answer}]
         if answer:
             for part in (answer[:7], answer[7:]):
                 if part:
@@ -116,7 +122,7 @@ def main() -> None:
             request_id=rid,
             assistant_context=answer,
             stop_reason="tool_calls" if extra else "stop",
-            stats={"prompt_tokens": 5, "generated_tokens": 2},
+            stats={"prompt_tokens": 5, "generated_tokens": 2, "cached_prompt_tokens": cached},
             **extra,
         )
     (home / "eof").touch()

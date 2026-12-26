@@ -3,8 +3,9 @@
 python3 -B tools/stress_api.py --server server/build/trellis-server --requests 60 --output api.jsonl
 
 For a bounded soak add --seconds 1800. Only --metal MODEL opts into real
-inference and the shared GPU lock. The crash probe is fixture-only. The main
-request count excludes startup, fault injection, cancellation and health probes.
+inference and the shared GPU lock. Add --cache-check to require a cache hit on
+a follow-up and a miss when switching owners. The crash probe is fixture-only.
+The main request count excludes startup, cache, cancellation and health probes.
 """
 
 from __future__ import annotations
@@ -148,7 +149,8 @@ def text(row: JSON, path: str) -> str:
 
 def accounting(
     rows: list[JSON], path: str, limit: int, *, tool: bool = False
-) -> tuple[int, int, str]:
+) -> tuple[int, int, str, int | None]:
+    cached: int | None = None
     if path == OLLAMA:
         end = rows[-1]
         require(end["done"] is True, "missing Ollama terminator")
@@ -156,6 +158,10 @@ def accounting(
     elif path == CHAT:
         usage = rows[-1]["usage"]
         inp, out = usage["prompt_tokens"], usage["completion_tokens"]
+        details = usage.get("prompt_tokens_details")
+        require(isinstance(details, dict), "missing prompt token details")
+        cached = details.get("cached_tokens")
+        require(type(cached) is int and 0 <= cached <= inp, "invalid cached prompt count")
         require(inp + out == usage["total_tokens"], "invalid total token count")
         stops = [
             c["finish_reason"] for row in rows for c in row["choices"] if c.get("finish_reason")
@@ -163,8 +169,14 @@ def accounting(
         (stop,) = stops
     else:
         (end,) = (r for r in rows if r["type"] in ("message_delta", "message"))
-        inp = end["usage"]["input_tokens"]
-        out = end["usage"]["output_tokens"]
+        usage = end["usage"]
+        fresh, cached = usage["input_tokens"], usage.get("cache_read_input_tokens")
+        created = usage.get("cache_creation_input_tokens")
+        require(type(fresh) is int and fresh >= 0, "invalid uncached input count")
+        require(type(created) is int and created == 0, "invalid cache creation count")
+        if type(cached) is not int or cached < 0:
+            raise ValueError("invalid cached input count")
+        inp, out = fresh + cached, usage["output_tokens"]
         stop = end.get("delta", end)["stop_reason"]
     require(type(inp) is int and inp > 0 and type(out) is int and 0 < out <= limit, "invalid usage")
     if tool:
@@ -174,7 +186,7 @@ def accounting(
         )
     else:
         require(stop in ("stop", "length", "end_turn", "max_tokens"), "invalid finish reason")
-    return inp, out, stop
+    return inp, out, stop, cached
 
 
 class Run:
@@ -282,7 +294,7 @@ class Run:
             else:
                 rows.append(self.decode(r))
         elapsed = ms(start)
-        inp, out, stop = accounting(rows, path, self.cfg.tokens)
+        inp, out, stop, cached = accounting(rows, path, self.cfg.tokens)
         answer = "".join(text(row, path) for row in rows)
         require(bool(answer), "empty answer")
         if not self.live:
@@ -298,12 +310,61 @@ class Run:
             "prompt_sha": bench.digest(prompt),
             "answer_sha": bench.digest(answer),
             "prompt_tokens": inp,
+            "cached_prompt_tokens": cached,
+            "evaluated_prompt_tokens": inp - cached if cached is not None else None,
             "completion_tokens": out,
             "stop": stop,
             "headers_ms": headers,
             "first_delta_ms": first,
             "wall_ms": elapsed,
         }
+
+    def exchange(self, path: str, body: JSON) -> list[JSON]:
+        if not body["stream"]:
+            return [self.probe(path, body)]
+        with closing(self.submit(path, body)) as c, c.getresponse() as r:
+            require(r.status == 200, f"stream HTTP {r.status}")
+            return list(events(r, path, self.secret.encode()))
+
+    def cache_check(self) -> None:
+        """Only change the owner on a strict extension of the last response."""
+        for path in (CHAT, MESSAGES):
+            messages = []
+            for phase in ("prime", "follow", "switch"):
+                owner = "probe-B" if phase == "switch" else "probe-A"
+                stream = phase == "follow"
+                messages.append({"role": "user", "content": "Reply with only the word blue."})
+                body: JSON = {
+                    "messages": messages,
+                    "temperature": 0,
+                    "max_tokens": 24,
+                    "stream": stream,
+                }
+                if path == CHAT:
+                    body.update(user=owner, prompt_cache_key="cache-check", enable_thinking=False)
+                    if stream:
+                        body["stream_options"] = {"include_usage": True}
+                else:
+                    body.update(metadata={"user_id": owner}, thinking={"type": "disabled"})
+                rows = self.exchange(path, body)
+                inp, generated, stop, cached = accounting(rows, path, 24)
+                answer = "".join(text(row, path) for row in rows)
+                require(bool(answer), "empty cache probe reply")
+                messages.append({"role": "assistant", "content": answer})
+                self.record(
+                    "cache",
+                    phase=phase,
+                    route=path,
+                    stream=stream,
+                    prompt_tokens=inp,
+                    cached_prompt_tokens=cached,
+                    completion_tokens=generated,
+                    stop=stop,
+                )
+                if phase == "follow":
+                    require(bool(cached), f"no cache hit on {path} follow-up")
+                else:
+                    require(cached == 0, f"unexpected cache hit on {path} {phase}")
 
     def fixture_tool_turn(self, path: str, stream: bool) -> str | None:
         """Replay a native tool response, including IDs and typed arguments, over HTTP."""
@@ -317,14 +378,7 @@ class Run:
             if stream:
                 body["stream_options"] = {"include_usage": True}
 
-        def exchange() -> list[JSON]:
-            if not stream:
-                return [self.probe(path, body)]
-            with closing(self.submit(path, body)) as c, c.getresponse() as r:
-                require(r.status == 200, "tool request failed")
-                return list(events(r, path, self.secret.encode()))
-
-        rows = exchange()
+        rows = self.exchange(path, body)
         require(accounting(rows, path, 32, tool=True)[:2] == (5, 2), "tool counts")
         result = "23 °C"
         if path == MESSAGES:
@@ -375,8 +429,10 @@ class Run:
             assistant = {"role": "assistant", "content": "", "tool_calls": [call]}
         require(name == "weather" and args == expected, "tool payload")
         body["messages"].extend([assistant, reply])
-        answer = exchange()
-        require(accounting(answer, path, 32)[:2] == (5, 2), "reply counts")
+        answer = self.exchange(path, body)
+        inp, out, _, cached = accounting(answer, path, 32)
+        require((inp, out) == (5, 2), "reply counts")
+        require(cached == (None if path == OLLAMA else 3), "reply cache count")
         require(
             "".join(text(row, path) for row in answer) == "Très doux 🍀",
             "bad tool reply",
@@ -530,6 +586,8 @@ class Run:
         if not self.live:
             self.fixture_roundtrips()
             self.queue_and_restart()
+        if self.cfg.cache_check:
+            self.cache_check()
         self.disconnect()
         start = time.monotonic()
         n = 0
@@ -674,6 +732,9 @@ def main() -> None:
     parser.add_argument("--metal", type=Path, metavar="MODEL")
     parser.add_argument("--engine", type=Path)
     parser.add_argument("--draft", type=Path)
+    parser.add_argument(
+        "--cache-check", action="store_true", help="probe multi-turn cache isolation"
+    )
     parser.add_argument("--power-source", choices=("AC", "Battery"), default="AC")
     parser.add_argument("--requests", type=int, default=60)
     parser.add_argument("--seconds", type=float, default=0)

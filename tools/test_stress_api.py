@@ -36,15 +36,23 @@ class StressAPI(unittest.TestCase):
 
     def test_reject_inconsistent_counts_finish_reasons_and_too_many_tokens(self):
         row = {
-            "usage": {"prompt_tokens": 2, "completion_tokens": 3, "total_tokens": 5},
+            "usage": {
+                "prompt_tokens": 2,
+                "completion_tokens": 3,
+                "total_tokens": 5,
+                "prompt_tokens_details": {"cached_tokens": 1},
+            },
             "choices": [{"finish_reason": "stop"}],
         }
-        self.assertEqual(api.accounting([row], api.CHAT, 3), (2, 3, "stop"))
+        self.assertEqual(api.accounting([row], api.CHAT, 3), (2, 3, "stop", 1))
         for bad in [
             {"total_tokens": 6},
             {"completion_tokens": 0, "total_tokens": 2},
             {"completion_tokens": 4, "total_tokens": 6},
             {"prompt_tokens": True, "total_tokens": 4},
+            {"prompt_tokens_details": {"cached_tokens": 3}},
+            {"prompt_tokens_details": {"cached_tokens": True}},
+            {"prompt_tokens_details": {}},
         ]:
             with self.assertRaises(ValueError):
                 api.accounting([{**row, "usage": {**row["usage"], **bad}}], api.CHAT, 3)
@@ -55,12 +63,22 @@ class StressAPI(unittest.TestCase):
 
     def test_tool_finish_reasons_are_specific_to_the_protocol(self):
         openai = {
-            "usage": {"prompt_tokens": 2, "completion_tokens": 3, "total_tokens": 5},
+            "usage": {
+                "prompt_tokens": 2,
+                "completion_tokens": 3,
+                "total_tokens": 5,
+                "prompt_tokens_details": {"cached_tokens": 0},
+            },
             "choices": [{"finish_reason": "tool_calls"}],
         }
         anthropic = {
             "type": "message_delta",
-            "usage": {"input_tokens": 2, "output_tokens": 3},
+            "usage": {
+                "input_tokens": 0,
+                "cache_read_input_tokens": 2,
+                "cache_creation_input_tokens": 0,
+                "output_tokens": 3,
+            },
             "delta": {"stop_reason": "tool_use"},
         }
         for path, row in ((api.CHAT, openai), (api.MESSAGES, anthropic)):
@@ -71,6 +89,41 @@ class StressAPI(unittest.TestCase):
             api.accounting(
                 [{**anthropic, "delta": {"stop_reason": "tool_calls"}}], api.MESSAGES, 3, tool=True
             )
+        for bad in [
+            {"input_tokens": -1},
+            {"cache_read_input_tokens": True},
+            {"cache_creation_input_tokens": 2},
+        ]:
+            with self.assertRaises(ValueError):
+                api.accounting(
+                    [{**anthropic, "usage": {**anthropic["usage"], **bad}}],
+                    api.MESSAGES,
+                    3,
+                    tool=True,
+                )
+
+    def test_cache_check_rejects_missed_followup_and_cross_owner_hits(self):
+        def result(cached):
+            return [
+                {
+                    "choices": [{"message": {"content": "blue"}, "finish_reason": "stop"}],
+                    "usage": {
+                        "prompt_tokens": 10,
+                        "completion_tokens": 1,
+                        "total_tokens": 11,
+                        "prompt_tokens_details": {"cached_tokens": cached},
+                    },
+                }
+            ]
+
+        with patch.object(api.bench, "system_memory", return_value=(1, 200)):
+            run = api.Run(Namespace(metal=None), io.StringIO(), Path("."))
+        for hits, error in [([1], "prime"), ([0, 0], "follow-up"), ([0, 8, 1], "switch")]:
+            with (
+                patch.object(run, "exchange", side_effect=[result(n) for n in hits]),
+                self.assertRaisesRegex(ValueError, error),
+            ):
+                run.cache_check()
 
     def parse(self, body: bytes, route: str = api.CHAT):
         mime = b"application/x-ndjson" if route == api.OLLAMA else b"text/event-stream"

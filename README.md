@@ -10,14 +10,80 @@ This repository contains four programs:
 
 - **Native desktop:** the macOS Blood UI in [desktop](desktop/README.md) connects
   directly to the resident Blood/Metal engine.
-- **Local API:** [trellis-server](server/README.md) exposes the selected model
-  through local OpenAI, Anthropic and Ollama text endpoints. It listens on
-  loopback, requires an API key and supports streaming.
+- **Local API** — [trellis-server](server/README.md) exposes OpenAI, Anthropic
+  and Ollama endpoints, streaming, tools and embeddings. The default listener
+  is local. Network access requires an API key.
 - **Native LFM3, Mistral 5 Nano, Qwen4 and Muse-Glimmer:** the Blood/Metal decoder in `lfm3/`, built as
   `./lfm3_blood`. It is native and runs without Python at runtime.
 - **Tiny CPU Trellis fixture:** the scalar CPU reference decoder in `runtime/`,
   built as `./trellis_decoder`. The **Trellis** sections below apply only to
   this tiny fixture program.
+
+## Run the signed bundle from a terminal
+
+Build [the macOS application](desktop/README.md) first. These examples use
+the three sibling executables inside the same bundle. Registry commands
+read the same file as the desktop. Set `MLXL3_HOME` to an absolute directory
+for an isolated registry. Removing an alias leaves its weights in place.
+
+```sh
+trellis="$PWD/desktop/dist/Trellis Blood.app/Contents/MacOS/trellis"
+"$trellis" register demo "$MODEL_DIR"
+"$trellis" list --json
+"$trellis" inspect demo --summary
+"$trellis" run demo -p "What is the capital of Portugal?" --max-tokens 64
+"$trellis" run demo
+"$trellis" serve demo --port 8000 --api-key-stdin
+"$trellis" mcp list --json
+"$trellis" remove demo --expected-path "$MODEL_DIR"
+```
+
+In interactive mode, each line starts a turn. Use `/clear` to discard the
+conversation or `/quit` to leave. Pass `--image FILE` with `-p` on a vision
+model. For `serve`, supply a secret on stdin. The alternative `--api-key`
+exposes the key in process arguments. See the [parity report](PARITY_STATUS.md)
+for tested configurations and limits.
+
+## Native EXL3 conversion
+
+In **Models → Quantization Studio**, inspect an LFM3 1.7B BF16 directory
+containing regular `config.json`, `tokenizer.json` and `model.safetensors`
+files. Choose a new output folder and select **Convert to EXL3**. The app
+runs its own Blood engine with Metal and Apple Accelerate. It never imports
+Python code from the source checkpoint. The bundled WikiText-2 excerpt
+provides offline calibration. Give a separate validation file with at least
+33 tokens for teacher and EXL3 perplexity and KL divergence over at most
+256 predicted tokens.
+
+Both `trellis quantize` and `lfm3_blood quantize` take a single JSON request
+on stdin and emit JSON lines. This example uses `jq` to build the requests.
+Set `SOURCE`, `OUTPUT` and `JOBS` to absolute paths. The parent of `OUTPUT`
+must already exist. `OUTPUT` itself must be new.
+
+```sh
+engine="$PWD/desktop/dist/Trellis Blood.app/Contents/MacOS/lfm3_blood"
+probe=$(jq -cn --arg source "$SOURCE" '{operation:"probe",source:$source}' |
+  "$engine" quantize | jq -ce 'select(.type=="result") | .result')
+jq -cn --argjson source "$probe" --arg output "$OUTPUT" --arg jobs "$JOBS" \
+  --arg validation "${VALIDATION:-}" --arg calibration "${CALIBRATION:-}" \
+  '{operation:"convert",source:$source,output:$output,jobs:$jobs,
+    settings:{bits:5,rows:128,sequence:128,excluded:[],
+              calibration:$calibration,validation:$validation}}' |
+  "$engine" quantize
+"$engine" inspect "$OUTPUT" --summary
+```
+
+The standalone binary looks for `calibration/wikitext2.txt` next to the executable
+or under the app's Resources directory. Set `CALIBRATION` to an explicit file
+when running from a source build. The worker accepts 32–8192 activation rows
+and sequences of 32–4096 tokens. It repeats short calibration text as needed.
+Integer rates from 2 through 8 encode one candidate per projection. Fractional
+rates compare both neighboring encodings on the captured rows and allocate
+bits within the requested budget. The achieved average is recorded in
+`mlxl3_convert_report.json`. Exclusions match whole module prefixes such as
+`model.layers.0`. These weights and the tied embedding stay in F16.
+The CLI leaves registration to the caller. Studio registers only completed
+exports. The optional Hub workflow is described in the [desktop guide](desktop/README.md).
 
 ## Sharded text models
 
@@ -45,8 +111,8 @@ and answer share this budget. Request a smaller allocation with
 
 | Model | Maximum requested context | Attention above 2,048 tokens | Multimodal / Tools / JSON |
 | --- | ---: | --- | --- |
-| LFM3 1.7B (5/8 bpw) | 262,144 | hybrid | DFlash2 (`--dflash2`), stdio MCP (`set_mcp`) |
-| Mistral 5 Nano (`turboderp` / `WynnD QAD`) | 327,680 | DSA + prefix cache | `reasoning_effort`, `tool_calls`, `json_schema`, stdio MCP (`set_mcp`), native Metal EXL3 Pixtral vision (`lfm3/nano_vision.blood`, 30 layers streamed; 0 audio tensors in local exports) |
+| LFM3 1.7B (5/8 bpw) | 262,144 | hybrid | DFlash2 (1–15 proposals), `tool_calls`, `json_schema`, stdio MCP (`set_mcp`) |
+| Mistral 5 Nano (`turboderp` / `WynnD QAD`) | 327,680 | DSA + prefix cache | Experimental MTP (SC heads, greedy, depth 1–2), `reasoning_effort`, `tool_calls`, `json_schema`, stdio MCP (`set_mcp`), native Metal EXL3 Pixtral vision (`lfm3/nano_vision.blood`, 30 layers streamed, 0 audio tensors in local exports) |
 | Qwen4 and Cyber-Frost 35B | 262,144 | QSA (40/40 resident on 24 GiB Macs via 18 GiB auto budget) | opt-in MTP (`--mtp`, `set_mtp`), `reasoning_effort`, `tool_calls`, `json_schema`, stdio MCP (`set_mcp`), native BF16 Metal vision + interleaved M-RoPE (`lfm3/q4_vision.blood`) |
 | Muse-Glimmer 1.5 30B | 32,768 | 2,048-slot sliding ring; global every 4th layer; FP16 KV | `reasoning_effort`, prefix reuse, `Mul1Mpp`, `tool_calls`, stdio MCP (`set_mcp`), native Metal EXL3 vision (`lfm3/muse_vision.blood`, 50 layers streamed) |
 | LFM2.5-Embedding-350M | — | Bidirectional BF16, Metal 4 MPP `matmul2d` `32×64` | Native embeddings (`/v1/embeddings` float & base64, `/api/embed`, `/api/embeddings`) |
@@ -71,9 +137,19 @@ The first and last chunks are reported, with intermediate updates at least
 1,024 tokens apart. The generated text and token IDs stay on stdout.
 
 Set `prefill_progress: true` in a bridge request to receive generation status
-events. To reuse a Nano prompt prefix across turns, pass a stable nonempty
-`conversation_id` and `reuse_prompt_cache: true`. Omit these fields for
-independent requests. Use SIGUSR1 to cancel the active request.
+events. Use SIGUSR1 to cancel the active request.
+
+To reuse a prompt prefix on LFM3, Nano, Muse or Qwen4, keep the same bridge
+process, pass a stable nonempty `conversation_id` and set `reuse_prompt_cache`
+to `true`. Send the full history on each turn. Set `reuse_prompt_cache` to
+`false` for independent requests. Legacy LFM3 clients that omit both fields
+share a single process-local cache. Check `stats.cached_prompt_tokens` and
+`stats.evaluated_prompt_tokens` to see which rows ran.
+
+Qwen4 reuses the full committed prefix when the new prompt extends it.
+Previously embedded images must keep their exact data URLs, positions
+and geometry. Replacing an image invalidates that prefix. Nano and Muse
+disable cross-turn reuse on image requests.
 
 `lfm3_blood image-info MODEL_DIR` inspects a local `Qwen-Image-2.1-Turbo-EXL3-4bit`
 checkpoint and checks auxiliary weight availability (`text_encoder`, `vae`,
@@ -112,7 +188,20 @@ live `set_mtp` RPC, or `TB_QWEN4_MTP=1` (with `Q4M-EVICT` confidence truncation,
 affine Q4 shortlist heads in
 `~/Library/Application Support/io.mlxl3.desktop/Drafts/qwen4-mtp-q4-v1/` are
 auto-selected via cosine check against `lm_head` (falling back to the full
-`lm_head` when absent).
+`lm_head` when absent). With sampling enabled, the target draws each token
+from the distribution for its committed prefix. A mismatching proposal ends
+the block and the target's draw supplies the correction. Image requests,
+constrained JSON and logit bias use ordinary decoding. Inspect
+`stats.mtp_mode_reason`, `stats.mtp_proposed` and `stats.mtp_accepted` per turn.
+
+Nano SC checkpoints with a bundled head expose experimental MTP in the
+bridge. It is off by default. Start with `--mtp --mtp-depth 1` or send
+`{"type":"set_mtp","enabled":true,"depth":2}`. Use `temperature: 0`,
+`repetition_penalty: 1`, zero presence and frequency penalties and at
+least three output tokens. The draft uses dense attention up to 2,048
+positions. The target can keep generating past that boundary using ordinary
+decoding. Nano MTP rebuilds its prompt state each turn and skips speculation
+for images, logit bias and constrained JSON.
 
 For a CPU reference check with the original Unlimited-SVG EXL3 8 bpw
 weights, set `TB_SVG_CHECKPOINT` to the checkpoint directory when running
@@ -165,8 +254,10 @@ This diagnostic does not launch the installed desktop application.
 
 ## Native LFM3 use
 
-Requires local LFM3 1.7B EXL3 MCG weights (5 bpw v2 or 8 bpw, FP16 output
-head) in `MODEL_DIR`, on a Metal-capable macOS host.
+Requires local LFM3 1.7B EXL3 MCG weights in `MODEL_DIR` on a Metal-capable
+macOS host. You can use the [native converter](#native-exl3-conversion)
+to produce an indexed checkpoint with a shared F16 embedding and output
+head. The original 5 bpw v2 and 8 bpw layouts are also supported.
 
 Build:
 
@@ -185,17 +276,20 @@ below. The libraries are published under [0xZKnw on GitHub](https://github.com/0
 To fetch the native dependencies in a fresh checkout, from `trellis-blood/`:
 
 ```sh
-for lib in metal exl3 safetensors tokenizers sampling nn-metal attention \
-           sampling-metal generation jinja kv-cache compute-graph; do
-  git clone "https://github.com/0xZKnw/blood-$lib.git" "../blood-$lib"
-done
+bash tools/checkout_blood.sh .. all
 ```
+
+This checks out the revisions in [blood-deps.lock](tools/blood-deps.lock)
+and the matching Trellis application resources. The script stops if a sibling
+checkout differs. Use `engine` instead of `all` for the eleven engine libraries
+alone. The Metal sampling code ships in this source tree.
 
 `make verify-libs` also tests `tensor`, `tensor-metal`, `nn`, `moe`, `quant`,
 `speculative`, `hub` and `llm-api` using the same sibling naming convention.
-The build stages `.blood` sources and `package.blood` manifests (plus `metal/shim/`,
-required by metal's FFI); model weights, fixtures, caches, and lockfiles are
-not copied. In the temporary workspace only, each library's `.Git` Metal
+The build stages `.blood` sources, `package.blood` manifests, the Metal FFI
+in `metal/shim/` and the Accelerate adapter in `lfm3/shim/`. It leaves out
+model weights, fixtures, caches and lockfiles. In the temporary workspace
+only, each library's `.Git` Metal
 dependency becomes `Dep { name: "metal", allow_ffi: true }`; FFI declarations
 are preserved. The build writes the absolute path `trellis-blood/lfm3_blood`
 using `$(BLOOD) build lfm3.main --release -o <absolute path>`. `lfm3_blood` is
@@ -215,8 +309,8 @@ durations on stderr. The CLI and bridge share a limit of 262144 tokens including
 the answer. The binary handles the fixed shape/layout of
 `0xzknw/LFM3-1.7B-EXL3-v2-5bpw`. The loader also accepts the 8 bpw MCG
 layout and selects generic projections for K=8, outside the TensorOps kernel
-range. The 8 bpw path still needs numerical verification on Metal.
-It checks tensor names, shapes, types and
+range. See the [numerical comparisons](PARITY_STATUS.md) for the tested
+exports and tolerances. The loader checks tensor names, shapes, types and
 codebooks, plus the layer order, dimensions and RoPE parameters in `config.json`
 when present. `safetensors.Reader` validates the layout and reads each tensor
 from the same open file in chunks of at most 1 MiB. The reader avoids retaining
@@ -267,11 +361,57 @@ MLXL3_EXECUTABLE="$PWD/lfm3_blood" "$RUNE_EXECUTABLE"
 ```
 
 This override affects only that launch. The managed engine installer and
-the bundled engine are unchanged. This is a text-only bridge for one checkpoint.
-It has no `serve` command, tool execution, image input, thinking mode, live
-Hub downloader or support for the other model families in Trellis.
+the bundled engine are unchanged. The LFM3 checkpoint accepts text input.
+
+### Hugging Face Hub
+
+The desktop Hub searches repositories and accepts a direct `owner/model`
+or `owner/model@revision` query. Open a result to inspect branches, tags,
+the pinned commit, available variants and download sizes. The model card
+is available for repositories with a root `README.md` up to 256,000 bytes.
+If the default branch has no installable variant, the Hub tries the first
+branch or tag containing `bpw`. Selecting a revision explicitly disables
+that fallback. File detection alone cannot establish engine compatibility.
+
+The CLI uses the same Hub implementation through the desktop executable.
+
+```sh
+./lfm3_blood hub search exl3 --limit 10
+./lfm3_blood hub details "$REPO" --revision main
+./lfm3_blood hub download "$REPO" --revision "$COMMIT" --folder "$VARIANT_ID"
+./lfm3_blood hub pending
+./lfm3_blood hub resume "$JOB_ID"
+./lfm3_blood hub discard "$JOB_ID"
+```
+
+Take the commit and variant ID from `details`. Omit `--folder` for the
+root variant. The Hub keeps partial downloads in `.downloads` under the
+managed models directory. After a restart, use the pending list to resume
+or discard a job. Completed files are checked against available sizes
+and LFS SHA-256 digests before registration.
+
+For private or gated repositories, set `HF_TOKEN` or supply a token on
+standard input with `./lfm3_blood hub auth login`. The token file uses
+`HF_TOKEN_PATH`, then `$HF_HOME/token`, then `~/.cache/huggingface/token`.
+`hub auth logout` removes the local token file. An environment token
+remains active until unset.
 
 ### DFlash2 (optional)
+
+`trellis dflash-draft --target MODEL` looks for an existing LFM3 draft.
+Use `--inspect DIR` for a particular folder. Adding `--install NEW_DIR`
+explicitly downloads a pinned draft into a new directory. Its two files
+are verified before installation. Select that directory on the Models
+page or set `TRELLIS_BLOOD_DFLASH2`. For Qwen4 and Nano use
+`trellis mtp-head --target MODEL` to check the built-in head.
+
+The opt-in test below takes the shared GPU lock and checks responses with
+speculation off and on. It also checks prefix reuse and invalidation on LFM3
+and Qwen4. Omit model paths you do not have and omit `--draft` without LFM3.
+
+```sh
+python3 -B tools/check_acceleration.py --draft "$DRAFT_DIR" "$LFM3_DIR" "$QWEN4_DIR" "$NANO_DIR"
+```
 
 Use the local BF16 [LiquidAI/LFM3-1.7B-DFlash2](https://huggingface.co/LiquidAI/LFM3-1.7B-DFlash2)
 directory containing `config.json` and `model.safetensors`:
@@ -310,17 +450,21 @@ batch head is compiled and prepacked only when a draft is requested; setting
 draft context projection, and keeps the exact fallback.
 
 For the bridge, `TRELLIS_BLOOD_DFLASH2` also sets the startup directory.
-The request flag `dflash2` defaults to whether a draft is loaded; `false`
-disables it for one turn. The bridge can also verify sampled proposals with
+The draft starts enabled when loaded. Change the session default with
+`{"type":"set_dflash","enabled":true,"width":6}`. The per-request flag
+`dflash2` overrides that setting for one turn. An explicit
+`lfm3_dflash_width` enables speculation for that turn and conflicts with
+`dflash2: false`. The bridge can also verify sampled proposals with
 per-row penalties and target draws. The ranked and full-logit paths use the
 target output head. `dflash_sampling_supported` and `rendered_prompt_supported`
 are available on the protocol 1 handshake. The
 draft declares 128000 positions and a training context of 32768. Speculation
 stops at the training boundary; the target keeps its full context.
 
-`--draft-width` requests 1–6 proposals per block (default 3). The input
-anchor and proposals fit in seven distinct convolution slots. The target
-scores every row and commits only through the first mismatch. It restores
+`--draft-width` requests 1–15 proposals per block (default 3). The target
+verifies a single proposal block in groups of up to seven input rows to
+preserve the convolution ring. It commits only through the first mismatch.
+It restores
 overwritten convolution and sliding KV slots after a rejection, and appends
 only committed hidden states from layers 2, 6, 10, 18 and 22 to the draft.
 The first mismatch emits the target's correction. A fully accepted block
@@ -379,12 +523,13 @@ and rescores those candidates exactly per row in the original FP32
 accumulation order; with `TRELLIS_BLOOD_NO_MPP=1` it falls back to the exact
 `head_batch` path. Exported logits, sampling and ranked outputs use the full
 FP16 head.
-For `top_k` from 1 through 128, the
-GPU ranks candidates and applies repetition and presence penalties to the
-last 20 token positions, once per id. Blood samples the
-shortlist using temperature, top-p, min-p and a seed (default 0). Unbounded
-sampling or larger `top_k` transfers all logits to the host. With `--logits`,
-the first choice also uses the exported scores.
+For unpenalized LFM3 bridge requests with `top_k` from 1 through 128, the GPU
+ranks candidates. Unbounded sampling, larger `top_k` and active penalties
+use full logits. LFM3, Muse and Qwen4 apply repetition penalties to the last
+20 generated positions, including repeated occurrences. Presence and
+frequency penalties count all generated tokens in the current turn.
+Sampling supports temperature, top-p, min-p and a seed (default 0).
+With `--logits`, the first choice also uses the exported scores.
 
 Five other packages have standalone tests: `blood-moe` (routing and dispatch),
 `blood-quant` (grouped low-bit codec), `blood-speculative` (draft lookup and

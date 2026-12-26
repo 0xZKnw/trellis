@@ -167,6 +167,11 @@ def stage_workspace(workspace: Path) -> None:
             raise StageError(f"missing local package directory: {src}")
         _stage_package(src, workspace / name, include_shim)
         members.append(name)
+    # Same registry parser, exclusive lock and atomic writer as Desktop.
+    registry = (ROOT / "desktop/app/models_registry.blood").read_text(encoding="utf-8")
+    (workspace / "lfm3/models_registry.blood").write_text(
+        registry.replace("namespace trellis", "namespace lfm3", 1), encoding="utf-8"
+    )
     apply_exl3_patch(workspace)
     apply_metal_patch(workspace)
 

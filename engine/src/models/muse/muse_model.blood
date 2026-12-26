@@ -141,6 +141,11 @@ struct MuseModel {
     qmm: Option<MuseQmm>,
     tensor: bool,
     ordered: bool,
+    assist: Option<MuseAssist> = .None,
+    active_width: u64 = 0,
+    blocks: u64 = 0,
+    proposed: u64 = 0,
+    accepted: u64 = 0,
     selector: sampling_metal.Greedy,
     ranker: sampling_metal.TopK,
     output: Output,
@@ -249,6 +254,7 @@ fn MuseModel.load(dev: metal.Device, dir: str, limit: u64) -> MuseModel needs { 
 }
 
 fn MuseModel.close(move m: MuseModel) needs { std.sys.Fs, metal.MetalSys } {
+    if move m.assist is .Some(a) { a.close() }
     m.norm.close()
     m.qk.close()
     m.attn.close()
@@ -377,10 +383,26 @@ fn MuseModel.block(m: MuseModel, e: metal.Encoder, i: u64, count: u64) needs { m
     e.memory_barrier(.Buffers)?
     m.linear(e, "$p.mlp.down_proj", "mlp.gate", "out", count)?
     m.normalize(e, "$p.post_feedforward_layernorm.weight", 2, count)?
+    if m.active_width > 0 && i < 50 && i % 12 == 1 && m.assist is .Some(a) {
+        muse_capture_layer(a, e, m.bank.get("state")?, i, count)?
+    }
 }
 
 fn MuseModel.step(mut m: MuseModel, token: u32, want: bool) -> Vec<f32> needs { std.sys.Fs, std.os.Libc, metal.MetalSys } fails { metal.Error } {
     m.chunk([token], want)?
+}
+
+fn muse_embeddings(mut bank: MoeBank, embed: NanoTensorLoc, ids: [u32])
+    needs { std.sys.Fs, std.os.Libc, metal.MetalSys } fails { metal.Error } {
+    // Read only the requested BF16 rows; the full table would cost 2.69 GB.
+    let row = std.bytes.Bytes.new()
+    let table = bank.get("embedding")?
+    for i in 0..ids.len() {
+        let token = ids[i].to_u64()
+        if token >= MUSE_VOCAB { fail metal.Error { message: "Muse token out of range" } }
+        let _ = bank.shards.read_span_into(embed.shard, embed.file_off + token * 13312, 13312, mut row)?
+        table.write(i * 13312, row.view_of())?
+    }
 }
 
 /// Each Q/K dispatch writes the whole chunk into the KV prefix first.
@@ -389,21 +411,16 @@ fn MuseModel.chunk(mut m: MuseModel, ids: [u32], want: bool) -> Vec<f32> needs {
     let count = ids.len()
     if count == 0 || count > MUSE_BATCH || count > m.limit - m.pos { fail metal.Error { message: "Invalid Muse chunk" } }
     m.reserve(m.pos + count)?
-    // Read only the requested BF16 rows; the full table would cost 2.69 GB.
-    let row = std.bytes.Bytes.new()
-    let table = m.bank.get("embedding")?
-    for i in 0..count {
-        let token = ids[i].to_u64()
-        if token >= MUSE_VOCAB { fail metal.Error { message: "Muse token out of range" } }
-        let _ = m.bank.shards.read_span_into(m.embed.shard, m.embed.file_off + token * 13312, 13312, mut row)?
-        table.write(i * 13312, row.view_of())?
-    }
+    muse_embeddings(mut m.bank, m.embed, ids)?
     let cb = m.bank.queue.new_command_buffer()?
     defer cb.close()
     let e = cb.compute_encoder()?
     defer e.close()
     m.normalize(e, "embedding", 0, count)?
     for i in 0..52u64 { m.block(e, i, count)? }
+    if m.active_width > 0 && m.assist is .Some(a) {
+        a.draft.append(e, a.taps, m.pos, count)?
+    }
     if want {
         m.normalize(e, "$MUSE_ROOT.norm.weight", 3, count)?
         m.linear(e, "lm_head", "norm", "logits", 1)?

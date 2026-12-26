@@ -856,14 +856,21 @@ priv fn nb_validate_prompt_ids(arch: str, ids: [u32]) fails { CliError } {
     }
 }
 
-priv fn nb_ready_event(name: str, capacity: u64, load_seconds: f64, arch: str, model_limit: u64, mtp_active: bool, mtp_compact: bool, mtp_depth: u64, resident_layers: u64, images_ok: bool, nano_head: bool, nano_coupled: bool) -> std.json.Value {
+priv fn nb_ready_event(name: str, capacity: u64, load_seconds: f64, arch: str, model_limit: u64, mtp_active: bool, mtp_compact: bool, mtp_depth: u64, resident_layers: u64, images_ok: bool, nano_head: bool, nano_coupled: bool, muse_tensor: bool, draft_width: u64) -> std.json.Value {
     let o = std.json.object()
     o.push("type", bridge_json_str("ready"))
     o.push("model", bridge_json_str(name))
     o.push("bridge_protocol", std.json.Value.from_u64(1))
     o.push("load_seconds", std.json.Value.from_f64(load_seconds))
-    o.push("dflash_active", bridge_json_bool(false))
-    o.push("dflash2_supported", bridge_json_bool(false))
+    o.push("dflash_active", bridge_json_bool(draft_width > 0))
+    o.push("dflash2_supported", bridge_json_bool(muse_tensor))
+    if arch == "muse_glimmer" {
+        o.push("dflash_supported", bridge_json_bool(muse_tensor))
+        o.push("dflash_configure_supported", bridge_json_bool(muse_tensor))
+        o.push("dflash_family", js_text("muse_glimmer_dflash2"))
+        o.push("dflash_mode", std.json.Value.from_u64(draft_width))
+        o.push("tensor_ops", bridge_json_bool(muse_tensor))
+    }
     o.push("dflash_sampling_supported", bridge_json_bool(false))
     o.push("mtp_supported", bridge_json_bool(arch == "qwen4_moe" || nano_head))
     o.push("mtp_active", bridge_json_bool(mtp_active))
@@ -881,7 +888,7 @@ priv fn nb_ready_event(name: str, capacity: u64, load_seconds: f64, arch: str, m
         o.push("resident_layers", std.json.Value.from_u64(resident_layers))
     }
     o.push("rendered_prompt_supported", bridge_json_bool(true))
-    o.push("dflash_context_limit", std.json.Value.from_u64(0))
+    o.push("dflash_context_limit", std.json.Value.from_u64(if muse_tensor { capacity } else { 0u64 }))
     o.push("lfm3_fixed_width", std.json.Value.from_u64(0))
     o.push("context_limit", std.json.Value.from_u64(capacity))
     o.push("model_context_limit", std.json.Value.from_u64(model_limit))
@@ -1194,14 +1201,6 @@ priv fn nb_generate_once(
     let logit_bias = turn_logit_bias(request, nb_vocab(arch))?
     let budget = nb_make_budget(arch, ids.len(), settings.limit, capacity)?
     let mode = if !logit_bias.is_empty() { Output.Logits } else if arch == "nemochonk" { sampling_mode(settings) } else { target_mode(settings) }
-    if request.get_view("dflash2") is .Some(flag) {
-        let .Some(on) = flag.as_bool() else {
-            fail CliError { message: "dflash2 must be a boolean" }
-        }
-        if on {
-            fail CliError { message: "start the bridge with --dflash2 DIR first" }
-        }
-    }
     let rng = sampling.Rng.seeded(settings.seed)
     let target_draw = TargetDraw.new(settings)
     let decoder_ids: Vec<u32> = Vec.with_capacity<u32>(settings.limit)
@@ -1237,6 +1236,7 @@ priv fn nb_generate_once(
             }
         }
     }
+    let muse_width = model.muse_plan(request, mode == .Greedy && !has_images && !json_constrained && logit_bias.is_empty())?
     let blocker: Option<str> = if arch != "qwen4_moe" && arch != "nemochonk" { .Some("unsupported_arch") }
         else if !turn_mtp { .Some("disabled") }
         else if arch == "qwen4_moe" && q4_mtp is .None { .Some("not_loaded") }
@@ -1274,6 +1274,7 @@ priv fn nb_generate_once(
     }
     nb_mtp_reset_turn(mut q4_mtp, use_mtp && q4_reused > 0u64)
     let compact_muse = !json_constrained && arch == "muse_glimmer" && mode != .Logits
+    if arch == "muse_glimmer" { model.muse_begin(muse_width) }
     if compact_muse { model.muse_output(mode) }
     let logits: Vec<f32> = if arch == "nemochonk" {
         Vec.filled<f32>(NB_NANO_VOCAB, 0.0f32)
@@ -1477,10 +1478,12 @@ priv fn nb_generate_once(
         if !more || stops.stopped() {
             break
         }
-        if use_mtp || use_nano_mtp {
+        if use_mtp || use_nano_mtp || muse_width > 0 {
             if pending_idx >= pending_mtp.len() {
                 let rem_budget = settings.limit - budget.count()
-                pending_mtp = if use_nano_mtp {
+                pending_mtp = if muse_width > 0 {
+                    model.muse_cycle(id, rem_budget)?
+                } else if use_nano_mtp {
                     nb_nmt_cycle(mut model, id, rem_budget)?
                 } else {
                     nb_mtp_cycle(mut q4_mtp, mut model, id, rem_budget, mut history, ids.len(), mut target_draw)?
@@ -1526,6 +1529,9 @@ priv fn nb_generate_once(
     let prefill_ns = if prefill_end > prefill_start { prefill_end - prefill_start } else { 1u64 }
     // The final sampled token has not been evaluated by the trunk. If a
     // stop string interrupted a block, never cache its unconsumed suffix.
+    if muse_width > 0 && (pending_idx != pending_mtp.len() || stops.stopped()) {
+        model.reset("")?
+    }
     match move model {
         .Qwen(q) => {
             if !owner.is_empty() && pending_idx == pending_mtp.len() && q.pos <= history.len() {
@@ -1577,9 +1583,19 @@ priv fn nb_generate_once(
             .None => (0u64, 0u64, 0u64),
         }
     }
-    stats.push("dflash_blocks", std.json.Value.from_u64(0))
-    stats.push("dflash_proposed", std.json.Value.from_u64(0))
-    stats.push("dflash_accepted", std.json.Value.from_u64(0))
+    let (blocks, proposed, accepted) = match model {
+        .Muse(m) => (m.blocks, m.proposed, m.accepted),
+        _ => (0u64, 0u64, 0u64),
+    }
+    stats.push("dflash_blocks", std.json.Value.from_u64(blocks))
+    stats.push("dflash_proposed", std.json.Value.from_u64(proposed))
+    stats.push("dflash_accepted", std.json.Value.from_u64(accepted))
+    if arch == "muse_glimmer" {
+        stats.push("dflash_active", bridge_json_bool(muse_width > 0))
+        stats.push("dflash_mode", std.json.Value.from_u64(muse_width))
+        stats.push("dflash_proposed_tokens", std.json.Value.from_u64(proposed))
+        stats.push("dflash_accepted_tokens", std.json.Value.from_u64(accepted))
+    }
     stats.push("mtp_blocks", std.json.Value.from_u64(mtp_b))
     stats.push("mtp_proposed", std.json.Value.from_u64(mtp_p))
     stats.push("mtp_accepted", std.json.Value.from_u64(mtp_a))
@@ -1759,6 +1775,8 @@ pub fn nano_run_bridge(
     watcher: std.sys.SignalWatcher,
     mtp_mode: u8,
     mtp_depth: u64,
+    draft_dir: str,
+    draft_width: u64,
 ) -> u8
     needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.os.Libc, metal.MetalSys, std.sys.Signals, std.sys.ProcSys, std.sys.Process, std.sys.Clock }
     fails { CliError, metal.Error, std.sys.IoError } {
@@ -1782,6 +1800,8 @@ pub fn nano_run_bridge(
     defer dev.close()
     let model = nb_load_model(arch, dev, dir, limit)?
     defer model.close()
+    if !draft_dir.is_empty() { model.muse_attach(draft_dir, draft_width)? }
+    let muse_tensor = match model { .Muse(m) => m.tensor, _ => false }
     let nano_head = nmt_present(model)
     let env_mtp = (std.sys.Env.var("TB_QWEN4_MTP") ?? "") == "1"
     let mtp_enabled = if arch == "qwen4_moe" {
@@ -1828,7 +1848,8 @@ pub fn nano_run_bridge(
     defer nb_mv_vision_close(move mv_vis)
     let mcp_hub = mcp_hub_new()
     defer mcp_hub_close(mut mcp_hub)
-    bridge_send(nb_ready_event(name, limit, load_seconds, arch, model_limit, mtp_active, mtp_compact, mtp_cur_depth, resident_layers, images_ok, nano_head, nano_coupled))?
+    bridge_send(nb_ready_event(name, limit, load_seconds, arch, model_limit, mtp_active, mtp_compact, mtp_cur_depth,
+        resident_layers, images_ok, nano_head, nano_coupled, muse_tensor, if draft_dir.is_empty() { 0u64 } else { draft_width }))?
 
     let reader = std.io.StdinLineReader.new(std.io.Options {
         max_line_bytes: bridge_MAX_LINE_BYTES,
@@ -1912,7 +1933,13 @@ pub fn nano_run_bridge(
                     }
                     bridge_send(o.finish())?
                 } else if kind == "set_dflash" {
-                    bridge_emit_error(bridge_field_str(request, "request_id"), "DFlash2 requires LFM3")?
+                    let result: Option<std.json.Value> = try {
+                        .Some(muse_configure(mut model, request)?)
+                    } catch {
+                        CliError { message } => { bridge_emit_error(bridge_field_str(request, "request_id"), message)?; .None },
+                        metal.Error { message } => { bridge_emit_error(bridge_field_str(request, "request_id"), message)?; .None },
+                    }
+                    if move result is .Some(event) { bridge_send(event)? }
                 } else if kind == "set_mtp" {
                     let rid = bridge_field_str(request, "request_id")
                     if arch != "qwen4_moe" && !nano_head {

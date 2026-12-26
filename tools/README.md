@@ -11,6 +11,7 @@ Run commands from the repository root. Start with the [build instructions](../do
 | [inference/api/](inference/api/) | Run loopback HTTP checks and the fixture for the [stress test](inference/stress_api.py). |
 | [inference/bridge/](inference/bridge/) | Check the resident engine protocol, context, DFlash and MCP. |
 | [inference/models/](inference/models/) | Compare model outputs, layer state and accelerator behavior. |
+| [metrics/](metrics/) | Count maintained native and embedded Metal source by revision. See the [scope and commands](../docs/research/2026-12-26/nightshift/REPRODUCE.md#inventaire-des-sources). |
 | [proofs/](proofs/) | Verify bounds and indexing in the native sources with isolated checks and CBMC. Each script specifies its dependencies. |
 | [reference/](reference/README.md) | Recreate the tiny deterministic CPU fixture and compare its output with the compiled decoder. |
 
@@ -20,6 +21,7 @@ Run commands from the repository root. Start with the [build instructions](../do
 make test
 python3 -B -m unittest discover -s tools/build
 python3 -B -m unittest discover -s tools/reference
+python3 -B -m unittest discover -s tools/metrics
 python3 -B -m unittest discover -s tools/inference
 python3 -B -m unittest discover -s tools/inference/bridge
 python3 -B -m unittest discover -s tools/inference/models

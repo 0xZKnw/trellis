@@ -180,3 +180,15 @@ python3 -B tools/inference/bench_trellis.py --model "$MUSE" --context-length 204
 ```
 
 Pour les contrôles avec les mêmes binaires, remplacer le modèle et la charge par LFM3 v2 5 ou 8 bpw avec `text:454:128:0`, Qwen4 avec `text:64:32:0` ou Nano avec `text:0:24:0`. L’exploration utilise trois paires, la confirmation en inverse l’ordre initial sur cinq paires.
+
+## Inventaire des sources
+
+Depuis la racine du dépôt, renseigner `RUST_REPO` avec le chemin du dépôt Git de référence et `BLOOD_REV` avec le commit à mesurer. La lecture par objet Git évite de changer de branche et fonctionne avec un dépôt nu. Python 3.9 ou ultérieur suffit.
+
+```sh
+python3 -B -m unittest discover -s tools/metrics
+python3 -B tools/metrics/count_sources.py --repo . --rev "$BLOOD_REV" --files > blood.json
+python3 -B tools/metrics/count_sources.py --repo "$RUST_REPO" --rev bc0dff5bab2745eb86b1b15cdc264600f15041ba --files > rust.json
+```
+
+`categories.maintained` dénombre les lignes physiques, non vides et octets par langage. `maintained_sections` ventile le même total par composant. Les lignes internes des chaînes de shaders sont déduites du langage hôte et affectées à Metal. La classification lexicale sépare notamment les tests et preuves, les dépendances, les correctifs locaux, les données générées, le moteur Blood embarqué côté Rust et le client Windows. Les versions Rust incluent les sources natives des applications Rune et Studio. Les scripts, les modèles et les dépôts tiers voisins sont hors du total. Les commentaires et les blancs font partie du nombre de lignes physiques. Cette métrique ne mesure ni le travail d’un auteur ni les instructions effectivement exécutées.

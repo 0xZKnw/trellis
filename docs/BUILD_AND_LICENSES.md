@@ -26,8 +26,10 @@
 bash tools/build/checkout_blood.sh .. all
 python3 -m venv desktop/dist/font-tools
 desktop/dist/font-tools/bin/python -m pip install fonttools==4.69.1 skia-pathops==0.9.2
-(cd desktop && ~/.blood/bin/blood pkg fetch --frozen)
-(cd server && ~/.blood/bin/blood pkg fetch --frozen)
+# Le premier chargement crée les reçus de provenance dans le cache utilisateur.
+(cd desktop && ~/.blood/bin/blood pkg fetch)
+(cd server && ~/.blood/bin/blood pkg fetch)
+git diff --exit-code -- desktop/package.lock server/package.lock
 
 # Tests CPU. Initialiser les magasins Blood avant la vérification figée.
 python3 tools/build/build_lfm3.py --test

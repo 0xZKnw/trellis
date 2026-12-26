@@ -7,20 +7,20 @@ Utiliser le Mac décrit dans [le plan](PLAN.md) sur secteur, sans compilation ou
 Fournir dans `ENGINE`, `LFM`, `DRAFT`, `QWEN` et `NANO` les chemins du moteur et des répertoires des modèles. Les noms complets de chaque checkpoint figurent dans [baseline.jsonl](baseline.jsonl). Rejouer la première commande avec LFM3 5 puis 8 bpw et un nom de sortie neuf. Les valeurs de `--case` désignent le corpus, le nombre de mots de remplissage, le plafond de sortie et la température. Lire les vrais comptes dans `in`, `evaluated` et `out`.
 
 ```sh
-python3 -B tools/bench_trellis.py --model "$LFM" --draft "$DRAFT" \
+python3 -B tools/inference/bench_trellis.py --model "$LFM" --draft "$DRAFT" \
   --variant base 0 "$ENGINE" --variant draft3 3 "$ENGINE" \
   --cold --context-length 8192 --pairs 2 --output lfm.jsonl \
   --case text:454:128:0 --case code:453:128:0 \
   --case count:0:128:0.6 --case text:4038:32:0
-python3 -B tools/bench_trellis.py --model "$QWEN" \
+python3 -B tools/inference/bench_trellis.py --model "$QWEN" \
   --variant base 0 "$ENGINE" --variant mtp1 1 "$ENGINE" \
   --cold --context-length 8192 --pairs 1 --output qwen.jsonl \
   --case text:454:128:0 --case code:0:128:0 --case count:0:128:0.6
-python3 -B tools/bench_trellis.py --model "$NANO" \
+python3 -B tools/inference/bench_trellis.py --model "$NANO" \
   --variant base 0 "$ENGINE" --variant mtp1 1 "$ENGINE" \
   --cold --context-length 8192 --pairs 1 --output nano.jsonl \
   --case text:454:128:0 --case code:0:128:0
-python3 -B tools/bench_pairs.py lfm.jsonl base draft3 --strict
+python3 -B tools/inference/bench_pairs.py lfm.jsonl base draft3 --strict
 ```
 
 Le contrôle strict doit échouer sur le cas code de LFM3 5 bpw et le cas texte de Qwen4 de la référence. Utiliser `--model NOM_COMPLET` pour filtrer un registre mixte, `--phase cold` pour la première requête, `--warm-shapes` pour préchauffer chaque longueur (important pour Rust). Réserver le nom de variante `rust` au programme original `mlxl3`, avec `MLXL3_LFM3_BACKEND=rust`. L’absence de compteurs ou d'empreintes comparables interdit de conclure à un gain. Pour les comparaisons entre versions, conserver la même largeur pour les deux exécutables. L'alternance AB/BA s'applique aux paires successives. Les premières sondes de la référence servent au diagnostic. La confirmation d'une optimisation importante se fait sur au moins cinq paires.
@@ -38,16 +38,16 @@ Les fichiers `ordered-0.jsonl` et `ordered-3.jsonl` viennent chacun de deux sér
 
 ```sh
 for w in 3 0; do
-  python3 -B tools/bench_trellis.py --model "$LFM" --draft "$DRAFT" \
+  python3 -B tools/inference/bench_trellis.py --model "$LFM" --draft "$DRAFT" \
     --variant prior "$w" "$REFERENCE" --variant ordered "$w" "$CANDIDATE" \
     --context-length 8192 --pairs 3 --output "ordered-$w.jsonl" \
     --case text:454:128:0 --case code:453:128:0 --case count:0:128:0.6
-  python3 -B tools/bench_pairs.py "ordered-$w.jsonl" prior ordered
+  python3 -B tools/inference/bench_pairs.py "ordered-$w.jsonl" prior ordered
 done
-python3 -B tools/check_acceleration.py --draft "$DRAFT" --engine "$CANDIDATE" "$LFM"
+python3 -B tools/inference/check_acceleration.py --draft "$DRAFT" --engine "$CANDIDATE" "$LFM"
 TB_LFM3_CHECKPOINT="$LFM" TB_LFM3_DRAFT="$DRAFT" BLOOD_NO_VERDICT_CACHE=1 \
-  python3 -B tools/build_lfm3.py --test
-sh tools/verify_dflash_projection.sh
+  python3 -B tools/build/build_lfm3.py --test
+sh tools/proofs/verify_dflash_projection.sh
 ```
 
 La commande Blood effectue le contrôle matériel uniquement si les deux répertoires sont fournis, et échoue s'il en manque un seul. Réserver le GPU pendant le test. Le script de vérification des adresses utilise CBMC 6.11.0 dans le PATH ou la variable `CBMC`, indépendamment du GPU.
@@ -58,14 +58,14 @@ Pour la [cartographie N03](PROFILES.md), construire le diagnostic dans une copie
 
 ```sh
 probe=$(mktemp -d)
-python3 -B tools/bench_metal.py build "$probe/profile"
-python3 -B tools/bench_metal.py "$probe/profile" "$LFM" \
+python3 -B tools/inference/bench_metal.py build "$probe/profile"
+python3 -B tools/inference/bench_metal.py "$probe/profile" "$LFM" \
   --reference "$ENGINE" --case text:454:12:0 \
   --output "$probe/ar.jsonl" --raw "$probe/ar"
-python3 -B tools/bench_metal.py "$probe/profile" "$LFM" \
+python3 -B tools/inference/bench_metal.py "$probe/profile" "$LFM" \
   --reference "$ENGINE" --case text:454:25:0 --width 3 --draft "$DRAFT" \
   --output "$probe/df.jsonl" --raw "$probe/df"
-python3 -B tools/bench_metal.py "$probe/profile" "$QWEN" \
+python3 -B tools/inference/bench_metal.py "$probe/profile" "$QWEN" \
   --reference "$ENGINE" --case text:64:14:0 --width 1 --detail-mtp \
   --output "$probe/mtp.jsonl" --raw "$probe/mtp"
 ```
@@ -76,11 +76,11 @@ La première passe chronomètre la préparation, l’attente et les commandes Me
 
 ## Fermeture des encodeurs
 
-Les contrôles hôtes de la [CI](../../../../.github/workflows/ci.yml) n’ont besoin d’aucun GPU. Pour exercer les deux erreurs et toutes les reprises sur un vrai appareil, exécuter `TB_METAL_RECOVERY=1 BLOOD_NO_VERDICT_CACHE=1 python3 -B tools/build_lfm3.py --test` sans autre charge Metal. Le profil de coût compare les deux cas gloutons de N01 en trois paires, une fois avec les deux moteurs en AR, une autre avec les deux en DFlash2 de largeur 3.
+Les contrôles hôtes de la [CI](../../../../.github/workflows/ci.yml) n’ont besoin d’aucun GPU. Pour exercer les deux erreurs et toutes les reprises sur un vrai appareil, exécuter `TB_METAL_RECOVERY=1 BLOOD_NO_VERDICT_CACHE=1 python3 -B tools/build/build_lfm3.py --test` sans autre charge Metal. Le profil de coût compare les deux cas gloutons de N01 en trois paires, une fois avec les deux moteurs en AR, une autre avec les deux en DFlash2 de largeur 3.
 
 ## Indexeur Qwen4
 
-`sh tools/verify_qwen_tail.sh` exécute le test scalaire sur le code d’indexation extrait du Metal. `sh tools/verify_qwen_tail.sh --cbmc` ajoute les contrôles symboliques des indices et de la couverture. La variable `CBMC` permet d’indiquer le vérificateur. Le test M5 sans poids s’exécute avec la commande `TB_METAL_RECOVERY=1` de la section précédente.
+`sh tools/proofs/verify_qwen_tail.sh` exécute le test scalaire sur le code d’indexation extrait du Metal. `sh tools/proofs/verify_qwen_tail.sh --cbmc` ajoute les contrôles symboliques des indices et de la couverture. La variable `CBMC` permet d’indiquer le vérificateur. Le test M5 sans poids s’exécute avec la commande `TB_METAL_RECOVERY=1` de la section précédente.
 
 ## Scores et reprise Qwen4
 
@@ -88,10 +88,10 @@ Choisir un seul modèle à la fois, sans autre client GPU. Dans `CYBER` indiquer
 
 ```sh
 TB_QWEN4_CHECKPOINT="$QWEN" TB_QWEN4_SPARSE=1 BLOOD_NO_VERDICT_CACHE=1 \
-  python3 -B tools/build_lfm3.py --test
+  python3 -B tools/build/build_lfm3.py --test
 TB_QWEN4_CHECKPOINT="$CYBER" TB_QWEN4_SHORT=1 BLOOD_NO_VERDICT_CACHE=1 \
-  python3 -B tools/build_lfm3.py --test
-python3 -B tools/check_acceleration.py --engine "$ENGINE" "$QWEN" "$CYBER"
+  python3 -B tools/build/build_lfm3.py --test
+python3 -B tools/inference/check_acceleration.py --engine "$ENGINE" "$QWEN" "$CYBER"
 ```
 
 Pour isoler le test sur un espace de compilation préparé par `build_lfm3.stage_workspace`, employer `blood test lfm3 -k 'Qwen MTP full logits' --release --timeout 220 --show-output` avec les mêmes variables. C’est le mode utilisé pour la qualification des scores.
@@ -101,7 +101,7 @@ Pour isoler le test sur un espace de compilation préparé par `build_lfm3.stage
 Les données N00 à N06 ont été relevées sur secteur. Pour N10, utiliser trois bras dans une même série, tous sur batterie avec économie d’énergie désactivée. L’option `--power-source` vaut `AC` par défaut. Ne pas agréger plusieurs sources d’alimentation. `OLD` et `NEW` sont les moteurs empaquetés de `41377d7` et `a788215`.
 
 ```sh
-python3 -B tools/bench_trellis.py --model "$QWEN" --context-length 2048 \
+python3 -B tools/inference/bench_trellis.py --model "$QWEN" --context-length 2048 \
   --variant prev 1 "$OLD" --variant exact 1 "$NEW" --variant ar 0 "$NEW" \
   --power-source Battery --case count:0:64:0 --case code:0:64:0 \
   --pairs 3 --output "$OUT/qwen-order-cost.jsonl"
@@ -110,10 +110,10 @@ python3 -B tools/bench_trellis.py --model "$QWEN" --context-length 2048 \
 ## Vecteurs LFM2.5
 
 ```sh
-python3 -B tools/bench_media.py embed --model "$EMB" --power-source Battery \
+python3 -B tools/inference/bench_media.py embed --model "$EMB" --power-source Battery \
   --variant baseline "$OLD" --variant candidate "$NEW" --context-length 512 \
   --pairs 3 --repeat 1 --pad 20 --cancel --output "$OUT/embeddings.jsonl"
-python3 -B tools/bench_media.py embed --model "$EMB" --power-source Battery \
+python3 -B tools/inference/bench_media.py embed --model "$EMB" --power-source Battery \
   --variant rust "$RUST" --variant blood "$NEW" --context-length 512 \
   --pairs 1 --repeat 1 --pad 20 --diagnose --output "$OUT/embeddings-rust.jsonl"
 ```
@@ -123,9 +123,9 @@ Le premier moteur sert de référence pour chaque entrée. Un écart hors tolér
 ## Serveur local à deux clients
 
 ```sh
-python3 -B tools/stress_api.py --server "$SERVER" --requests 100 \
+python3 -B tools/inference/stress_api.py --server "$SERVER" --requests 100 \
   --output "$OUT/http-fixture.jsonl"
-python3 -B tools/stress_api.py --server "$SERVER" --metal "$LFM" \
+python3 -B tools/inference/stress_api.py --server "$SERVER" --metal "$LFM" \
   --engine "$NEW" --requests 60 --tokens 32 --power-source Battery \
   --output "$OUT/http-metal.jsonl"
 ```
@@ -135,10 +135,10 @@ Le serveur écoute sur la boucle locale avec un secret jetable et des répertoir
 ## SVG et image
 
 ```sh
-python3 -B tools/bench_media_generation.py svg --model "$SVG" --power-source Battery \
+python3 -B tools/inference/bench_media_generation.py svg --model "$SVG" --power-source Battery \
   --variant baseline "$OLD" --variant candidate "$NEW" --pairs 4 --cancel \
   --artifacts "$OUT/svg-artifacts" --output "$OUT/svg-paired.jsonl"
-python3 -B tools/bench_media_generation.py image --model "$IMAGE" --aux "$AUX" \
+python3 -B tools/inference/bench_media_generation.py image --model "$IMAGE" --aux "$AUX" \
   --variant baseline "$OLD" --variant candidate "$NEW" --seed 42 \
   --pairs 4 --cancel --power-source Battery --timeout 540 \
   --artifacts "$OUT/image-artifacts" --output "$OUT/image-paired.jsonl"
@@ -148,19 +148,19 @@ Conserver localement les répertoires d’images. Le banc ne publie que des nomb
 
 ## Attention LFM2.5 sur une largeur SIMD
 
-Sur un M5, exécuter `TB_EMBED_METAL=1 BLOOD_NO_VERDICT_CACHE=1 python3 -B tools/build_lfm3.py --test`. Le test compare la sortie BF16 complète du chemin historique et de la nouvelle voie pour trois séquences contiguës, de 1, 31 et 295 lignes. Pour reproduire le gain, reprendre la première invocation de la section vecteurs avec cinq paires et `--variant prior "$OLD" --variant cand "$NEW"` au lieu des deux bras initiaux. Pour N16, OLD est le moteur empaqueté de `a788215`, NEW celui du changement de N16. Les fichiers de mesure contiennent les SHA des exécutables. Vérifier également l’identité des empreintes de vecteur par cas. `CBMC=cbmc sh tools/verify_embed_attention.sh` contrôle les indices du noyau à partir des expressions Metal.
+Sur un M5, exécuter `TB_EMBED_METAL=1 BLOOD_NO_VERDICT_CACHE=1 python3 -B tools/build/build_lfm3.py --test`. Le test compare la sortie BF16 complète du chemin historique et de la nouvelle voie pour trois séquences contiguës, de 1, 31 et 295 lignes. Pour reproduire le gain, reprendre la première invocation de la section vecteurs avec cinq paires et `--variant prior "$OLD" --variant cand "$NEW"` au lieu des deux bras initiaux. Pour N16, OLD est le moteur empaqueté de `a788215`, NEW celui du changement de N16. Les fichiers de mesure contiennent les SHA des exécutables. Vérifier également l’identité des empreintes de vecteur par cas. `CBMC=cbmc sh tools/proofs/verify_embed_attention.sh` contrôle les indices du noyau à partir des expressions Metal.
 
 ## Anneau de Muse
 
-`sh tools/verify_muse_ring.sh` exécute les contrôles d’adresses. L’option `--cbmc` ajoute la vérification symbolique. `TB_METAL_RECOVERY=1 BLOOD_NO_VERDICT_CACHE=1 python3 -B tools/build_lfm3.py --test` exécute entre autres le test des noyaux QK et attention sur GPU. Dans un espace préparé on peut cibler `blood test lfm3 -k 'Muse sliding' --release` avec le même environnement.
+`sh tools/proofs/verify_muse_ring.sh` exécute les contrôles d’adresses. L’option `--cbmc` ajoute la vérification symbolique. `TB_METAL_RECOVERY=1 BLOOD_NO_VERDICT_CACHE=1 python3 -B tools/build/build_lfm3.py --test` exécute entre autres le test des noyaux QK et attention sur GPU. Dans un espace préparé on peut cibler `blood test lfm3 -k 'Muse sliding' --release` avec le même environnement.
 
 ## Projections Mul1 de Muse
 
-Sur M5, MUSE désigne le répertoire du modèle local Muse-Glimmer 1.5 30B 3 bpw. Pour la comparaison isolée, compiler les deux applications depuis `bab47d3`, en appliquant uniquement la différence de `patches/exl3/{kernels,exl3}.blood` de N43 au candidat. Les commandes `blood test` se lancent dans le workspace préparé par `tools/build_lfm3.py` avec les tests de N43 copiés dans les deux versions. Les empreintes dépendent des poids, du matériel et de la pile Metal. Comparer les deux fichiers sur la même machine.
+Sur M5, MUSE désigne le répertoire du modèle local Muse-Glimmer 1.5 30B 3 bpw. Pour la comparaison isolée, compiler les deux applications depuis `bab47d3`, en appliquant uniquement la différence de `patches/exl3/{kernels,exl3}.blood` de N43 au candidat. Les commandes `blood test` se lancent dans le workspace préparé par `tools/build/build_lfm3.py` avec les tests de N43 copiés dans les deux versions. Les empreintes dépendent des poids, du matériel et de la pile Metal. Comparer les deux fichiers sur la même machine.
 
 ```sh
-sh tools/verify_mul1.sh
-sh tools/verify_mul1.sh --cbmc
+sh tools/proofs/verify_mul1.sh
+sh tools/proofs/verify_mul1.sh --cbmc
 TB_MUL1_PARITY=1 BLOOD_NO_VERDICT_CACHE=1 \
   blood test lfm3 -k 'Mul1 coalesced' --release
 TB_MUSE_PROJECTION_CHECKPOINT="$MUSE" BLOOD_NO_VERDICT_CACHE=1 \
@@ -172,7 +172,7 @@ grep '^muse-v1' "$OUT/muse-rows.log" > "$OUT/muse-rows.txt"
 Depuis la racine du dépôt, sur secteur, avec deux exécutables signés dans leurs applications respectives.
 
 ```sh
-python3 -B tools/bench_trellis.py --model "$MUSE" --context-length 2048 \
+python3 -B tools/inference/bench_trellis.py --model "$MUSE" --context-length 2048 \
   --variant prior 0 "$BEFORE" --variant cand 0 "$AFTER" --pairs 5 \
   --case text:320:128:0 --power-source AC --output "$OUT/muse-paired.jsonl"
 ```

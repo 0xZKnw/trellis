@@ -47,26 +47,26 @@ $(DECODER): stage
 # Stage LFM3 with local sibling packages in a fresh temporary workspace, then
 # remove that workspace whether the build succeeds or fails.
 lfm3:
-	$(PYTHON) tools/build_lfm3.py --blood "$(BLOOD)" --output "$(abspath $(LFM3_BIN))"
+	$(PYTHON) tools/build/build_lfm3.py --blood "$(BLOOD)" --output "$(abspath $(LFM3_BIN))"
 
 test-lfm3:
-	$(PYTHON) tools/build_lfm3.py --blood "$(BLOOD)" --test
+	$(PYTHON) tools/build/build_lfm3.py --blood "$(BLOOD)" --test
 
 test: $(DECODER)
 	$(PYTHON) "$(REFERENCE)/runtime/verify_fixture.py" "$(abspath $(DECODER))" "$(MODEL)" "$(REFERENCE)/fixtures/reference.json"
-	$(PYTHON) -B tools/crosscheck.py "$(abspath $(DECODER))"
+	$(PYTHON) -B tools/reference/crosscheck.py "$(abspath $(DECODER))"
 
 verify: test test-lfm3 verify-libs
 
 verify-libs:
-	BLOOD="$(BLOOD)" GPU_LOCK="$(GPU_LOCK)" $(PYTHON) tools/verify_packages.py
+	BLOOD="$(BLOOD)" GPU_LOCK="$(GPU_LOCK)" $(PYTHON) tools/build/verify_packages.py
 
 verify-bridge:
-	$(PYTHON) tools/check_bridge.py "$(BINARY)" "$(MODEL_DIR)" "$(GPU_LOCK)"
+	$(PYTHON) tools/inference/bridge/check_bridge.py "$(BINARY)" "$(MODEL_DIR)" "$(GPU_LOCK)"
 
 verify-dflash:
 	@test -n "$(DRAFT_DIR)" || { echo "set DRAFT_DIR to the local DFlash2 checkpoint"; exit 1; }
-	$(PYTHON) tools/check_dflash.py "$(BINARY)" "$(MODEL_DIR)" "$(GPU_LOCK)" "$(DRAFT_DIR)"
+	$(PYTHON) tools/inference/bridge/check_dflash.py "$(BINARY)" "$(MODEL_DIR)" "$(GPU_LOCK)" "$(DRAFT_DIR)"
 
 clean:
 	@if [ -f "$(STAGE_OWNER)" ]; then rm -rf "$(STAGE)"; fi

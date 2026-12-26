@@ -3,7 +3,7 @@
 # Targets (all paths are relative to this desktop/ directory):
 #   all      alias for bundle
 #   build    blood build trellis.main --release into dist/.build/trellis
-#   engine   python3 ../tools/build_lfm3.py --output dist/.build/lfm3_blood
+#   engine   python3 ../tools/build/build_lfm3.py --output dist/.build/lfm3_blood
 #   server   blood build trellis_server.main --release (from ../server)
 #            into dist/.build/trellis-server
 #   bundle   stage, ad-hoc sign, otool-audit and atomically publish
@@ -55,11 +55,11 @@ build:
 # The engine is built by the repository's staging script with an explicit,
 # isolated output path (never ../lfm3_blood), then renamed into place.
 engine:
-	@test -f "$(ROOT)/../tools/build_lfm3.py" || { echo "missing ../tools/build_lfm3.py" >&2; exit 1; }
+	@test -f "$(ROOT)/../tools/build/build_lfm3.py" || { echo "missing ../tools/build/build_lfm3.py" >&2; exit 1; }
 	@test -x "$(BLOOD)" || { echo "missing Blood executable: $(BLOOD)" >&2; exit 1; }
 	@mkdir -p "$(BUILD_DIR)"
 	@set -e; tmp="$(ENGINE_BINARY).tmp.$$$$"; trap 'rm -f "$$tmp"' EXIT; \
-	cd "$(ROOT)"; "$(PYTHON)" ../tools/build_lfm3.py --blood "$(BLOOD)" --output "$$tmp"; \
+	cd "$(ROOT)"; "$(PYTHON)" ../tools/build/build_lfm3.py --blood "$(BLOOD)" --output "$$tmp"; \
 	chmod 755 "$$tmp"; mv -f "$$tmp" "$(ENGINE_BINARY)"
 
 # Same isolated-output approach as the app: run Blood from the ../server

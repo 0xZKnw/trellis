@@ -12,7 +12,7 @@
 | Composant | Emplacement attendu | Usage |
 | --- | --- | --- |
 | Blood `0.0.22` | `~/.blood/bin/blood` | Compilation `lfm3_blood`, `trellis-server`, `trellis` |
-| Paquets Blood frères | Révisions dans [blood-deps.lock](../tools/blood-deps.lock) | Onze bibliothèques moteur et l’amont du serveur |
+| Paquets Blood frères | Révisions dans [blood-deps.lock](../tools/build/blood-deps.lock) | Onze bibliothèques moteur et l’amont du serveur |
 | `llm_api` patché | `server/vendor/llm_api/` (`server/vendor/llm_api-upstream.sha256` + `server/vendor/llm_api-local.patch`) | Parseur/sérialiseur OpenAI vérifié par SHA-256 (`make -C server verify-vendor`) |
 | Python + `pathops` / `fonttools` | `desktop/dist/font-tools/bin/python` | Génération build-time des polices d'icônes SF/UI (`settings_fonts.py`, `test_icon_coverage.py`) |
 | Ressources visuelles locales | `TRELLIS_RESOURCES` (défaut `../mix-stq1_0/apps/MLXL3Studio/Resources`) | Icône et polices copiées au bundling uniquement |
@@ -22,14 +22,14 @@
 
 ```bash
 # Sur une copie neuve, sans remplacer de dépôt existant
-bash tools/checkout_blood.sh .. all
+bash tools/build/checkout_blood.sh .. all
 python3 -m venv desktop/dist/font-tools
 desktop/dist/font-tools/bin/python -m pip install fonttools==4.69.1 skia-pathops==0.9.2
 (cd desktop && ~/.blood/bin/blood pkg fetch)
 (cd server && ~/.blood/bin/blood pkg fetch)
 
 # Tests CPU. Initialiser les magasins Blood avant la vérification figée.
-python3 tools/build_lfm3.py --test
+python3 tools/build/build_lfm3.py --test
 make -C desktop check
 make -C server check test verify-vendor
 (cd desktop && BLOOD_NO_VERDICT_CACHE=1 ~/.blood/bin/blood test app/)
@@ -48,11 +48,11 @@ SIGN_IDENTITY="-" bash desktop/packaging/build_dmg.sh "desktop/dist/Trellis Bloo
 
 ```bash
 bin="$PWD/desktop/dist/Trellis Blood.app/Contents/MacOS"
-python3 -B tools/test_quantize_cli.py "$bin/lfm3_blood" "$bin/trellis"
+python3 -B tools/cli/test_quantize_cli.py "$bin/lfm3_blood" "$bin/trellis"
 python3 -B desktop/packaging/check_updater_launch.py "$bin/lfm3_blood"
 LFM3_GPU_LOCK="$TMPDIR/trellis-tests.lock" python3 -B desktop/packaging/check_native.py
 # Sur un Mac avec Metal disponible, sans autre charge GPU
-TB_QC_METAL=1 BLOOD_NO_VERDICT_CACHE=1 python3 -B tools/build_lfm3.py --test
+TB_QC_METAL=1 BLOOD_NO_VERDICT_CACHE=1 python3 -B tools/build/build_lfm3.py --test
 ```
 
 ## Licences tierces embarquées dans `.app/Contents/Resources/`

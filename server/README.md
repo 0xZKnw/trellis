@@ -205,7 +205,7 @@ dérive de protocole, `request_id` inattendu ou événement inconnu donne
 Les deux commandes `trellis serve` et `lfm3_blood serve` conservent leur PID
 et leur entrée standard en remplaçant le processus de lancement. La surveillance
 des signaux démarre avant le chargement du modèle. La vérification CPU
-`python3 -B tools/test_serve.py ./lfm3_blood server/build/trellis-server`
+`python3 -B tools/cli/test_serve.py ./lfm3_blood server/build/trellis-server`
 se lance depuis la racine du dépôt, avec un moteur factice.
 
 - Le serveur et le bridge sont dans **deux groupes de processus différents** :

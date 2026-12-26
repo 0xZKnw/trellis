@@ -3,7 +3,7 @@
 Native inference on Apple Silicon with Blood 0.0.22 and Metal.
 This source tree includes the desktop app, local HTTP server and decoder.
 Bring your own model files. The only weights in this repository are a
-[small synthetic test fixture](tools/reference.py). Desktop packaging
+[small synthetic test fixture](tools/reference/reference.py). Desktop packaging
 requires [separate icon and font assets](desktop/README.md).
 
 This repository contains four programs:
@@ -225,7 +225,7 @@ than ordinary sampling.
 
 For a CPU reference check with the original Unlimited-SVG EXL3 8 bpw
 weights, set `TB_SVG_CHECKPOINT` to the checkpoint directory when running
-`python3 tools/build_lfm3.py --test`. The test reads all 12 SAM blocks and
+`python3 tools/build/build_lfm3.py --test`. The test reads all 12 SAM blocks and
 executes the first two on a single 14×14 patch window. A separate 8×8
 fixture exercises the SAM neck, all 24 CLIP layers on five positions, and
 the projector. The tests compare numerical summaries with independent
@@ -237,11 +237,11 @@ and verifies the 1,057 × 1,280 output, including row delimiters. Its SAM
 features are synthetic. Allow several minutes for this test.
 
 ```sh
-python3 tools/build_lfm3.py --output ./build/bin/lfm3_blood
+python3 tools/build/build_lfm3.py --output ./build/bin/lfm3_blood
 ./build/bin/lfm3_blood "$MODEL_DIR" --prompt "Quelle est la capitale de la France ?" --generate 32
 ```
 
-With the desktop bundle built, run `python3 tools/check_moe.py --full "$MODEL_DIR"`
+With the desktop bundle built, run `python3 tools/inference/models/check_moe.py --full "$MODEL_DIR"`
 for a functional check under the shared GPU lock. For a standalone build, add
 `--engine ./build/bin/lfm3_blood`. Muse runs the text-only checks. It checks the selected
 architecture, two short French answers, interruption and recovery.
@@ -251,7 +251,7 @@ prefill diagnostic on macOS. Choose an unused output directory and set
 `--tokens` explicitly. Large inputs can occupy the GPU for hours.
 
 ```sh
-python3 tools/check_moe_window.py ./build/bin/lfm3_blood "$MODEL_DIR" .bench/window-01 \
+python3 tools/inference/models/check_moe_window.py ./build/bin/lfm3_blood "$MODEL_DIR" .bench/window-01 \
     --tokens 2048 --timeout 600 --authorize-gpu
 ```
 
@@ -264,11 +264,11 @@ progress through the final chunk, consistent timings and a full finite logit
 vector. The default timeout is 6,900 seconds; the sampled RSS guard is
 12 GiB. RSS excludes some Metal allocations. This check covers prefill,
 leaving retrieval quality and performance qualification to separate tests.
-Run `python3 tools/test_check_moe_window.py` for CPU-only tests.
+Run `python3 tools/inference/models/test_check_moe_window.py` for CPU-only tests.
 
 To compare Qwen4 logits (`forward`) or Nano greedy IDs (`nemo`) using a
 compatible external reference executable, run
-`python3 tools/compare_moe.py --rust "$RUST_ORACLE" "$MODEL_DIR"` in an
+`python3 tools/inference/models/compare_moe.py --rust "$RUST_ORACLE" "$MODEL_DIR"` in an
 environment with NumPy. Both processes run sequentially under the GPU lock.
 This diagnostic does not launch the installed desktop application.
 
@@ -287,7 +287,7 @@ export MODEL_DIR=../mix-stq1_0/models/LFM3-1.7B-EXL3-5bpw  # or your local expor
 ./build/bin/lfm3_blood "$MODEL_DIR" --prompt 'Quelle est la capitale du Portugal ?' --generate 32
 ```
 
-`make lfm3` runs `tools/build_lfm3.py` with `$(BLOOD)` (Blood 0.0.22; the
+`make lfm3` runs `tools/build/build_lfm3.py` with `$(BLOOD)` (Blood 0.0.22; the
 Makefile falls back to `~/.blood/bin/blood` off `PATH`). It creates a fresh
 temporary workspace and removes it automatically on success, failure, or
 interruption. It stages `engine/src/`, the local `engine/sampling_metal/` package with
@@ -296,10 +296,10 @@ below. The libraries are published under [0xZKnw on GitHub](https://github.com/0
 To fetch the native dependencies in a fresh checkout, from `trellis-blood/`:
 
 ```sh
-bash tools/checkout_blood.sh .. all
+bash tools/build/checkout_blood.sh .. all
 ```
 
-This checks out the revisions in [blood-deps.lock](tools/blood-deps.lock)
+This checks out the revisions in [blood-deps.lock](tools/build/blood-deps.lock)
 and the matching Trellis application resources. The script stops if a sibling
 checkout differs. Use `engine` instead of `all` for the eleven engine libraries
 alone. The Metal sampling code ships in this source tree.
@@ -430,7 +430,7 @@ speculation off and on. It also checks prefix reuse and invalidation on LFM3
 and Qwen4. Omit model paths you do not have and omit `--draft` without LFM3.
 
 ```sh
-python3 -B tools/check_acceleration.py --draft "$DRAFT_DIR" "$LFM3_DIR" "$QWEN4_DIR" "$NANO_DIR"
+python3 -B tools/inference/check_acceleration.py --draft "$DRAFT_DIR" "$LFM3_DIR" "$QWEN4_DIR" "$NANO_DIR"
 ```
 
 Use the local BF16 [LiquidAI/LFM3-1.7B-DFlash2](https://huggingface.co/LiquidAI/LFM3-1.7B-DFlash2)
@@ -564,14 +564,14 @@ Reference/chat validation tools (not runtime dependencies of `lfm3_blood`):
 make test-lfm3       # chat formatting, sampling options, stop strings and scheduling
 make verify-libs     # all 20 sibling packages, release mode
 make verify-bridge   # real checkpoint, streaming, reuse, cancellation and seeded draws
-../mix-stq1_0/.venv/bin/python tools/check_lfm3.py --blood ./build/bin/lfm3_blood
-../mix-stq1_0/.venv/bin/python tools/chat_lfm3.py ./build/bin/lfm3_blood "$MODEL_DIR" ../mix-stq1_0/build/lfm3-dflash2/gpu.lock
-python3 tools/check_prefill.py "$SCALAR_BINARY" ./build/bin/lfm3_blood "$MODEL_DIR" "$GPU_LOCK"
-python3 tools/check_rune.py "$RUNE_TEST_BINARY" ./build/bin/lfm3_blood "$MODEL_DIR" "$GPU_LOCK"
-python3 tools/check_context.py ./build/bin/lfm3_blood "$MODEL_DIR" "$GPU_LOCK" --context 8192 --seed 2033876888317970917
-python3 tools/check_capacity.py ./build/bin/lfm3_blood "$MODEL_DIR" "$GPU_LOCK"
-python3 tools/check_position.py "$MODEL_DIR" "$GPU_LOCK"
-python3 tools/check_draft_boundary.py ./build/bin/lfm3_blood "$MODEL_DIR" "$GPU_LOCK" "$DRAFT_DIR"
+../mix-stq1_0/.venv/bin/python tools/inference/models/check_lfm3.py --blood ./build/bin/lfm3_blood
+../mix-stq1_0/.venv/bin/python tools/cli/chat_lfm3.py ./build/bin/lfm3_blood "$MODEL_DIR" ../mix-stq1_0/build/lfm3-dflash2/gpu.lock
+python3 tools/inference/models/check_prefill.py "$SCALAR_BINARY" ./build/bin/lfm3_blood "$MODEL_DIR" "$GPU_LOCK"
+python3 tools/cli/check_rune.py "$RUNE_TEST_BINARY" ./build/bin/lfm3_blood "$MODEL_DIR" "$GPU_LOCK"
+python3 tools/inference/bridge/check_context.py ./build/bin/lfm3_blood "$MODEL_DIR" "$GPU_LOCK" --context 8192 --seed 2033876888317970917
+python3 tools/inference/bridge/check_capacity.py ./build/bin/lfm3_blood "$MODEL_DIR" "$GPU_LOCK"
+python3 tools/inference/models/check_position.py "$MODEL_DIR" "$GPU_LOCK"
+python3 tools/inference/bridge/check_draft_boundary.py ./build/bin/lfm3_blood "$MODEL_DIR" "$GPU_LOCK" "$DRAFT_DIR"
 ```
 
 `MODEL_DIR` and `GPU_LOCK` can override the Makefile defaults. For the last six
@@ -608,10 +608,10 @@ sequence matches. The default power source is AC; `--power Battery` requires
 battery operation throughout. Low-power mode must be off in either case.
 
 ```sh
-../mix-stq1_0/.venv/bin/python tools/measure_lfm3.py ./build/bin/lfm3_blood \
+../mix-stq1_0/.venv/bin/python tools/cli/measure_lfm3.py ./build/bin/lfm3_blood \
   "$MODEL_DIR" "$GPU_LOCK" .bench/comparison --compare "$SCALAR_BINARY" \
   --desktop --runs 3
-python3 tools/summarize_lfm3.py .bench/comparison/ledger.jsonl
+python3 tools/cli/summarize_lfm3.py .bench/comparison/ledger.jsonl
 ```
 
 ### Local measurements, 2026-12-23
@@ -690,7 +690,7 @@ same `boussole` token, rejected the one proposal and continued with the same
 To reproduce with the earlier executable as `PREVIOUS_BINARY`:
 
 ```sh
-../mix-stq1_0/.venv/bin/python tools/measure_lfm3.py ./build/bin/lfm3_blood \
+../mix-stq1_0/.venv/bin/python tools/cli/measure_lfm3.py ./build/bin/lfm3_blood \
   "$MODEL_DIR" "$GPU_LOCK" .bench/three-way --compare "$PREVIOUS_BINARY" \
   --dflash2 "$DRAFT_DIR" --include-target --runs 6 --desktop --power Battery
 ```
@@ -727,7 +727,7 @@ To reproduce from the repository root with the previous executable saved as
 `PREVIOUS_BINARY`:
 
 ```sh
-../mix-stq1_0/.venv/bin/python tools/measure_lfm3.py ./build/bin/lfm3_blood \
+../mix-stq1_0/.venv/bin/python tools/cli/measure_lfm3.py ./build/bin/lfm3_blood \
   "$MODEL_DIR" "$GPU_LOCK" .bench/lfm3-round4 \
   --baseline .bench/lfm3-round3-20261223/ledger.jsonl \
   --compare "$PREVIOUS_BINARY" \
@@ -768,7 +768,7 @@ bit-identical logits to the Round 4 build on 1–512 token prompts).
 Reproduction (previous executable saved as `PREVIOUS_BINARY`):
 
 ```sh
-../mix-stq1_0/.venv/bin/python tools/measure_lfm3.py ./build/bin/lfm3_blood \
+../mix-stq1_0/.venv/bin/python tools/cli/measure_lfm3.py ./build/bin/lfm3_blood \
   "$MODEL_DIR" "$GPU_LOCK" .bench/lfm3-round5-mpp \
   --baseline .bench/lfm3-round4-20261223/ledger.jsonl \
   --compare "$PREVIOUS_BINARY" \
@@ -825,7 +825,7 @@ Hadamard and tests). All 366 tests on the 20 sibling packages pass.
 To reproduce with the Round-5 executable saved as `PREVIOUS_BINARY`:
 
 ```sh
-../mix-stq1_0/.venv/bin/python tools/measure_lfm3.py ./build/bin/lfm3_blood \
+../mix-stq1_0/.venv/bin/python tools/cli/measure_lfm3.py ./build/bin/lfm3_blood \
   "$MODEL_DIR" "$GPU_LOCK" .bench/lfm3-round6-prefill \
   --baseline .bench/lfm3-round5-mpp-20261223/ledger.jsonl \
   --compare "$PREVIOUS_BINARY" \
@@ -878,7 +878,7 @@ with `.stage/.owner`. Only this owned scratch directory is replaced.
 
 ```sh
 make         # stage upstreams and build ./build/bin/trellis_decoder
-make test    # stage upstreams, build, run fixture regressions and tools/crosscheck.py
+make test    # stage upstreams, build, run fixture regressions and tools/reference/crosscheck.py
 make verify  # make test plus local sibling packages' release test suites
 make clean   # remove owned .stage scratch and built binaries
 ```
@@ -904,7 +904,7 @@ Useful variables: `BLOOD`, `PYTHON`, `DECODER`, `LFM3_BIN`, `MODEL`,
   error on stderr, no abort or trap);
 - produces identical output across repeated `--seed 1` runs, different generated
   tokens for `--seed 2`, and only in-vocabulary generated IDs; and
-- passes `tools/crosscheck.py`.
+- passes `tools/reference/crosscheck.py`.
 
 ### Tiny CPU CLI
 

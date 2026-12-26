@@ -38,7 +38,7 @@ Cette grille mesure la présence des parcours et les contrôles décrits ici. Un
 
 Sur le paquet signé du build 2, **50 comparaisons sur 50 ont donné le même texte**, pour 64 générations dont 14 témoins sans accélération. Aucune mesure de vitesse n’en est déduite.
 
-Les tests de [check_acceleration.py](tools/check_acceleration.py) utilisent une graine de 42, `top_p=1`, une pénalité de répétition de 1 et un contexte de 2 048 jetons. Chaque cas compare le texte complet renvoyé dans `assistant_context` avec la génération sans spéculation. Il vérifie aussi que le moteur a réellement émis des propositions.
+Les tests de [check_acceleration.py](tools/inference/check_acceleration.py) utilisent une graine de 42, `top_p=1`, une pénalité de répétition de 1 et un contexte de 2 048 jetons. Chaque cas compare le texte complet renvoyé dans `assistant_context` avec la génération sans spéculation. Il vérifie aussi que le moteur a réellement émis des propositions.
 
 | Modèles | Réglages | Résultat |
 |---|---|---|
@@ -83,7 +83,7 @@ Le chemin distant utilise la commande `hf`. L’inspection publique de `LiquidAI
 
 ### Comparaison directe des sorties numériques
 
-[check_lfm3.py](tools/check_lfm3.py) compare les 128 000 logits de la dernière position pour quatre préfixes imposés par modèle. Les seuils existants sont KL ≤ 0,01, écart absolu maximal ≤ 0,5 et erreur quadratique moyenne sous racine ≤ 0,1. Les seize cas passent. Dans chaque cas, les deux moteurs lisent le même fichier. Les quatre cas de chaque export Blood utilisent le moteur du build 3. Les valeurs suivantes sont les maxima observés.
+[check_lfm3.py](tools/inference/models/check_lfm3.py) compare les 128 000 logits de la dernière position pour quatre préfixes imposés par modèle. Les seuils existants sont KL ≤ 0,01, écart absolu maximal ≤ 0,5 et erreur quadratique moyenne sous racine ≤ 0,1. Les seize cas passent. Dans chaque cas, les deux moteurs lisent le même fichier. Les quatre cas de chaque export Blood utilisent le moteur du build 3. Les valeurs suivantes sont les maxima observés.
 
 | Modèle | Premier jeton identique | Cinq premiers dans le même ordre | KL | Écart absolu | Erreur RMS |
 |---|---:|---:|---:|---:|---:|
@@ -92,7 +92,7 @@ Le chemin distant utilise la commande `hf`. L’inspection publique de `LiquidAI
 | LFM3 5 bpw converti par Rust | 4/4 | 4/4 | 0,0000788548 | 0,056612 | 0,00903346 |
 | LFM3 8 bpw installé | 4/4 | 2/4 | 0,000127012 | 0,0941501 | 0,01552 |
 
-[compare_moe.py](tools/compare_moe.py) vérifie séparément une question en français. Les deux exports Nano reproduisent les dix identifiants Rust, fin de séquence comprise. Sur Qwen4 et Cyber-Frost, les 248 320 logits sont finis et le premier choix est le même (8482). Ce contrôle MoE exige le même premier choix. Il n’impose pas les seuils de LFM3.
+[compare_moe.py](tools/inference/models/compare_moe.py) vérifie séparément une question en français. Les deux exports Nano reproduisent les dix identifiants Rust, fin de séquence comprise. Sur Qwen4 et Cyber-Frost, les 248 320 logits sont finis et le premier choix est le même (8482). Ce contrôle MoE exige le même premier choix. Il n’impose pas les seuils de LFM3.
 
 | Modèle | Recouvrement des cinq premiers | KL | Écart absolu maximal | Erreur RMS |
 |---|---:|---:|---:|---:|
@@ -106,7 +106,7 @@ Qwen4 présente donc encore un écart numérique mesurable avec Rust malgré le 
 Voir les [commandes de construction](docs/BUILD_AND_LICENSES.md), les [exemples CLI](README.md), les [tests de conversion du bureau](desktop/README.md#native-conversion-checks) et le [serveur](server/README.md). La CI déclare les vérifications sur les pull requests et sur les envois vers `main`.
 
 - **732 tests Blood réussis** au total, dont 245 moteur en mode release, 410 bureau avec `--guard` et 77 serveur. Les contrôles activés par variables d’environnement pour le matériel et les poids réels ont aussi été lancés séparément sur les chemins décrits. Les suites bureau et serveur passent sous ASan, ainsi que les tests ciblés du moteur. UBSan et l’analyse statique Clang ont couvert les adaptateurs natifs ciblés. Les 48 tests Python des outils et les 6 tests de packaging passent.
-- [La vérification CBMC](tools/verify_qconvert_codec.sh) valide 295 obligations bornées et atteint 15 objectifs de couverture sur 15. Elle couvre les tailles et accès de l’adaptateur Accelerate pour des largeurs multiples de 128 jusqu’à 8 192 et 2 à 8 192 lignes, ainsi que les calculs d’adresses extraits du shader pour 2 à 8 bits. BLAS et LAPACK sont simulés. Le calcul numérique des bibliothèques et l’ordonnancement Metal restent hors preuve.
+- [La vérification CBMC](tools/proofs/verify_qconvert_codec.sh) valide 295 obligations bornées et atteint 15 objectifs de couverture sur 15. Elle couvre les tailles et accès de l’adaptateur Accelerate pour des largeurs multiples de 128 jusqu’à 8 192 et 2 à 8 192 lignes, ainsi que les calculs d’adresses extraits du shader pour 2 à 8 bits. BLAS et LAPACK sont simulés. Le calcul numérique des bibliothèques et l’ordonnancement Metal restent hors preuve.
 - Les tests incluent 6 125 cas de répartition des bits, les 65 536 encodages BF16, le codebook complet, 49 152 signes de la référence NumPy, 672 découpages de flux de raisonnement et 64 comparaisons d’entiers JSON. Les tests et les vérifications bornées ne constituent pas une preuve générale.
 - `actionlint`, ShellCheck, Ruff, mypy et `git diff --check` passent. La copie de `llm_api` avec son correctif concorde avec l’amont épinglé. Le lint Blood signale encore des avertissements et conseils. Le SDK macOS 27 signale la dépréciation d’un appel audio existant.
 - Le DMG a passé `shasum` et `hdiutil verify`, puis a été monté en lecture seule. La signature ad hoc de l’application est valide. Les trois exécutables et les données de calibration correspondent au paquet local. L’audit Mach-O compte 30 dépendances système sur les trois exécutables. Les tests du registre et de la CLI de conversion passent depuis le volume monté. SHA-256 du DMG du build 3 `51d251bff29c0fccd90eb7dfbb0bc206121868dcbabb577b77cc12dba7b881b8`.

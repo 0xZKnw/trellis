@@ -8,7 +8,7 @@ speed have separate validation requirements.
 
 ## Build
 
-From a fresh checkout, run `bash tools/checkout_blood.sh .. all` at
+From a fresh checkout, run `bash tools/build/checkout_blood.sh .. all` at
 the repository root. This puts the pinned libraries and a sparse
 `mix-stq1_0` checkout beside `trellis-blood`. The latter
 supplies the icon, fonts, navigation glyph definitions and the licensed
@@ -312,11 +312,11 @@ the fixture is independent of supported inference architectures.
 From `trellis-blood/` after building the bundle:
 
 ```sh
-python3 tools/check_local_api.py                  # disposable CPU child
-python3 -B tools/test_qualify_bridge.py           # benchmark harness fixtures
-../mix-stq1_0/.venv/bin/python tools/render_desktop.py  # Metal, 16 scenes
+python3 tools/inference/api/check_local_api.py                  # disposable CPU child
+python3 -B tools/inference/models/test_qualify_bridge.py           # benchmark harness fixtures
+../mix-stq1_0/.venv/bin/python tools/desktop_smoke/render_desktop.py  # Metal, 16 scenes
 python3 tools/desktop_smoke/run_desktop_smoke.py --model "$MODEL_DIR"
-python3 tools/check_local_api.py --metal "$MODEL_DIR" "$DRAFT_DIR"
+python3 tools/inference/api/check_local_api.py --metal "$MODEL_DIR" "$DRAFT_DIR"
 ```
 
 The last two commands require the GPU and local weights. Run them one at a
@@ -327,7 +327,7 @@ window. The HTTP test uses the signed server and bridge to compare a greedy
 JSON answer with the concatenated SSE answer. Neither test measures speed.
 
 For a sharded model, omit `"$DRAFT_DIR"` in the HTTP test. The additional
-`python3 tools/check_moe.py --full "$MODEL_DIR"` check exercises the signed
+`python3 tools/inference/models/check_moe.py --full "$MODEL_DIR"` check exercises the signed
 engine directly, including cancellation and restart. Add `--allow-battery`
 to that check for functional testing off AC power. Voice input and native
 permission dialogs require separate checks. Headless
@@ -343,8 +343,8 @@ with stubbed BLAS and LAPACK calls.
 
 ```sh
 bin="$PWD/desktop/dist/Trellis Blood.app/Contents/MacOS"
-python3 -B tools/test_quantize_cli.py "$bin/lfm3_blood" "$bin/trellis"
-bash tools/verify_qconvert_codec.sh
+python3 -B tools/cli/test_quantize_cli.py "$bin/lfm3_blood" "$bin/trellis"
+bash tools/proofs/verify_qconvert_codec.sh
 ```
 
 For the full GPU test, set `SOURCE` to an absolute path to the dense

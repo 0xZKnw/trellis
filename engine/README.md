@@ -16,7 +16,7 @@ desktop bundle keeps its own executable under `Contents/MacOS`.
 | [patches](patches) | Local overlays applied to staged dependencies |
 | [reference](reference) | Tiny CPU decoder, workspace and deterministic fixture |
 
-Keep tests next to the code they exercise. The [build driver](../tools/build_lfm3.py)
+Keep tests next to the code they exercise. The [build driver](../tools/build/build_lfm3.py)
 collects `src` into one temporary Blood package named `lfm3`. Each Blood source
 needs a unique filename within that package. The driver also imports
 `models_registry.blood` from Desktop. It preserves the shim directory and the

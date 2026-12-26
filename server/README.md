@@ -2,12 +2,19 @@
 
 Serveur HTTP de génération de texte, natif Blood, pour le bridge JSONL réel de
 `lfm3_blood`. Il écoute par défaut sur `127.0.0.1` et
-utilise une copie adaptée de `blood-llm-api` dans `llm_api/` ainsi
+utilise une copie adaptée de `blood-llm-api` dans `vendor/llm_api/` ainsi
 que le paquet officiel Blood `http`.
 
 Ce paquet ne contient ni MLX, ni Python, ni Rust à l'exécution. Le serveur ne
 charge pas de modèle : il lance `ENGINE bridge MODEL ...` et parle son protocole
 JSONL sur stdin/stdout.
+
+## Arborescence
+
+- [app/main.blood](app/main.blood) relie le serveur HTTP au moteur local.
+- [app/protocols/](app/protocols/) regroupe les trois protocoles, le streaming, le raisonnement, les outils et les sorties structurées.
+- [app/engine/](app/engine/) contient le bridge, les règles de requête et les tests du moteur simulé.
+- [vendor/](vendor/) contient le parseur, sa licence, le correctif et les empreintes des fichiers amont.
 
 ## Construction et vérifications
 
@@ -25,7 +32,7 @@ Depuis `trellis-blood/server/` :
 `make check`, `make test`, `make lint`, `make build`, `make build-release`
 enveloppent ces commandes. Les cibles `make verify-vendor` et `make sync-vendor`
 vérifient les empreintes des fichiers amont de `../../blood-llm-api/llm_api`,
-puis appliquent `llm_api-local.patch` dans un dossier temporaire. La première
+puis appliquent `vendor/llm_api-local.patch` dans un dossier temporaire. La première
 compare le résultat à la copie locale, la seconde actualise cette copie.
 
 Les tests applicatifs sont des tests CPU isolés : le moteur est un
@@ -39,7 +46,7 @@ s'exécute aussi avec `blood test`.
 ```sh
 export TRELLIS_BLOOD_SERVER_TOKEN="$(openssl rand -hex 32)"
 ./build/trellis-server \
-  --engine ../lfm3_blood \
+  --engine ../build/bin/lfm3_blood \
   --model /chemin/absolu/vers/LFM3-1.7B-EXL3-5bpw \
   --port 8787 \
   --context-length 2048

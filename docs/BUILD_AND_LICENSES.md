@@ -13,7 +13,7 @@
 | --- | --- | --- |
 | Blood `0.0.22` | `~/.blood/bin/blood` | Compilation `lfm3_blood`, `trellis-server`, `trellis` |
 | Paquets Blood frères | Révisions dans [blood-deps.lock](../tools/blood-deps.lock) | Onze bibliothèques moteur et l’amont du serveur |
-| `llm_api` patché | `server/llm_api/` (`server/llm_api-upstream.sha256` + `server/llm_api-local.patch`) | Parseur/sérialiseur OpenAI vérifié par SHA-256 (`make -C server verify-vendor`) |
+| `llm_api` patché | `server/vendor/llm_api/` (`server/vendor/llm_api-upstream.sha256` + `server/vendor/llm_api-local.patch`) | Parseur/sérialiseur OpenAI vérifié par SHA-256 (`make -C server verify-vendor`) |
 | Python + `pathops` / `fonttools` | `desktop/dist/font-tools/bin/python` | Génération build-time des polices d'icônes SF/UI (`settings_fonts.py`, `test_icon_coverage.py`) |
 | Ressources visuelles locales | `TRELLIS_RESOURCES` (défaut `../mix-stq1_0/apps/MLXL3Studio/Resources`) | Icône et polices copiées au bundling uniquement |
 | Calibration hors ligne | `../mix-stq1_0/native/calibration` | Corpus WikiText-2 et notice copiés dans le paquet |
@@ -60,7 +60,7 @@ TB_QC_METAL=1 BLOOD_NO_VERDICT_CACHE=1 python3 -B tools/build_lfm3.py --test
 - `calibration/NOTICE` accompagne le corpus WikiText-2 de Salesforce, extrait repris sans modification depuis Trellis et distribué sous CC BY-SA 3.0.
 - `EXL3-NOTICE.md` (depuis `../blood-exl3/exl3/NOTICE.md`)
 - `Sampling-Metal-LICENSE` (depuis `engine/sampling_metal/LICENSE`)
-- `LLM-API-LICENSE` (depuis `server/llm_api/LICENSE`)
+- `LLM-API-LICENSE` (depuis `server/vendor/llm_api/LICENSE`)
 
 ## Checklist de release (sans publication automatique)
 

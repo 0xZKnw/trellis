@@ -101,7 +101,7 @@ cp -R "$FONT_SRC/." "$STAGE_APP/Contents/Resources/Fonts/"
 "$PYTHON" -B "$HERE/test_icon_coverage.py" "$STAGE_APP/Contents/Resources/Fonts"
 /usr/bin/install -m 644 "$ROOT/../../blood-exl3/exl3/NOTICE.md" "$STAGE_APP/Contents/Resources/EXL3-NOTICE.md"
 /usr/bin/install -m 644 "$ROOT/../engine/sampling_metal/LICENSE" "$STAGE_APP/Contents/Resources/Sampling-Metal-LICENSE"
-/usr/bin/install -m 644 "$ROOT/../server/llm_api/LICENSE" "$STAGE_APP/Contents/Resources/LLM-API-LICENSE"
+/usr/bin/install -m 644 "$ROOT/../server/vendor/llm_api/LICENSE" "$STAGE_APP/Contents/Resources/LLM-API-LICENSE"
 
 ICON_REF="${TRELLIS_ICNS:-$ROOT/../../mix-stq1_0/dist/rune/Trellis Desktop.app/Contents/Resources/MLXL3DockV2.icns}"
 if [[ -f "$ICON_REF" ]]; then

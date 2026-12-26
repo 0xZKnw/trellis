@@ -442,3 +442,9 @@ Comparaison avant/après des 200 fichiers de l’espace de compilation, chemins 
 Sur `3e8b525`, les 154 fichiers du bureau rejoignent quatorze dossiers sous `desktop/app/`. Le manifeste reste à la racine du paquet. Le pilote du moteur résout le registre embarqué dans `app/models/`. Les scripts de vérification des adaptateurs macOS, les notes et les dépendances du Makefile suivent les nouveaux chemins.
 
 Liste des tests du bureau inchangée avant et après le déplacement. `blood check app/`, 444/444 tests par défaut et avec `--guard`, 6/6 tests de packaging, syntaxe de l’adaptateur natif et de la prévisualisation, essais audio, capture et téléchargement avec ASan et UBSan, contrôle borné du téléchargement 6/6 propriétés et trois cibles atteintes. Nouveau staging du moteur avec le registre, vérification des types et 282/282 tests release. Les essais conditionnés à du matériel ou des modèles restent distincts des comptes par défaut.
+
+## N52 — Serveur HTTP et copie du parseur
+
+Sur `98879aa`, séparation de `server/app/protocols/` et `server/app/engine/`. Le parseur, sa licence, le correctif et les empreintes sont réunis sous `server/vendor/`. Les cibles de vérification, le manifeste de l’espace Blood, la licence du bundle et les exemples suivent ces chemins. Aucun octet du parseur ne change.
+
+Essai en copie isolée puis sur le dépôt. Après changement du manifeste, un premier `blood check --frozen` avec l’ancien store refuse la nouvelle arborescence. `blood check` actualise le store sans changement du verrou. `make check verify-vendor test-frozen build-release` puis `blood test --guard` avec cache des verdicts désactivé réussissent, 97/97 deux fois, les trois fichiers amont correspondent aux empreintes et le contenu local au correctif. Lint du serveur et syntaxe du script de packaging vérifiés.

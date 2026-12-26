@@ -49,6 +49,22 @@ class VerificationReports(unittest.TestCase):
         with self.assertRaises(ValueError):
             check.bounded_counts("mul1", cbmc_result(2544, 3, 3))
 
+    def test_agent_batch_needs_its_counterexample_and_every_witness(self) -> None:
+        proof = cbmc_result(25, 32, 32)
+        rejected = "resume mutation rejected\n"
+        self.assertEqual(
+            check.bounded_counts("agent_batch", proof + rejected), (25, 32)
+        )
+        for log in (
+            proof,
+            proof + rejected * 2,
+            cbmc_result(24, 32, 32) + rejected,
+            cbmc_result(25, 31, 32) + rejected,
+            cbmc_result(25, 31, 31) + rejected,
+        ):
+            with self.subTest(log=log), self.assertRaises(ValueError):
+                check.bounded_counts("agent_batch", log)
+
     def test_crosshair_zero_exit_can_still_be_inconclusive(self) -> None:
         line = "/tmp/project/bench_pairs.py:32: info: Confirmed over all paths.\n"
         ok = line + line.replace(":32:", ":33:")

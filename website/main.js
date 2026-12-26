@@ -134,8 +134,8 @@ const releases = "https://github.com/0xZKnw/trellis/releases";
 /** @param {unknown} data @param {"mac" | "windows"} platform */
 function latestInstaller(data, platform) {
   if (!Array.isArray(data)) return;
-  const extension =
-    platform === "mac" ? "Apple-Silicon.dmg" : "Windows-x64-setup.exe";
+  const legacySuffix =
+    platform === "mac" ? "-Apple-Silicon.dmg" : "-Windows-x64-setup.exe";
   let latest;
   for (const release of data) {
     const tag = release?.tag_name;
@@ -156,17 +156,22 @@ function latestInstaller(data, platform) {
     )
       continue;
 
-    const files = release.assets.filter(
-      /** @param {{name?: string}} asset */
-      (asset) =>
-        typeof asset?.name === "string" && asset.name.endsWith("-" + extension),
-    );
+    // When both images ship, the larger compatibility DMG is for the 3.0.9 updater.
+    /** @param {string} suffix */
+    const candidates = (suffix) =>
+      release.assets.filter(
+        /** @param {{name?: string}} asset */
+        (asset) =>
+          typeof asset?.name === "string" && asset.name.endsWith(suffix),
+      );
+    const native = platform === "mac" ? candidates("-arm64.dmg") : [];
+    const files = native.length ? native : candidates(legacySuffix);
     if (files.length !== 1) continue;
     const file = files[0];
-    const match =
-      /^(?:MLXL3|Trellis)-Desktop-(v[\d.a-z-]+?)(?:-b\d+)?-(Apple-Silicon\.dmg|Windows-x64-setup\.exe)$/i.exec(
-        file.name,
-      );
+    const pattern = native.length
+      ? /^Trellis-Desktop-(v[\d.a-z-]+)-b[1-9]\d*-arm64\.dmg$/
+      : /^(?:MLXL3|Trellis)-Desktop-(v[\d.a-z-]+?)(?:-b\d+)?-(Apple-Silicon\.dmg|Windows-x64-setup\.exe)$/i;
+    const match = pattern.exec(file.name);
     const href = releases + "/download/" + tag + "/" + file.name;
     if (
       match?.[1] !== tag ||
@@ -205,8 +210,7 @@ async function updateDownloads() {
       typeof stable.tag_name !== "string"
     )
       return;
-    // Until Trellis ships its first stable build, the stable DMG is still MLXL3 2.
-    // Once v3 ships, a missing installer must never send someone back to a beta.
+    // Only the old MLXL3 2 release used previews for Trellis downloads.
     let data = [stable];
     if (/^v2\.\d+\.\d+$/.test(stable.tag_name)) {
       const previews = await window.fetch(api + "?per_page=30", options);
@@ -218,6 +222,7 @@ async function updateDownloads() {
     const mac = latestInstaller(data, "mac");
     const windows = latestInstaller(data, "windows");
     const shared = mac && mac.tag === windows?.tag;
+    const nativeMac = mac?.href.endsWith("-arm64.dmg");
     for (const [platform, file] of /** @type {const} */ ([
       ["mac", mac],
       ["windows", windows],
@@ -231,9 +236,44 @@ async function updateDownloads() {
         (shared ? hardware : file.tag) + " · " + file.size + " MB";
     }
     const notes = document.querySelector(".meta a");
-    if (shared && notes instanceof HTMLAnchorElement) {
+    if (mac && (shared || nativeMac) && notes instanceof HTMLAnchorElement) {
       notes.href = releases + "/tag/" + mac.tag;
       notes.textContent = mac.tag.replace("-beta.", " Beta ");
+    }
+    // A Mac-only stable release can leave Windows on an earlier stable version.
+    // Update the Mac link first so a second request cannot delay that download.
+    if (
+      mac &&
+      nativeMac &&
+      !windows &&
+      mac.tag === stable.tag_name &&
+      !stable.assets.some(
+        /** @param {{name?: string}} asset */
+        (asset) =>
+          typeof asset?.name === "string" &&
+          asset.name.endsWith("-Windows-x64-setup.exe"),
+      )
+    ) {
+      const previous = await window.fetch(api + "?per_page=30", options);
+      if (!previous.ok) return;
+      const list = await previous.json();
+      if (!Array.isArray(list)) return;
+      const last = latestInstaller(
+        list.filter(
+          (r) =>
+            r?.prerelease === false &&
+            r.tag_name !== mac.tag &&
+            typeof r.published_at === "string" &&
+            Date.parse(r.published_at) < mac.date,
+        ),
+        "windows",
+      );
+      const link = document.querySelector(".downloads .windows");
+      const detail = link?.querySelector("small");
+      if (last && link instanceof HTMLAnchorElement && detail) {
+        link.href = last.href;
+        detail.textContent = last.tag + " · " + last.size + " MB";
+      }
     }
   } catch {
     // Network failure, timeout or malformed JSON: keep the releases page.

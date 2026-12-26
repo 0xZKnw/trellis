@@ -140,9 +140,7 @@ test("Trellis, official artwork, beta downloads and layout at 27 viewport and ty
     ]) {
       assert.deepEqual(
         await readFile(new URL("assets/" + name + ".png", root)),
-        await readFile(
-          new URL("../apps/MLXL3Studio/Resources/" + art + ".png", root),
-        ),
+        await readFile(new URL("../desktop/resources/" + art + ".png", root)),
       );
     }
     const release =
@@ -808,6 +806,82 @@ test("The stable release stays selected even outside the list and during Windows
   }
 });
 
+test("Desktop 3.1 prefers the native DMG and keeps Windows on the previous stable release", async () => {
+  const desktop = release("v3.1.0", 3);
+  const old = release("v3.0.9", 2);
+  const name = "Trellis-Desktop-v3.1.0-b147-arm64.dmg";
+  const native = {
+    ...desktop.assets[0],
+    name,
+    browser_download_url: releases + "/download/v3.1.0/" + name,
+    size: 11982727,
+  };
+  const assets = [desktop.assets[0], native];
+  const previews = [release("v3.2.0-beta.1", 4), old, { ...desktop, assets }];
+  await visit(
+    {},
+    async (p) => {
+      assert.deepEqual(await directLinks(p), [
+        native.browser_download_url,
+        old.assets[1].browser_download_url,
+      ]);
+      assert.equal(
+        await p.locator(".meta a").first().getAttribute("href"),
+        releases + "/tag/v3.1.0",
+      );
+      assert.equal(
+        await p.locator(".mac small").textContent(),
+        "v3.1.0 · 12 MB",
+      );
+      assert.equal(
+        await p.locator(".windows small").textContent(),
+        "v3.0.9 · 26 MB",
+      );
+    },
+    { json: previews },
+    { json: { ...desktop, assets } },
+  );
+  await visit(
+    {},
+    async (p) => {
+      assert.deepEqual(await directLinks(p), [
+        native.browser_download_url,
+        releases,
+      ]);
+    },
+    { status: 403 },
+    { json: { ...desktop, assets: [native] } },
+  );
+  await visit(
+    {},
+    async (p) => {
+      assert.deepEqual(await directLinks(p), [
+        native.browser_download_url,
+        releases,
+      ]);
+    },
+    { json: previews },
+    {
+      json: {
+        ...desktop,
+        assets: [...assets, { ...desktop.assets[1], state: "new" }],
+      },
+    },
+  );
+  for (const invalid of [
+    [native, native],
+    [{ ...native, browser_download_url: "https://example.org/foreign.dmg" }],
+  ]) {
+    await visit(
+      {},
+      async (p) => {
+        assert.deepEqual(await directLinks(p), [releases, releases]);
+      },
+      { json: previews },
+      { json: { ...desktop, assets: [desktop.assets[0], ...invalid] } },
+    );
+  }
+});
 test("The preview channel ignores inconsistent tags and skips drafts and engine releases", async () => {
   const macOnly = release("v4.2.0-beta.1", 4, "Trellis");
   macOnly.assets.pop();

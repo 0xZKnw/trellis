@@ -1,5 +1,7 @@
 # Native engine
 
+[CLI and model guide](../docs/CLI.md) · [Tiny CPU decoder](reference/README.md)
+
 Build from the repository root with `make lfm3`. Run the engine tests with
 `make test-lfm3`. The standalone executable is `build/bin/lfm3_blood`. The
 desktop bundle keeps its own executable under `Contents/MacOS`.

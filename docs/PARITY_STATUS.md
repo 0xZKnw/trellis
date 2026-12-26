@@ -1,4 +1,11 @@
-# Trellis Blood 0.1.0 — parité fonctionnelle sur Mac
+# Trellis Blood — parité fonctionnelle sur Mac
+
+## Version 3.1.0, build 146
+
+Consultez le [guide de migration](MIGRATION.md) pour passer de Trellis Desktop
+à Trellis Blood sur Mac Apple Silicon avec macOS 15 ou ultérieur. Les mesures
+sur modèles réels ci-dessous concernent les builds de développement 0.1.0.
+Elles ne mesurent pas les performances du DMG 3.1.0.
 
 ## Build 8, reprise des outils
 
@@ -80,7 +87,7 @@ Le test de profondeur 3 a révélé une erreur de restauration de l’historique
 
 ## Quantization Studio
 
-La conversion locale [BF16 vers EXL3 MCG](../README.md#native-exl3-conversion) utilise le moteur Blood fourni, Metal et Accelerate. Elle fonctionne hors ligne sans Trellis Rust, Python ni MLX. Le bureau et les commandes `trellis quantize` et `lfm3_blood quantize` partagent le même moteur. Le parcours du bureau inspecte la source, décharge le modèle actif, suit l’avancement, valide l’export et l’ajoute au registre. L’écriture finale refuse d’écraser une destination apparue en cours de traitement.
+La conversion locale [BF16 vers EXL3 MCG](CLI.md#native-exl3-conversion) utilise le moteur Blood fourni, Metal et Accelerate. Elle fonctionne hors ligne sans Trellis Rust, Python ni MLX. Le bureau et les commandes `trellis quantize` et `lfm3_blood quantize` partagent le même moteur. Le parcours du bureau inspecte la source, décharge le modèle actif, suit l’avancement, valide l’export et l’ajoute au registre. L’écriture finale refuse d’écraser une destination apparue en cours de traitement.
 
 La source acceptée est LFM3 1.7B dense BF16 avec un seul `model.safetensors` et une tête liée aux embeddings. Les matrices utilisent de 2 à 8 bits. Les débits fractionnaires comparent les deux débits entiers voisins sur les activations capturées. Les modules exclus et la table d’embeddings restent en F16. Les convertisseurs propres aux familles absentes de Blood restent hors périmètre.
 

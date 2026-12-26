@@ -23,7 +23,10 @@ The optional Hub operations in Quantization Studio use the external `hf` tool.
    or the file selected by `MLXL3_CONVERSATIONS_PATH`. It keeps that file intact.
    A matching stream checkpoint can restore an interrupted response for manual
    resumption. An existing native workspace or its recovery files take priority.
-   Imported labels grant no folder permissions.
+   If an attachment cannot be restored, the first-run import stops before
+   writing a partial workspace. Rune pictures can total up to 8 MiB per draft
+   or turn. The composer accepts new files of up to 5 MiB each. Imported
+   labels grant no folder permissions.
 3. Check the conversation list and select a model in **Models**. Existing
    checkpoints can stay on disk. `MLXL3_MODELS_DIR` selects a different managed
    directory. The old and new apps can see shared model and image folders.

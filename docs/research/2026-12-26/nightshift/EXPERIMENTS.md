@@ -799,3 +799,35 @@ Révision `6ede8c2`. Deux défaillances reproduites avant le correctif. Au déma
 Sur `43ba161`, après `blood pkg fetch`, `make -C server check` échouait sans magasin de travail ou sans tête acceptée. Blood 0.0.23 exige une première synchronisation avant `check --frozen`. La cible charge maintenant le paquet courant par `blood load .` avant la vérification figée. La CI appelle cette cible sur un nouveau checkout et vérifie ensuite le verrou.
 
 Reproduction à froid dans une archive Git et un magasin temporaire. Deux passages de la cible après correction, verrou octet par octet identique et 101/101 tests du workspace serveur avec verdicts non mis en cache et magasin figé. Une erreur de syntaxe ajoutée à la copie temporaire de `app/main.blood` a été refusée lors du chargement. Aucune modification du binaire de production.
+
+## N102 — Projection image sur huit groupes SIMD, écartée
+
+Suite du profil N71 sur `70e70fe`, Blood 0.0.23. Les 224 projections EXL3 4 bits totalisaient 1,296 s de compteurs sur la première étape. L’essai local de SHA-256 `1f4ed48f6af6a5dc5ae6168b0017043e99c5d41595cb936e71e9c445cb0dd8b9` pour le diff testait huit groupes SIMD au lieu de quatre, 256 threads et 512 lignes par tuile. Le même descripteur MPP et le même ordre de réduction sont conservés. Le désassemblage intermédiaire plus court ne prédit pas le coût du groupe plus large.
+
+Sur CPU, 196 608 valeurs identiques sous ASan et UBSan. CBMC 6.11.0, 147 propriétés d’adressage sur les lots de 64 à 16 384 lignes par multiples de 64 et K, N dans {128, 4096, 12288}. Six témoins atteints, deux mutations détectées. Deux tests Metal sur M5, comparaison de 24 formes dont 1024 × 4096 × 12288 et deux tables de décodage. Ces contrôles ne prouvent pas le calcul flottant sur toutes les entrées.
+
+[Trois paires alternées](data/media/img-qmm-r8.jsonl) de Qwen-Image 2.1 Turbo 4 bits, secteur, 512 px, 8 étapes, graine 42, `bench_media_generation.py image --pairs 3`. Six PNG identiques octet pour octet, écart BGRA maximal nul. Durée totale médiane 27,017 → 27,821 s, soit +2,98 %. Étapes 2 à 8 cumulées 17,577 → 18,096 s. Les six relevés avant exécution indiquent une activité GPU de 95 à 97 %. La série ne permet pas d’attribuer l’écart au seul kernel. Aucun bénéfice démontré, garder quatre groupes dans la production. Les mesures d’attention précédentes sont indépendantes de ce candidat.
+
+## N103 — Historique Rust, conservation des pièces jointes
+
+Sur `c2550f1`, trois échecs reproduits avec des profils jetables. Une image de 6 Mio disparaissait, les 100 Kio d’un document étaient limités à 64 Kio et une pièce invalide n’empêchait pas la publication partielle. L’historique Rust d’origine restait intact. Le lecteur confondait les limites d’ajout manuel du compositeur et les pièces déjà stockées.
+
+La restauration échappe les noms et le texte du document en entier. Elle compte les octets décodés des photos avec un plafond cumulé de 8 Mio par tour ou brouillon, en accord avec le format Rune. Une pièce incompatible bloque l’import initial avant l’écriture. L’aperçu d’une sauvegarde reste tolérant et en lecture seule. La saisie de nouveaux documents et la capture d’écran gardent leurs propres limites.
+
+Vérifications avant et après publication, nouvelle ouverture, tours, brouillons d’accueil et de tâche, base64 synthétique de 6 Mio, exactement 8 Mio, un octet de trop et deux images dont le cumul excède la limite. Le cas texte inclut 256 Kio d’esperluettes et la fin d’une balise. 11/11 tests d’adoption ASan et UBSan, 9/9 tests de pièces jointes ASan, 54/54 tests de stockage en release, bureau 493/493 sous garde, `blood check`. Le lint conserve ses 1 637 avertissements. Le transport des grandes images est contrôlé séparément.
+
+## N104 — Envoi des photos restaurées à un moteur multimodal
+
+Sur `cfb90b8`, le test de transmission de 6 Mio échouait à la soumission. Le base64 seul représente 8 388 608 octets, plus que le plafond commun de 8 000 000. Le bureau réserve désormais une ligne locale de 16 Mio pour les demandes avec images. Le moteur ne l’ouvre que sur un modèle vision et contrôle sur ces grandes lignes le type de requête, le nombre de données PNG/JPEG/WebP et la taille hors images. Le décodeur du modèle continue de contrôler les octets. Les commandes, la synthèse, le texte seul et l’API HTTP gardent leurs limites.
+
+Le test de tuyau bloque la lecture, présente une commande pendant que la photo attend, puis vérifie la reprise et tous les octets auprès du processus témoin. Il utilise un base64 synthétique et ne valide pas le décodeur. Les tests de frontières portent sur les limites du texte, du nombre d’images et des types. Blood 0.0.23, `blood check`, 494/494 bureau sous garde, 27/27 transport sous ASan puis UBSan, 333/333 moteur en release, test moteur ciblé sous garde, ASan et UBSan. Mêmes avertissements que le parent sur les mêmes sources préparées, 1 637 au bureau, 290 au moteur.
+
+CBMC 6.11.0 sur le modèle arithmétique local `verify/vision_bounds.c`, entiers 64 bits, 0 à 8 images, déroulage 9 avec assertions et dépassements non signés. La première commande traitait les témoins comme une fonction sans corps. Après séparation des deux modes, 16 propriétés passent et les 3 témoins sont atteints séparément, dont un envoi bloqué au-dessus de la limite texte. Cette vérification exclut parseur, pixels, E/S et compilation Blood.
+
+## N105 — Reprise partielle du dernier bloc LFM3, prototype différé
+
+Suite de N33 sur secteur avec Blood 0.0.23. La graine 42 enregistre 3 821 jetons résidents mais le rendu de la réponse ne laisse que 3 812 jetons communs au prochain tour. Le prototype garde un point de reprise de 5 988 352 octets pour 13 convolutions et 5 fenêtres d’attention au dernier multiple de 128. Limité au même propriétaire, sans DFlash2, annulation ni erreur. Validation séparée sur CPU et Metal, notamment les logits et l’état de poursuite sur 5 et 8 bpw. Le coût en mémoire est permanent chez les utilisateurs de ce chemin.
+
+[Référence d9185fd](data/lfm3/lctx-b23start-4096.jsonl) et [prototype sur 4fe10e7](data/lfm3/lctx-prefix23-4096.jsonl), LFM3 v2 5 bpw, `bench_context.py --context-length 4096 --seed 42 --seed 2512 --single-probes`, température 0, maximum 24. Les 24 paires de sorties concordent, arrêt, flux et empreintes compris. Sur 3 852 entrées, 3 712 jetons réutilisés contre 0, premier jeton 2 089,221 puis 97,131 ms. Sur 3 779 entrées, réutilisation inchangée à 3 738, premier jeton 37,286 puis 38,217 ms. Le rappel strict des trois codes ensemble reste à 0/2. Les sondes isolées donnent 1/2, 1/2 et 2/2.
+
+Un seul exemple bénéficie du retour arrière. Les révisions diffèrent et précèdent le changement de propriétaire N97. Ces résultats isolés ne qualifient ni un gain de bout en bout ni l’intégration. Refaire sur deux binaires jumeaux récents, cinq paires alternées et plusieurs divergences avant de retenir cette dépense mémoire. Aucun cache de retour arrière ajouté à la production.

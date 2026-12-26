@@ -144,14 +144,14 @@ entry point and shared state live in `package.blood`, `main.blood` and
   opens. You can also load a model from the library, apply a context limit
   from the inspector, or send a message to load the selected model.
   Vision-capable engines accept PNG/JPEG/WebP attachments in the composer
-  (up to 5 MiB raw each, max 8 per message) via `images[]`. The first
+  (up to 5 MiB raw each) via `images[]`. A chat request includes pictures
+  from earlier user messages in order, with up to 8 pictures and 8 MiB
+  total. A project prompt uses the pictures from the latest turn. The first
   import from Rune preserves up to 8 MiB of pictures per turn or draft.
   The local vision bridge accepts up to 16 MiB per encoded request including
   the images. Text alone and other requests retain their 8,000,000-byte limit.
-  The setting
-  `reasoning_effort` (`off`/`low`/`medium`/`high`/`xhigh`) is configurable
-  in Settings. The
-  bridge uses one JSON line per request or event. The UI rejects an
+  Choose `reasoning_effort` (`off`/`low`/`medium`/`high`/`xhigh`) in Settings.
+  The bridge uses one JSON line per request or event. The UI rejects an
   incompatible handshake. Idle unloading applies to a ready desktop engine.
   Generation, tool approval and local server activity suspend the timer.
   Text requests can reuse the prompt prefix within a task on LFM3, Nano,

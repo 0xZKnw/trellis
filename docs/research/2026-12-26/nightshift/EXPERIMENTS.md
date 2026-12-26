@@ -299,3 +299,9 @@ python3 -B tools/bench_context.py --binary "$ENGINE" --model "$LFM" \
 Le suivi de la conversation observait seulement le nombre de messages et d’octets. Une annulation sans nouveau texte laissait 21,77 points de contenu masqués dans la scène de 1 180 × 780. Le suivi réévalue maintenant la hauteur à la fin de génération et au changement d’état interrompu. Il conserve la position du lecteur qui est remonté.
 
 Quatre scénarios de défilement, automatique ou manuel, arrêt ou ajout de sources, à 960 × 660, 1 180 × 780 et 1 440 × 900. Simulation hors écran via `ui.Scene` et `FakeShell`, sans fenêtre utilisateur. Typage du bureau, 40/40 tests des modules concernés sous garde à la taille initiale, puis quatre tests « Desktop streaming » dont les douze combinaisons de taille et comportement sous garde, ASan et UBSan.
+
+## N36 — Noms MCP et objets imbriqués dans le moteur
+
+Sur `663ef60`, le nom `mcp.server:list-all_2` était rejeté alors qu’il est accepté par la référence. Un objet imbriqué à 26 niveaux devenait une chaîne. Les quatre lectures d’arguments appliquent désormais le même budget de profondeur que leur réinsertion dans le pont. Six conteneurs de l’enveloppe sur 96 laissent 90 niveaux à l’objet. Les règles d’accès et le filtrage par la liste autorisée ne changent pas.
+
+Deux échecs reproduits avant correction. Trois tests supplémentaires vérifient les syntaxes XML, Nano et Muse, la préservation des arguments et le décodage de l’enveloppe complète à la limite 90 puis le rejet à 91. `blood check lfm3`, 12/12 sous `blood test lfm3 --release -k tool`, puis 3/3 ciblés sous garde, ASan et UBSan. Deux avertissements et un conseil de lint antérieurs dans le fichier. Cas CPU sans poids.

@@ -8,7 +8,7 @@
 /// threadgroup weight-tile decoding (`BM=64, BN=32, ROW_GROUP=4` for image
 /// tokens, `BM=32, BN=32, ROW_GROUP=1` for text tokens), FWHT-128 Hadamard
 /// prologue/epilogue, barrier-free `simd_sum` FlashAttention (`float4` per lane,
-/// 1 simdgroup per `(head, row)`), and a cached `t=0` text-prefix K/V stream
+/// 4 image rows per simdgroup), and a cached `t=0` text-prefix K/V stream
 /// across all 32 blocks.
 namespace lfm3
 
@@ -376,59 +376,75 @@ kernel void qd_text_attn(
     out[qb + 3u] = acc.w * inv_l;
 }
 
-// Barrier-free image FlashAttention over [cached text K/V (half) | image K/V (float)].
-// 1 simdgroup per (head, row), float4 per lane, zero threadgroup_barrier!
-// Grid: (heads, N_img, 1), threadgroup: (32, 1, 1).
+// Four adjacent image queries reuse each cached K/V pair. Keep the online
+// softmax state and the original text-then-image reduction order per query.
+struct QdImageRow {
+    float4 q, acc;
+    float m, l;
+};
+
+inline void qd_img_step(thread QdImageRow &r, float4 kv, float4 vv) {
+    const float scale = 0.08838834764831845f;
+    float score = simd_sum(dot(r.q, kv)) * scale;
+    float mn = max(r.m, score);
+    float alpha = (r.l == 0.0f) ? 0.0f : exp(r.m - mn);
+    float p = exp(score - mn);
+    r.l = r.l * alpha + p;
+    r.acc = r.acc * alpha + p * vv;
+    r.m = mn;
+}
+
+inline float4 qd_img_result(thread const QdImageRow &r) {
+    float inv_l = (r.l > 0.0f) ? (1.0f / r.l) : 0.0f;
+    return r.acc * inv_l;
+}
+
+// Grid: (heads, ceil(N_img / 4), 1), one 32-lane SIMD group per tile.
+// Each 128-channel head is 32 contiguous float4 or half4 vectors.
 kernel void qd_img_attn(
-    device const float *q [[buffer(0)]],
-    device const half *kt [[buffer(1)]],
-    device const half *vt [[buffer(2)]],
-    device const float *ki [[buffer(3)]],
-    device const float *vi [[buffer(4)]],
-    device float *out [[buffer(5)]],
+    device const float4 *q [[buffer(0)]],
+    device const half4 *kt [[buffer(1)]],
+    device const half4 *vt [[buffer(2)]],
+    device const float4 *ki [[buffer(3)]],
+    device const float4 *vi [[buffer(4)]],
+    device float4 *out [[buffer(5)]],
     constant uint3 &cfg [[buffer(6)]], // [T_text, N_img, heads]
     uint2 tgid [[threadgroup_position_in_grid]],
     uint2 tid2 [[thread_position_in_threadgroup]]
 ) {
-    uint lane = tid2.x;
     uint T_text = cfg.x, N_img = cfg.y, heads = cfg.z;
-    uint h = tgid.x;
-    uint row = tgid.y;
-    ulong qb = (ulong(row) * heads + h) * 128u + lane * 4u;
-    float4 qv = float4(q[qb], q[qb + 1u], q[qb + 2u], q[qb + 3u]);
-    const float scale = 0.08838834764831845f;
-    float m = -INFINITY;
-    float l = 0.0f;
-    float4 acc = float4(0.0f);
+    uint row = tgid.y * 4u;
+    if (row >= N_img) return;
+    uint stride = heads * 32u;
+    uint base = tgid.x * 32u + tid2.x;
+    ulong a = ulong(row) * stride + base;
+    ulong b = ulong(min(row + 1u, N_img - 1u)) * stride + base;
+    ulong c = ulong(min(row + 2u, N_img - 1u)) * stride + base;
+    ulong d = ulong(min(row + 3u, N_img - 1u)) * stride + base;
+    QdImageRow r0 = {q[a], float4(0.0f), -INFINITY, 0.0f};
+    QdImageRow r1 = {q[b], float4(0.0f), -INFINITY, 0.0f};
+    QdImageRow r2 = {q[c], float4(0.0f), -INFINITY, 0.0f};
+    QdImageRow r3 = {q[d], float4(0.0f), -INFINITY, 0.0f};
     for (uint t = 0u; t < T_text; ++t) {
-        ulong kb = (ulong(t) * heads + h) * 128u + lane * 4u;
-        float4 kv = float4(float(kt[kb]), float(kt[kb + 1u]), float(kt[kb + 2u]), float(kt[kb + 3u]));
-        float score = simd_sum(dot(qv, kv)) * scale;
-        float mn = max(m, score);
-        float alpha = (l == 0.0f) ? 0.0f : exp(m - mn);
-        float p = exp(score - mn);
-        l = l * alpha + p;
-        float4 vv = float4(float(vt[kb]), float(vt[kb + 1u]), float(vt[kb + 2u]), float(vt[kb + 3u]));
-        acc = acc * alpha + p * vv;
-        m = mn;
+        ulong kb = ulong(t) * stride + base;
+        float4 kv = float4(kt[kb]), vv = float4(vt[kb]);
+        qd_img_step(r0, kv, vv);
+        qd_img_step(r1, kv, vv);
+        qd_img_step(r2, kv, vv);
+        qd_img_step(r3, kv, vv);
     }
     for (uint t = 0u; t < N_img; ++t) {
-        ulong kb = (ulong(t) * heads + h) * 128u + lane * 4u;
-        float4 kv = float4(ki[kb], ki[kb + 1u], ki[kb + 2u], ki[kb + 3u]);
-        float score = simd_sum(dot(qv, kv)) * scale;
-        float mn = max(m, score);
-        float alpha = (l == 0.0f) ? 0.0f : exp(m - mn);
-        float p = exp(score - mn);
-        l = l * alpha + p;
-        float4 vv = float4(vi[kb], vi[kb + 1u], vi[kb + 2u], vi[kb + 3u]);
-        acc = acc * alpha + p * vv;
-        m = mn;
+        ulong kb = ulong(t) * stride + base;
+        float4 kv = ki[kb], vv = vi[kb];
+        qd_img_step(r0, kv, vv);
+        qd_img_step(r1, kv, vv);
+        qd_img_step(r2, kv, vv);
+        qd_img_step(r3, kv, vv);
     }
-    float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
-    out[qb] = acc.x * inv_l;
-    out[qb + 1u] = acc.y * inv_l;
-    out[qb + 2u] = acc.z * inv_l;
-    out[qb + 3u] = acc.w * inv_l;
+    out[a] = qd_img_result(r0);
+    if (row + 1u < N_img) out[b] = qd_img_result(r1);
+    if (row + 2u < N_img) out[c] = qd_img_result(r2);
+    if (row + 3u < N_img) out[d] = qd_img_result(r3);
 }
 
 kernel void qd_silu_mul(
@@ -1077,7 +1093,7 @@ priv fn qd_run_img_block(
         enc.set_buffer(3, b_ik, 0)?; enc.set_buffer(4, b_iv, 0)?
         enc.set_buffer(5, b_ix2, 0)?
         enc.set_u32s(6u64, acfg)?
-        enc.dispatch(QD_HEADS, n_img, 1u64, 32u64, 1u64, 1u64)?
+        enc.dispatch(QD_HEADS, (n_img + 3u64) / 4u64, 1u64, 32u64, 1u64, 1u64)?
         enc.memory_barrier(.Buffers)?
 
         qd_exl3_proj(kern, enc, blk.to_out, b_ix2, b_xhat, b_yhat, b_iq, n_img, use_wide)?

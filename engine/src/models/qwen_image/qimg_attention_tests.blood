@@ -1,0 +1,153 @@
+namespace lfm3
+
+// Fixed ungrouped reference from fa51ad5. This remains independent of the
+// production state helpers, vector loads, output guards and query tiling.
+priv const QD_IMAGE_ATTN_REFERENCE: str = r#"
+#include <metal_stdlib>
+using namespace metal;
+// Barrier-free image FlashAttention over [cached text K/V (half) | image K/V (float)].
+// 1 simdgroup per (head, row), float4 per lane, zero threadgroup_barrier!
+// Grid: (heads, N_img, 1), threadgroup: (32, 1, 1).
+kernel void qd_img_attn(
+    device const float *q [[buffer(0)]],
+    device const half *kt [[buffer(1)]],
+    device const half *vt [[buffer(2)]],
+    device const float *ki [[buffer(3)]],
+    device const float *vi [[buffer(4)]],
+    device float *out [[buffer(5)]],
+    constant uint3 &cfg [[buffer(6)]], // [T_text, N_img, heads]
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 tid2 [[thread_position_in_threadgroup]]
+) {
+    uint lane = tid2.x;
+    uint T_text = cfg.x, N_img = cfg.y, heads = cfg.z;
+    uint h = tgid.x;
+    uint row = tgid.y;
+    ulong qb = (ulong(row) * heads + h) * 128u + lane * 4u;
+    float4 qv = float4(q[qb], q[qb + 1u], q[qb + 2u], q[qb + 3u]);
+    const float scale = 0.08838834764831845f;
+    float m = -INFINITY;
+    float l = 0.0f;
+    float4 acc = float4(0.0f);
+    for (uint t = 0u; t < T_text; ++t) {
+        ulong kb = (ulong(t) * heads + h) * 128u + lane * 4u;
+        float4 kv = float4(float(kt[kb]), float(kt[kb + 1u]), float(kt[kb + 2u]), float(kt[kb + 3u]));
+        float score = simd_sum(dot(qv, kv)) * scale;
+        float mn = max(m, score);
+        float alpha = (l == 0.0f) ? 0.0f : exp(m - mn);
+        float p = exp(score - mn);
+        l = l * alpha + p;
+        float4 vv = float4(float(vt[kb]), float(vt[kb + 1u]), float(vt[kb + 2u]), float(vt[kb + 3u]));
+        acc = acc * alpha + p * vv;
+        m = mn;
+    }
+    for (uint t = 0u; t < N_img; ++t) {
+        ulong kb = (ulong(t) * heads + h) * 128u + lane * 4u;
+        float4 kv = float4(ki[kb], ki[kb + 1u], ki[kb + 2u], ki[kb + 3u]);
+        float score = simd_sum(dot(qv, kv)) * scale;
+        float mn = max(m, score);
+        float alpha = (l == 0.0f) ? 0.0f : exp(m - mn);
+        float p = exp(score - mn);
+        l = l * alpha + p;
+        float4 vv = float4(vi[kb], vi[kb + 1u], vi[kb + 2u], vi[kb + 3u]);
+        acc = acc * alpha + p * vv;
+        m = mn;
+    }
+    float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+    out[qb] = acc.x * inv_l;
+    out[qb + 1u] = acc.y * inv_l;
+    out[qb + 2u] = acc.z * inv_l;
+    out[qb + 3u] = acc.w * inv_l;
+}
+
+"#
+
+priv fn qd_test_random(mut seed: u32) -> f32 {
+    seed = seed.wrapping_mul(1664525u32).wrapping_add(1013904223u32)
+    (seed.to_f32() / 4_294_967_296.0f32 - 0.5f32) * 2.5f32
+}
+
+priv fn qd_test_floats(buf: metal.Buffer, n: u64, mut seed: u32)
+    needs { metal.MetalSys } fails { metal.Error } {
+    let v = Vec.with_capacity<f32>(n)
+    for _ in 0u64..n { v.push(qd_test_random(mut seed)) }
+    buf.write_f32(0, v.view_of())?
+}
+
+priv fn qd_test_halves(buf: metal.Buffer, n: u64, mut seed: u32)
+    needs { metal.MetalSys } fails { metal.Error } {
+    let v = Vec.with_capacity<u16>(n)
+    for _ in 0u64..n { v.push(q4_ple_f32_to_f16(qd_test_random(mut seed))) }
+    buf.write_u16(0, v.view_of())?
+}
+
+priv fn qd_test_image_attention(dev: metal.Device, queue: metal.Queue,
+    reference: metal.Pipeline, current: metal.Pipeline, text: u64, rows: u64, heads: u64)
+    needs { metal.MetalSys } fails { metal.Error } {
+    let count = rows * heads * 128u64
+    let size = count + 4u64 * heads * 128u64
+    let prefix = (text + 1u64) * heads * 128u64
+    let q = dev.new_buffer(count * 4u64)?; defer q.close()
+    let ki = dev.new_buffer(count * 4u64)?; defer ki.close()
+    let vi = dev.new_buffer(count * 4u64)?; defer vi.close()
+    let kt = dev.new_buffer(prefix * 2u64)?; defer kt.close()
+    let vt = dev.new_buffer(prefix * 2u64)?; defer vt.close()
+    let y = dev.new_buffer(size * 4u64)?; defer y.close()
+    let seed = 41u32
+    qd_test_floats(q, count, mut seed)?
+    qd_test_floats(ki, count, mut seed)?
+    qd_test_floats(vi, count, mut seed)?
+    qd_test_halves(kt, prefix, mut seed)?
+    qd_test_halves(vt, prefix, mut seed)?
+    let cfg: [u32; 3] = [text.to_u32(), rows.to_u32(), heads.to_u32()]
+    let sentinel = -887.0f32
+    let init = Vec.filled<f32>(size, sentinel)
+    let expected = Vec.filled<f32>(size, sentinel)
+    for old in [true, false] {
+        y.write_f32(0, init.view_of())?
+        let cb = queue.new_command_buffer()?; defer cb.close()
+        let enc = cb.compute_encoder()?; defer enc.close()
+        enc.set_pipeline(if old { reference } else { current })?
+        enc.set_buffer(0, q, 0)?; enc.set_buffer(1, kt, 0)?; enc.set_buffer(2, vt, 0)?
+        enc.set_buffer(3, ki, 0)?; enc.set_buffer(4, vi, 0)?; enc.set_buffer(5, y, 0)?
+        enc.set_u32s(6, cfg)?
+        enc.dispatch(heads, if old { rows } else { (rows + 3u64) / 4u64 }, 1, 32, 1, 1)?
+        enc.end()?; cb.commit()?; cb.wait()?
+        let result = Vec.filled<f32>(size, sentinel)
+        let dst = result.slice_mut(0, size)
+        y.read_f32(0, mut dst)?
+        for i in 0u64..size {
+            if i >= count {
+                assert result[i] == sentinel
+            } else if old {
+                assert result[i].is_finite() && result[i] != sentinel
+                expected[i] = result[i]
+            } else if result[i].to_bits() != expected[i].to_bits() {
+                let found = result[i]
+                let want = expected[i]
+                fail metal.Error { message: "Qwen-Image attention rows=$rows heads=$heads text=$text [$i]: $found != $want" }
+            }
+        }
+    }
+}
+
+test "qimg: image attention matches single-row MSL bitwise and preserves guard rows" {
+    provide { std.sys.Host, metal.MetalSys } {
+        if std.sys.Env.var("TB_QIMG_METAL") != .Some("1") { return }
+        let dev = metal.Device.system_default()?; defer dev.close()
+        let queue = dev.new_queue()?; defer queue.close()
+        let opts = metal.CompileOptions.new(); defer opts.close()
+        opts.set_fast_math(false)
+        let original = dev.new_library_with_options(QD_IMAGE_ATTN_REFERENCE, opts)?; defer original.close()
+        let prod = dev.new_library_with_options(QD_MSL, opts)?; defer prod.close()
+        let old_func = original.new_function("qd_img_attn")?; defer old_func.close()
+        let new_func = prod.new_function("qd_img_attn")?; defer new_func.close()
+        let reference = dev.new_pipeline(old_func)?; defer reference.close()
+        let current = dev.new_pipeline(new_func)?; defer current.close()
+        for rows in 1u64..9u64 {
+            qd_test_image_attention(dev, queue, reference, current, rows % 4u64, rows, 2u64)?
+        }
+        qd_test_image_attention(dev, queue, reference, current, 257u64, 37u64, 32u64)?
+        qd_test_image_attention(dev, queue, reference, current, 23u64, 1024u64, 32u64)?
+    }
+}

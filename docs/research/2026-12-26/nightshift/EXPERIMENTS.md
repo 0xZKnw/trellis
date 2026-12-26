@@ -311,3 +311,9 @@ Deux échecs reproduits avant correction. Trois tests supplémentaires vérifien
 Sur `129b807`, à l’expiration de la minuterie de sauvegarde pendant une conversion, le contenu était écrit mais le compteur restait à 1. La modification suivante ne programmait aucune sauvegarde. Les deux chemins de l’événement utilisent désormais la même routine qui réarme le mécanisme même si le contenu a déjà été sauvegardé.
 
 Échec reproduit sur l’assertion du compteur. Un test rejoue deux éditions et deux rechargements depuis un profil temporaire. Conversion simulée dans l’état d’application, sans démarrage de worker. `blood check app` et `BLOOD_NO_VERDICT_CACHE=1 blood test app/profile_journey_tests.blood` en garde, release, ASan et UBSan réussis.
+
+## N38 — Rejouer une conversation après relance du serveur
+
+L’identifiant lié au compteur de N29 pouvait réapparaître après relance complète du serveur. L’échec a été reproduit avec le premier appel d’une ancienne conversation réinjecté dans un nouveau processus logique. Le préfixe associe maintenant l’heure de démarrage et le compteur monotone de haute résolution, puis la séquence de requête et l’index de l’appel. Un remplacement du moteur dans le même serveur conserve cette séquence. Il s’agit d’identification des appels, sans propriété d’authentification.
+
+87/87 tests du serveur avec dépendances gelées, 11/11 outils en release. Typage, lint sans nouvel avis, `make verify-vendor`, build release et 60 requêtes du serveur sur loopback avec moteur simulé, 30 paires concordantes, aucune erreur inattendue. La régression cible deux instances de l’API démarrées dans la même seconde.

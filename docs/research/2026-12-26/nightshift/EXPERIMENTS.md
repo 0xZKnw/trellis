@@ -333,3 +333,9 @@ Départ `ba87a90`, applications signées, préfixes froids à chaque requête, 3
 - C enchaîne la première vérification sur le tampon GPU de propositions. Sur chaque export, contrôle des propositions, des scores et de la continuation à la position 255, largeurs 1, 3, 6, 7 et 15. 4 096 000 composantes par export. Contrôle du masque, de l’ancre et des accès aux propositions, 47 propriétés CBMC et cinq cas atteints.
 
 Les différences en largeur 3 sont faibles et non uniformes. Le temps total du code 8 bpw avec C varie de −0,54 % seulement. Les trois variantes restent hors production. Copies de travail isolées conservées localement dans `.bench/nightshift-20261226/rejected/` (`tree.patch`, `projection-b.patch`, `fused.patch`). Pour rejouer, appliquer une seule variante à la révision indiquée et utiliser les cas `text:454:128:0`, `code:453:128:0` et, en 5 bpw, `count:0:128:0.6` de `tools/bench_trellis.py` avec contexte 8 192 et le brouillon de référence.
+
+## N40 — Réglages par modèle après changement du catalogue
+
+Sur le bureau de `1d7d48c`, quand un modèle disparaissait, son contexte de 16 384 restait actif sur le modèle de repli configuré pour 4 096. Échec reproduit au redémarrage. L’import, le choix dans la bibliothèque, le projet et la redécouverte suivent la même logique de sauvegarde et de restauration des réglages. Un nouveau scan du même modèle préserve les modifications en cours.
+
+Cas d’absence, de retour et d’ajout manuel sous un HOME jetable, avec contexte et top-k différents. Typage du bureau, 19/19 tests ciblés du catalogue, des profils, projets et branches sous garde, 3/3 ciblés sous ASan, 4/4 sous UBSan. Le lot inclut le parcours CPU décrit ensuite. Aucun poids réel déplacé.

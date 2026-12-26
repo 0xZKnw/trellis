@@ -131,3 +131,17 @@ python3 -B tools/stress_api.py --server "$SERVER" --metal "$LFM" \
 ```
 
 Le serveur écoute sur la boucle locale avec un secret jetable et des répertoires isolés. Sans modèle le pont est un processus de test, seul mode dans lequel le banc lui envoie SIGTERM pour vérifier la reprise. Ajouter `--seconds 1800` pour une mesure d’endurance et `--draft "$DRAFT"` pour le brouillon LFM. Les codes provoqués hors séquence et les échecs inattendus sont comptés séparément.
+
+## SVG et image
+
+```sh
+python3 -B tools/bench_media_generation.py svg --model "$SVG" --power-source Battery \
+  --variant baseline "$OLD" --variant candidate "$NEW" --pairs 4 --cancel \
+  --artifacts "$OUT/svg-artifacts" --output "$OUT/svg-paired.jsonl"
+python3 -B tools/bench_media_generation.py image --model "$IMAGE" --aux "$AUX" \
+  --variant baseline "$OLD" --variant candidate "$NEW" --seed 42 \
+  --pairs 4 --cancel --power-source Battery --timeout 540 \
+  --artifacts "$OUT/image-artifacts" --output "$OUT/image-paired.jsonl"
+```
+
+Conserver localement les répertoires d’images. Le banc ne publie que des nombres et des empreintes. L’option `--cancel` exerce une interruption et une nouvelle génération sur le premier passage de chaque variante.

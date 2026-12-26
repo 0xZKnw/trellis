@@ -147,3 +147,9 @@ Quatre tests unitaires, mypy, Ruff et actionlint réussis. Quatre contrats de pl
 Sur le code de `ea5b36a`, deux cas reproduits. Une archive .part déjà complète repartait en téléchargement et l’autorisation de quitter pouvait être donnée pendant une génération d’image. Le bureau compare taille, type de fichier, nombre de liens et empreinte avant de publier une archive locale complète. Il garde le partiel si le renommage échoue et diffère la relance pour sept autres travaux actifs.
 
 `blood check app` et deux exécutions de `blood test app/updater_tests.blood --guard` dans le bureau, 10/10 à chaque passage. Deux tests ciblés réussis sous ASan et UBSan. Contrôle du worker avec paquet jetable signé et ouverture simulée, réussite, retour arrière, fichier corrompu et taille incorrecte. Aucun paquet installé chez l’utilisateur.
+
+## N15 — Banc de génération et corpus synthétique Unlimited-SVG
+
+[Douze appels SVG](svg-paired.jsonl) de `41377d7` et `a788215`, quatre paires de processus neufs, entrée carrée synthétique de 512 px, seed 42, température 0. Dix sorties jusqu’à EOS, 210 jetons chacune, SVG de 521 octets identique, écart maximal des pixels rendus nul. L’icône conserve le carré bleu arrondi et le disque jaune central. Un arrêt SIGUSR1 par moteur, répondu en 94,24 / 89,49 ms sans résultat final, suivis d’une génération correcte. Les trois relances donnent des médianes de 10,73 et 10,55 s. Les deux moteurs utilisent le même code de génération, ces temps servent de contrôle.
+
+Six tests CPU sur processus temporaires, PNG, rendu SVG, annulation et reprise réussis. Vérification des bornes de progression jusqu’à 12 290, trois propriétés CrossHair, Ruff et mypy. Le banc compare les empreintes des fichiers et les pixels BGRA rendus. Il ne voit pas les latents internes. Le chemin Qwen-Image reçoit explicitement le checkpoint auxiliaire, sans accès réseau.

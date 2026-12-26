@@ -40,10 +40,13 @@ a task or revoking a permission takes precedence over recovery.
 Under context pressure older exchanges are removed as groups. The latest
 call and a result per operation remain together. If those cannot fit,
 the desktop reports the limit before sending another request.
-If a model puts a command in the name of an empty XML function call,
-the agent asks it to correct the format once. It never runs the malformed
-name as a command. A second invalid attempt stops the turn and leaves
-completed tool results available.
+If a tool request hits the model's output limit, the entire batch is
+discarded before execution. The agent can ask for one fresh response per
+step after a cut request or an empty reply following tool use. An unknown
+tool, a command used as a function name or invalid shell parameters can
+trigger one correction per turn. The app never runs the malformed batch,
+replays a saved result or raises the configured tool limit. A second failed
+attempt leaves completed results available for review.
 
 The right sidebar contains generation controls and measurements from the
 last completed reply in that chat. It docks on wide windows and floats over

@@ -245,57 +245,68 @@ priv fn driver_call_is_edit(call: AgentProtoCall) -> bool {
     call.name == AGENT_TOOL_WRITE || call.name == AGENT_TOOL_EDIT
 }
 
+priv struct ToolPreflight {
+    reason: str = "",
+    can_correct: bool = false,
+}
+
 priv fn driver_validate_calls(s: App, calls: Vec<AgentProtoCall>) -> str {
+    driver_preflight(s, calls).reason
+}
+
+// Only correct a model's schema mistake. Permissions, cancellation and
+// changes to the selected project are always terminal for the old request.
+priv fn driver_preflight(s: App, calls: Vec<AgentProtoCall>) -> ToolPreflight {
     if calls.is_empty() {
-        return tr(s, "Appel d’outil vide.", "Empty tool call.")
+        return ToolPreflight { reason: tr(s, "Appel d’outil vide.", "Empty tool call.") }
     }
     let mcp_names = mcp_all_tool_names(s)
     for i in 0..calls.len() {
         let name = calls[i].name.clone()
         if name == "screenshot" {
             if calls.len() != 1u64 || !agent_capture_available(s) {
-                return tr(s, "Un aperçu HTML demande un modèle vision et un appel séparé.", "HTML previews require a vision model and a separate call.")
+                return ToolPreflight { reason: tr(s, "Un aperçu HTML demande un modèle vision et un appel séparé.", "HTML previews require a vision model and a separate call.") }
             }
             continue
         }
         if name == "list_skills" || name == "read_skill" {
-            if !skill_tool_valid(s, calls[i]) { return tr(s, "Skill non autorisé.", "Skill not authorized.") }
+            if !skill_tool_valid(s, calls[i]) { return ToolPreflight { reason: tr(s, "Skill non autorisé.", "Skill not authorized.") } }
             continue
         }
-        if agent_tool_is_readonly(name.clone()) { continue }
+        if agent_tool_is_readonly(name) { continue }
         if name == AGENT_TOOL_WRITE || name == AGENT_TOOL_EDIT {
             if !s.propose_edits {
-                return tr(s, "Modification refusée : l’agent est en lecture seule.", "Edit refused: the agent is read-only.")
+                return ToolPreflight { reason: tr(s, "Modification refusée : l’agent est en lecture seule.", "Edit refused: the agent is read-only.") }
             }
             if !agent_allowed_tool(s, name) {
-                return tr(s, "Modification refusée : outil non autorisé pour ce projet.", "Edit refused: tool not allowed for this project.")
+                return ToolPreflight { reason: tr(s, "Modification refusée : outil non autorisé pour ce projet.", "Edit refused: tool not allowed for this project.") }
             }
             continue
         }
         if name == AGENT_TOOL_BASH {
             if !agent_allowed_tool(s, AGENT_TOOL_BASH.clone()) {
-                return tr(s, "Commande refusée : bash n’est pas autorisé pour cette tâche (allowedTools).", "Command refused: bash is not allowed for this task (allowedTools).")
+                return ToolPreflight { reason: tr(s, "Commande refusée : bash n’est pas autorisé pour cette tâche (allowedTools).", "Command refused: bash is not allowed for this task (allowedTools).") }
             }
             let .Some(parsed) = driver_parse_bash(calls[i].args.clone()) else {
-                return tr(s, "Appel bash invalide (commande ou délai 1 à 600 s).", "Invalid bash call (command or timeout 1 to 600 s).")
+                return ToolPreflight { reason: tr(s, "Appel bash invalide (commande ou délai 1 à 600 s).", "Invalid bash call (command or timeout 1 to 600 s)."), can_correct: true }
             }
-            if !agent_bash_validate_command(s.project.clone(), parsed.0) {
-                return tr(s, "Commande bash invalide ou racine projet incorrecte.", "Invalid bash command or project root.")
+            if !agent_bash_validate_command(s.project, parsed.0) {
+                return ToolPreflight { reason: tr(s, "Commande bash invalide ou racine projet incorrecte.", "Invalid bash command or project root.") }
             }
             continue
         }
         if mcp_names.contains(name.clone()) {
             if !s.prefs.mcp || !mcp_available(s) {
-                return tr(s, "Outils MCP désactivés ou indisponibles pour ce modèle.", "MCP tools are disabled or unavailable for this model.")
+                return ToolPreflight { reason: tr(s, "Outils MCP désactivés ou indisponibles pour ce modèle.", "MCP tools are disabled or unavailable for this model.") }
             }
-            if s.project.is_empty() || !project_allows(s, s.project.clone(), name) {
-                return tr(s, "Outil MCP non autorisé pour ce projet.", "MCP tool is not allowed for this project.")
+            if s.project.is_empty() || !project_allows(s, s.project, name) {
+                return ToolPreflight { reason: tr(s, "Outil MCP non autorisé pour ce projet.", "MCP tool is not allowed for this project.") }
             }
             continue
         }
-        return tr(s, "Opération non prise en charge : ${name}.", "Unsupported tool operation: ${name}.")
+        return ToolPreflight { reason: tr(s, "Opération non prise en charge : ${name}.", "Unsupported tool operation: ${name}."), can_correct: true }
     }
-    "".clone()
+    ToolPreflight {}
 }
 
 priv fn driver_pending_auto_approve(s: App) -> bool {
@@ -318,12 +329,44 @@ priv fn driver_calls_status(s: App, calls: Vec<AgentProtoCall>) -> str {
     tr(s, "Autorisation requise", "Permission required")
 }
 
+// Request fresh model output at most once for this step. No old command or
+// partial tool envelope is sent back, queued for approval or run here.
+priv fn driver_retry_step(mut s: App, why: AgentRetry) {
+    let ix = s.active.to_u64()
+    let last = s.tasks[ix].turns.len() - 1u64
+    s.tasks[ix].turns[last].content = ""
+    if s.stopping { mark_turn_interrupted(mut s); finish_turn(mut s, ""); return }
+    if !s.busy || s.readonly || !(s.agent_retry is .Idle) || (why is .InvalidCall && (s.corrected_tool_call || !agent_tools_enabled(s))) {
+        let reason = if why is .InvalidCall {
+            tr(s, "Appel d’outil invalide. Aucun outil de ce lot n’a été exécuté.", "Invalid tool call. No tool in this batch was executed.")
+        } else if why is .Truncated {
+            tr(s, "Appel coupé par la limite de réponse. Aucun outil de ce lot n’a été exécuté.", "Output limit reached. No tool in this batch was executed.")
+        } else {
+            tr(s, "Le modèle n’a pas fourni de réponse finale. Les résultats des outils sont conservés.", "The model gave no final reply. Tool results have been kept.")
+        }
+        mark_turn_interrupted(mut s)
+        finish_turn(mut s, reason)
+        return
+    }
+    s.status = if why is .InvalidCall || why is .Truncated {
+        tr(s, "Correction de l’appel d’outil…", "Correcting tool call…")
+    } else { tr(s, "Reprise de la réponse…", "Resuming reply…") }
+    if why is .InvalidCall { s.corrected_tool_call = true }
+    s.agent_retry = why
+    s.dirty = true
+    next_request(mut s)
+}
+
 priv fn handle_complete(mut s: App) {
     let ix = s.active.to_u64()
     let n = s.tasks[ix].turns.len()
     let body = s.tasks[ix].turns[n - 1].content.clone()
     // The parser already excludes quoted examples and malformed or oversized calls.
     if s.project.is_empty() || s.tasks[ix].turns[n - 1u64].role != "assistant" { finish_turn(mut s, ""); return }
+    if body.trim().is_empty() && s.tool_round > 0u64 && !s.transcript.is_empty() && !agent_planning(s) {
+        driver_retry_step(mut s, .Empty)
+        return
+    }
     let user = if n >= 2u64 && s.tasks[ix].turns[n - 2u64].role == "user" {
         s.tasks[ix].turns[n - 2u64].content
     } else { "" }
@@ -342,16 +385,13 @@ priv fn handle_complete(mut s: App) {
             finish_turn(mut s, "")
             return
         }
-        s.tasks[ix].turns[n - 1u64].content = ""
-        if s.tool_format_retry_round.is_some() || !agent_tools_enabled(s) || s.readonly {
-            mark_turn_interrupted(mut s)
-            finish_turn(mut s, tr(s, "Nom d’outil invalide. Cet appel n’a pas été exécuté.", "Invalid tool name. This call was not executed."))
-            return
-        }
-        s.tool_format_retry_round = .Some(s.tool_round)
-        s.status = tr(s, "Correction de l’appel d’outil…", "Correcting tool call…")
-        s.dirty = true
-        next_request(mut s)
+        driver_retry_step(mut s, .InvalidCall)
+        return
+    }
+    let check = driver_preflight(s, calls)
+    if check.can_correct && !user.is_empty() && agent_tools_enabled(s)
+        && s.tasks[ix].project == s.project && s.projects.contains(s.project) {
+        driver_retry_step(mut s, .InvalidCall)
         return
     }
     turn_tool_begin(mut s, calls[0], body)
@@ -368,9 +408,8 @@ priv fn handle_complete(mut s: App) {
         }
         return
     }
-    let err = driver_validate_calls(s, calls.clone())
-    if !err.is_empty() {
-        finish_turn(mut s, err)
+    if !check.reason.is_empty() {
+        finish_turn(mut s, check.reason)
         return
     }
     // Permission belongs to this exact operation, never to a restored task.
@@ -436,6 +475,7 @@ priv fn driver_finalize_tool_batch(
         if !noted.is_empty() { transcript = noted }
     }
     s.transcript = transcript.clone()
+    s.agent_retry = .Idle
     s.tool_round += 1u64
     s.tasks[ix].transcript = transcript
     s.tasks[ix].turns[n - 1].content = ""
@@ -691,13 +731,15 @@ fn pump_bridge(mut s: App, mut t: Transport) needs { std.sys.Host, std.sys.ProcS
             submit_turn(mut s, mut t)
             if !agent_planning(s) && s.prefs.mcp && s.mcp_runtime.enabled { mcp_runtime_copy(mut s) }
         }
-        if action == "complete" || action == "message" {
+        if action == "complete" || action == "message" || action == "cut_call" {
+            let previous = s.serial
             lab_stamp(mut s, std.time.wall_ns().to_f64() / 1_000_000_000.0, image_today_day())
             if action == "message" { finish_turn(mut s, "") }
+            else if action == "cut_call" { driver_retry_step(mut s, .Truncated) }
             else { handle_complete(mut s) }
             if driver_pending_auto_approve(s) {
                 approve_call(mut s, mut t)
-            } else if s.busy && s.pending_call.is_empty() && s.tool_format_retry_round == .Some(s.tool_round) {
+            } else if s.busy && s.serial != previous && !s.submitted && s.pending_call.is_empty() {
                 submit_turn(mut s, mut t)
             }
         }

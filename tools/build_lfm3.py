@@ -174,6 +174,8 @@ def stage_workspace(workspace: Path) -> None:
     )
     apply_exl3_patch(workspace)
     apply_metal_patch(workspace)
+    # Keep the stdio peer beside the staged packages, independent of checkout path.
+    shutil.copyfile(ROOT / "tools/mock_mcp_server.py", workspace / "mock_mcp_server.py")
 
     members_list = ", ".join(f'"{name}"' for name in members)
     (workspace / "workspace.blood").write_text(

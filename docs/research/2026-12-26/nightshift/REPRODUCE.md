@@ -77,3 +77,7 @@ La première passe chronomètre la préparation, l’attente et les commandes Me
 ## Fermeture des encodeurs
 
 Les contrôles hôtes de la [CI](../../../../.github/workflows/ci.yml) n’ont besoin d’aucun GPU. Pour exercer les deux erreurs et toutes les reprises sur un vrai appareil, exécuter `TB_METAL_RECOVERY=1 BLOOD_NO_VERDICT_CACHE=1 python3 -B tools/build_lfm3.py --test` sans autre charge Metal. Le profil de coût compare les deux cas gloutons de N01 en trois paires, une fois avec les deux moteurs en AR, une autre avec les deux en DFlash2 de largeur 3.
+
+## Indexeur Qwen4
+
+`sh tools/verify_qwen_tail.sh` exécute le test scalaire sur le code d’indexation extrait du Metal. `sh tools/verify_qwen_tail.sh --cbmc` ajoute les contrôles symboliques des indices et de la couverture. La variable `CBMC` permet d’indiquer le vérificateur. Le test M5 sans poids s’exécute avec la commande `TB_METAL_RECOVERY=1` de la section précédente.

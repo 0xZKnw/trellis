@@ -75,3 +75,13 @@ Suite immédiate — corriger la fermeture après erreur Metal, retrouver la mê
 **Coût.** [Mesures](encoder.jsonl) de la gestion de durée de vie avant le durcissement des envois vides, LFM3 5 bpw, moteur signé `e51078d6` contre `4e26c430`, texte et code, 128 sorties. Trois paires par cas et par mode, 12/12 identiques. Deltas médians appariés de débit −1,28 % et +0,02 % en AR, −0,17 % et −0,13 % en DFlash2. Pic physique à moins de 1 Mio. Le chargement DFlash2 est passé de 363 à 376 ms en médiane sur cet échantillon. Aucune accélération revendiquée.
 
 Priorités suivantes — projections et états MTP de Qwen4, petites tuiles de vérification, Muse.
+
+## N05 — Conservation des clés de l’index Qwen4, 03 h 18
+
+**Corrigé à partir de `7c5db44`.** Lorsqu'un ajout ne suffit pas à terminer le bloc QSA de quatre jetons, les clés précédentes appartiennent déjà au cache. La formule de calcul de la ligne source tentait aussi de les recopier depuis les seules nouvelles lignes. Le [reproducteur scalaire extrait du Metal](../../../../tools/verify_qwen_tail.sh) a échoué dès l’ajout d’un jeton à une clé en attente. L’encodage conserve maintenant les emplacements précédents. Le même noyau sert à l’AR, au préremplissage et à la reprise après rejet MTP.
+
+**Validation isolée.** 65 536 combinaisons CPU avec UBSan, CBMC 6.11.0 sur les expressions d’adressage, quatre valeurs initiales, 1 à 128 lignes, quatre emplacements, 32 voies. 71 propriétés vérifiées, trois cibles de couverture atteintes. Cela ne couvre ni les données flottantes ni le pilote. Sur M5, [512 appels du chemin Metal](../../../../lfm3/qwen_long_tests.blood) vérifient les 128 dimensions de chacun des quatre emplacements après chaque ajout, y compris les emplacements à conserver. Réussite en release, gardes, ASan et UBSan. Vérification Blood, ShellCheck, actionlint et suite de 249 entrées en release sur une copie de la révision avec ce seul correctif. Aucune mesure de vitesse revendiquée.
+
+**Interruption.** Le dernier résultat sur secteur date du 26 décembre à 03 h 18 min 20 s CET. Reprise à 11 h 20 sur batterie. Aucune exécution de benchmark enregistrée dans l’intervalle. Les minutes d’interruption sont exclues du temps de travail observé. Ne pas mélanger les mesures de performance avec des régimes d’alimentation différents.
+
+Suite — validation et publication de l’arithmétique MTP, projections de Muse, tests d’intégration de l’API.

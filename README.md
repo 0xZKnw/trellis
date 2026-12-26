@@ -307,6 +307,10 @@ alone. The Metal sampling code ships in this source tree.
 
 `make verify-libs` also tests `tensor`, `tensor-metal`, `nn`, `moe`, `quant`,
 `speculative`, `hub` and `llm-api` using the same sibling naming convention.
+It runs uncached release tests in temporary copies with separate Blood stores.
+For the pinned `blood-llm-api` example that still targets Blood 0.0.19,
+the temporary copy uses the server's 0.0.23 lockfile.
+
 The build stages `.blood` sources, `package.blood` manifests, the Metal FFI
 in `metal/shim/` and the Accelerate adapter in `engine/src/shim/`. It leaves out
 model weights, fixtures, caches and lockfiles. In the temporary workspace

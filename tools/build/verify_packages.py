@@ -1,10 +1,8 @@
-#!/usr/bin/env python3
 """Run release tests for all 20 sibling Blood packages and summarize the results.
 
-Each sibling directory `../blood-<suffix>` is tested with
-`blood --json test <suffix with '-' -> '_'> --release`. If a sibling has a
-`package.lock`, `blood pkg fetch` is run in that directory first. Test
-processes are serialized under an exclusive fcntl flock using GPU_LOCK.
+Each sibling is copied into a temporary workspace with its own BLOOD_DB.
+Locked dependencies are fetched there before running release tests.
+Test processes are serialized under an exclusive fcntl flock using GPU_LOCK.
 
 The default GPU lock is ../mix-stq1_0/build/lfm3-dflash2/gpu.lock when it
 exists; otherwise a per-user temporary lock file is used. Missing package
@@ -17,6 +15,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import fcntl
+import hashlib
 import json
 import os
 import shutil
@@ -24,6 +23,8 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+
+from build_lfm3 import BLOOD_VERSION
 
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_SIBLINGS = ROOT.parent
@@ -51,6 +52,10 @@ PACKAGE_SUFFIXES = (
     "hub",
     "llm-api",
 )
+
+# blood-llm-api 42c35aa uses .Blood http only in its example. Match the exact
+# 0.0.19 lock so a local edit or any newer lock is checked as supplied.
+LEGACY_LLM_LOCK = "ed3012fa72eccdaef0fae4b54597e0954646d9a60cf1767635085a54cdf59e8f"
 
 TAIL_LINES = 20
 TAIL_CHARS = 2000
@@ -89,13 +94,20 @@ def gpu_lock(path: Path):
             fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
-def run_command(command: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
+def run_command(
+    command: list[str], cwd: Path, db: Path
+) -> subprocess.CompletedProcess[str]:
     try:
         return subprocess.run(
             command,
             cwd=str(cwd),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            env={
+                "BLOOD_TOOLCHAIN": BLOOD_VERSION,
+                **os.environ,
+                "BLOOD_DB": str(db),
+                "BLOOD_NO_VERDICT_CACHE": "1",
+            },
+            capture_output=True,
             text=True,
             errors="replace",
             check=False,
@@ -140,18 +152,38 @@ def report_failure(label: str, message: str, output: str = "") -> None:
             print(f"  {line}", file=sys.stderr, flush=True)
 
 
-def fetch_package(blood: str, pkg_dir: Path) -> tuple[bool, str]:
-    """Fetch locked dependencies when package.lock exists."""
-    if not (pkg_dir / "package.lock").is_file():
-        return True, ""
-    try:
-        result = run_command([blood, "pkg", "fetch"], pkg_dir)
-    except VerifyError as exc:
-        return False, str(exc)
-    if result.returncode != 0:
-        detail = result.stderr or result.stdout
-        return False, f"blood pkg fetch failed (exit {result.returncode})\n{detail}"
-    return True, ""
+def run_package(
+    blood: str, source: Path, target: str, lock_path: Path
+) -> subprocess.CompletedProcess[str]:
+    with tempfile.TemporaryDirectory(prefix=f"verify-{target}-") as tmp:
+        db = Path(tmp) / "db"
+        package = Path(tmp) / source.name
+        shutil.copytree(
+            source,
+            package,
+            ignore=shutil.ignore_patterns(".git", ".blood", "__pycache__"),
+        )
+        lock = package / "package.lock"
+        if lock.is_file():
+            if (
+                source.name == "blood-llm-api"
+                and hashlib.sha256(lock.read_bytes()).hexdigest() == LEGACY_LLM_LOCK
+            ):
+                print(
+                    "blood-llm-api: using server/package.lock in temporary copy",
+                    flush=True,
+                )
+                shutil.copyfile(ROOT / "server" / "package.lock", lock)
+            result = run_command([blood, "pkg", "fetch"], package, db)
+            if result.returncode:
+                raise VerifyError(
+                    f"blood pkg fetch failed (exit {result.returncode})\n"
+                    + tail(result.stderr or result.stdout)
+                )
+        with gpu_lock(lock_path):
+            return run_command(
+                [blood, "--json", "test", target, "--release"], package, db
+            )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -161,7 +193,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--blood",
-        default=os.environ.get("BLOOD") or str(Path.home() / ".blood" / "bin" / "blood"),
+        default=os.environ.get("BLOOD")
+        or str(Path.home() / ".blood" / "bin" / "blood"),
         help="Blood executable (default: $BLOOD or ~/.blood/bin/blood)",
     )
     parser.add_argument(
@@ -221,17 +254,9 @@ def main(argv: list[str] | None = None) -> int:
         target = suffix.replace("-", "_")
         label = f"blood-{suffix} ({target})"
 
-        ok, fetch_error = fetch_package(blood, pkg_dir)
-        if not ok:
-            report_failure(label, fetch_error.splitlines()[0], "\n".join(fetch_error.splitlines()[1:]))
-            failed_packages += 1
-            continue
-
-        command = [blood, "--json", "test", target, "--release"]
         try:
-            with gpu_lock(lock_path):
-                result = run_command(command, pkg_dir)
-        except VerifyError as exc:
+            result = run_package(blood, pkg_dir, target, lock_path)
+        except (OSError, VerifyError) as exc:
             report_failure(label, str(exc))
             failed_packages += 1
             continue
@@ -247,25 +272,31 @@ def main(argv: list[str] | None = None) -> int:
             failed_packages += 1
             continue
 
-        passed_raw = report.get("passed")
-        failed_raw = report.get("failed", 0)
-        skipped_raw = report.get("skipped", 0)
-        if not all(
-            isinstance(value, int) and not isinstance(value, bool) and value >= 0
-            for value in (passed_raw, failed_raw, skipped_raw)
-        ):
+        counts = {
+            key: report.get(key, -1)
+            for key in (
+                "picked",
+                "executed",
+                "cached",
+                "passed",
+                "failed",
+                "skipped",
+                "refused",
+                "exit_code",
+            )
+        }
+        if not all(type(value) is int and value >= 0 for value in counts.values()):
             report_failure(
                 label,
-                "malformed test counts in JSON report "
-                f"(passed={passed_raw!r}, failed={failed_raw!r}, skipped={skipped_raw!r})",
-                result.stderr,
+                f"malformed test counts in JSON report {counts}",
+                result.stderr or str(report.get("message") or report.get("error", "")),
             )
             failed_packages += 1
             continue
 
-        passed = passed_raw
-        failed = failed_raw
-        skipped = skipped_raw
+        passed = counts["passed"]
+        failed = counts["failed"]
+        skipped = counts["skipped"]
         total_passed += passed
         total_failed += failed
         total_skipped += skipped
@@ -273,12 +304,24 @@ def main(argv: list[str] | None = None) -> int:
         issues: list[str] = []
         if result.returncode != 0:
             issues.append(f"exit {result.returncode}")
+        if counts["exit_code"] != 0:
+            issues.append(f"exit_code={counts['exit_code']}")
+        if counts["refused"] != 0:
+            issues.append(f"{counts['refused']} refused")
+        if report.get("release") is not True or report.get("listing") is not False:
+            issues.append("expected a release test report")
         if report.get("ok") is not True:
             issues.append(f"ok={report.get('ok')!r}")
         if failed != 0:
             issues.append(f"{failed} failed")
         if passed == 0:
             issues.append("zero tests passed")
+        if (
+            counts["executed"] < passed
+            or counts["picked"] < counts["executed"]
+            or counts["cached"]
+        ):
+            issues.append("inconsistent or cached test verdicts")
 
         if issues:
             report_failure(
@@ -292,15 +335,11 @@ def main(argv: list[str] | None = None) -> int:
         extras = ["0 failed"]
         if skipped:
             extras.append(f"{skipped} skipped")
-        cached = report.get("cached")
-        if isinstance(cached, int) and not isinstance(cached, bool) and cached > 0:
-            extras.append(f"{cached} cached")
         print(f"PASS {label}: {passed} passed, " + ", ".join(extras), flush=True)
 
     package_count = len(PACKAGE_SUFFIXES)
-    summary = (
-        f"{total_passed} tests passed, {total_failed} failed"
-        + (f", {total_skipped} skipped" if total_skipped else "")
+    summary = f"{total_passed} tests passed, {total_failed} failed" + (
+        f", {total_skipped} skipped" if total_skipped else ""
     )
     if failed_packages:
         print(

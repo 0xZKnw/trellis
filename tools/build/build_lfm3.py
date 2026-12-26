@@ -15,6 +15,7 @@ from collections.abc import Iterator
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+BLOOD_VERSION = "0.0.23"
 
 # (workspace member / directory name, local source, include FFI shim directory)
 PACKAGES = (
@@ -200,7 +201,7 @@ def stage_workspace(workspace: Path) -> None:
 
     members_list = ", ".join(f'"{name}"' for name in members)
     (workspace / "workspace.blood").write_text(
-        f'Workspace {{\n    members: [{members_list}]\n    toolchain: "0.0.23"\n}}\n',
+        f'Workspace {{\n    members: [{members_list}]\n    toolchain: "{BLOOD_VERSION}"\n}}\n',
         encoding="utf-8",
     )
 

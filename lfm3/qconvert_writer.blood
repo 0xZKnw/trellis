@@ -1,0 +1,179 @@
+/// Single-shard Safetensors export. Derive the index, header and storage
+/// metadata from the same layout, then stream one bounded payload at a time.
+namespace lfm3
+
+struct QcLayout {
+    header: std.json.ObjectBuilder,
+    index: std.json.ObjectBuilder,
+    storage: std.json.ObjectBuilder,
+    offset: u64 = 0,
+}
+
+fn qc_dims(dims: [u64]) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    for n in dims { items.push(std.json.Value.from_u64(n)) }
+    .List { items }
+}
+
+fn qc_tensor(mut layout: QcLayout, mut tensors: std.json.ObjectBuilder, name: str, dtype: str, shape: [u64]) {
+    let bytes = if dtype == "I32" { 4u64 } else { 2u64 }
+    for dim in shape { bytes *= dim }
+    let entry = std.json.object()
+    entry.push("dtype", bridge_json_str(dtype))
+    entry.push("shape", qc_dims(shape))
+    entry.push("data_offsets", qc_dims([layout.offset, layout.offset + bytes]))
+    layout.header.push(name, entry.finish())
+    layout.index.push(name, bridge_json_str(WT_CONVERTED_SHARD))
+    layout.offset += bytes
+    let storage = std.json.object()
+    let kind = if dtype == "I32" { "int32" } else if dtype == "U16" { "uint16" } else { "float16" }
+    storage.push("dtype", bridge_json_str(kind))
+    storage.push("shape", qc_dims(shape))
+    storage.push("n_bytes", std.json.Value.from_u64(bytes))
+    tensors.push(name, storage.finish())
+}
+
+fn qc_layout(items: [QcItem]) -> QcLayout {
+    let layout = QcLayout { header: std.json.object(), index: std.json.object(), storage: std.json.object() }
+    for item in items {
+        let tensors = std.json.object()
+        let info = std.json.object()
+        let key = item.key
+        if item.k == 0 {
+            qc_tensor(mut layout, mut tensors, "$key.weight", "F16", item.shape.view_of())
+        } else {
+            let input = item.shape[1]
+            let output = item.shape[0]
+            qc_tensor(mut layout, mut tensors, "$key.mcg", "I32", [])
+            qc_tensor(mut layout, mut tensors, "$key.suh", "F16", [input])
+            qc_tensor(mut layout, mut tensors, "$key.svh", "F16", [output])
+            qc_tensor(mut layout, mut tensors, "$key.trellis", "U16", [input / 16, output / 16, 16 * item.k])
+            info.push("bits_per_weight", std.json.Value.from_u64(item.k))
+            info.push("mcg_multiplier", bridge_json_bool(true))
+            info.push("mul1_multiplier", bridge_json_bool(false))
+            info.push("quant_format", bridge_json_str("exl3"))
+        }
+        info.push("stored_tensors", tensors.finish())
+        layout.storage.push(key, info.finish())
+    }
+    layout
+}
+
+fn qc_header(move header: std.json.ObjectBuilder) -> std.bytes.Bytes {
+    let text = std.json.encode<std.json.Value>(header.finish())
+    while text.len() % 8 != 0 { text.push(" ") }
+    let bytes = std.bytes.Bytes.with_capacity(8 + text.len())
+    bytes.push_u64_le(text.len())
+    bytes.push_bytes(std.bytes.of_str(text).view_of())
+    bytes
+}
+
+fn qc_write_shard(mut reader: safetensors.Reader, dir: str, items: [QcItem], work: std.os.Fd,
+    header: [u8]) needs { std.sys.Fs } fails { metal.Error, std.sys.IoError } {
+    let fd = std.sys.Fs.open("$dir/$WT_CONVERTED_SHARD", .CreateNew)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, header)?
+    for item in items {
+        if item.k > 0 {
+            let input = item.shape[1]
+            let output = item.shape[0]
+            let size = 4 + 2 * (input + output) + input * output * item.k / 8
+            let bytes = std.sys.Fs.read_exact_at(work, item.offset, size)?
+            std.sys.Fs.write_all(fd, bytes.view_of())?
+        } else {
+            let name = "${item.key}.weight"
+            let size = 2u64
+            for dim in item.shape { size *= dim }
+            let at = 0u64
+            while at < size {
+                let chunk = try { reader.chunk(name, at)? } catch {
+                    safetensors.Error { message } => fail metal.Error { message }
+                }
+                if chunk.len() == 0 { fail metal.Error { message: "truncated source: $name" } }
+                let half = qc_half(chunk)?
+                std.sys.Fs.write_all(fd, half.view_of())?
+                at += chunk.len()
+            }
+        }
+    }
+}
+
+fn qc_write_json(path: str, obj: std.json.Value) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = std.json.encode<std.json.Value>(obj)
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(text).view_of())?
+}
+
+fn qc_export(mut reader: safetensors.Reader, source: str, dir: str, items: [QcItem], work: std.os.Fd, q: QcSettings)
+    -> std.json.Value needs { std.sys.Fs, std.sys.Stdio } fails { metal.Error, std.sys.IoError } {
+    qc_progress("Safetensors", 0, 1, WT_CONVERTED_SHARD)?
+    let layout = qc_layout(items)
+    let header = qc_header(move layout.header)
+    qc_write_shard(mut reader, dir, items, work, header.view_of())?
+    let size = header.len() + layout.offset
+    if std.sys.Fs.stat("$dir/$WT_CONVERTED_SHARD")?.len != size { fail metal.Error { message: "incomplete shard" } }
+    let meta = std.json.object()
+    meta.push("total_size", std.json.Value.from_u64(size))
+    let index = std.json.object()
+    index.push("metadata", meta.finish())
+    index.push("weight_map", layout.index.finish())
+    qc_write_json("$dir/model.safetensors.index.json", index.finish())?
+    let quant = std.json.object()
+    quant.push("quant_method", bridge_json_str("exl3"))
+    quant.push("tensor_storage", layout.storage.finish())
+    qc_write_json("$dir/quantization_config.json", quant.finish())?
+    let assets = std.buf.new<std.json.Value>()
+    for asset in QC_ASSETS {
+        if !registry_exists("$source/$asset") { continue }
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow("$source/$asset", 67108864)?
+        std.sys.Fs.write_atomic("$dir/$asset", bytes.view_of())?
+        assets.push(bridge_json_str(asset))
+    }
+    let shards = std.buf.new<std.json.Value>()
+    shards.push(bridge_json_str(WT_CONVERTED_SHARD))
+    let report = std.json.object()
+    let converter = std.json.object()
+    converter.push("name", bridge_json_str("Trellis Blood"))
+    report.push("converter", converter.finish())
+    report.push("family", bridge_json_str("lfm3"))
+    report.push("status", bridge_json_str("complete"))
+    report.push("codebook", std.json.Value.from_u64(1))
+    report.push("bits", std.json.Value.from_f64(q.bits))
+    report.push("head_bits", std.json.Value.from_u64(16))
+    report.push("rows", std.json.Value.from_u64(q.rows))
+    report.push("sequence", std.json.Value.from_u64(q.sequence))
+    report.push("total_size", std.json.Value.from_u64(size))
+    report.push("assets", .List { items: assets })
+    report.push("shards", .List { items: shards })
+    let selected = std.json.object()
+    let modules = std.buf.new<std.json.Value>()
+    let weights = 0u64
+    let spent = 0u64
+    let count = 0u64
+    for item in items {
+        if item.k == 0 { continue }
+        let n = item.shape[0] * item.shape[1]
+        weights += n
+        spent += n * item.k
+        selected.push(item.key, std.json.Value.from_u64(item.k))
+        modules.push(bridge_json_str(item.key))
+        count += 1
+    }
+    let avg = spent.to_f64() / weights.to_f64()
+    let plan = std.json.object()
+    plan.push("bit_plan", selected.finish())
+    plan.push("mode", bridge_json_str(if q.bits - q.bits.floor() > 1.0e-9 { "measured" } else { "fixed_uniform" }))
+    plan.push("average_bits", std.json.Value.from_f64(avg))
+    report.push("plan", plan.finish())
+    report.push("modules", .List { items: modules })
+    report.push("average_bits", std.json.Value.from_f64(avg))
+    qc_write_json("$dir/mlxl3_convert_report.json", report.finish())?
+    let summary = std.json.object()
+    summary.push("status", bridge_json_str("complete"))
+    summary.push("modules", std.json.Value.from_u64(count))
+    summary.push("shards", std.json.Value.from_u64(1))
+    summary.push("total_size", std.json.Value.from_u64(size))
+    summary.push("average_bits", std.json.Value.from_f64(avg))
+    std.sys.write_text("$dir/README.md", "# LFM3 1.7B · EXL3 MCG\n\nConverted with Trellis Blood. $count projections, $avg bits per quantized weight. The input embedding and tied output head use F16.\n\nThe original model license applies to these weights. Check the source model license before redistribution.\n")?
+    qc_progress("Safetensors", 1, 1, "$size bytes")?
+    summary.finish()
+}

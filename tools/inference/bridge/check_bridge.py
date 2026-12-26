@@ -20,6 +20,7 @@ import time
 from collections import deque
 from contextlib import suppress
 from pathlib import Path
+from typing import TypeGuard
 
 CONTEXT_LENGTH = 2048
 RSS_LIMIT = 8 * 1024 ** 3
@@ -46,7 +47,7 @@ def _limit_rss():
             resource.setrlimit(resource.RLIMIT_RSS, (RSS_LIMIT, RSS_LIMIT))
 
 
-def _is_int(value):
+def _is_int(value: object) -> TypeGuard[int]:
     return type(value) is int
 
 
@@ -65,7 +66,8 @@ def _tree_rss(pid):
         )
     except (OSError, subprocess.SubprocessError):
         return None
-    children, rss = {}, {}
+    children: dict[int, list[int]] = {}
+    rss = {}
     for line in out.splitlines():
         parts = line.split()
         if len(parts) != 3:
@@ -133,7 +135,7 @@ def _run_simple(argv, env, timeout, label):
         _kill_process(proc)
         with suppress(OSError, subprocess.SubprocessError):
             proc.communicate()
-        raise CheckError(f"{label}: timed out after {timeout:.0f}s")
+        raise CheckError(f"{label}: timed out after {timeout:.0f}s") from None
     if proc.returncode != 0:
         detail = err.decode("utf-8", "replace").strip()[-2000:]
         raise CheckError(f"{label}: exit status {proc.returncode}" + (f": {detail}" if detail else ""))
@@ -167,13 +169,14 @@ class Bridge:
         except OSError as exc:
             self.stderr_file.close()
             raise CheckError(f"bridge: cannot execute {argv[0]}: {exc}") from exc
+        assert self.proc.stdout is not None  # Popen(stdout=PIPE)
         self.fd = self.proc.stdout.fileno()
         os.set_blocking(self.fd, False)
         self.buf = bytearray()
         self.eof = False
         self.peak_rss = 0
         self.next_rss_check = 0.0
-        self.recent = deque(maxlen=20)
+        self.recent: deque[dict] = deque(maxlen=20)
 
     def stderr_tail(self, limit=4000):
         try:
@@ -185,6 +188,7 @@ class Bridge:
             return ""
 
     def send_raw(self, data):
+        assert self.proc.stdin is not None  # Popen(stdin=PIPE)
         if isinstance(data, str):
             data = data.encode("utf-8")
         view = memoryview(data)
@@ -330,7 +334,7 @@ def acquire_lock(path):
                     print(f"waiting for GPU lock {path} ...", file=sys.stderr, flush=True)
                     announced = True
                 if time.monotonic() >= deadline:
-                    raise CheckError(f"timed out waiting for GPU lock {path}")
+                    raise CheckError(f"timed out waiting for GPU lock {path}") from None
                 time.sleep(0.1)
     except BaseException:
         with suppress(OSError):
@@ -338,11 +342,12 @@ def acquire_lock(path):
         raise
 
 
-def generate_request(request_id, conversation_id, messages, max_tokens):
+def generate_request(request_id, conversation_id, messages, max_tokens, *, reuse_prompt_cache=False):
     return {
         "type": "generate",
         "request_id": request_id,
         "conversation_id": conversation_id,
+        "reuse_prompt_cache": reuse_prompt_cache,
         "messages": [{"role": role, "content": content} for role, content in messages],
         "max_tokens": max_tokens,
         "temperature": 0.0,
@@ -441,19 +446,51 @@ def validate_stats(stats, label):
     return values
 
 
-def collect_generation(bridge, request_id, timeout, label):
+def delta_text(event, request_id, label):
+    require_rid(event, request_id, label)
+    phase, text = event.get("phase"), event.get("text")
+    if phase not in ("answer", "thinking") or not isinstance(text, str):
+        raise CheckError(f"{label}: malformed delta ({_brief(event)})")
+    return text
+
+
+def require_read_call(complete, label):
+    calls = complete.get("tool_calls")
+    if (
+        complete.get("stop_reason") != "tool_calls"
+        or not isinstance(calls, list)
+        or len(calls) != 1
+    ):
+        raise CheckError(f"{label}: expected exactly one tool call")
+    call = calls[0]
+    if not isinstance(call, dict) or call.get("type") != "function":
+        raise CheckError(f"{label}: expected a function call")
+    if not isinstance(call.get("id"), str) or not call["id"].strip():
+        raise CheckError(f"{label}: missing tool call id")
+    fn = call.get("function")
+    if (
+        not isinstance(fn, dict)
+        or fn.get("name") != "read"
+        or not isinstance(fn.get("arguments"), str)
+    ):
+        raise CheckError(f"{label}: expected read with JSON arguments")
+    try:
+        arguments = json.loads(fn["arguments"])
+    except (ValueError, RecursionError) as exc:
+        raise CheckError(f"{label}: invalid tool arguments") from exc
+    if arguments != {"path": "a.txt"}:
+        raise CheckError(f"{label}: unexpected read arguments")
+
+
+def collect_generation(bridge, request_id, timeout, label, *, expect_read=False):
     deltas = []
 
     def handle(event):
         kind = event.get("type")
         if kind == "delta":
-            require_rid(event, request_id, label)
-            phase, text = event.get("phase"), event.get("text")
-            if phase != "answer":
-                raise CheckError(f"{label}: delta phase must be 'answer', got {phase!r}")
-            if not isinstance(text, str):
-                raise CheckError(f"{label}: delta text is not a string ({_brief(event)})")
-            deltas.append(text)
+            text = delta_text(event, request_id, label)
+            if event["phase"] == "answer":
+                deltas.append(text)
         elif kind == "context_usage":
             require_rid(event, request_id, label)
             used, limit = event.get("used_tokens"), event.get("context_limit")
@@ -475,7 +512,11 @@ def collect_generation(bridge, request_id, timeout, label):
 
     complete = bridge.wait_until(label, timeout, handle)
     streamed = "".join(deltas)
-    if not streamed:
+    if expect_read:
+        require_read_call(complete, label)
+    elif complete.get("tool_calls") or complete.get("stop_reason") == "tool_calls":
+        raise CheckError(f"{label}: unexpected structured tool call")
+    elif not streamed:
         raise CheckError(f"{label}: no answer delta text was streamed")
     if "assistant_context" in complete:
         answer = complete["assistant_context"]
@@ -555,10 +596,7 @@ def wait_first_delta(bridge, request_id, label):
     def handle(event):
         kind = event.get("type")
         if kind == "delta":
-            require_rid(event, request_id, label)
-            if event.get("phase") != "answer" or not isinstance(event.get("text"), str):
-                raise CheckError(f"{label}: malformed delta ({_brief(event)})")
-            if event["text"]:
+            if delta_text(event, request_id, label):
                 return True
         elif kind == "context_usage":
             require_rid(event, request_id, label)
@@ -578,11 +616,9 @@ def wait_cancelled(bridge, request_id, label, *, allow_delta=True):
     def handle(event):
         kind = event.get("type")
         if kind == "delta":
-            require_rid(event, request_id, label)
+            delta_text(event, request_id, label)
             if not allow_delta:
                 raise CheckError(f"{label}: emitted text after cancelling prefill")
-            if event.get("phase") != "answer" or not isinstance(event.get("text"), str):
-                raise CheckError(f"{label}: malformed delta ({_brief(event)})")
         elif kind == "context_usage":
             require_rid(event, request_id, label)
         elif kind == "cancelled":
@@ -718,7 +754,7 @@ def main(argv=None):
         )
 
         first_request = generate_request(
-            "chat-1", "conv-portugal", [("user", PORTUGAL)], max_tokens=96
+            "chat-1", "conv-portugal", [("user", PORTUGAL)], max_tokens=96, reuse_prompt_cache=True
         )
         first_line = json.dumps(first_request, ensure_ascii=False, separators=(",", ":")) + "\n"
         bridge.send_raw("{not json\n" + first_line)
@@ -740,6 +776,7 @@ def main(argv=None):
             "conv-portugal",
             [("user", PORTUGAL), ("assistant", answer1), ("user", FRANCE)],
             max_tokens=96,
+            reuse_prompt_cache=True,
         )
         bridge.send_json(second_request)
         answer2, stats2 = collect_generation(bridge, "chat-2", GEN_TIMEOUT, "chat turn 2")
@@ -756,7 +793,7 @@ def main(argv=None):
         )
 
         isolated_request = generate_request(
-            "isolated-1", "conv-isolated", [("user", ISOLATED)], max_tokens=32
+            "isolated-1", "conv-isolated", [("user", ISOLATED)], max_tokens=32, reuse_prompt_cache=True
         )
         bridge.send_json(isolated_request)
         answer_iso, stats_iso = collect_generation(
@@ -773,11 +810,21 @@ def main(argv=None):
             f"answer={answer_iso!r}",
             flush=True,
         )
-        bridge.send_json(dict(second_request, request_id="no-prefix"))
-        cold, cold_stats = collect_generation(bridge, "no-prefix", GEN_TIMEOUT, "cold chat turn 2")
-        if cold != answer2 or cold_stats["cached_prompt_tokens"] != 0:
-            raise CheckError("cold replay of turn 2 differs from cached result")
-        print("PASS identical answer with and without prefix reuse", flush=True)
+        # Restore the exact reusable prefix before varying just one condition.
+        for rid, override in (
+            ("other-owner", {"conversation_id": "conv-other"}),
+            ("no-prefix", {"reuse_prompt_cache": False}),
+        ):
+            warm_id = f"warm-{rid}"
+            bridge.send_json(dict(first_request, request_id=warm_id))
+            warm, _ = collect_generation(bridge, warm_id, GEN_TIMEOUT, warm_id)
+            if warm != answer1:
+                raise CheckError(f"{rid}: could not recreate the first turn")
+            bridge.send_json(dict(second_request, request_id=rid, **override))
+            cold, cold_stats = collect_generation(bridge, rid, GEN_TIMEOUT, rid)
+            if cold != answer2 or cold_stats["cached_prompt_tokens"] != 0:
+                raise CheckError(f"{rid}: expected the same answer and zero reused tokens")
+            print(f"PASS {rid}: identical answer without prefix reuse", flush=True)
 
         for field, invalid in (("temperature", -1.0), ("messages", []), ("stop", [""])):
             rid = f"invalid-{field}"
@@ -846,8 +893,10 @@ def main(argv=None):
             "sans phrase autour :\n"
             "<tool_call>\n<function=read>\n<parameter=path>\na.txt\n</parameter>\n</function>\n</tool_call>"
         )
+        # Match the checkpoint's non-reasoning template for both rendered turns.
+        no_thinking = "<think></think>"
         agent_call = agent_request(
-            "agent-call", "conv-agent", lfm3_agent_prompt(agent_task), max_tokens=128
+            "agent-call", "conv-agent", lfm3_agent_prompt(agent_task) + no_thinking, max_tokens=128
         )
         bridge.send_json(agent_call)
         call_answer, call_stats = collect_generation(
@@ -861,7 +910,7 @@ def main(argv=None):
             flush=True,
         )
         transcript = (
-            "<|im_start|>assistant\n"
+            "<|im_start|>assistant\n" + no_thinking
             + call_answer
             + "<|im_end|>\n<|im_start|>tool\n<tool_response>\n1| alpha-42\n</tool_response><|im_end|>\n"
         )
@@ -871,7 +920,7 @@ def main(argv=None):
         agent_result = agent_request(
             "agent-result",
             "conv-agent",
-            lfm3_agent_prompt(agent_result_task, transcript),
+            lfm3_agent_prompt(agent_result_task, transcript) + no_thinking,
             max_tokens=64,
         )
         bridge.send_json(agent_result)
@@ -885,18 +934,49 @@ def main(argv=None):
             f"generated={result_stats['generated_tokens']}",
             flush=True,
         )
-        # Engine-side top-level tools are intentionally unsupported in Blood
-        # LFM3; the desktop loop renders tools itself. The error must be explicit.
+        # A structured call is returned to the client. Never execute it here.
         top_tools = generate_request(
-            "agent-top-tools", "conv-agent", [("user", PORTUGAL)], max_tokens=16
+            "agent-top-tools",
+            "conv-agent",
+            [
+                (
+                    "user",
+                    "Use the read tool to read a.txt. Make one call with path a.txt.",
+                )
+            ],
+            max_tokens=128,
         )
-        top_tools["tools"] = [{"type": "function", "function": {"name": "read", "parameters": {"type": "object"}}}]
+        read = {
+            "name": "read",
+            "description": "Read a file.",
+            "parameters": {
+                "type": "object",
+                "properties": {"path": {"type": "string"}},
+                "required": ["path"],
+            },
+        }
+        top_tools.update(
+            tools=[{"type": "function", "function": read}], tool_choice="required"
+        )
         bridge.send_json(top_tools)
-        event = bridge.next_event(time.monotonic() + 10, "agent-top-tools")
-        require_rid(event, "agent-top-tools", "agent-top-tools")
-        if event.get("type") != "error" or "tool calling is unavailable" not in event.get("message", ""):
-            raise CheckError(f"agent-top-tools: expected explicit tools rejection, got {_brief(event)}")
-        print("PASS engine-side tools rejected explicitly (desktop-rendered prompt path)", flush=True)
+        collect_generation(
+            bridge, "agent-top-tools", GEN_TIMEOUT, "structured read", expect_read=True
+        )
+        bridge.send_json(
+            dict(top_tools, request_id="bad-choice", tool_choice="invalid")
+        )
+        event = bridge.next_event(time.monotonic() + 10, "bad-choice")
+        require_rid(event, "bad-choice", "bad-choice")
+        message = event.get("message")
+        if (
+            event.get("type") != "error"
+            or not isinstance(message, str)
+            or "unsupported tool_choice" not in message
+        ):
+            raise CheckError(
+                f"bad-choice: expected explicit policy rejection, got {_brief(event)}"
+            )
+        print("PASS structured read(a.txt) and invalid tool choice rejection", flush=True)
 
         # Exercise the actual default settings sent by Rune. Both top-k and
         # the full-logit fallback should give repeatable draws for a fixed seed.

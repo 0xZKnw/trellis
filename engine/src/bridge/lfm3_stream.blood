@@ -1,0 +1,175 @@
+/// LFM3 reasoning is a template switch. Delimiters in ordinary tokens are text.
+namespace lfm3
+
+@derive(Copy)
+struct Lfm3ThinkIds {
+    open: Option<u32> = .None,
+    close: Option<u32> = .None,
+}
+
+fn Lfm3ThinkIds.supported(ids: Lfm3ThinkIds) -> bool {
+    ids.open is .Some(_) && ids.close is .Some(_)
+}
+
+/// is_special only recognizes special=true. An added token may instead be
+/// special=false, even with the same id in the ordinary vocabulary.
+priv fn lfm3_special_id(tok: tokenizers.Tokenizer, marker: str) -> Option<u32> {
+    let ids = try { tok.encode(marker)? } catch { tokenizers.Error { .. } => return .None }
+    if ids.len() != 1 || !tok.is_special(ids[0]) { return .None }
+    let text = try { tok.decode(ids.view_of())? } catch { tokenizers.Error { .. } => return .None }
+    if text == marker { .Some(ids[0]) } else { .None }
+}
+
+priv fn lfm3_declared_ids(raw: [u8]) -> Lfm3ThinkIds fails { std.json.Bad, metal.Error } {
+    let ids = Lfm3ThinkIds {}
+    let p = std.json.Pull.new(raw)
+    p.enter_object()?
+    loop {
+        let .Some(key) = p.next_field_key()? else { break }
+        if std.json.key_str(key)? != "added_tokens" {
+            p.skip_value()?
+            continue
+        }
+        let data = q4t_parse_added_tokens(mut p)?
+        for t in data.tokens {
+            if t.content == "<think>" { ids.open = .Some(t.id) }
+            if t.content == "</think>" { ids.close = .Some(t.id) }
+        }
+        break
+    }
+    ids
+}
+
+priv fn lfm3_parse_tokenizer(raw: [u8]) -> (tokenizers.Tokenizer, Lfm3ThinkIds)
+    fails { tokenizers.Error, std.Malformed, metal.Error } {
+    let tok = tokenizers.parse(std.text.from_utf8_slice(raw)?)?
+    let ids = Lfm3ThinkIds { open: lfm3_special_id(tok, "<think>"), close: lfm3_special_id(tok, "</think>") }
+    if !ids.supported() {
+        // Reuse the same bytes and stop at added_tokens. Never build a second
+        // vocabulary or trust a single ordinary BPE token with matching text.
+        ids = try { lfm3_declared_ids(raw)? } catch {
+            std.json.Bad { .. } => fail metal.Error { message: "invalid LFM3 added token table" },
+            _ => ?,
+        }
+    }
+    (move tok, ids)
+}
+
+priv fn lfm3_load_tokenizer(path: str) -> (tokenizers.Tokenizer, Lfm3ThinkIds)
+    needs { std.sys.Fs } fails { tokenizers.Error, std.sys.IoError, std.Malformed, metal.Error } {
+    let bytes = std.sys.Fs.read_regular_bounded(path, 64 * 1024 * 1024)?
+    lfm3_parse_tokenizer(bytes.view_of())?
+}
+
+priv fn lfm3_thinking_requested(req: std.json.Value) -> bool fails { CliError } {
+    let .Some(field) = req.get_view("reasoning_effort") else { return false }
+    if field.is_null() { return false }
+    let .Some(level) = field.as_str() else { fail CliError { message: "reasoning_effort must be a string" } }
+    if level == "none" || level == "off" || level == "default" { return false }
+    if level != "minimal" && level != "low" && level != "medium" && level != "high" && level != "xhigh" && level != "max" {
+        fail CliError { message: "unsupported LFM3 reasoning_effort" }
+    }
+    if req.get_view("response_format") is .Some(rf) && rf.is_object() {
+        let kind = bridge_field_str(rf, "type") ?? "text"
+        if kind == "json_object" || kind == "json_schema" { return false }
+    }
+    true
+}
+
+@derive(Copy)
+struct Lfm3Channels {
+    ids: Lfm3ThinkIds,
+    thinking: bool = false,
+    stop_orphan: bool = false,
+    answer_written: bool = false,
+    stopped: bool = false,
+    drop_newline: bool = false,
+    held_cr: bool = false,
+}
+
+priv fn lfm3_channels(ids: Lfm3ThinkIds, rendered: str, tools: bool, json_constrained: bool)
+    -> Lfm3Channels fails { CliError } {
+    if json_constrained { return Lfm3Channels { ids: Lfm3ThinkIds {} } }
+    let prompt = std.text.trim(rendered)
+    let thinking = prompt.ends_with("<think>")
+    if thinking && !ids.supported() {
+        fail CliError { message: "LFM3 thinking requires declared <think> and </think> tokens" }
+    }
+    let ch = Lfm3Channels { ids, thinking }
+    let closed = "<|im_start|>assistant\n<think></think>"
+    if !tools && prompt.ends_with(closed) {
+        let before = prompt[0..prompt.len() - closed.len()]
+        if q4t_rfind_sub(before, "<|im_start|>user\n") is .Some(last) {
+            let turn = before[last..]
+            // Protect requests about literal delimiters and tool continuations.
+            if turn.contains("<think>") || turn.contains("</think>") {
+                ch.ids = Lfm3ThinkIds {}
+            } else if !turn.contains("<|im_start|>tool\n") && !turn.contains("<|im_start|>assistant\n") {
+                ch.stop_orphan = true
+            }
+        }
+    }
+    ch
+}
+
+/// Run before counting or emitting: an orphan close is the end of the turn,
+/// including when it was selected speculatively or by a non-greedy sampler.
+fn Lfm3Channels.accept(mut ch: Lfm3Channels, id: u32, mut budget: generation.Budget, mut emitted: Vec<u32>)
+    -> bool fails { CliError } {
+    if ch.stop_orphan && ch.answer_written && !ch.thinking && ch.ids.close == .Some(id) {
+        ch.stopped = true
+        return false
+    }
+    let more = accept_token(mut budget, id)?
+    emitted.push(id)
+    more
+}
+
+/// A combined decoder fragment may include the end of a UTF-8 byte run
+/// before a control. Return that text on the old channel, then switch.
+fn Lfm3Channels.fragment(mut ch: Lfm3Channels, id: Option<u32>, text: str, in_tool: bool) -> (bool, str) {
+    let prior = ch.thinking
+    let opening = !in_tool && id is .Some(_) && id == ch.ids.open && text.ends_with("<think>")
+    let closing = !in_tool && prior && id is .Some(_) && id == ch.ids.close && text.ends_with("</think>")
+    let cut = if opening { 7u64 } else if closing { 8u64 } else { 0u64 }
+    let piece = text[0..text.len() - cut].clone()
+    if ch.held_cr {
+        piece = "\r$piece"
+        ch.held_cr = false
+    }
+    if ch.drop_newline && !piece.is_empty() {
+        if piece == "\r" && cut == 0 && id is .Some(_) {
+            ch.held_cr = true
+            return (prior, "")
+        }
+        ch.drop_newline = false
+        if piece.starts_with("\r\n") { piece = piece[2..].clone() }
+        else if piece.starts_with("\n") { piece = piece[1..].clone() }
+    }
+    if !prior && !piece.is_empty() { ch.answer_written = true }
+    if opening || closing {
+        ch.thinking = opening
+        ch.drop_newline = true
+    }
+    (prior, piece)
+}
+
+/// Verification returns N-1 accepted proposals and one final target pick.
+/// An orphan is consumed as a draw, but neither it nor its speculative tail
+/// are emitted. Keep the actual number of proposals for accounting.
+priv fn lfm3_finish_pending(mut counters: DraftCounters, orphan: bool, cursor: u64, pending: u64,
+    sampled: bool, start: TargetDraw, mut rng: TargetDraw) -> bool {
+    if cursor >= pending { return true }
+    if orphan { counters.accepted -= pending - cursor }
+    if sampled {
+        rng = start
+        let draws: u64 = 0
+        while draws < cursor {
+            let _ = target_uniform(mut rng)
+            draws += 1
+        }
+    }
+    // A speculative write past this stop includes an unwanted convolution
+    // update. It cannot be rewound by moving just the KV cursor.
+    false
+}

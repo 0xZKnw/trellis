@@ -137,6 +137,32 @@ static void testEditor(NSString *root) {
     assert(!trellis_commit_selection(NSModalResponseCancel, url, out, sizeof(out)));
     assert(!trellis_commit_selection(NSModalResponseOK, url, out, n - 1));
     assert(!trellis_commit_selection(NSModalResponseOK, [NSURL URLWithString:@"https://invalid.invalid"], out, sizeof(out)));
+    // Build the real native panels off screen. Do not enter a modal loop or
+    // use test-only responses in the application.
+    assert(!trellis_local_panel(UINT32_MAX));
+    for (uint32_t mode = 0; mode <= 9; ++mode) {
+        NSSavePanel *panel = trellis_local_panel(mode);
+        assert(panel && !panel.visible);
+        if (mode >= 3 && mode <= 6) {
+            assert(![panel isKindOfClass:NSOpenPanel.class] && panel.canCreateDirectories);
+            assert(panel.nameFieldStringValue.length > 0);
+            if (mode != 6) {
+                UTType *type = mode == 3 ? UTTypePNG : mode == 4 ? UTTypeSVG : UTTypeJSON;
+                assert([panel.allowedContentTypes isEqual:@[type]]);
+                assert([panel.nameFieldStringValue.pathExtension isEqual:type.preferredFilenameExtension]);
+            }
+        } else {
+            assert([panel isKindOfClass:NSOpenPanel.class]);
+            NSOpenPanel *open = (NSOpenPanel *)panel;
+            assert(!open.allowsMultipleSelection);
+            assert(open.canChooseFiles == (mode != 1));
+            assert(open.canChooseDirectories == (mode == 1 || mode == 2));
+            if (mode == 7) assert([open.allowedContentTypes isEqual:@[UTTypeJSON]]);
+            if (mode == 8) assert([open.allowedContentTypes isEqual:@[UTTypeImage]]);
+            if (mode == 9) assert([open.allowedContentTypes containsObject:UTTypeWAV] &&
+                                  [open.allowedContentTypes containsObject:UTTypeWebP]);
+        }
+    }
     const uint8_t *title = (const uint8_t *)"test.md";
     NSData *source = [@"été café 🌳\n" dataUsingEncoding:NSUTF8StringEncoding];
     NSModalResponse (^edit)(NSAlert *) = ^NSModalResponse(NSAlert *dialog) {

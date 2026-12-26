@@ -19,6 +19,7 @@ Run commands from the repository root. Start with the [build instructions](../do
 ```sh
 make test
 python3 -B -m unittest discover -s tools/build
+python3 -B -m unittest discover -s tools/reference
 python3 -B -m unittest discover -s tools/inference
 python3 -B -m unittest discover -s tools/inference/bridge
 python3 -B -m unittest discover -s tools/inference/models

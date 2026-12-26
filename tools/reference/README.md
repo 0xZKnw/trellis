@@ -111,6 +111,12 @@ model path exits nonzero.
 
 ## Reference outputs
 
+RMSNorm and softmax accumulate in input order with binary64 rounding after
+each addition. This keeps the original logits stable across the change to
+Python’s floating-point `sum` in 3.12. Run
+`python3 -B tools/reference/test_reference.py` to check the reduction order,
+all prompt logits and generated IDs without rewriting any fixtures.
+
 - Prompt: `[1, 5, 9, 2, 7]`
 - Generated (8 new IDs): `[16, 23, 8, 14, 21, 27, 14, 22]`
 - Prompt logits max abs ≈ `1.575`, std ≈ `0.569`.
@@ -124,7 +130,7 @@ safetensors file and JSON to validate them.
 Reproducibility hashes (SHA-256):
 
 ```
-765eadc959a0c0f707daea531b2d91e3cd8bc6c1920cccaf4645af0b54b6031b  engine/reference/fixtures/reference.blood.txt
+3684a8a3f3f5c580355ce1a07fd770808a6f68802e3dfa00ca0b39e8ed1d8984  engine/reference/fixtures/reference.blood.txt
 dcae888efc7dfa8d0ca94aa4f2dbd0cc2b51a9ac655183c99fc236fe3b6e4936  engine/reference/fixtures/reference.json
 8e4e7b03253aad38cb80bbd1a4cd310836b18af1e203cc39264eed705aa05597  engine/reference/fixtures/tiny.safetensors
 ```

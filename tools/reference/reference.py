@@ -143,8 +143,17 @@ def _prod(shape):
     return n
 
 
+def _ordered_sum(values):
+    # The fixture records left-to-right binary64 additions. Python 3.12+
+    # uses compensated summation for floats in sum(), changing some logits.
+    total = 0.0
+    for value in values:
+        total += value
+    return total
+
+
 def rms_norm(x, w):
-    ms = sum(v * v for v in x) / len(x)
+    ms = _ordered_sum(v * v for v in x) / len(x)
     inv = 1.0 / math.sqrt(ms + RMS_EPS)
     return [v * inv * w[i] for i, v in enumerate(x)]
 
@@ -213,7 +222,7 @@ def forward(token_ids, W):
                 scores.append(dot * scale)
             m = max(scores)
             exps = [math.exp(v - m) for v in scores]
-            denom = sum(exps)
+            denom = _ordered_sum(exps)
             probs = [e / denom for e in exps]
             for s in range(t + 1):
                 p = probs[s]

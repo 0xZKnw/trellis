@@ -460,3 +460,9 @@ Le pilote retrouve les douze révisions épinglées existantes. Les 200 fichiers
 Sur `27c235a`, [bilan de parité](../../../PARITY_STATUS.md) déplacé sous `docs/`. Les [données de la campagne](README.md) sont regroupées par famille et par sujet. Les liens depuis le projet, les notes de compilation et le journal ont été redirigés vers les emplacements actuels. Les noms de chemins temporaires internes au paquet Blood restent valides.
 
 Comparaison des 46 traces avec les blobs Git précédents, toutes identiques et toutes reliées au journal. Décodage des 1 567 enregistrements JSONL, contrôle des cibles de 152 liens locaux sans erreur avant cet ajout. Les liens externes et les ancres HTML ne font pas partie de cette vérification.
+
+## N55 — Référence du décodeur indépendante de la version Python
+
+Sur `0ba125d`, `sum` en Python 3.12 modifiait 128 des 160 logits de la petite référence en comparaison exacte, avec un écart maximal de 6,66 × 10⁻¹⁶. Les additions de RMSNorm et du dénominateur de softmax suivent maintenant explicitement l’ordre d’origine. Aucune valeur de la référence gelée ni du décodeur Blood ne change. L’empreinte du fichier de constantes dans le guide tient compte du chemin corrigé dans son en-tête en N53.
+
+Sous Python 3.9.6 et 3.12.16, deux tests de régression, trois fichiers régénérés à l’identique en dossiers jetables, les 160 logits et huit ID de référence exacts. Les 16 parcours de `tools/reference/crosscheck.py` sur le décodeur produisent des rapports identiques. Z3 ne trouve aucune somme différente de l’addition binaire64 séquentielle sur les 511 réductions enregistrées dans chaque version. Cette vérification est limitée à la fixture. Ruff F/E9 et actionlint passent, tests ajoutés à la CI.

@@ -593,65 +593,64 @@ priv fn q4mtp_ensure_expert(mut mt: Q4Mtp, mut shards: NanoShards, dev: metal.De
     }
 }
 
-priv fn q4mtp_read_file_exact(fd: std.os.Fd, offset: u64, len: u64) -> std.bytes.Bytes
-    needs { std.sys.Fs } fails { metal.Error } {
-    let out = std.bytes.Bytes.with_capacity(len)
-    let done = 0u64
-    while done < len {
-        let want = if len - done < 1024u64 * 1024u64 { len - done } else { 1024u64 * 1024u64 }
-        let chunk = try {
-            std.sys.Fs.read_exact_at(fd, offset + done, want)?
-        } catch {
-            std.sys.IoError { .. } => fail metal.Error { message: "lfm3: q4_mtp draft_head_q4 read failed" },
-        }
-        for k in 0..chunk.len() { out.push_byte(chunk[k]) }
-        done += chunk.len()
+priv fn q4mtp_compact_ids(path: str) -> Option<Vec<u32>> needs { std.sys.Fs } {
+    let bytes = try { std.sys.Fs.read_regular_bounded(path, 2 * 1024 * 1024)? } catch { std.sys.IoError { .. } => return .None }
+    let r = try { std.json.decode_value_bytes(bytes.view_of(), 16)? } catch { std.json.Bad { .. } => return .None }
+    if !r.is_object() || r.len() != 6 { return .None }
+    let bits = r.get_view("bits") ?? return .None
+    let group = r.get_view("group_size") ?? return .None
+    let input = r.get_view("input") ?? return .None
+    let mode = r.get_view("mode") ?? return .None
+    if bits.as_u64() != .Some(4) || group.as_u64() != .Some(64)
+        || input.as_u64() != .Some(Q4MTP_SHORTLIST_IN) || mode.as_str() != .Some("affine") { return .None }
+    let output = r.get_view("output") ?? return .None
+    let rows = output.as_u64() ?? return .None
+    let ids = r.get_view("token_ids") ?? return .None
+    if !ids.is_array() || ids.len() != rows || rows == 0 || rows >= Q4MD_VOCAB { return .None }
+    let tokens = Vec.with_capacity<u32>(rows)
+    for j in 0..rows {
+        let v = ids.at_view(j) ?? return .None
+        let tid = v.as_u64() ?? return .None
+        if tid >= Q4MD_VOCAB || (j > 0 && tid <= tokens[j - 1].to_u64()) { return .None }
+        tokens.push(tid.to_u32())
     }
-    out
+    .Some(tokens)
 }
 
-priv fn q4mtp_upload_sf_tensor(
-    dev: metal.Device,
-    fd: std.os.Fd,
-    data_start: u64,
-    hdr: std.json.Value,
-    name: str,
-    dtype: str,
-    shape: [u64],
-) -> metal.Buffer needs { std.sys.Fs, metal.MetalSys } fails { metal.Error } {
-    let .Some(t) = hdr.get_view(name) else {
-        fail metal.Error { message: "lfm3: missing $name in draft_head_q4.safetensors" }
+// Reader checks the regular file, shape products and exact, disjoint coverage
+// before any compact buffer is allocated. Three tensors leave at most 1 MiB
+// for the header. Keep the same descriptor for all bounded payload reads.
+priv fn q4mtp_open_compact(path: str, rows: u64) -> safetensors.Reader
+    needs { std.sys.Fs } fails { metal.Error } {
+    if rows == 0 || rows >= Q4MD_VOCAB { fail metal.Error { message: "invalid compact row count" } }
+    let row_bytes = Q4MTP_SHORTLIST_WORDS * 4 + Q4MTP_SHORTLIST_GROUPS * 2 * 2
+    let reader = try {
+        safetensors.Reader.open(path, 8 + 1024 * 1024 + rows * row_bytes)?
+    } catch {
+        safetensors.Error { message } => fail metal.Error { message: "draft_head_q4: $message" },
     }
-    let .Some(dt_v) = t.get_view("dtype") else { fail metal.Error { message: "lfm3: wrong dtype for $name" } }
-    if dt_v.as_str() != .Some(dtype.clone()) {
-        fail metal.Error { message: "lfm3: wrong dtype for $name" }
+    errdefer safetensors.Reader.close(move reader)
+    if reader.len() != 3 { fail metal.Error { message: "expected three compact tensors" } }
+    require_tensor(reader, "lm_head.weight", .U32, [rows, Q4MTP_SHORTLIST_WORDS])?
+    require_tensor(reader, "lm_head.scales", .F16, [rows, Q4MTP_SHORTLIST_GROUPS])?
+    require_tensor(reader, "lm_head.biases", .F16, [rows, Q4MTP_SHORTLIST_GROUPS])?
+    reader
+}
+
+priv fn q4mtp_upload_sf_tensor(dev: metal.Device, mut reader: safetensors.Reader, name: str)
+    -> metal.Buffer needs { std.sys.Fs, metal.MetalSys } fails { metal.Error } {
+    let len = try { reader.byte_len(name)? } catch {
+        safetensors.Error { message } => fail metal.Error { message: "$name: $message" },
     }
-    let .Some(sv) = t.get_view("shape") else { fail metal.Error { message: "lfm3: missing shape for $name" } }
-    if !sv.is_array() || sv.len() != shape.len() { fail metal.Error { message: "lfm3: wrong shape rank for $name" } }
-    for i in 0..shape.len() {
-        let .Some(dv) = sv.at_view(i) else { fail metal.Error { message: "lfm3: wrong shape dim for $name" } }
-        if dv.as_u64() != .Some(shape[i]) {
-            fail metal.Error { message: "lfm3: wrong shape dim for $name" }
-        }
-    }
-    let .Some(ov) = t.get_view("data_offsets") else { fail metal.Error { message: "lfm3: missing offsets for $name" } }
-    let .Some(lo_v) = ov.at_view(0u64) else { fail metal.Error { message: "lfm3: bad lo" } }
-    let .Some(lo) = lo_v.as_u64() else { fail metal.Error { message: "lfm3: bad lo" } }
-    let .Some(hi_v) = ov.at_view(1u64) else { fail metal.Error { message: "lfm3: bad hi" } }
-    let .Some(hi) = hi_v.as_u64() else { fail metal.Error { message: "lfm3: bad hi" } }
-    if hi <= lo { fail metal.Error { message: "lfm3: empty tensor $name" } }
-    let len = hi - lo
     let b = dev.new_buffer(len)?
     errdefer b.close()
     let done = 0u64
     while done < len {
-        let want = if len - done < 4u64 * 1024u64 * 1024u64 { len - done } else { 4u64 * 1024u64 * 1024u64 }
-        let chunk = try {
-            std.sys.Fs.read_exact_at(fd, data_start + lo + done, want)?
-        } catch {
-            std.sys.IoError { .. } => fail metal.Error { message: "lfm3: q4_mtp draft_head_q4 read failed" },
+        let chunk = try { reader.chunk(name, done)? } catch {
+            safetensors.Error { message } => fail metal.Error { message: "$name: $message" },
         }
-        b.write(done, chunk.view_of())?
+        if chunk.len() == 0 { fail metal.Error { message: "$name: truncated tensor" } }
+        b.write(done, chunk)?
         done += chunk.len()
     }
     b
@@ -706,51 +705,16 @@ priv fn q4mtp_find_compact(
         let dir = std.path.join(root, name)
         let meta_path = std.path.join(dir, "draft_head_q4.json")
         let sf_path = std.path.join(dir, "draft_head_q4.safetensors")
-        let mbytes = try { std.sys.Fs.read_regular_bounded(meta_path, 2 * 1024 * 1024)? } catch { std.sys.IoError { .. } => continue }
-        let r = try { std.json.decode_value_bytes(mbytes.view_of(), 16)? } catch { std.json.Bad { .. } => continue }
-        let .Some(bits_v) = r.get_view("bits") else { continue }
-        if bits_v.as_u64() != .Some(4u64) { continue }
-        let .Some(gs_v) = r.get_view("group_size") else { continue }
-        if gs_v.as_u64() != .Some(64u64) { continue }
-        let .Some(in_v) = r.get_view("input") else { continue }
-        if in_v.as_u64() != .Some(Q4MTP_SHORTLIST_IN) { continue }
-        let .Some(mode_v) = r.get_view("mode") else { continue }
-        if mode_v.as_str() != .Some("affine") { continue }
-        let .Some(out_v) = r.get_view("output") else { continue }
-        let .Some(rows) = out_v.as_u64() else { continue }
-        let .Some(tids_v) = r.get_view("token_ids") else { continue }
-        if !tids_v.is_array() || tids_v.len() != rows || rows == 0u64 || rows >= Q4MD_VOCAB { continue }
-        let token_ids = Vec.with_capacity<u32>(rows)
-        let ids_ok = true
-        for j in 0..rows {
-            let .Some(el_v) = tids_v.at_view(j) else { ids_ok = false; break }
-            if el_v.as_u64() is .Some(tid) && tid < Q4MD_VOCAB {
-                token_ids.push(tid.to_u32())
-            } else {
-                ids_ok = false
-                break
-            }
-        }
-        if !ids_ok { continue }
-
+        let .Some(token_ids) = q4mtp_compact_ids(meta_path) else { continue }
+        let rows = token_ids.len()
         let loaded_sf: Option<Q4MtpCompactHead> = try {
-            let fd = try { std.sys.Fs.open(sf_path, std.sys.OpenHow.ReadNonBlock)? } catch {
-                std.sys.IoError { .. } => fail metal.Error { message: "cannot open draft_head_q4" },
-            }
-            defer std.sys.close_quiet(move fd)
-            let len_b = q4mtp_read_file_exact(fd, 0u64, 8u64)?
-            let hlen = safetensors.read_u64_le(len_b.view_of(), 0u64)
-            if hlen == 0u64 || hlen > 1024u64 * 1024u64 { fail metal.Error { message: "bad safetensors header" } }
-            let hbytes = q4mtp_read_file_exact(fd, 8u64, hlen)?
-            let hdr = try { std.json.decode_value_bytes(hbytes.view_of(), 8)? } catch {
-                std.json.Bad { .. } => fail metal.Error { message: "bad safetensors json" },
-            }
-            let data_start = 8u64 + hlen
-            let wbuf = q4mtp_upload_sf_tensor(dev, fd, data_start, hdr, "lm_head.weight", "U32", [rows, Q4MTP_SHORTLIST_WORDS])?
+            let reader = q4mtp_open_compact(sf_path, rows)?
+            defer safetensors.Reader.close(move reader)
+            let wbuf = q4mtp_upload_sf_tensor(dev, mut reader, "lm_head.weight")?
             errdefer wbuf.close()
-            let sbuf = q4mtp_upload_sf_tensor(dev, fd, data_start, hdr, "lm_head.scales", "F16", [rows, Q4MTP_SHORTLIST_GROUPS])?
+            let sbuf = q4mtp_upload_sf_tensor(dev, mut reader, "lm_head.scales")?
             errdefer sbuf.close()
-            let bbuf = q4mtp_upload_sf_tensor(dev, fd, data_start, hdr, "lm_head.biases", "F16", [rows, Q4MTP_SHORTLIST_GROUPS])?
+            let bbuf = q4mtp_upload_sf_tensor(dev, mut reader, "lm_head.biases")?
             errdefer bbuf.close()
             let out_buf = dev.new_buffer(rows * 4u64)?
             defer out_buf.close()

@@ -273,3 +273,17 @@ MLXL3_NEMO_MTP_COUPLED=1 python3 -B tools/check_acceleration.py --engine "$ENGIN
 Sur `bbd87c6`, le transport parcourait à nouveau le début d’une ligne à chaque fragment. Le curseur de recherche reprend au premier octet inconnu et revient au début de la ligne suivante après consommation ou compactage. Le contrôle de taille et le décodage UTF-8 portent toujours sur la ligne complète. Tests des 91 paires de coupures d’une séquence UTF-8 et CRLF, de la ligne suivante, du Markdown hors écran et de l’historique à la reprise puis à la clôture.
 
 `cd desktop && TRELLIS_STREAM_TIMING=1 BLOOD_NO_VERDICT_CACHE=1 blood test app/streaming_tests.blood -k multi-read --release --show-output`. [Mesures](desktop-transport.jsonl) de `transport_poll` sur fichier jetable lu par fragments. Une chauffe puis cinq répétitions par version, en séries successives. Médianes en ms pour 576 Kio, 1 152 Kio, 2 304 Kio et 4 608 Kio respectivement 0,430 → 0,204, 1,200 → 0,396, 3,326 → 0,941 et 8,295 → 1,645. Au plus grand format, plages 7,818–8,680 et 1,102–1,925. Mesure CPU isolée sans inférence. Aucun gain de première réponse affichée déduit de ces durées. Typage du bureau, 38/38 tests sous garde et 3/3 ciblés sous ASan et UBSan.
+
+## N33 — Rappel et cache sur des documents calibrés par le moteur
+
+`tools/bench_context.py` utilise le processus de production, le protocole et les garde-fous du banc. Le document place trois codes synthétiques vers 5 %, 50 % et 95 % des phrases. Mesure des positions réelles en caractères et du nombre de jetons d’entrée. L’option `--single-probes` interroge ensuite chaque clé séparément sur le même document. On distingue présence des codes, ordre et conformité textuelle stricte. La suite couvre aussi la modification du milieu, l’extension du dialogue, le changement de propriétaire, l’annulation après le premier fragment et la reprise. Une divergence avec le tour sans cache est un échec du banc.
+
+Sur `a788215`, LFM3 v2 5 bpw glouton, contexte 4 096 et 24 sorties maximum, graines 42 et 2512. [Premier essai](context-lfm5-initial.jsonl), puis [mêmes documents et sondes unitaires](context-lfm5-4096.jsonl) de 3 804 et 3 715 jetons pour les deux questions groupées. Les réponses incluent deux des trois codes dans chaque cas, zéro réponse complète et ordonnée. Séparément, 1/2 au début, 1/2 au milieu et 2/2 à la fin. Les dix comparaisons par passage concordent. Un seul des deux prolongements profite du cache, 3 738 jetons réutilisés et TTFT réduit de 2 101 puis 2 158 ms sur ce cas. Les réponses après changement de propriétaire et annulation repartent de zéro. Ne pas généraliser ce taux de rappel ou de succès du cache à d’autres données.
+
+Sept tests Python dont simulation du bridge, Ruff et mypy. CrossHair confirme les trois postconditions de `window` pour 4 096 ≤ capacité ≤ 65 536, dont la réserve minimale de 160 positions. La propriété porte sur l’intervalle de calibration, pas sur la qualité des sorties. Reproduction sur batterie sans économie d’énergie, ou avec `--power-source AC` sur secteur.
+
+```sh
+python3 -B tools/bench_context.py --binary "$ENGINE" --model "$LFM" \
+  --power-source Battery --context-length 4096 --seed 42 --seed 2512 \
+  --single-probes --output "$OUT/context-4096.jsonl"
+```

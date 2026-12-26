@@ -681,18 +681,18 @@ priv fn q4mtp_upload_sf_tensor(dev: metal.Device, mut reader: safetensors.Reader
     b
 }
 
-/// Probe candidate cached compact Q4 heads in ~/Library/Application Support/io.mlxl3.desktop/Drafts/qwen4-mtp-q4-v1/
-/// and select the one whose scores match the trunk's `lm_head` on a deterministic probe vector (cos > 0.99).
+/// Prepare the exact source's compact projection, then retain the normal
+/// numerical sanity check against the trunk (cos > 0.99).
 priv fn q4mtp_find_compact(
     dev: metal.Device,
     queue: metal.Queue,
     bank: MoeBank,
     q4_logits_pipe: metal.Pipeline,
-) -> Option<Q4MtpCompactHead> needs { std.sys.Fs, std.sys.Env, metal.MetalSys } {
-    let .Some(home) = std.sys.Env.var("HOME") else { return .None }
-    let root = "$home/Library/Application Support/io.mlxl3.desktop/Drafts/qwen4-mtp-q4-v1"
-    let entries = try { std.sys.Fs.list(root)? } catch { std.sys.IoError { .. } => return .None }
-
+    wait_ns: u64,
+    cancelled: () -> bool,
+) -> Option<Q4MtpCompactHead> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc, metal.MetalSys } {
+    let dir = q4mtp_prepare_compact(dev, queue, bank, wait_ns, cancelled) ?? return .None
+    if cancelled() { return .None }
     // Deterministic unit-scale probe vector in FP32 [2048].
     let probe = Vec.with_capacity<f32>(Q4MTP_SHORTLIST_IN)
     let x = 0x9e3779b97f4a7c15u64
@@ -724,84 +724,83 @@ priv fn q4mtp_find_compact(
     let ok_read = try { full_buf.read_f32(0u64, mut fdst)?; true } catch { metal.Error { .. } => false }
     if !ok_read { return .None }
 
-    for ent in entries {
-        let name = ent.name
-        if name.len() != 64u64 { continue }
-        let dir = std.path.join(root, name)
-        let meta_path = std.path.join(dir, "draft_head_q4.json")
-        let sf_path = std.path.join(dir, "draft_head_q4.safetensors")
-        let .Some(token_ids) = q4mtp_compact_ids(meta_path) else { continue }
-        let rows = token_ids.len()
-        let loaded_sf: Option<Q4MtpCompactHead> = try {
-            let reader = q4mtp_open_compact(sf_path, rows)?
-            defer safetensors.Reader.close(move reader)
-            let wbuf = q4mtp_upload_sf_tensor(dev, mut reader, "lm_head.weight")?
-            errdefer wbuf.close()
-            let sbuf = q4mtp_upload_sf_tensor(dev, mut reader, "lm_head.scales")?
-            errdefer sbuf.close()
-            let bbuf = q4mtp_upload_sf_tensor(dev, mut reader, "lm_head.biases")?
-            errdefer bbuf.close()
-            let out_buf = dev.new_buffer(rows * 4u64)?
-            defer out_buf.close()
-            let cb = queue.new_command_buffer()?
-            defer cb.close()
-            let e = cb.compute_encoder()?
-            defer e.close()
-            e.set_pipeline(q4_logits_pipe)?
-            e.set_buffer(0u64, probe_buf, 0u64)?
-            e.set_buffer(1u64, wbuf, 0u64)?
-            e.set_buffer(2u64, sbuf, 0u64)?
-            e.set_buffer(3u64, bbuf, 0u64)?
-            e.set_buffer(4u64, out_buf, 0u64)?
-            e.set_u32s(5u64, [rows.to_u32()])?
-            e.dispatch((rows + 3u64) / 4u64, 1u64, 1u64, 128u64, 1u64, 1u64)?
-            e.end()?
-            cb.commit()?
-            cb.wait()?
-            let got = Vec.filled<f32>(rows, 0.0f32)
-            let gdst = got.slice_mut(0u64, rows)
-            out_buf.read_f32(0u64, mut gdst)?
-            let dot = 0.0f64
-            let n1 = 0.0f64
-            let n2 = 0.0f64
-            let step = if rows > 2048u64 { rows / 2048u64 } else { 1u64 }
-            let j = 0u64
-            while j < rows {
-                let a = got[j].to_f64()
-                let b = full[token_ids[j].to_u64()].to_f64()
-                dot += a * b
-                n1 += a * a
-                n2 += b * b
-                j += step
-            }
-            let cos = if n1 > 0.0 && n2 > 0.0 { dot / (n1.sqrt() * n2.sqrt()) } else { 0.0 }
-            if cos > 0.99 {
-                .Some(Q4MtpCompactHead { weight: wbuf, scales: sbuf, biases: bbuf, token_ids, rows })
-            } else {
-                bbuf.close()
-                sbuf.close()
-                wbuf.close()
-                .None
-            }
-        } catch {
-            metal.Error { .. } => .None,
+    let meta_path = std.path.join(dir, "draft_head_q4.json")
+    let sf_path = std.path.join(dir, "draft_head_q4.safetensors")
+    let .Some(token_ids) = q4mtp_compact_ids(meta_path) else { return .None }
+    let rows = token_ids.len()
+    try {
+        let reader = q4mtp_open_compact(sf_path, rows)?
+        defer safetensors.Reader.close(move reader)
+        let wbuf = q4mtp_upload_sf_tensor(dev, mut reader, "lm_head.weight")?
+        errdefer wbuf.close()
+        let sbuf = q4mtp_upload_sf_tensor(dev, mut reader, "lm_head.scales")?
+        errdefer sbuf.close()
+        let bbuf = q4mtp_upload_sf_tensor(dev, mut reader, "lm_head.biases")?
+        errdefer bbuf.close()
+        let out_buf = dev.new_buffer(rows * 4u64)?
+        defer out_buf.close()
+        let cb = queue.new_command_buffer()?
+        defer cb.close()
+        let e = cb.compute_encoder()?
+        defer e.close()
+        e.set_pipeline(q4_logits_pipe)?
+        e.set_buffer(0u64, probe_buf, 0u64)?
+        e.set_buffer(1u64, wbuf, 0u64)?
+        e.set_buffer(2u64, sbuf, 0u64)?
+        e.set_buffer(3u64, bbuf, 0u64)?
+        e.set_buffer(4u64, out_buf, 0u64)?
+        e.set_u32s(5u64, [rows.to_u32()])?
+        e.dispatch((rows + 3u64) / 4u64, 1u64, 1u64, 128u64, 1u64, 1u64)?
+        e.end()?
+        cb.commit()?
+        cb.wait()?
+        let got = Vec.filled<f32>(rows, 0.0f32)
+        let gdst = got.slice_mut(0u64, rows)
+        out_buf.read_f32(0u64, mut gdst)?
+        let dot = 0.0f64
+        let n1 = 0.0f64
+        let n2 = 0.0f64
+        let step = if rows > 2048u64 { rows / 2048u64 } else { 1u64 }
+        let j = 0u64
+        while j < rows {
+            let a = got[j].to_f64()
+            let b = full[token_ids[j].to_u64()].to_f64()
+            dot += a * b
+            n1 += a * a
+            n2 += b * b
+            j += step
         }
-        if loaded_sf is .Some(head) { return .Some(head) }
+        let cos = if n1 > 0.0 && n2 > 0.0 { dot / (n1.sqrt() * n2.sqrt()) } else { 0.0 }
+        if cos > 0.99 {
+            .Some(Q4MtpCompactHead { weight: wbuf, scales: sbuf, biases: bbuf, token_ids, rows })
+        } else {
+            bbuf.close()
+            sbuf.close()
+            wbuf.close()
+            .None
+        }
+    } catch {
+        metal.Error { .. } => .None,
     }
-    .None
 }
 
 /// Detect and load the built-in MTP head for a loaded Q4Model.
 /// Opt-in via TB_QWEN4_MTP=1 (returns None cleanly when unset, "0", or unsupported).
 pub fn Q4Mtp.try_load(dev: metal.Device, dir: str, mut bank: MoeBank, capacity: u64, long_mode: bool) -> Option<Q4Mtp>
-    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, metal.MetalSys } {
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc, metal.MetalSys } {
     let enabled = (std.sys.Env.var("TB_QWEN4_MTP") ?? "") == "1"
     Q4Mtp.try_load_opts(dev, dir, mut bank, capacity, long_mode, enabled, 0u64)
 }
 
 pub fn Q4Mtp.try_load_opts(dev: metal.Device, dir: str, mut bank: MoeBank, capacity: u64, long_mode: bool, enabled: bool, depth_override: u64) -> Option<Q4Mtp>
-    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, metal.MetalSys } {
-    if !enabled { return .None }
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc, metal.MetalSys } {
+    q4mtp_load_opts(dev, dir, mut bank, capacity, long_mode, enabled, depth_override, 0) { false }
+}
+
+priv fn q4mtp_load_opts(dev: metal.Device, dir: str, mut bank: MoeBank, capacity: u64, long_mode: bool,
+    enabled: bool, depth_override: u64, wait_ns: u64, cancelled: () -> bool) -> Option<Q4Mtp>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc, metal.MetalSys } {
+    if !enabled || cancelled() { return .None }
     if !q4mtp_check_config(dir, bank.shards) { return .None }
     let depth = if depth_override >= 1u64 && depth_override <= Q4MTP_MAX_DEPTH {
         depth_override
@@ -814,6 +813,7 @@ pub fn Q4Mtp.try_load_opts(dev: metal.Device, dir: str, mut bank: MoeBank, capac
         }
     }
     let result: Option<Q4Mtp> = try {
+        let compact_enabled = q4mtp_compact_enabled()?
         let opts = metal.CompileOptions.new()
         defer opts.close()
         opts.set_fast_math(false)
@@ -895,12 +895,11 @@ pub fn Q4Mtp.try_load_opts(dev: metal.Device, dir: str, mut bank: MoeBank, capac
         let itail = if long_mode { q4mtp_alloc(dev, mut pending, QL_TAIL_BYTES)? } else { metal.Buffer.empty() }
         let saved_itail = if long_mode { q4mtp_alloc(dev, mut pending, QL_TAIL_BYTES)? } else { metal.Buffer.empty() }
 
-        let compact: Option<Q4MtpCompactHead> = if (std.sys.Env.var("TB_QWEN4_MTP_COMPACT") ?? "") == "0" {
-            .None
-        } else {
-            q4mtp_find_compact(dev, queue, bank, q4_logits_pipe)
-        }
+        let compact: Option<Q4MtpCompactHead> = if compact_enabled {
+            q4mtp_find_compact(dev, queue, bank, q4_logits_pipe, wait_ns, cancelled)
+        } else { .None }
         errdefer q4mtp_close_optional(move compact)
+        q4mtp_check_cancel(cancelled)?
         let max_logits = Q4MD_VOCAB
         let gdn_state_snaps = Vec.with_capacity<metal.Buffer>(30u64)
         let gdn_hist_snaps = Vec.with_capacity<metal.Buffer>(30u64)
@@ -921,7 +920,7 @@ pub fn Q4Mtp.try_load_opts(dev: metal.Device, dir: str, mut bank: MoeBank, capac
             qsa_raw_snaps.push(if long_mode { q4mtp_alloc(dev, mut pending, Q4MTP_MAX_VERIFY * 128u64 * 4u64)? } else { metal.Buffer.empty() })
         }
 
-        .Some(Q4Mtp {
+        let head = Q4Mtp {
             proj, lm_batch, lm_tmp_in, lm_tmp_out, queue, norm_emb_pipe, norm_hid_pipe, mix_pipe, q4_logits_pipe, argmax_pipe, copy_pipe,
             weights, tmp_in, tmp_out, marker,
             experts, gate_mat, down_mat, compact,
@@ -973,8 +972,13 @@ pub fn Q4Mtp.try_load_opts(dev: metal.Device, dir: str, mut bank: MoeBank, capac
             lookup: (std.sys.Env.var("TB_QWEN4_MTP_LOOKUP") ?? "") != "0",
             blocks_run: 0u64, proposed: 0u64, accepted: 0u64,
             evicted_tokens: 0u64, lookup_hits: 0u64,
-        })
+        }
+        if compact_enabled && !head.compact_active() {
+            std.sys.Stdio.eprintln("lfm3: compact Qwen4 MTP projection unavailable, using the full head")
+        }
+        .Some(head)
     } catch {
+        metal.Error { message: "projection cancelled" } => .None,
         metal.Error { message } => {
             std.sys.Stdio.eprintln("lfm3: Qwen4 MTP disabled: $message")
             .None

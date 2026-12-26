@@ -195,11 +195,15 @@ Qwen4-35B and Cyber-Frost-35B checkpoints carrying `mtp.*` also support
 opt-in native MTP speculative decoding via `--mtp` / `--no-mtp` / `--mtp-depth 1..3`,
 live `set_mtp` RPC, or `TB_QWEN4_MTP=1` (with `Q4M-EVICT` confidence truncation,
 `Q4M-LOOKUP` prompt lookup and eager expert warmup; opt-outs
-`TB_QWEN4_MTP_EVICT=0`, `TB_QWEN4_MTP_LOOKUP=0`, `TB_QWEN4_MTP_WARM=0`). Matching
-affine Q4 shortlist heads in
-`~/Library/Application Support/io.mlxl3.desktop/Drafts/qwen4-mtp-q4-v1/` are
-auto-selected via cosine check against `lm_head` (falling back to the full
-`lm_head` when absent). With sampling enabled, the target draws each token
+`TB_QWEN4_MTP_EVICT=0`, `TB_QWEN4_MTP_LOOKUP=0`, `TB_QWEN4_MTP_WARM=0`).
+On first use Blood builds an affine Q4 shortlist for draft proposals. The
+cache lives in `Drafts/qwen4-mtp-q4-v1/` beside `MLXL3_MODELS_DIR` (by default
+under `~/Library/Application Support/io.mlxl3.desktop/`). A matching Trellis
+entry is reused after digest and cosine checks. Preparation failures fall
+back to the full head. Set `TB_QWEN4_MTP_COMPACT=0` to skip this cache.
+The legacy `MLXL3_QWEN4_MTP_COMPACT` is read when the native setting is
+absent. Both accept only `0` or `1`. The target always verifies with the full
+vocabulary. With sampling enabled, the target draws each token
 from the distribution for its committed prefix. A mismatching proposal ends
 the block and the target's draw supplies the correction. Image requests,
 constrained JSON and logit bias use ordinary decoding. Inspect

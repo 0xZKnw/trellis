@@ -50,6 +50,35 @@ def main(binary: Path) -> None:
         cli("rm", "demo", "--expected-path", model)
         assert cli("list", "--json") == [] and (model / "model.safetensors").is_file()
         cli("inspect", "demo", ok=False)
+
+        export = root / "studio"
+        export.mkdir()
+        shard = export / "model-00001-of-00001.safetensors"
+        (export / "config.json").write_text('{"model_type":"lfm3"}')
+        (export / "tokenizer.json").write_text("{}")
+        (export / "quantization_config.json").write_text('{"quant_method":"exl3"}')
+        (export / "model.safetensors.index.json").write_text(
+            json.dumps({"weight_map": {"a.trellis": shard.name}})
+        )
+        report = {
+            "schema": 1,
+            "status": "complete",
+            "family": "lfm3",
+            "converter": {"name": "Trellis Blood"},
+            "bits": 5,
+            "codebook": 1,
+            "shards": [shard.name],
+            "total_size": 7,
+        }
+        (export / "mlxl3_convert_report.json").write_text(json.dumps(report))
+        shard.write_bytes(b"cut")
+        cli("register", "studio", export, ok=False)
+        assert cli("list", "--json") == []
+        shard.write_bytes(b"fixture")
+        cli("register", "studio", export)
+        assert cli("inspect", "studio")["bits"] == 5
+        cli("rm", "studio", "--expected-path", export)
+
         registry = root / "config/models.json"
         registry.write_text("invalid")
         cli("register", "demo", model, ok=False)

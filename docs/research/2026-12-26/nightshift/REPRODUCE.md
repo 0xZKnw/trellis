@@ -51,3 +51,25 @@ sh tools/verify_dflash_projection.sh
 ```
 
 La commande Blood effectue le contrôle matériel uniquement si les deux répertoires sont fournis, et échoue s'il en manque un seul. Réserver le GPU pendant le test. Le script de vérification des adresses utilise CBMC 6.11.0 dans le PATH ou la variable `CBMC`, indépendamment du GPU.
+
+## Profils Metal sur M5
+
+Pour la [cartographie N03](PROFILES.md), construire le diagnostic dans une copie temporaire du moteur à la révision du profil. Le script inclut une sonde au moment de la compilation. L’exécutable produit est réservé à ces mesures. Aucun changement de la bibliothèque de production ne sert à le sélectionner. Dans `ENGINE`, fournir la version sans instrumentation du même moteur.
+
+```sh
+probe=$(mktemp -d)
+python3 -B tools/bench_metal.py build "$probe/profile"
+python3 -B tools/bench_metal.py "$probe/profile" "$LFM" \
+  --reference "$ENGINE" --case text:454:12:0 \
+  --output "$probe/ar.jsonl" --raw "$probe/ar"
+python3 -B tools/bench_metal.py "$probe/profile" "$LFM" \
+  --reference "$ENGINE" --case text:454:25:0 --width 3 --draft "$DRAFT" \
+  --output "$probe/df.jsonl" --raw "$probe/df"
+python3 -B tools/bench_metal.py "$probe/profile" "$QWEN" \
+  --reference "$ENGINE" --case text:64:14:0 --width 1 --detail-mtp \
+  --output "$probe/mtp.jsonl" --raw "$probe/mtp"
+```
+
+Rejouer les deux premières charges aux deux précisions. Pour les autres profils en AR, reprendre la première invocation avec `text:64:8:0` pour Qwen4 et Cyber-Frost, `text:34:8:0` pour chaque Nano et `text:0:8:0` pour Muse. Contexte 2 048, seed 42, température nulle, préfixe désactivé et échauffement distinct de trois jetons. Chaque sonde démarre un processus neuf et vérifie l’empreinte des ID, le texte final et diffusé, l’arrêt, le nombre de jetons et l’absence de cache. Le diagnostic MTP active des synchronisations supplémentaires de décomposition du vérificateur.
+
+La première passe chronomètre la préparation, l’attente et les commandes Metal. La seconde rétablit les liaisons et sépare les changements de pipeline en passes horodatées. Un nom peut ainsi couvrir plusieurs dispatchs consécutifs du même pipeline. Le GPU peut recouvrir des passes et le découpage ajoute un coût. Les timestamps servent à orienter une expérimentation. Utiliser uniquement des moteurs sans sonde pour la comparaison des performances. La séparation au premier texte peut inclure plusieurs jetons au début de la réponse. Les fichiers `--raw` locaux filtrent les lignes hors instrumentation.

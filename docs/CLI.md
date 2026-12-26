@@ -98,10 +98,28 @@ in addition to the model. The bridge checks the Metal working set before
 processing a prompt and before each extension. A smaller device can load
 at the full limit and will reject inputs that exceed its actual budget.
 
-Keep the index and all its shards together. The engine validates headers,
+For speculative decoding on Muse, pair that export with the
+[matching 3.0 bpw assistant](https://huggingface.co/Honkware/Muse-Glimmer-1.5-30B-assistant-exl3-3.0bpw/tree/0bf84e090e902fe40e99c3c269f50bad18e38456).
+New desktop profiles request the maximum context and greedy sampling. Saved
+overrides take precedence. DFlash2 uses widths 1–15, with 15 as the default.
+Set temperature to 0 or top-k to 1, repetition penalty to 1 and presence
+penalty to 0. Images, constrained JSON and logit bias skip the draft.
+
+Set `MODEL_DIR` to the Muse target and `DRAFT_DIR` to the separate assistant.
+With a matching assistant already installed, the first command verifies the
+pair offline. The second runs a short greedy request.
+
+```sh
+bin="/Applications/Trellis Blood.app/Contents/MacOS"
+"$bin/trellis" dflash-draft --target "$MODEL_DIR" --inspect "$DRAFT_DIR"
+"$bin/lfm3_blood" "$MODEL_DIR" --dflash2 "$DRAFT_DIR" --draft-width 15 \
+  --prompt "Summarize how a sliding attention window works." --generate 128 --timings
+```
+
+Keep each index with all its shards. The engine validates headers,
 keeps the active expert weights in reusable Metal buffers and reads the
-required n-gram rows on demand. Leave `TRELLIS_BLOOD_DFLASH2` unset for these
-models.
+required n-gram rows on demand for Qwen4. Qwen4 and Nano use their own MTP
+heads. See [draft discovery and installation](#dflash2-optional).
 
 The bridge reports the effective context in `ready.context_limit`. The prompt
 and answer share this budget. Request a smaller allocation with
@@ -414,12 +432,12 @@ remains active until unset.
 
 ### DFlash2 (optional)
 
-`trellis dflash-draft --target MODEL` looks for an existing LFM3 draft.
-Use `--inspect DIR` for a particular folder. Adding `--install NEW_DIR`
-explicitly downloads a pinned draft into a new directory. Its two files
-are verified before installation. Select that directory on the Models
-page or set `TRELLIS_BLOOD_DFLASH2`. For Qwen4 and Nano use
-`trellis mtp-head --target MODEL` to check the built-in head.
+`trellis dflash-draft --target MODEL` looks for an existing LFM3 or
+Muse-Glimmer draft. Add `--inspect DIR` to check a particular folder. Use
+`--install NEW_DIR` to explicitly download the pinned draft for that target.
+Trellis verifies the files before installation. Select that directory on the
+Models page or set `TRELLIS_BLOOD_DFLASH2` for CLI discovery. For Qwen4 and
+Nano, use `trellis mtp-head --target MODEL` to check the built-in head.
 
 The opt-in test below takes the shared GPU lock and checks responses with
 speculation off and on. It also checks prefix reuse and invalidation on LFM3

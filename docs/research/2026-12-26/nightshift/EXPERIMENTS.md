@@ -394,3 +394,23 @@ Deux zones distinctes, 32 octets de plus par groupe de threads, même nombre de 
 Sur `3237011`, un NaN ou un −∞ isolé disparaissait de la comparaison, un +∞ pouvait gagner. La voie gloutonne ordinaire rejette une ligne de scores non finis. Le réducteur MTP transmet maintenant une sentinelle à l’hôte en cas d’anomalie, avec ou sans confiance. Les indices du GPU sont validés avant accès à une tête compacte et avant restitution d’un jeton. L’avancement de la position attend la vérification des lectures.
 
 `sh tools/verify_qwen_bounds.sh` avec CBMC 6.11.0, 98 propriétés et 5 cibles atteintes pour deux motifs FP32 arbitraires, les deux modes, tout indice 32 bits et 0..248 320 lignes. La mutation qui restaure la lecture initiale est rejetée. Le modèle scalaire ne vérifie pas les intrinsics de groupe. Les 10 propriétés et trois cibles de N45 passent encore. Sur M5, quatre tailles de vocabulaire avec NaN, +∞ ou −∞ en dernière position, indices sentinelles, égalités et décalage, tests release, ASan et UBSan. Index hôte en mode garde, scores et états Qwen4 réels à 2 048, 277/277 tests release avec les tests sur matériel soumis à leur variable d’activation. Les chronos du contrôle avec N45 sont séparés des changements d’optimisation.
+
+## N47 — Projection basse des hyperconnexions Qwen4 et Cyber-Frost
+
+L’IR Metal conservait trois tableaux locaux indexés dans `q4_hc_down_batch`, deuxième coût de début de requête dans N03. Deux vecteurs de quatre jetons par ligne avec des indices fixes éliminent ces allocations et conservent les additions dans l’ordre du noyau unitaire. Les voies de fin lisent la dernière entrée valide et seules les sorties utiles sont écrites. Aucun changement de poids, de routage, d’activation ou de capacité. Vérification MTP et décodage unitaire inchangés.
+
+[Étude des tuiles](qwen-hc-tiles.txt) sur M5, 18 longueurs exactes par variante. Médiane hors première répétition, temps hôte en µs par projection incluant la soumission et l’attente amorties sur 8 appels pour 64/128 entrées ou 64 appels pour 2/8 entrées. La tuile initiale de 8 × 8 réécrite est retenue pour les lots de 64 (625 → 189) et 128 (1 211 → 778). 8 × 4 améliore les petits lots mais donne 210 et 825. 4 × 8, 4 × 4, 2 × 8 et 8 × 12 donnent 1 314, 1 619, 2 464 et 976 à 128, écartées.
+
+[Comparaisons applicatives](qwen-hc.jsonl) isolées sur `96398d5` avant intégration à `60949ec`, secteur, contexte 2 048, température zéro, graine 42, sans cache après chauffe. 19/19 paires concordent, dont deux sondes initiales de trois paires sur Cyber-Frost. Valeurs absolues médianes par bras et variation médiane par paire.
+
+| Modèle et entrées/sorties | Paires | Préremplissage en jetons/s | Premier jeton en ms | Requête en ms | Décodage en jetons/s |
+|---|---:|---|---|---|---|
+| Qwen4 AR 523/128 | 5 | 282,55 → 311,90 (+10,30 %) | 1 858 → 1 683 | 5 408 → 5 226 (−3,24 %) | 35,79 → 35,85 |
+| Cyber-Frost AR 1 319/64 | 5 | 269,98 → 298,23 (+10,60 %) | 4 892 → 4 430 | 6 703 → 6 261 (−7,12 %) | 34,80 → 34,65 |
+| Qwen4 MTP3 523/64 | 3 | 253,12 → 277,62 (+9,93 %) | 2 073 → 1 889 | 4 453 → 4 288 (−4,50 %) | 26,43 → 26,26 |
+
+Plages du préremplissage AR, 282,43–283,48 contre 311,52–314,34 pour Qwen4 et 265,01–272,16 contre 295,55–300,00 pour Cyber-Frost. Pic physique inchangé à 0,04 % près. [Trois paires MTP1 pour N45 et N46](qwen-argmax.jsonl) sur la base de N44, 523/64, signatures identiques, 4 299 → 4 297 ms. Aucun gain attribué au contrôle des indices.
+
+`TB_QWEN4_HC=1` et filtre `Qwen down projection reference` sur Metal, release, ASan et UBSan. Comparaison bit à bit de 2 113 536 sorties FP32 des 128 tailles de lots avec le noyau unitaire, plus sentinelles. `sh tools/verify_qwen_hc.sh` avec CBMC 6.11.0, 48 propriétés d’adressage pour les lots de 1 à 128, toute tuile, 256 threads, 32 tours et huit positions par axe. Trois cibles atteintes, quatre échecs en omettant le −1 dans le calcul de la dernière voie. Les réductions flottantes sont contrôlées sur la puce. Contrôle complet des états et scores après vérification jusqu’à la branche sparse de Qwen4 et en mode court sur Cyber-Frost. 278/278 tests release avec les tests opt-in désactivés par défaut. Sur le binaire intégré, [18/18 comparaisons MTP1..3 contre AR](qwen-hc-acceleration.txt), trois requêtes par modèle dont une échantillonnée et une de 523/128, puis isolation du cache.
+
+[Nouveau profil](qwen-hc-profile.jsonl) à 133/8, même signature que N03. La part de la projection dans la première phase passe de 21,6 % à 12,6 %. Le traitement groupé des experts K2 occupe ensuite 43,1 %. Reproduction avec `tools/bench_trellis.py` et `--case text:454:128:0`, `--case code:1245:64:0` ou `--case text:454:64:0` selon la ligne et la profondeur.

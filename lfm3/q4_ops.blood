@@ -525,6 +525,26 @@ kernel void q4_hc_norm_batch(device const float* x [[buffer(0)]],
         float4{y0 * g0, y1 * g1, y2 * g2, y3 * g3};
 }
 
+// Four adjacent tokens per vector, one accumulator per output row.
+// Constant row indices let Metal keep the sums out of indexed local arrays.
+struct Q4DownSums {
+    float4 lo, hi;
+};
+
+inline void q4_down_add(thread Q4DownSums& v, float w, float4 left, float4 right) {
+    v.lo += w * left;
+    v.hi += w * right;
+}
+
+inline void q4_down_partial(threadgroup float4* dst, Q4DownSums v, uint lane) {
+    const float4 lo = simd_sum(v.lo);
+    const float4 hi = simd_sum(v.hi);
+    if (lane == 0u) {
+        dst[0] = lo;
+        dst[1] = hi;
+    }
+}
+
 // Batch hyper-connection down projection [8192 -> 256] with activate.
 // Grid (Q4_LOWRANK / Q4_DOWN_ROWS, ceil(T / Q4_DOWN_TOKENS)) = (32, ceil(T/8))
 // groups of 256 threads. Each group computes an 8-row x 8-token tile: for each
@@ -541,86 +561,46 @@ kernel void q4_hc_down_batch(device const float* normalized [[buffer(0)]],
                              uint tid [[thread_index_in_threadgroup]],
                              uint lane [[thread_index_in_simdgroup]],
                              uint sg [[simdgroup_index_in_threadgroup]]) {
-    threadgroup float partial[64 * 8];
     const uint row0 = group.x * Q4_DOWN_ROWS;
-    const uint base_t = group.y * Q4_DOWN_TOKENS;
-    uint np = token_count - base_t;
-    if (np > Q4_DOWN_TOKENS) {
-        np = Q4_DOWN_TOKENS;
+    const uint first = group.y * Q4_DOWN_TOKENS;
+    const uint last = min(7u, token_count - first - 1u);
+    normalized += first * Q4_WIDTH;
+    weight += row0 * Q4_WIDTH;
+    // Keep eight independent accumulators per row in two short vectors.
+    // The final tile duplicates its last valid input only in discarded lanes.
+    const uint4 a = min(uint4(0, 1, 2, 3), last) * Q4_WIDTH;
+    const uint4 b = min(uint4(4, 5, 6, 7), last) * Q4_WIDTH;
+    Q4DownSums sums[8] = {};
+    #pragma clang loop unroll(disable)
+    for (uint c = tid; c < Q4_WIDTH; c += Q4_THREADS) {
+        float4 left = float4(normalized[a.x+c], normalized[a.y+c], normalized[a.z+c], normalized[a.w+c]);
+        float4 right = float4(normalized[b.x+c], normalized[b.y+c], normalized[b.z+c], normalized[b.w+c]);
+        q4_down_add(sums[0u], float(weight[0u * Q4_WIDTH + c]), left, right);
+        q4_down_add(sums[1u], float(weight[1u * Q4_WIDTH + c]), left, right);
+        q4_down_add(sums[2u], float(weight[2u * Q4_WIDTH + c]), left, right);
+        q4_down_add(sums[3u], float(weight[3u * Q4_WIDTH + c]), left, right);
+        q4_down_add(sums[4u], float(weight[4u * Q4_WIDTH + c]), left, right);
+        q4_down_add(sums[5u], float(weight[5u * Q4_WIDTH + c]), left, right);
+        q4_down_add(sums[6u], float(weight[6u * Q4_WIDTH + c]), left, right);
+        q4_down_add(sums[7u], float(weight[7u * Q4_WIDTH + c]), left, right);
     }
-    float acc[8][8];
-    #pragma unroll
-    for (uint ri = 0u; ri < 8u; ++ri) {
-        #pragma unroll
-        for (uint bi = 0u; bi < 8u; ++bi) {
-            acc[ri][bi] = 0.0f;
-        }
-    }
-    if (np == 8u) {
-        ulong nb[8];
-        #pragma unroll
-        for (uint bi = 0u; bi < 8u; ++bi) {
-            nb[bi] = ulong(base_t + bi) * ulong(Q4_WIDTH);
-        }
-        for (uint u = 0u; u < 32u; ++u) {
-            const uint c = tid + u * Q4_THREADS;
-            float n[8];
-            #pragma unroll
-            for (uint bi = 0u; bi < 8u; ++bi) {
-                n[bi] = normalized[nb[bi] + ulong(c)];
-            }
-            #pragma unroll
-            for (uint ri = 0u; ri < 8u; ++ri) {
-                const float w = float(weight[ulong(row0 + ri) * ulong(Q4_WIDTH) + ulong(c)]);
-                #pragma unroll
-                for (uint bi = 0u; bi < 8u; ++bi) {
-                    acc[ri][bi] += w * n[bi];
-                }
-            }
-        }
-    } else {
-        for (uint u = 0u; u < 32u; ++u) {
-            const uint c = tid + u * Q4_THREADS;
-            #pragma unroll
-            for (uint ri = 0u; ri < 8u; ++ri) {
-                const float w = float(weight[ulong(row0 + ri) * ulong(Q4_WIDTH) + ulong(c)]);
-                #pragma unroll
-                for (uint bi = 0u; bi < 8u; ++bi) {
-                    if (bi < np) {
-                        acc[ri][bi] += w *
-                            normalized[ulong(base_t + bi) * ulong(Q4_WIDTH) + ulong(c)];
-                    }
-                }
-            }
-        }
-    }
-    #pragma unroll
-    for (uint ri = 0u; ri < 8u; ++ri) {
-        #pragma unroll
-        for (uint bi = 0u; bi < 8u; ++bi) {
-            if (bi < np) {
-                const float a = simd_sum(acc[ri][bi]);
-                if (lane == 0u) {
-                    partial[(ri * 8u + bi) * 8u + sg] = a;
-                }
-            }
-        }
-    }
+    threadgroup float4 partial[8 * 8 * 2];
+    q4_down_partial(partial + (0u * 8u + sg) * 2u, sums[0u], lane);
+    q4_down_partial(partial + (1u * 8u + sg) * 2u, sums[1u], lane);
+    q4_down_partial(partial + (2u * 8u + sg) * 2u, sums[2u], lane);
+    q4_down_partial(partial + (3u * 8u + sg) * 2u, sums[3u], lane);
+    q4_down_partial(partial + (4u * 8u + sg) * 2u, sums[4u], lane);
+    q4_down_partial(partial + (5u * 8u + sg) * 2u, sums[5u], lane);
+    q4_down_partial(partial + (6u * 8u + sg) * 2u, sums[6u], lane);
+    q4_down_partial(partial + (7u * 8u + sg) * 2u, sums[7u], lane);
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    // Warp sg finalises row row0 + sg, one token at a time. The reduction is
-    // literally simd_sum(lane < 8 ? partial[o, lane] : 0), identical to the
-    // baseline final simd_sum tree (including its +0 terms).
-    #pragma unroll
-    for (uint bi = 0u; bi < 8u; ++bi) {
-        if (bi < np) {
-            const uint o = sg * 8u + bi;
-            const float total = simd_sum(lane < 8u ? partial[o * 8u + lane] : 0.0f);
-            if (lane == 0u) {
-                const float y = total * 0.25f;
-                active[ulong(base_t + bi) * ulong(Q4_LOWRANK) + ulong(row0 + sg)] =
-                    y * q4_sigmoid(y);
-            }
-        }
+    // Each SIMD group finishes one row in the original group order.
+    const uint index = (sg * 8u + lane) * 2u;
+    const float4 lo = simd_sum(lane < 8u ? partial[index] : float4(0.0f));
+    const float4 hi = simd_sum(lane < 8u ? partial[index + 1u] : float4(0.0f));
+    if (lane <= last) {
+        const float y = (lane < 4u ? lo[lane & 3u] : hi[lane & 3u]) * 0.25f;
+        active[(first + lane) * Q4_LOWRANK + row0 + sg] = y * q4_sigmoid(y);
     }
 }
 

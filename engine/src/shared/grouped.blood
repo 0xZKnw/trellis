@@ -1863,7 +1863,7 @@ kernel void grouped_qmv_mul1_k2_mpp(device const uchar* records [[buffer(0)]],
 //   - the redundant simdgroup_barrier between weight decode and x gather is
 //     removed (each warp's wt/xt slices are private; one barrier remains
 //     after both writes, before op.run);
-//   - x rows >= valid are zeroed once per chunk (both double buffers) and
+//   - x rows >= valid are zeroed once per chunk and
 //     skipped in the per-step gather store loop;
 //   - split-K partial stores skip rows >= valid (unused output rows).
 kernel void grouped_qmv_mul1_k2_mpp_opt(device const uchar* records [[buffer(0)]],
@@ -1878,13 +1878,15 @@ kernel void grouped_qmv_mul1_k2_mpp_opt(device const uchar* records [[buffer(0)]
                                         uint lane [[thread_index_in_simdgroup]]) {
     constexpr uint BM = 16u;
     constexpr uint BN = 32u;
-    constexpr uint BK = 16u;
+    // Each split consumes two consecutive steps before one TensorOps run.
+    // 128-aligned input rows guarantee an even number of (4 x 16) steps.
+    constexpr uint BK = 32u;
     constexpr uint S = 4u;
     constexpr uint WT = BK * BN;
     constexpr uint XT = BM * BK;
     alignas(16) threadgroup uint shared[3072];
     threadgroup half* w_tiles = reinterpret_cast<threadgroup half*>(shared);
-    threadgroup half* x_tiles = w_tiles + S * 2u * WT;
+    threadgroup half* x_tiles = w_tiles + S * WT;
 
     uint expert = group.y;
     uint count = exp_counts[expert];
@@ -1927,77 +1929,74 @@ kernel void grouped_qmv_mul1_k2_mpp_opt(device const uchar* records [[buffer(0)]
             if (acc.is_valid_element(i)) acc[i] = 0.0f;
         uint my_pair = (gm < valid) ? exp_lists[list_base + base + gm] : 0u;
 
-        threadgroup half* x0 = x_tiles + (simd * 2u) * XT;
-        threadgroup half* x1 = x_tiles + (simd * 2u + 1u) * XT;
+        threadgroup half* x0 = x_tiles + simd * XT;
         if (gm >= valid) {
             #pragma unroll
-            for (uint j = 0u; j < 4u; ++j) {
-                *reinterpret_cast<threadgroup half2*>(x0 + gm * 16u + gk + 2u * j) = half2(0.0h, 0.0h);
-                *reinterpret_cast<threadgroup half2*>(x1 + gm * 16u + gk + 2u * j) = half2(0.0h, 0.0h);
+            for (uint j = 0u; j < 8u; ++j) {
+                uint addr = gm * BK + (lane & 1u) * 16u + 2u * j;
+                *reinterpret_cast<threadgroup half2*>(x0 + addr) = half2(0.0h);
             }
         }
         uint pf_prev = w_base[w_prev];
         uint pf_cur = w_base[w_cur];
         uint pf_next = w_base[w_next];
-        for (uint step = 0u; step < steps; ++step) {
-            uint k_tile = simd + step * S;
-            uint p_prev = pf_prev;
-            uint p_cur = pf_cur;
-            uint p_next = pf_next;
-            if (step + 1u < steps) {
-                device const uint* wn = w_base + ulong(step + 1u) * ulong(w_step_words);
-                pf_prev = wn[w_prev];
-                pf_cur = wn[w_cur];
-                pf_next = wn[w_next];
-            }
-            threadgroup half* wt = w_tiles + (simd * 2u + (step & 1u)) * WT;
-            threadgroup half* xt = x_tiles + (simd * 2u + (step & 1u)) * XT;
-            ulong merged01 = (ulong(p_prev) << 32) | ulong(p_cur);
-            ulong merged23 = (ulong(p_cur) << 32) | ulong(p_next);
+        for (uint pair = 0u; pair < steps; pair += 2u) {
+            uint bank = simd;
+            threadgroup half* weights = w_tiles + bank * WT;
+            threadgroup half* inputs = x_tiles + bank * XT;
             #pragma unroll
-            for (uint rr = 0u; rr < 4u; ++rr) {
-                ulong merged = (rr < 2u) ? merged01 : merged23;
-                uint shift = 24u - 8u * (2u * (rr & 1u) + grp);
-                uint bits = uint(merged >> shift);
-                ushort s0 = ushort((bits >> 6u) & 0xffffu);
-                ushort s1 = ushort((bits >> 4u) & 0xffffu);
-                ushort s2 = ushort((bits >> 2u) & 0xffffu);
-                ushort s3 = ushort(bits & 0xffffu);
-                half2 w01 = gmp_lookup2(s0, s1);
-                half2 w23 = gmp_lookup2(s2, s3);
-                uint u01 = as_type<uint>(w01);
-                uint u23 = as_type<uint>(w23);
-                uint q01 = simd_shuffle_xor(u01, 1u);
-                uint q23 = simd_shuffle_xor(u23, 1u);
-                if ((lane & 1u) == 0u) {
-                    uint col = lane;
+            for (uint u = 0u; u < 2u; ++u) {
+                uint step = pair + u;
+                uint k_tile = simd + step * S;
+                uint p_prev = pf_prev;
+                uint p_cur = pf_cur;
+                uint p_next = pf_next;
+                if (step + 1u < steps) {
+                    device const uint* wn = w_base + ulong(step + 1u) * ulong(w_step_words);
+                    pf_prev = wn[w_prev];
+                    pf_cur = wn[w_cur];
+                    pf_next = wn[w_next];
+                }
+                threadgroup half* wt = weights + u * 16u * BN;
+                threadgroup half* xt = inputs + u * 16u;
+                ulong merged01 = (ulong(p_prev) << 32) | ulong(p_cur);
+                ulong merged23 = (ulong(p_cur) << 32) | ulong(p_next);
+                #pragma unroll
+                for (uint rr = 0u; rr < 4u; ++rr) {
+                    ulong merged = (rr < 2u) ? merged01 : merged23;
+                    uint shift = 24u - 8u * (2u * (rr & 1u) + grp);
+                    uint bits = uint(merged >> shift);
+                    ushort s0 = ushort((bits >> 6u) & 0xffffu);
+                    ushort s1 = ushort((bits >> 4u) & 0xffffu);
+                    ushort s2 = ushort((bits >> 2u) & 0xffffu);
+                    ushort s3 = ushort(bits & 0xffffu);
+                    half2 w01 = gmp_lookup2(s0, s1);
+                    half2 w23 = gmp_lookup2(s2, s3);
+                    // Each lane owns one column, including the odd columns.
                     uint r0 = 2u * rr;
                     uint r8 = r0 + 8u;
-                    threadgroup half2* t2w = reinterpret_cast<threadgroup half2*>(wt);
-                    t2w[(r0 * 32u + col) >> 1u] =
-                        as_type<half2>((u01 & 0xffffu) | ((q01 & 0xffffu) << 16u));
-                    t2w[((r0 + 1u) * 32u + col) >> 1u] =
-                        as_type<half2>((u01 >> 16u) | (q01 & 0xffff0000u));
-                    t2w[(r8 * 32u + col) >> 1u] =
-                        as_type<half2>((u23 & 0xffffu) | ((q23 & 0xffffu) << 16u));
-                    t2w[((r8 + 1u) * 32u + col) >> 1u] =
-                        as_type<half2>((u23 >> 16u) | (q23 & 0xffff0000u));
+                    wt[r0 * BN + lane] = w01.x;
+                    wt[(r0 + 1u) * BN + lane] = w01.y;
+                    wt[r8 * BN + lane] = w23.x;
+                    wt[(r8 + 1u) * BN + lane] = w23.y;
                 }
-            }
-            if (gm < valid) {
-                #pragma unroll
-                for (uint j = 0u; j < 4u; ++j) {
-                    half2 v = *reinterpret_cast<device const half2*>(
-                        tmp_in + ulong(my_pair) * ulong(m.rows) + ulong(k_tile) * 16ul + ulong(gk) + 2ul * j);
-                    *reinterpret_cast<threadgroup half2*>(xt + gm * 16u + gk + 2u * j) = v;
+                if (gm < valid) {
+                    #pragma unroll
+                    for (uint j = 0u; j < 4u; ++j) {
+                        half2 v = *reinterpret_cast<device const half2*>(
+                            tmp_in + ulong(my_pair) * ulong(m.rows) + ulong(k_tile) * 16ul + ulong(gk) + 2ul * j);
+                        *reinterpret_cast<threadgroup half2*>(xt + gm * BK + gk + 2u * j) = v;
+                    }
                 }
             }
             simdgroup_barrier(mem_flags::mem_threadgroup);
-            auto left = tensor(xt, dextents<int, 2>{int(BK), int(BM)},
-                               array<int, 2>{1, int(BM)});
-            auto right = tensor(wt, dextents<int, 2>{int(BN), int(BK)},
+            auto left = tensor(inputs, dextents<int, 2>{int(BK), int(BM)},
+                               array<int, 2>{1, int(BK)});
+            auto right = tensor(weights, dextents<int, 2>{int(BN), int(BK)},
                                 array<int, 2>{1, int(BN)});
             op.run(left, right, acc);
+            // The next two K tiles reuse this SIMD's bank.
+            simdgroup_barrier(mem_flags::mem_threadgroup);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         threadgroup float* partials = reinterpret_cast<threadgroup float*>(shared);

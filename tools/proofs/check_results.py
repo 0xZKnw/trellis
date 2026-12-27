@@ -17,12 +17,13 @@ ROOT = HERE.parents[1]
 # witness pass, in script order. Reducing a bound needs a reviewed change here.
 BOUNDS = {
     "agent_batch": ((25,), (34,)),
-    "dflash_projection": ((12,), (5,)),
+    "dflash_projection": ((13,), (8,)),
     "embed_attention": ((46,), (3,)),
     "embed_gemm": ((31, 32), (3, 4)),
     "lfm_compact": ((26,), (5,)),
     "lfm_mcg": ((53,), (3,)),
-    "mul1": ((106,) * 24, (3,)),
+    "lfm_qmm": ((80,), (6,)),
+    "mul1": ((114,) * 24, (5,)),
     "muse_down": ((5,), (8,)),
     "muse_draft": ((12, 93), (8, 4)),
     "muse_qmm": ((132,) * 9, (4,)),

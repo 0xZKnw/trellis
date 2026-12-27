@@ -24,10 +24,13 @@ def expr(lhs):
 
 assert "v[0], v[4]" in kernel
 assert "y[col] = half(s.x);" in kernel and "y[col + 8u] = half(s.y);" in kernel
-assert "if (r == 0u)" in kernel and kernel.count("if (full || i < m.batch)") == 2
+assert "if (r == 0u)" in kernel and "full ||" not in kernel
 assert "t < m.rows / 16u" in kernel and kernel.count("i < R;") == 2
-assert "verify_tiles<K, 4, true>" in kernel and "if (m.batch == 4u)" in kernel
-assert "verify_tiles<K, 4, false>" in kernel and "verify_tiles<K, 7, false>" in kernel
+host = Path("engine/patches/exl3/exl3.blood").read_text()
+assert "if decode_order && (batch < 2 || batch > 7 || !m.project_fused_supported())" in host
+selector = kernel.split("inline void verify_rows(",1)[1].split(") {",1)[1].split("\n}",1)[0]
+selector, substitutions = re.subn(r"verify_tiles<K, (\d+)>\(packed, x, y, m, tile, lane\)", r"R = \1", selector)
+assert substitutions == 6 and "switch (m.batch)" in selector
 
 Path(sys.argv[1]).write_text(f"""
 #include <assert.h>
@@ -46,9 +49,10 @@ int main(void) {{
     __CPROVER_assume(K >= 4 && K <= 8 && m.batch >= 2 && m.batch <= 7);
     __CPROVER_assume(group < m.cols / 64 && simd < 4 && lane < 32);
     __CPROVER_assume(t < m.rows / 16);
-    bool full = m.batch == 4;
-    uint R = m.batch <= 4 ? 4 : 7;
-    __CPROVER_assume(i < R && (full || i < m.batch));
+    uint R = 0;
+    {selector}
+    assert(R == m.batch);
+    __CPROVER_assume(i < R);
     const uint r = {expr("r")}, c = {expr("c")};
     const uint tile = {expr("tile")}, stride = {expr("stride")};
     const uint packed = 0, x = 0;
@@ -71,7 +75,10 @@ int main(void) {{
     }}
 #ifdef CHECK_COVERAGE
     __CPROVER_cover(m.cols == 6144 && i == 1 && m.batch == 2 && r == 0);
-    __CPROVER_cover(m.cols == 7680 && i == 3 && full && lane == 31);
+    __CPROVER_cover(m.cols == 7680 && i == 3 && R == 4 && lane == 31);
+    __CPROVER_cover(R == 3 && i == 2);
+    __CPROVER_cover(R == 5 && i == 4);
+    __CPROVER_cover(R == 6 && i == 5);
     __CPROVER_cover(K == 8 && f.third && t == 127 && i == 6);
     __CPROVER_cover(K == 4 && t == 0 && lane == 0 && group == 0);
     __CPROVER_cover(col + 8 == 7 * 7680 - 1 && r == 0);
@@ -89,4 +96,4 @@ if ! check_addresses --unwinding-assertions > "$work/proof.log" 2>&1; then
 fi
 tail -2 "$work/proof.log"
 check_addresses --cover cover -DCHECK_COVERAGE > "$work/coverage.log" 2>&1
-grep '5 of 5 covered' "$work/coverage.log"
+grep '8 of 8 covered' "$work/coverage.log"

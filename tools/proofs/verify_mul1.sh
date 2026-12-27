@@ -24,6 +24,12 @@ assert "t += 8, w += stride, xp += 64" in v and "t += 8, w += stride, xp += 64" 
 assert m.count("all_rows || b0 + b < m.batch") == 3
 assert "out.hi = weights(w, end + 2 * Rate, Rate, 2)" in body("coal_weights")
 assert "w, end, Rate, 2" in body("coal_weights")
+for rate in range(5, 9):
+    full = f"qmm_coal_fast<R, {rate}, true, true>"
+    partial = f"qmm_coal_fast<R, {rate}, false, true>"
+    assert f"if (b0 + R <= m.batch)\n            {full}" in body("qmm_coal_rows")
+    assert f"else\n            {partial}" in body("qmm_coal_rows")
+assert "uint b0 = bgroup * R;" in body("qmm_coal_rows")
 v_lo, v_hi = re.findall(r"partials\[(.*?)\] = acc", v)
 m_lo, m_hi = re.findall(r"shared\[(.*?)\] = acc", m)
 Path(sys.argv[1]).write_text(f"""
@@ -67,7 +73,18 @@ int main(void) {{
     __CPROVER_assume(rate >= 5 && rate <= 8 && simd < 8 && lane < 32 && b < 8);
     __CPROVER_assume(iter < 156 && col < cols);
     __CPROVER_assume(cols == 1 || cols == 16 || cols == 256 || cols == 416 || cols == 1248 || cols == 12632);
+    uint batch=nondet_uint(), group=nondet_uint();
+    __CPROVER_assume(batch>=1u && batch<=4294967295u/16u);
+    __CPROVER_assume(group < (batch + 7u)/8u);
+    uint b0 = group*8u;
+    assert(b0 < batch);
+    if (b0+8u <= batch) assert(b0+b < batch);
+    else assert(batch-b0 < 8u);
     check(rate, simd, lane, b, iter, cols, col);
+#ifdef COVERAGE
+    __CPROVER_cover(b0==8u && batch==16u && b==7u);
+    __CPROVER_cover(b0==8u && batch==9u && b==1u);
+#endif
 #ifdef COVERAGE
     __CPROVER_cover(rate == 5 && lane == 0 && simd == 0 && iter == 0 && col == 0);
     __CPROVER_cover(rate == 7 && lane == 31 && simd == 7 && iter == 155 && col == 415 && b == 7);

@@ -38,7 +38,7 @@ BOUNDS = {
     "qwen_bounds": ((98,), (5,)),
     "qwen_bt4": ((96,), (4,)),
     "qwen_grouped": ((122,), (6,)),
-    "qwen_hc": ((48,), (3,)),
+    "qwen_hc": ((76,), (5,)),
     "qwen_projection": ((129,), (265,)),
     "qwen_tail": ((71,), (3,)),
     "topk": ((63,), (10,)),

@@ -375,6 +375,9 @@ inline void qmm_mpp_block_body(device const uint* packed,
     constexpr uint BM = 32;
     constexpr uint BN = 32;
     constexpr uint BK = 16;
+    // R4S1 always has a multiple of eight K tiles. Group 8 adjacent
+    // tiles before synchronizing. Alternate banks to protect ongoing reads.
+    constexpr uint CHUNK = R == 4u && S == 1u ? 8u : 1u;
     constexpr uint PACKED_U32 = 8 * K;
     constexpr uint WINDOWS = 64 * (BN / 16);
     constexpr uint NTHREADS = R * 32;
@@ -390,7 +393,7 @@ inline void qmm_mpp_block_body(device const uint* packed,
     const uint row_base = r * BM;
 
     constexpr auto desc = tensor_ops::matmul2d_descriptor(
-        BM, BN, BK, false, false, false,
+        BM, BN, BK * CHUNK, false, false, false,
         tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
     tensor_ops::matmul2d<desc, execution_simdgroup> op;
     using left_type = tensor<device half, dextents<int, 2>, tensor_inline>;
@@ -420,53 +423,58 @@ inline void qmm_mpp_block_body(device const uint* packed,
     }
 
     threadgroup half* tiles = reinterpret_cast<threadgroup half*>(shared);
-    for (uint step = 0; step < steps; ++step) {
-        uint k_tile = split + step * S;
-        threadgroup half* tile = tiles + split * (2 * BK * BN) + (step & 1u) * (BK * BN);
+    for (uint step = 0; step < steps; step += CHUNK) {
+        threadgroup half* bank = tiles + (2u * split + ((step / CHUNK) & 1u)) * CHUNK * BK * BN;
         #pragma unroll
-        for (uint n = 0; n < PER_THREAD; ++n) {
-            uint w = tid + n * NTHREADS;
-            uint base = (k_tile * tiles_n + col_tile0 + col_local[n]) * PACKED_U32;
-            device const uint* ww = packed + base;
-            uint p0 = ww[word0[n]];
-            uint p1 = ww[word1[n]];
-            ulong merged = (ulong(p0) << 32) | ulong(p1);
-            uint sh = shifts[n];
-            uint bits = uint(merged >> sh);
-            uint cw3 = bits & 0xffffu;
-            uint cw2 = (bits >> K) & 0xffffu;
-            uint cw1 = (bits >> (2u * K)) & 0xffffu;
-            uint cw0;
-            if (K <= 5u) {
-                cw0 = (bits >> (3u * K)) & 0xffffu;
-            } else if (K == 6u || K == 8u) {
-                // K=8: every 4-symbol window ends on a 32-bit boundary
-                // (sh=0); its oldest 16-bit state spans merged bits 24..39,
-                // so two words suffice and no third word is read.
-                cw0 = uint(merged >> (sh + 3u * K)) & 0xffffu;
-            } else {
-                uint start = sh + 3u * K;
-                uint nbits = 64u - start;
-                if (nbits >= 16u) {
-                    cw0 = uint(merged >> start) & 0xffffu;
+        for (uint u = 0u; u < CHUNK; ++u) {
+            uint k_tile = split + (step + u) * S;
+            threadgroup half* tile = bank + u * BK * BN;
+            #pragma unroll
+            for (uint n = 0; n < PER_THREAD; ++n) {
+                uint base = (k_tile * tiles_n + col_tile0 + col_local[n]) * PACKED_U32;
+                device const uint* ww = packed + base;
+                uint p0 = ww[word0[n]];
+                uint p1 = ww[word1[n]];
+                ulong merged = (ulong(p0) << 32) | ulong(p1);
+                uint sh = shifts[n];
+                uint bits = uint(merged >> sh);
+                uint cw3 = bits & 0xffffu;
+                uint cw2 = (bits >> K) & 0xffffu;
+                uint cw1 = (bits >> (2u * K)) & 0xffffu;
+                uint cw0;
+                if (K <= 5u) {
+                    cw0 = (bits >> (3u * K)) & 0xffffu;
+                } else if (K == 6u || K == 8u) {
+                    // K=8: every 4-symbol window ends on a 32-bit boundary
+                    // (sh=0); its oldest 16-bit state spans merged bits 24..39,
+                    // so two words suffice and no third word is read.
+                    cw0 = uint(merged >> (sh + 3u * K)) & 0xffffu;
                 } else {
-                    uint p2 = ww[(word0[n] + PACKED_U32 - 1u) % PACKED_U32];
-                    uint mask = (1u << (16u - nbits)) - 1u;
-                    cw0 = (uint(merged >> start) & ((1u << nbits) - 1u))
-                        | ((p2 & mask) << nbits);
+                    uint start = sh + 3u * K;
+                    uint nbits = 64u - start;
+                    if (nbits >= 16u) {
+                        cw0 = uint(merged >> start) & 0xffffu;
+                    } else {
+                        uint p2 = ww[(word0[n] + PACKED_U32 - 1u) % PACKED_U32];
+                        uint mask = (1u << (16u - nbits)) - 1u;
+                        cw0 = (uint(merged >> start) & ((1u << nbits) - 1u))
+                            | ((p2 & mask) << nbits);
+                    }
                 }
+                uint slot = slots[n];
+                tile[slot] = mpp_mcg(ushort(cw0));
+                tile[slot + BN] = mpp_mcg(ushort(cw1));
+                tile[slot + 8u * BN] = mpp_mcg(ushort(cw2));
+                tile[slot + 9u * BN] = mpp_mcg(ushort(cw3));
             }
-            uint slot = slots[n];
-            tile[slot] = mpp_mcg(ushort(cw0));
-            tile[slot + BN] = mpp_mcg(ushort(cw1));
-            tile[slot + 8u * BN] = mpp_mcg(ushort(cw2));
-            tile[slot + 9u * BN] = mpp_mcg(ushort(cw3));
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint k_tile = split + step * S;
+        threadgroup half* tile = bank;
         auto left = tensor(const_cast<device half*>(x) + row_base * m.rows + k_tile * BK,
-                           dextents<int, 2>{int(BK), int(BM)},
+                           dextents<int, 2>{int(BK * CHUNK), int(BM)},
                            array<int, 2>{1, int(m.rows)});
-        auto right = tensor(tile, dextents<int, 2>{int(BN), int(BK)},
+        auto right = tensor(tile, dextents<int, 2>{int(BN), int(BK * CHUNK)},
                             array<int, 2>{1, int(BN)});
         op.run(left, right, acc);
     }
@@ -528,11 +536,11 @@ QMM_MPP_BLOCK_KERNEL(qmm_mpp_share_k5_r2s4, 5, 2, 4, 6144)
 QMM_MPP_BLOCK_KERNEL(qmm_mpp_share_k6_r2s4, 6, 2, 4, 6144)
 QMM_MPP_BLOCK_KERNEL(qmm_mpp_share_k7_r2s4, 7, 2, 4, 6144)
 QMM_MPP_BLOCK_KERNEL(qmm_mpp_share_k8_r2s4, 8, 2, 4, 6144)
-QMM_MPP_BLOCK_KERNEL(qmm_mpp_share_k4_r4s1, 4, 4, 1, 512)
-QMM_MPP_BLOCK_KERNEL(qmm_mpp_share_k5_r4s1, 5, 4, 1, 512)
-QMM_MPP_BLOCK_KERNEL(qmm_mpp_share_k6_r4s1, 6, 4, 1, 512)
-QMM_MPP_BLOCK_KERNEL(qmm_mpp_share_k7_r4s1, 7, 4, 1, 512)
-QMM_MPP_BLOCK_KERNEL(qmm_mpp_share_k8_r4s1, 8, 4, 1, 512)
+QMM_MPP_BLOCK_KERNEL(qmm_mpp_share_k4_r4s1, 4, 4, 1, 4096)
+QMM_MPP_BLOCK_KERNEL(qmm_mpp_share_k5_r4s1, 5, 4, 1, 4096)
+QMM_MPP_BLOCK_KERNEL(qmm_mpp_share_k6_r4s1, 6, 4, 1, 4096)
+QMM_MPP_BLOCK_KERNEL(qmm_mpp_share_k7_r4s1, 7, 4, 1, 4096)
+QMM_MPP_BLOCK_KERNEL(qmm_mpp_share_k8_r4s1, 8, 4, 1, 4096)
 QMM_MPP_BLOCK_KERNEL(qmm_mpp_share_k4_r4s2, 4, 4, 2, 4096)
 QMM_MPP_BLOCK_KERNEL(qmm_mpp_share_k5_r4s2, 5, 4, 2, 4096)
 QMM_MPP_BLOCK_KERNEL(qmm_mpp_share_k6_r4s2, 6, 4, 2, 4096)

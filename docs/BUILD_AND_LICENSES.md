@@ -104,7 +104,7 @@ TRELLIS_UPGRADE_ARCHIVE="$archive" bash tools/ci/check_dmg.sh
 ```
 
 These steps leave `/Applications` untouched and publish nothing. The
-[3.1.2 download](MIGRATION.md#verify-the-download) uses an ad hoc signature
+[3.1.3 download](MIGRATION.md#verify-the-download) uses an ad hoc signature
 and has no Apple notarization. For a Developer ID distribution, sign the app
 and disk image with the appropriate identity and verify notarization. Use a
 clean checkout, check CI and test a fresh install, Finder launch, migration

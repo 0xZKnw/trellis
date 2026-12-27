@@ -178,3 +178,218 @@ test "Pi waits for settlement after a recoverable context error" {
         assert !s.busy && s.error.is_empty() && s.tasks[0].turns[1].content == "ok"
     }
 }
+
+test "Pi attributes engine timings to the reply even after two compaction calls" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("pi-metrics")?
+        defer tmp.close_quiet()
+        let s = pi_fixture(tmp.path())
+        s.draft = "test"
+        assert start_turn(mut s, false)
+        s.ready = true
+        s.submitted = true
+        s.pi.task = s.tasks[0].id.clone()
+        let channel = std.sys.PipePair { read: -1i32, write: -1i32 }
+        std.sys.ProcSys.pipe(mut channel)?
+        defer transport_close_fd(channel.write)
+        let t = Transport { running: true, is_server: true, ready: true, out_fd: channel.read }
+        defer transport_close(mut t)
+        assert transport_set_nonblocking(t.out_fd)
+        for event in [
+            r#"{"type":"desktop_stats","response_id":"chatcmpl-1","stats":{"decode_tps":11.5}}"#,
+            r#"{"type":"desktop_stats","response_id":"chatcmpl-2","stats":{"decode_tps":79.0,"prefill_tps":1858.5,"prefill_ns":450000,"decode_ns":2500000,"ttft_seconds":0.45,"dflash_blocks":2,"dflash_proposed":8,"dflash_accepted":6}}"#,
+            r#"{"type":"desktop_stats","response_id":"chatcmpl-3","stats":{"decode_tps":96.68}}"#,
+            r#"{"type":"desktop_stats","response_id":"chatcmpl-4","stats":{"decode_tps":95.56}}"#,
+        ] {
+            t.inbox.push_bytes(std.bytes.of_str("$event\n").view_of())
+        }
+        for event in [
+            r#"{"type":"message_end","message":{"role":"assistant","responseId":"chatcmpl-1","stopReason":"toolUse","usage":{"input":10,"output":2}}}"#,
+            r#"{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"ok"}}"#,
+            r#"{"type":"message_end","message":{"role":"assistant","responseId":"chatcmpl-2","stopReason":"stop","usage":{"input":42,"cacheRead":11,"output":12}}}"#,
+            r#"{"type":"compaction_start"}"#,
+            r#"{"type":"agent_settled","aborted":false}"#,
+        ] {
+            s.pi.rpc.inbox.push_bytes(std.bytes.of_str("$event\n").view_of())
+        }
+        pi_pump(mut s, mut t)
+        assert !s.busy && s.error.is_empty()
+        let turn = s.tasks[0].turns[1]
+        assert turn.content == "ok" && turn.stats == "14 tokens · 79.0 tok/s"
+        let obj = pi_json(turn.metrics)
+        assert wire_u64_opt(obj, "prompt_tokens") == .Some(63u64)
+        assert wire_u64_opt(obj, "cached_prompt_tokens") == .Some(11u64)
+        assert ws_json_f64(obj, "ttft_seconds") == .Some(0.45)
+        assert ws_json_f64(obj, "end_to_end_ttft_seconds").is_some()
+        assert wire_u64_opt(obj, "prefill_ns") == .Some(450000u64)
+        assert wire_u64_opt(obj, "decode_ns") == .Some(2500000u64)
+        assert wire_u64_opt(obj, "dflash_accepted") == .Some(6u64)
+        assert !turn.metrics.contains("chatcmpl")
+    }
+}
+
+test "Pi drains late reply stats once and omits expired, absent or malformed matches" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        for phase in 0..6u64 {
+            let tmp = std.r#test.TempDir.with_prefix("pi-late-metrics")?
+            defer tmp.close_quiet()
+            let s = pi_fixture(tmp.path())
+            s.draft = "test"
+            assert start_turn(mut s, false)
+            s.ready = true
+            s.submitted = true
+            s.pi.task = s.tasks[0].id.clone()
+            let channel = std.sys.PipePair { read: -1i32, write: -1i32 }
+            std.sys.ProcSys.pipe(mut channel)?
+            defer transport_close_fd(channel.write)
+            let t = Transport { running: true, is_server: true, ready: true, out_fd: channel.read }
+            defer transport_close(mut t)
+            assert transport_set_nonblocking(t.out_fd)
+            // Phase 0 puts the match just outside the first batch of control lines.
+            if phase == 0 {
+                for _ in 0..64u64 { t.inbox.push_bytes(std.bytes.of_str("{}\n").view_of()) }
+            }
+            if phase != 3 {
+                let key = if phase == 4 { "null" } else { "\"chatcmpl-1\"" }
+                let line = "{\"type\":\"desktop_stats\",\"response_id\":$key,\"stats\":{\"decode_tps\":42.0}}\n"
+                t.inbox.push_bytes(std.bytes.of_str(line).view_of())
+            }
+            let summaries = if phase == 1 { 7u64 } else if phase == 2 { 8u64 } else { 1u64 }
+            for i in 0..summaries {
+                let line = "{\"type\":\"desktop_stats\",\"response_id\":\"summary-$i\",\"stats\":{\"decode_tps\":999.0}}\n"
+                t.inbox.push_bytes(std.bytes.of_str(line).view_of())
+            }
+            let id = if phase == 5 { "" } else { "chatcmpl-1" }
+            for event in [
+                r#"{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"ok"}}"#,
+                "{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"responseId\":\"$id\",\"usage\":{\"output\":2}}}",
+                r#"{"type":"agent_settled","aborted":false}"#,
+            ] {
+                s.pi.rpc.inbox.push_bytes(std.bytes.of_str("$event\n").view_of())
+            }
+            pi_pump(mut s, mut t)
+            assert !s.busy && s.error.is_empty() && s.pi.stats.is_empty() && s.pi.response_id.is_empty()
+            let turn = s.tasks[0].turns[1]
+            let metrics = pi_json(turn.metrics)
+            assert turn.content == "ok" && wire_u64_opt(metrics, "generated_tokens") == .Some(2u64)
+            if phase <= 1 { assert ws_json_f64(metrics, "decode_tps") == .Some(42.0) }
+            else { assert metrics.get_view("decode_tps").is_none() }
+        }
+    }
+}
+
+test "Quiet private Pi waits on its pipes after an empty poll" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("pi-wakes")?
+        defer tmp.close_quiet()
+        let s = pi_fixture(tmp.path())
+        s.draft = "test"
+        assert start_turn(mut s, false)
+        s.ready = true
+        s.submitted = true
+        s.pi.task = s.tasks[0].id.clone()
+        s.pi.key = "test"
+        let server = std.sys.PipePair { read: -1i32, write: -1i32 }
+        std.sys.ProcSys.pipe(mut server)?
+        defer transport_close_fd(server.write)
+        let t = Transport { running: true, is_server: true, ready: true, out_fd: server.read }
+        defer transport_close(mut t)
+        let rpc = std.sys.PipePair { read: -1i32, write: -1i32 }
+        std.sys.ProcSys.pipe(mut rpc)?
+        defer transport_close_fd(rpc.write)
+        s.pi.rpc = Transport { running: true, out_fd: rpc.read }
+        defer transport_close(mut s.pi.rpc)
+        assert transport_set_nonblocking(t.out_fd) && transport_set_nonblocking(s.pi.rpc.out_fd)
+        let cmds = ui.Cmds.new<Msg>()
+        s.last_event = std.perf.now_ns()
+        update(mut s, mut t, .Tick, mut cmds)
+        assert s.busy && t.running && s.pi.rpc.running && s.error.is_empty()
+        assert !s.poll_armed
+        let sh = ui.app.Shell.new<ui.app.Main, Msg>()
+        pi_declare_wakes(s, t, mut sh)
+        assert sh.fd_len() == 2u64
+        let count = s.tick
+        update(mut s, mut t, .PiWake { generation: count + 1u64 }, mut cmds)
+        assert s.tick == count && !s.poll_armed
+        s.last_event = 0u64
+        let progress = "{\"type\":\"generation_status\",\"phase\":\"prefill\",\"completed\":16,\"total\":256}\n"
+        assert std.os.Libc.write(server.write, std.bytes.of_str(progress).view_of())? == progress.len().to_i64()
+        update(mut s, mut t, .PiWake { generation: count }, mut cmds)
+        assert s.tick == count + 1u64 && s.status.contains("16 / 256") && !s.poll_armed
+        sh.clear()
+        pi_declare_wakes(s, t, mut sh)
+        assert sh.fd_len() == 2u64
+        update(mut s, mut t, .PiWake { generation: count }, mut cmds)
+        assert s.tick == count + 1u64 && !s.poll_armed
+        // Splitting the final LF off a message keeps polling active.
+        let fragment = r#"{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"ok"}}"#
+        assert std.os.Libc.write(rpc.write, std.bytes.of_str(fragment).view_of())? == fragment.len().to_i64()
+        update(mut s, mut t, .Tick, mut cmds)
+        sh.clear()
+        pi_declare_wakes(s, t, mut sh)
+        assert sh.fd_len() == 0u64
+        assert s.poll_armed && !pi_wait_for_input(s, t) && s.tasks[0].turns[1].content.is_empty()
+        assert std.os.Libc.write(rpc.write, std.bytes.of_str("\n").view_of())? == 1i64
+        update(mut s, mut t, .Tick, mut cmds)
+        assert s.poll_armed && s.tasks[0].turns[1].content == "ok"
+        update(mut s, mut t, .Tick, mut cmds)
+        assert !s.poll_armed && pi_wait_for_input(s, t)
+        pi_declare_wakes(s, t, mut sh)
+        assert sh.fd_len() == 2u64
+        s.pending_call = "approval"
+        sh.clear()
+        pi_declare_wakes(s, t, mut sh)
+        assert sh.fd_len() == 0u64 && !pi_wait_for_input(s, t)
+        s.pending_call = ""
+        s.bash_proc.active = true
+        assert !pi_wait_for_input(s, t)
+        s.bash_proc.active = false
+        s.pi.rpc.outbox.push_str("queued")
+        assert !pi_wait_for_input(s, t)
+        s.pi.rpc.outbox.clear()
+        let generation = s.tick
+        let done = "{\"type\":\"agent_settled\",\"aborted\":false}\n"
+        assert std.os.Libc.write(rpc.write, std.bytes.of_str(done).view_of())? == done.len().to_i64()
+        update(mut s, mut t, .PiWake { generation }, mut cmds)
+        assert !s.busy && !s.poll_armed && !s.pi.rpc.running && s.error.is_empty()
+        let end = s.tick
+        update(mut s, mut t, .PiWake { generation }, mut cmds)
+        assert s.tick == end
+        pi_declare_wakes(s, t, mut sh)
+        assert sh.fd_len() == 0u64
+    }
+}
+
+test "Pi wait eligibility follows transport state and buffered bytes" {
+    for bits in 0..256u64 {
+        let t = Transport {
+            running: bits & 1u64 == 0u64, eof: bits & 2u64 != 0u64,
+            out_fd: if bits & 4u64 == 0u64 { 7i32 } else { -1i32 },
+            error: if bits & 8u64 == 0u64 { "" } else { "broken" },
+            backpressure: bits & 16u64 != 0u64,
+        }
+        if bits & 32u64 != 0u64 { t.inbox.push_str("partial") }
+        if bits & 64u64 != 0u64 { t.outbox.push_str("write") }
+        if bits & 128u64 != 0u64 {
+            t.in_pos = t.inbox.len()
+            t.out_pos = t.outbox.len()
+        }
+        let expected = bits == 0u64 || bits == 128u64 || bits == 160u64 || bits == 192u64 || bits == 224u64
+        assert pi_pipe_idle(t) == expected
+    }
+}
+
+test "Pi preserves frame pacing for bursts and avoids a second poll on sparse events" {
+    for frame in [16_000_000u64, 25_000_000u64] {
+        let start = 1_000_000_000u64
+        for offset in [1u64, frame - 1u64, frame, frame + 1u64, 1_000_000_000u64] {
+            assert pi_burst(false, start, start + offset, frame)
+            assert pi_burst(true, start, start + offset, frame) == (offset < frame)
+        }
+        for wake in [false, true] {
+            assert !pi_burst(wake, start, start, frame)
+            assert !pi_burst(wake, 18_446_744_073_709_551_615u64, 0u64, frame)
+            assert !pi_burst(wake, 0u64, 0u64, frame)
+        }
+    }
+}

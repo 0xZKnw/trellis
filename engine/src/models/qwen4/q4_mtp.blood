@@ -30,13 +30,16 @@ inline float q4mtp_bf16(ushort bits) {
     return as_type<float>(uint(bits) << 16);
 }
 
-// Zero-centered RMSNorm for BF16 gain [2048], eps=1e-6. One TG of 256 threads.
+// Zero-centered RMSNorm for BF16 gain [2048], eps=1e-6. One TG of 256 threads per embedding in the first of four streams.
 kernel void q4mtp_rmsnorm_bf16_zc(device const float* x [[buffer(0)]],
                                   device const ushort* gain [[buffer(1)]],
                                   device float* out [[buffer(2)]],
+                                  uint row [[threadgroup_position_in_grid]],
                                   uint tid [[thread_index_in_threadgroup]],
                                   uint lane [[thread_index_in_simdgroup]],
                                   uint sg [[simdgroup_index_in_threadgroup]]) {
+    x += row * 8192u;
+    out += row * 2048u;
     threadgroup float sums[8];
     threadgroup float scale_s;
     float acc = 0.0f;
@@ -63,9 +66,12 @@ kernel void q4mtp_rmsnorm_bf16_zc(device const float* x [[buffer(0)]],
 kernel void q4mtp_rmsnorm_f16_zc(device const float* x [[buffer(0)]],
                                  device const half* gain [[buffer(1)]],
                                  device float* out [[buffer(2)]],
+                                 uint row [[threadgroup_position_in_grid]],
                                  uint tid [[thread_index_in_threadgroup]],
                                  uint lane [[thread_index_in_simdgroup]],
                                  uint sg [[simdgroup_index_in_threadgroup]]) {
+    x += row * 8192u;
+    out += row * 8192u;
     threadgroup float sums[8];
     threadgroup float scale_s;
     float acc = 0.0f;
@@ -88,13 +94,12 @@ kernel void q4mtp_rmsnorm_f16_zc(device const float* x [[buffer(0)]],
     }
 }
 
-// Broadcast projected embedding [2048] + projected streams [4, 2048] -> [4, 2048].
+// Broadcast projected embeddings [T, 2048] over [T, 4, 2048]. Exactly T * 8192 threads.
 kernel void q4mtp_mix_streams(device const float* emb [[buffer(0)]],
                               device const float* hid [[buffer(1)]],
                               device float* out [[buffer(2)]],
                               uint gid [[thread_position_in_grid]]) {
-    if (gid >= 8192u) return;
-    out[gid] = emb[gid & 2047u] + hid[gid];
+    out[gid] = emb[(gid >> 13u) * 2048u + (gid & 2047u)] + hid[gid];
 }
 
 // Affine Q4 matvec: x[2048] FP32, w[rows, 256] U32 (8 nibbles/word),
@@ -323,11 +328,8 @@ pub struct Q4Mtp {
     emb_raw: metal.Buffer,
     emb_norm: metal.Buffer,
     emb_proj: metal.Buffer,
-    hid_in: metal.Buffer,
     hid_norm: metal.Buffer,
     hid_proj: metal.Buffer,
-    hid_slice_in: metal.Buffer,
-    hid_slice_out: metal.Buffer,
     streams: metal.Buffer,
     mixed: metal.Buffer,
     branch: metal.Buffer,
@@ -432,6 +434,15 @@ pub fn q4mtp_evict_width(tops: [f32]) -> u64 {
         }
     }
     best_k
+}
+
+// The depth remains a ceiling. After four verification blocks, a
+// low yield limits head work before EVICT looks at the token scores.
+// Successful single-token proposals can reopen the larger window.
+priv fn q4mtp_draft_width(width: u64, evict: bool, sampled: bool, blocks: u64,
+    proposed: u64, accepted: u64) -> u64 {
+    if evict && sampled && width > 1u64 && blocks >= 4u64
+        && accepted < proposed - proposed / 4u64 { 1u64 } else { width }
 }
 
 /// Q4M-LOOKUP: continue the latest earlier occurrence of the 7 committed tokens
@@ -929,11 +940,8 @@ priv fn q4mtp_load_opts(dev: metal.Device, dir: str, mut bank: MoeBank, capacity
             emb_raw: q4mtp_alloc(dev, mut pending, Q4MD_WIDTH * 4u64)?,
             emb_norm: q4mtp_alloc(dev, mut pending, Q4MD_HIDDEN * 4u64)?,
             emb_proj: q4mtp_alloc(dev, mut pending, Q4MD_HIDDEN * 4u64)?,
-            hid_in: q4mtp_alloc(dev, mut pending, Q4MD_WIDTH * 4u64)?,
             hid_norm: q4mtp_alloc(dev, mut pending, Q4MD_WIDTH * 4u64)?,
             hid_proj: q4mtp_alloc(dev, mut pending, Q4MD_WIDTH * 4u64)?,
-            hid_slice_in: q4mtp_alloc(dev, mut pending, Q4MD_HIDDEN * 4u64)?,
-            hid_slice_out: q4mtp_alloc(dev, mut pending, Q4MD_HIDDEN * 4u64)?,
             streams: q4mtp_alloc(dev, mut pending, Q4MD_WIDTH * 4u64)?,
             mixed: q4mtp_alloc(dev, mut pending, Q4MD_HIDDEN * 4u64)?,
             branch: q4mtp_alloc(dev, mut pending, Q4MD_HIDDEN * 4u64)?,
@@ -1034,11 +1042,8 @@ pub fn Q4Mtp.close(move mt: Q4Mtp) needs { metal.MetalSys } {
     mt.branch.close()
     mt.mixed.close()
     mt.streams.close()
-    mt.hid_slice_out.close()
-    mt.hid_slice_in.close()
     mt.hid_proj.close()
     mt.hid_norm.close()
-    mt.hid_in.close()
     mt.emb_proj.close()
     mt.emb_norm.close()
     mt.emb_raw.close()
@@ -1085,6 +1090,11 @@ pub fn Q4Mtp.stats(mt: Q4Mtp) -> (u64, u64, u64) {
     (mt.blocks_run, mt.proposed, mt.accepted)
 }
 
+// Validate the span in elements before forming the byte offset for Metal.
+priv fn q4mtp_hidden_fits(bytes: u64, offset: u64) -> bool {
+    offset <= bytes / 4 && Q4MD_WIDTH <= bytes / 4 - offset
+}
+
 /// Encode mixing (hidden[4H], token) into mt.streams[4H] and attn_hc.read -> mt.mixed.
 priv fn q4mtp_encode_input(
     mt: Q4Mtp,
@@ -1094,6 +1104,9 @@ priv fn q4mtp_encode_input(
     hidden_off_elems: u64,
     token: u32,
 ) needs { metal.MetalSys } fails { metal.Error } {
+    if !q4mtp_hidden_fits(hidden_buf.length(), hidden_off_elems) {
+        fail metal.Error { message: "lfm3: MTP hidden row outside the input buffer" }
+    }
     // 1. Copy embedding row to mt.emb_raw (embed fills all 4 streams; we read first 2048).
     m.ops.embed(enc, m.bank.get("model.language_model.embed_tokens.weight")?, mt.emb_raw, token)?
     // 2. Norm embedding [2048] -> fc_embedding -> mt.emb_proj.
@@ -1105,41 +1118,18 @@ priv fn q4mtp_encode_input(
     enc.memory_barrier(.Buffers)?
     q4mtp_project(mt, enc, "mtp.fc_embedding", mt.emb_norm, mt.emb_proj)?
 
-    // 3. Copy hidden_buf[hidden_off_elems..+8192] into mt.hid_in, norm [8192] as 1 group -> fc_hidden on 4 rows.
-    enc.set_pipeline(mt.copy_pipe)?
-    enc.set_buffer(0u64, hidden_buf, 0u64)?
-    enc.set_buffer(1u64, mt.hid_in, 0u64)?
-    enc.set_u32s(2u64, [hidden_off_elems.to_u32()])?
-    enc.set_u32s(3u64, [0u32])?
-    enc.set_u32s(4u64, [Q4MD_WIDTH.to_u32()])?
-    enc.dispatch((Q4MD_WIDTH + 255u64) / 256u64, 1u64, 1u64, 256u64, 1u64, 1u64)?
-    enc.memory_barrier(.Buffers)?
-
+    // The full four-stream row is already contiguous. Bind that row and
+    // reuse its 8192-wide normalization as four 2048-wide projection inputs.
     enc.set_pipeline(mt.norm_hid_pipe)?
-    enc.set_buffer(0u64, mt.hid_in, 0u64)?
-    enc.set_buffer(1u64, mt.weights.get("mtp.pre_fc_norm_hidden.weight")?, 0u64)?
-    enc.set_buffer(2u64, mt.hid_norm, 0u64)?
-    enc.dispatch(1u64, 1u64, 1u64, 256u64, 1u64, 1u64)?
+    enc.set_buffer(0, hidden_buf, hidden_off_elems * 4)?
+    enc.set_buffer(1, mt.weights.get("mtp.pre_fc_norm_hidden.weight")?, 0)?
+    enc.set_buffer(2, mt.hid_norm, 0)?
+    enc.dispatch(1, 1, 1, 256, 1, 1)?
     enc.memory_barrier(.Buffers)?
-    for s in 0..Q4MD_HC {
-        enc.set_pipeline(mt.copy_pipe)?
-        enc.set_buffer(0u64, mt.hid_norm, 0u64)?
-        enc.set_buffer(1u64, mt.hid_slice_in, 0u64)?
-        enc.set_u32s(2u64, [(s * Q4MD_HIDDEN).to_u32()])?
-        enc.set_u32s(3u64, [0u32])?
-        enc.set_u32s(4u64, [Q4MD_HIDDEN.to_u32()])?
-        enc.dispatch(Q4MD_HIDDEN / 256u64, 1u64, 1u64, 256u64, 1u64, 1u64)?
-        enc.memory_barrier(.Buffers)?
-        q4mtp_project(mt, enc, "mtp.fc_hidden", mt.hid_slice_in, mt.hid_slice_out)?
-        enc.set_pipeline(mt.copy_pipe)?
-        enc.set_buffer(0u64, mt.hid_slice_out, 0u64)?
-        enc.set_buffer(1u64, mt.hid_proj, 0u64)?
-        enc.set_u32s(2u64, [0u32])?
-        enc.set_u32s(3u64, [(s * Q4MD_HIDDEN).to_u32()])?
-        enc.set_u32s(4u64, [Q4MD_HIDDEN.to_u32()])?
-        enc.dispatch(Q4MD_HIDDEN / 256u64, 1u64, 1u64, 256u64, 1u64, 1u64)?
-        enc.memory_barrier(.Buffers)?
-    }
+    let key = "mtp.fc_hidden"
+    mt.lm_batch.project_batch(enc, mt.weights.matrix(key)?, mt.weights.get("$key.trellis")?,
+        mt.weights.get("$key.suh")?, mt.weights.get("$key.svh")?,
+        mt.hid_norm, mt.hid_proj, mt.tmp_in, mt.tmp_out, Q4MD_HC)?
 
     // 4. Broadcast add -> mt.streams[4H].
     enc.set_pipeline(mt.mix_pipe)?
@@ -1159,7 +1149,7 @@ priv fn q4mtp_encode_input(
         mt.gate_attn, mt.mixed, false)?
 }
 
-priv fn q4mtp_encode_qsa(mt: Q4Mtp, m: Q4Model, enc: metal.Encoder, pos: u64)
+priv fn q4mtp_encode_qsa(mt: Q4Mtp, m: Q4Model, enc: metal.Encoder, pos: u64, tail: metal.Buffer)
     needs { metal.MetalSys } fails { metal.Error } {
     let a = "$Q4MTP_LAYER.self_attn"
     q4mtp_project(mt, enc, "$a.q_proj", mt.mixed, mt.q)?
@@ -1175,7 +1165,7 @@ priv fn q4mtp_encode_qsa(mt: Q4Mtp, m: Q4Model, enc: metal.Encoder, pos: u64)
                     ql.idx,
                     mt.weights.get("$a.indexer.q_layernorm.weight")?,
                     mt.weights.get("$a.indexer.k_layernorm.weight")?,
-                    mt.kcache, mt.vcache, mt.blocks, mt.itail, ql, mt.mix_y, pos)?
+                    mt.kcache, mt.vcache, mt.blocks, tail, ql, mt.mix_y, pos)?
             }
             .None => fail metal.Error { message: "lfm3: q4_mtp long_mode without QwenLong" },
         }
@@ -1197,7 +1187,7 @@ pub fn Q4Mtp.extend_one(mut mt: Q4Mtp, m: Q4Model, hidden_buf: metal.Buffer, hid
     let enc = cb.compute_encoder()?
     defer enc.close()
     q4mtp_encode_input(mt, m, enc, hidden_buf, hidden_off_elems, token)?
-    q4mtp_encode_qsa(mt, m, enc, pos)?
+    q4mtp_encode_qsa(mt, m, enc, pos, mt.itail)?
     enc.end()?
     cb.commit()?
     cb.wait()?
@@ -1206,7 +1196,7 @@ pub fn Q4Mtp.extend_one(mut mt: Q4Mtp, m: Q4Model, hidden_buf: metal.Buffer, hid
 
 /// Run one full MTP step (QSA + routed MoE + shared expert + mixer + draft head argmax).
 /// Updates mt.streams in place and advances mt.pos. Returns (proposed full vocab ID, top-1 log-prob).
-priv fn q4mtp_draft_one(mut mt: Q4Mtp, mut m: Q4Model, hidden_buf: metal.Buffer, token: u32) -> (u32, f32)
+priv fn q4mtp_draft_one(mut mt: Q4Mtp, mut m: Q4Model, hidden_buf: metal.Buffer, token: u32, step: u64) -> (u32, f32)
     needs { std.sys.Fs, metal.MetalSys } fails { metal.Error } {
     let pos = mt.pos
     let a = "$Q4MTP_LAYER.self_attn"
@@ -1217,10 +1207,20 @@ priv fn q4mtp_draft_one(mut mt: Q4Mtp, mut m: Q4Model, hidden_buf: metal.Buffer,
     {
         let cb = mt.queue.new_command_buffer()?
         defer cb.close()
+        // The anchor updates the committed partial block. All later
+        // proposals use a private copy, picked up by the same encoder
+        // submission. The next accepted prefix never needs a rollback blit.
+        if mt.long_mode && step == 1u64 {
+            let bl = cb.blit_encoder()?
+            defer bl.close()
+            bl.copy_buffer(mt.itail, 0u64, mt.saved_itail, 0u64, QL_TAIL_BYTES)?
+            bl.end()?
+        }
+        let tail = if mt.long_mode && step > 0u64 { mt.saved_itail } else { mt.itail }
         let enc = cb.compute_encoder()?
         defer enc.close()
         q4mtp_encode_input(mt, m, enc, hidden_buf, 0u64, token)?
-        q4mtp_encode_qsa(mt, m, enc, pos)?
+        q4mtp_encode_qsa(mt, m, enc, pos, tail)?
         q4mtp_project(mt, enc, "$a.o_proj", mt.mix_y, mt.branch)?
         m.ops.write(enc, mt.streams, mt.gate_attn, mt.branch)?
         m.ops.read(enc, mt.streams,
@@ -1691,7 +1691,7 @@ priv fn q4mtp_extend_many(mut mt: Q4Mtp, m: Q4Model, hidden_buf: metal.Buffer, b
     for i in 0..tokens.len() {
         if pos + i >= mt.capacity { break }
         q4mtp_encode_input(mt, m, enc, hidden_buf, (base_row + i) * Q4MD_WIDTH, tokens[i])?
-        q4mtp_encode_qsa(mt, m, enc, pos + i)?
+        q4mtp_encode_qsa(mt, m, enc, pos + i, mt.itail)?
     }
     enc.end()?
     cb.commit()?
@@ -1700,25 +1700,113 @@ priv fn q4mtp_extend_many(mut mt: Q4Mtp, m: Q4Model, hidden_buf: metal.Buffer, b
     mt.pos = pos + adv
 }
 
-/// Sync MTP cache during prefill: called right after each Q4Model.prefill chunk (before m.pos advances).
+// The last row has no successor in this chunk. A non-initial chunk also
+// appends its first token against the last hidden state of the previous chunk.
+priv fn q4mtp_capture_fits(pos: u64, capacity: u64, has_hidden: bool, start: u64, count: u64) -> bool {
+    count > 0 && count <= Q4PF_MAX_T && start <= capacity && count <= capacity - start
+        && (if start == 0 { pos == 0 && !has_hidden } else { has_hidden && pos == start - 1 })
+}
+
+// Keep the draft's single-row projection order. While the target is idle,
+// its expert-gate buffer holds up to 128 * 4 * 2048 half inputs and its
+// largest attention temporary holds the same number of FP32 outputs.
+priv fn q4mtp_capture_project(mt: Q4Mtp, pf: Q4Batch, enc: metal.Encoder, key: str,
+    x: metal.Buffer, y: metal.Buffer, rows: u64) needs { metal.MetalSys } fails { metal.Error } {
+    let shape = mt.weights.matrix(key)?
+    mt.lm_batch.project_batch(enc, shape, mt.weights.get("$key.trellis")?,
+        mt.weights.get("$key.suh")?, mt.weights.get("$key.svh")?,
+        x, y, pf.e_gate, pf.tmp_out, rows)?
+}
+
+// This path has no consumer for Q, attention output or injection gates.
+// The target prefill is complete and pf.streams is the only live input.
+// The first two norms and the four contiguous hidden projections share
+// scratch with prefill, never with the next speculative verification.
+priv fn q4mtp_capture_rows(mt: Q4Mtp, m: Q4Model, enc: metal.Encoder, tokens: [u32])
+    needs { metal.MetalSys } fails { metal.Error } {
+    let t = tokens.len()
+    let pf = m.batch
+    let ids = std.bytes.Bytes.with_capacity(t * 4)
+    for token in tokens { ids.push_u32_le(token) }
+    pf.tokens.write(0, ids.view_of())?
+    m.ops.embed_batch(enc, m.bank.get("model.language_model.embed_tokens.weight")?, pf.q, pf.tokens, t)?
+    enc.set_pipeline(mt.norm_emb_pipe)?
+    enc.set_buffer(0, pf.q, 0)?
+    enc.set_buffer(1, mt.weights.get("mtp.pre_fc_norm_embedding.weight")?, 0)?
+    enc.set_buffer(2, pf.branch, 0)?
+    enc.dispatch(t, 1, 1, 256, 1, 1)?
+    enc.memory_barrier(.Buffers)?
+    q4mtp_capture_project(mt, pf, enc, "mtp.fc_embedding", pf.branch, pf.mixed_mlp, t)?
+
+    enc.set_pipeline(mt.norm_hid_pipe)?
+    enc.set_buffer(0, pf.streams, 0)?
+    enc.set_buffer(1, mt.weights.get("mtp.pre_fc_norm_hidden.weight")?, 0)?
+    enc.set_buffer(2, pf.e_down, 0)?
+    enc.dispatch(t, 1, 1, 256, 1, 1)?
+    enc.memory_barrier(.Buffers)?
+    q4mtp_capture_project(mt, pf, enc, "mtp.fc_hidden", pf.e_down, pf.qkv, t * Q4MD_HC)?
+
+    enc.set_pipeline(mt.mix_pipe)?
+    enc.set_buffer(0, pf.mixed_mlp, 0)?
+    enc.set_buffer(1, pf.qkv, 0)?
+    enc.set_buffer(2, pf.q, 0)?
+    enc.dispatch(t * (Q4MD_WIDTH / 256), 1, 1, 256, 1, 1)?
+    enc.memory_barrier(.Buffers)?
+
+    let ha = "$Q4MTP_LAYER.attn_hyper_connection"
+    m.ops.read_batch(enc, pf.q,
+        mt.weights.get("$ha.hc_norm.weight")?,
+        mt.weights.get("$ha.input_mix_weight_down.weight")?,
+        mt.weights.get("$ha.input_mix_weight_up.weight")?,
+        mt.weights.get("$ha.block_inject_weight.weight")?,
+        pf.gate_attn, pf.mixed_attn, true, t, .Verify)?
+    let a = "$Q4MTP_LAYER.self_attn"
+    q4mtp_capture_project(mt, pf, enc, "$a.k_proj", pf.mixed_attn, pf.k, t)?
+    q4mtp_capture_project(mt, pf, enc, "$a.v_proj", pf.mixed_attn, pf.v, t)?
+    m.mixer.append_draft_kv(enc, pf, mt.weights.get("$a.k_norm.weight")?,
+        mt.kcache, mt.vcache, mt.pos, t, mt.capacity, mt.long_mode)?
+    if mt.long_mode {
+        let .Some(ql) = m.long else { fail metal.Error { message: "lfm3: missing long MTP index" } }
+        q4mtp_capture_project(mt, pf, enc, "$a.indexer.index_qk_proj", pf.mixed_attn, ql.idx, t)?
+        m.mixer.append_draft_index(enc, ql,
+            mt.weights.get("$a.indexer.q_layernorm.weight")?,
+            mt.weights.get("$a.indexer.k_layernorm.weight")?,
+            mt.itail, mt.blocks, mt.pos, t)?
+    }
+}
+
+/// Called after a completed target prefill. Keep the final row available
+/// for the next chunk or the first generated token, including singletons.
 pub fn Q4Mtp.capture_prefill_hidden(mut mt: Q4Mtp, m: Q4Model, ids: [u32], start_pos: u64, chunk_len: u64)
     needs { metal.MetalSys } fails { metal.Error } {
-    if start_pos > 0u64 && mt.has_hidden {
-        mt.extend_one(m, mt.last_hidden, 0u64, ids[0])?
+    if chunk_len != ids.len() || !q4mtp_capture_fits(mt.pos, mt.capacity, mt.has_hidden, start_pos, chunk_len)
+        || m.pos != start_pos + chunk_len {
+        fail metal.Error { message: "lfm3: invalid Qwen4 MTP capture range" }
     }
-    if chunk_len > 1u64 {
-        q4mtp_extend_many(mut mt, m, m.batch.streams, 0u64, ids[1..chunk_len])?
+    for id in ids {
+        if id.to_u64() >= Q4MD_VOCAB { fail metal.Error { message: "lfm3: invalid Qwen4 MTP capture token" } }
+    }
+    if start_pos > 0 {
+        mt.extend_one(m, mt.last_hidden, 0, ids[0])?
     }
     let cb = mt.queue.new_command_buffer()?
     defer cb.close()
+    if chunk_len > 1 {
+        let enc = cb.compute_encoder()?
+        defer enc.close()
+        q4mtp_capture_rows(mt, m, enc, ids[1..])?
+        enc.end()?
+    }
     let bl = cb.blit_encoder()?
     defer bl.close()
-    bl.copy_buffer(m.batch.streams, (chunk_len - 1u64) * Q4MD_WIDTH * 4u64, mt.last_hidden, 0u64, Q4MD_WIDTH * 4u64)?
+    bl.copy_buffer(m.batch.streams, (chunk_len - 1) * Q4MD_WIDTH * 4, mt.last_hidden, 0, Q4MD_WIDTH * 4)?
     bl.end()?
     cb.commit()?
     cb.wait()?
+    mt.pos = start_pos + chunk_len - 1
     mt.has_hidden = true
 }
+
 
 priv fn q4mtp_accept_row(proposals: [u32], row: u64, id: u32) -> bool {
     row < proposals.len() && id == proposals[row] && !nb_is_eos("qwen4_moe", id)
@@ -1782,51 +1870,19 @@ fn Q4Mtp.cycle(mut mt: Q4Mtp, mut m: Q4Model, anchor: u32, max_emit: u64, mut hi
     } else {
         // 1b. Draft `width` proposals on the MTP head. First step stays in mt cache;
         // steps 1..width-1 are rolled back (mt.pos restored to start_mt_pos + 1).
+        width = q4mtp_draft_width(width, mt.evict, !(sampling_mode(draw.settings) is .Greedy),
+            mt.blocks_run, mt.proposed, mt.accepted)
         let start_mt_pos = mt.pos
         let tops = Vec.with_capacity<f32>(width)
         let cur_tok = anchor
-        let saved_itail = mt.saved_itail
-        if mt.long_mode && width > 1u64 {
-            let cb = mt.queue.new_command_buffer()?
-            defer cb.close()
-            let bl = cb.blit_encoder()?
-            defer bl.close()
-            bl.copy_buffer(mt.itail, 0u64, saved_itail, 0u64, QL_TAIL_BYTES)?
-            bl.end()?
-            cb.commit()?
-            cb.wait()?
-        }
         for d in 0..width {
             let src_hid = if d == 0u64 { mt.last_hidden } else { mt.streams }
-            let (prop, lp) = q4mtp_draft_one(mut mt, mut m, src_hid, cur_tok)?
+            let (prop, lp) = q4mtp_draft_one(mut mt, mut m, src_hid, cur_tok, d)?
             proposals.push(prop)
             tops.push(lp)
             cur_tok = prop
-            if d == 0u64 && mt.long_mode && width > 1u64 {
-                // Save itail AFTER step 0 (anchor pair) so we roll back steps 1..width-1 cleanly.
-                let cb = mt.queue.new_command_buffer()?
-                defer cb.close()
-                let bl = cb.blit_encoder()?
-                defer bl.close()
-                bl.copy_buffer(mt.itail, 0u64, saved_itail, 0u64, QL_TAIL_BYTES)?
-                bl.end()?
-                cb.commit()?
-                cb.wait()?
-            }
         }
-        if width > 1u64 {
-            mt.pos = start_mt_pos + 1u64
-            if mt.long_mode {
-                let cb = mt.queue.new_command_buffer()?
-                defer cb.close()
-                let bl = cb.blit_encoder()?
-                defer bl.close()
-                bl.copy_buffer(saved_itail, 0u64, mt.itail, 0u64, QL_TAIL_BYTES)?
-                bl.end()?
-                cb.commit()?
-                cb.wait()?
-            }
-        }
+        if width > 1u64 { mt.pos = start_mt_pos + 1u64 }
         if mt.evict {
             let kept = q4mtp_evict_width(tops.view_of())
             if kept < width {

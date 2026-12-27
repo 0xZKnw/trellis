@@ -11,7 +11,7 @@ import re
 import sys
 src = Path("engine/src/models/qwen4/q4_ops.blood").read_text()
 k = src.split("kernel void q4_hc_down_batch(", 1)[1].split("\n}", 1)[0]
-for name, value in (("WIDTH",8192),("LOWRANK",256),("THREADS",256),("DOWN_ROWS",8),("DOWN_TOKENS",8)):
+for name, value in (("WIDTH",8192),("DIM",2048),("STREAMS",4),("LOWRANK",256),("THREADS",256),("DOWN_ROWS",8),("DOWN_TOKENS",8)):
     assert f"constant uint Q4_{name} = {value}u;" in src
 assert "Q4_BATCH_MAX: u64 = 128u64" in src and "Q4_BATCH_CHUNK: u64 = 8u64" in src
 assert "enc.dispatch(Q4_LOWRANK / Q4_DOWN_ROWS, (count + Q4_BATCH_CHUNK - 1u64) / Q4_BATCH_CHUNK, 1u64, Q4_THREADS," in src
@@ -30,10 +30,33 @@ assert "lane < 8u ? partial[index]" in k and "lane < 8u ? partial[index + 1u]" i
 def expression(var):
     return k.split("const uint "+var+" = ",1)[1].split(";",1)[0]
 out = k.split("active[",1)[1].split("]",1)[0]
+pair = src.split("inline float2 q4_hc_pair_dot(",1)[1].split("// streams[stream",1)[0]
+dispatch = src.split("fn Q4Ops.mix_rows(",1)[1].split("\n}",1)[0]
+assert dispatch.count("if count == 2u64 {")==3
+assert "let groups = if count == 2u64 { 1u64 } else { count }" in dispatch
+for pipe in ("hc_down_pair_pipe","hc_up_mix_pair_pipe"):
+    assert f"if count == 2u64 {{\n        enc.set_pipeline(o.{pipe})?" in dispatch
+for expr in ("Q4_LOWRANK","Q4_HIDDEN / 8u64","Q4_HIDDEN / 8u64 + Q4_STREAMS"):
+    assert f"enc.dispatch({expr}, groups, 1u64, Q4_THREADS, 1u64, 1u64)" in dispatch
+assert "for (uint c = tid; c < Q4_WIDTH; c += Q4_THREADS)" in pair
+assert "if (lane == 0u) partial[sg] = acc;" in pair and "lane < 8u ? partial[lane]" in pair
+assert "weight + row * Q4_WIDTH" in pair and "inject + row * Q4_WIDTH" in pair
+assert "if (group < 256u)" in pair and "const uint row = group - 256u;" in pair
+assert "if (lane == part) mine = p;" in pair and "lane < 8u ? mine" in pair
+assert "for (uint part = 0u; part < 8u; ++part)" in pair
+assert "for (uint s = 0u; s < 4u; ++s)" in pair
+def offsets(name):
+    return re.findall(rf"\b{name}\[([^\]]+)\]",pair)
+assert offsets("normalized")==["c","Q4_WIDTH + c","row","Q4_WIDTH + row"]
+assert offsets("active")==["row","Q4_LOWRANK + row","idx","Q4_LOWRANK + idx"]
+assert offsets("weight")==["c","row * Q4_LOWRANK + idx"]
+assert offsets("mixed")==["h","Q4_DIM + h"] and offsets("gate")==["row","Q4_STREAMS + row"]
+def declaration(name):
+    return re.search(rf"const uint {name} = [^;]+;", pair)[0]
 Path(sys.argv[1]).write_text(f"""
 #include <assert.h>
 typedef unsigned int uint;
-enum {{ Q4_DOWN_ROWS=8, Q4_DOWN_TOKENS=8, Q4_WIDTH=8192, Q4_LOWRANK=256 }};
+enum {{ Q4_DOWN_ROWS=8, Q4_DOWN_TOKENS=8, Q4_WIDTH=8192, Q4_LOWRANK=256, Q4_DIM=2048, Q4_STREAMS=4 }};
 #define min(a,b) ((a)<(b)?(a):(b))
 extern uint nondet_uint(void);
 int main(void) {{
@@ -63,6 +86,30 @@ int main(void) {{
     __CPROVER_cover(token_count==1 && lane==0 && last==0);
     __CPROVER_cover(token_count==127 && group.y==15 && lane==7 && last==6);
     __CPROVER_cover(token_count==128 && group.y==15 && group.x==31 && sg==7 && lane==7);
+#endif
+    // Both MTP rows, all lanes, gate and final readout. Check the offsets
+    // against the old row-major layout and that partial slots align.
+    uint g=nondet_uint(), s=nondet_uint(), part=nondet_uint(), final=nondet_uint();
+    __CPROVER_assume(final<=1 && g<(final?256:260) && s<4 && part<8);
+    assert(sg<8 && c<8192 && Q4_WIDTH+c<16384);
+    assert((g%256)*Q4_WIDTH+c<256*8192 && Q4_LOWRANK+g%256<512);
+    if(g<256) {{
+        uint group=g;
+        {declaration("h")}
+        {declaration("row")}
+        {declaration("idx")}
+        assert(h<2048 && h/8==g && h%8==sg && Q4_DIM+h<4096);
+        assert(idx<256 && idx%32==lane && idx/32==part && Q4_LOWRANK+idx<512);
+        uint w={offsets("weight")[1]};
+        assert(w<8192*256 && w/256==s*2048+h && w%256==idx);
+        assert(row<8192 && Q4_WIDTH+row<16384);
+    }} else {{
+        uint row=g-256u;
+        assert(!final && row<4 && Q4_STREAMS+row<8 && row*Q4_WIDTH+c<4*8192);
+    }}
+#ifdef COVER
+    __CPROVER_cover(final && g==255 && sg==7 && part==7 && lane==31);
+    __CPROVER_cover(!final && g==259 && tid==255 && u==31);
 #endif
 }}
 """)

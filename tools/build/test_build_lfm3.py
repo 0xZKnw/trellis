@@ -17,35 +17,35 @@ class TemporaryWorkspace(unittest.TestCase):
             with (
                 self.subTest(error=error),
                 patch.object(build, "stage_workspace") as stage,
+                patch.dict(os.environ, BLOOD_DB="caller", BLOOD_CACHE_DIR="shared"),
             ):
-                with patch.dict(
-                    os.environ, BLOOD_DB="caller", BLOOD_CACHE_DIR="shared"
-                ):
-                    try:
-                        with build.temporary_workspace() as (root, env):
-                            stage.assert_called_once_with(root)
-                            db = Path(env["BLOOD_DB"])
-                            self.assertEqual(root.parent, db.parent)
-                            self.assertNotEqual(root, db)
-                            self.assertEqual(os.environ["BLOOD_DB"], "caller")
-                            self.assertEqual(env["BLOOD_CACHE_DIR"], "shared")
-                            db.mkdir()
-                            (db / "cache").write_bytes(b"data")
-                            if error:
-                                raise error()
-                    except (KeyboardInterrupt, OSError) as exc:
-                        self.assertIs(type(exc), error)
-                    else:
-                        self.assertIsNone(error)
-                    self.assertFalse(root.parent.exists())
+                try:
+                    with build.temporary_workspace() as (root, env):
+                        stage.assert_called_once_with(root)
+                        db = Path(env["BLOOD_DB"])
+                        self.assertEqual(root.parent, db.parent)
+                        self.assertNotEqual(root, db)
+                        self.assertEqual(os.environ["BLOOD_DB"], "caller")
+                        self.assertEqual(env["BLOOD_CACHE_DIR"], "shared")
+                        db.mkdir()
+                        (db / "cache").write_bytes(b"data")
+                        if error:
+                            raise error()
+                except (KeyboardInterrupt, OSError) as exc:
+                    self.assertIs(type(exc), error)
+                else:
+                    self.assertIsNone(error)
+                self.assertFalse(root.parent.exists())
 
     def test_failed_stage_removes_incomplete_sources(self) -> None:
         with patch.object(
             build, "stage_workspace", side_effect=build.StageError("missing")
         ) as stage:
-            with self.assertRaisesRegex(build.StageError, "missing"):
-                with build.temporary_workspace():
-                    self.fail("An incomplete stage should never reach the compiler")
+            with (
+                self.assertRaisesRegex(build.StageError, "missing"),
+                build.temporary_workspace(),
+            ):
+                self.fail("An incomplete stage should never reach the compiler")
             self.assertFalse(stage.call_args.args[0].parent.exists())
 
 
@@ -74,6 +74,23 @@ class Layout(unittest.TestCase):
             {str(f.relative_to(self.dst)) for f in self.dst.rglob("*") if f.is_file()},
             {"tests.blood", "kernel.blood", "package.blood", "shim/codec.m"},
         )
+
+    def test_disposable_sources_do_not_inherit_stale_dates(self) -> None:
+        source = self.source("models/kernel.blood")
+        source.chmod(0o444)
+        os.utime(source, (946684800, 946684800))
+        shim = self.source("shim/codec.m")
+        shim.chmod(0o755)
+        build._stage_package(self.src, self.dst, True, flat=True)
+        copy = self.dst / source.name
+        self.assertEqual(copy.read_bytes(), source.read_bytes())
+        self.assertNotEqual(source.stat().st_mtime_ns, copy.stat().st_mtime_ns)
+        self.assertNotEqual(source.stat().st_ino, copy.stat().st_ino)
+        self.assertEqual(
+            (self.dst / "shim/codec.m").stat().st_mode, shim.stat().st_mode
+        )
+        copy.write_bytes(b"overlay")
+        self.assertEqual(source.read_text(), "namespace test\n")
 
     def test_sibling_packages_retain_directories(self) -> None:
         self.source("sub/test.blood")

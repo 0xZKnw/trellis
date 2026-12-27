@@ -1,5 +1,13 @@
 # Trellis Desktop — parité fonctionnelle sur Mac
 
+## Version 3.1.3, build 150
+
+Le [bilan M5](research/2026-12-27/resultats-m5.md) détaille les comparaisons
+de génération, de cache et de scores avec la version 3.1.2. La [qualification
+des paquets 3.1.3](research/2026-12-27/desktop-engine-313.md) vérifie séparément
+le moteur signé, les deux images et la mise à jour. Les scores contrôlés
+portent sur quatre modèles et des préfixes déterminés.
+
 ## Version 3.1.0, build 147
 
 Le [guide de migration](MIGRATION.md) décrit la mise à jour depuis la 3.0.9

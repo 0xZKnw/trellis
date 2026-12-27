@@ -8,6 +8,29 @@ start in the repository root after [building Trellis](BUILD_AND_LICENSES.md).
 Set `MODEL_DIR` to an absolute path containing the weights and tokenizer.
 Use a checkpoint that matches one of the export formats listed below.
 
+## Standalone Blood engine
+
+On Apple silicon with macOS 15 or later, download the
+[3.1.3 archive](https://github.com/0xZKnw/trellis/releases/download/blood-engine-v3.1.3/Trellis-Blood-Engine-v3.1.3-arm64.tar.gz)
+and [checksum](https://github.com/0xZKnw/trellis/releases/download/blood-engine-v3.1.3/Trellis-Blood-Engine-v3.1.3-arm64.tar.gz.sha256)
+into a fresh directory. From that directory, check each result before continuing.
+
+```sh
+shasum -a 256 -c Trellis-Blood-Engine-v3.1.3-arm64.tar.gz.sha256
+tar -xzf Trellis-Blood-Engine-v3.1.3-arm64.tar.gz
+cd Trellis-Blood-Engine-v3.1.3-arm64
+shasum -a 256 -c SHA256SUMS
+./bin/lfm3_blood runtime-info
+./bin/trellis list --json
+```
+
+Keep `bin` and `Resources` together. The engine uses its sibling
+`trellis-server` for `serve`, `trellis` for Hub and MCP commands, and
+the bundled calibration corpus for conversion. Use `./bin/lfm3_blood`
+where the source examples use `build/bin/lfm3_blood`. Weights and draft
+models are separate. The binaries are signed ad hoc and have no Apple
+notarization. macOS may block them. See the [release notes](releases/engine/release-blood-engine-v3.1.3.md).
+
 ## Run the signed bundle from a terminal
 
 Use the installed app or [build a local copy](../desktop/README.md#build).
@@ -98,12 +121,15 @@ in addition to the model. The bridge checks the Metal working set before
 processing a prompt and before each extension. A smaller device can load
 at the full limit and will reject inputs that exceed its actual budget.
 
-For speculative decoding on Muse, pair that export with the
+Muse speculative decoding requires Metal TensorOps. Pair that export with the
 [matching 3.0 bpw assistant](https://huggingface.co/Honkware/Muse-Glimmer-1.5-30B-assistant-exl3-3.0bpw/tree/0bf84e090e902fe40e99c3c269f50bad18e38456).
 New desktop profiles request the maximum context and greedy sampling. Saved
 overrides take precedence. DFlash2 uses widths 1–15, with 15 as the default.
-Set temperature to 0 or top-k to 1, repetition penalty to 1 and presence
-penalty to 0. Images, constrained JSON and logit bias skip the draft.
+The bridge supports sampled text when `ready.dflash_sampling_supported`
+is true. Try `--draft-width 7` for sampling. The target draws each token
+using the request's settings and keeps matching draft tokens. Check
+`stats.dflash_proposed_tokens` and `stats.dflash_accepted_tokens` for a
+specific turn. Images, constrained JSON and logit bias skip the draft.
 
 Set `MODEL_DIR` to the Muse target and `DRAFT_DIR` to the separate assistant.
 With a matching assistant already installed, the first command verifies the
@@ -128,7 +154,7 @@ and answer share this budget. Request a smaller allocation with
 | Model | Maximum requested context | Attention above 2,048 tokens | Multimodal / Tools / JSON |
 | --- | ---: | --- | --- |
 | LFM3 1.7B (5/8 bpw) | 262,144 | hybrid | DFlash2 (1–15 proposals), `tool_calls`, `json_schema`, stdio MCP (`set_mcp`) |
-| Mistral 5 Nano (`turboderp` / `WynnD QAD`) | 327,680 | DSA + prefix cache | Experimental MTP (SC heads, depth 1–2, sampling by opt-in), `reasoning_effort`, `tool_calls`, `json_schema`, stdio MCP (`set_mcp`), native Metal EXL3 Pixtral vision (`engine/src/models/nano/nano_vision.blood`, 30 layers streamed, 0 audio tensors in local exports) |
+| Mistral 5 Nano (`turboderp` / `WynnD QAD`) | 327,680 | DSA + prefix cache | Experimental MTP (SC heads, depth 1–2, greedy or sampled), `reasoning_effort`, `tool_calls`, `json_schema`, stdio MCP (`set_mcp`), native Metal EXL3 Pixtral vision (`engine/src/models/nano/nano_vision.blood`, 30 layers streamed, 0 audio tensors in local exports) |
 | Qwen4 and Cyber-Frost 35B | 262,144 | QSA (40/40 resident on 24 GiB Macs via 18 GiB auto budget) | opt-in MTP (`--mtp`, `set_mtp`), `reasoning_effort`, `tool_calls`, `json_schema`, stdio MCP (`set_mcp`), native BF16 Metal vision + interleaved M-RoPE (`engine/src/models/qwen4/q4_vision.blood`) |
 | Muse-Glimmer 1.5 30B | 1,048,576 | 2,048-token sliding window, incremental global FP16 KV every 4th layer | `reasoning_effort`, prefix reuse, `Mul1Mpp`, `tool_calls`, stdio MCP (`set_mcp`), native Metal EXL3 vision (`engine/src/models/muse/muse_vision.blood`, 50 layers streamed) |
 | LFM2.5-Embedding-350M | — | BF16 checkpoint, FP16 CLS projections, BF16 mean pooling, Metal 4 MPP `matmul2d` `32×64` | Native embeddings (`/v1/embeddings` float & base64, `/api/embed`, `/api/embeddings`) |
@@ -165,7 +191,10 @@ share a single process-local cache. Check `stats.cached_prompt_tokens` and
 Qwen4 reuses the full committed prefix when the new prompt extends it.
 Previously embedded images must keep their exact data URLs, positions
 and geometry. Replacing an image invalidates that prefix. Nano and Muse
-disable cross-turn reuse on image requests.
+disable cross-turn reuse on image requests. With a context capacity above
+2,048, Nano can reuse a matching 128-token block boundary even for short
+text prompts. It always evaluates at least one fresh token. Nano MTP
+rebuilds the prompt state for each eligible turn.
 
 `lfm3_blood image-info MODEL_DIR` inspects a local `Qwen-Image-2.1-Turbo-EXL3-4bit`
 checkpoint and checks auxiliary weight availability (`text_encoder`, `vae`,
@@ -208,7 +237,12 @@ entry is reused after digest and cosine checks. Preparation failures fall
 back to the full head. Set `TB_QWEN4_MTP_COMPACT=0` to skip this cache.
 The legacy `MLXL3_QWEN4_MTP_COMPACT` is read when the native setting is
 absent. Both accept only `0` or `1`. The target always verifies with the full
-vocabulary. With sampling enabled, the target draws each token
+vocabulary. With sampling enabled, the requested depth is a ceiling.
+After four blocks, EVICT limits the draft head to one proposal while
+fewer than three quarters of this turn's proposals have been accepted.
+It restores the requested depth when acceptance recovers. Prompt lookup
+can still use the full depth. Setting `TB_QWEN4_MTP_EVICT=0` disables both
+the adaptive limit and confidence truncation. The target draws each token
 from the distribution for its committed prefix. A mismatching proposal ends
 the block and the target's draw supplies the correction. Image requests,
 constrained JSON and logit bias use ordinary decoding. Inspect
@@ -216,21 +250,23 @@ constrained JSON and logit bias use ordinary decoding. Inspect
 
 Nano SC checkpoints with a bundled head expose experimental MTP in the
 bridge. It is off by default. Start with `--mtp --mtp-depth 1` or send
-`{"type":"set_mtp","enabled":true,"depth":2}`. Use `temperature: 0`,
-`repetition_penalty: 1`, zero presence and frequency penalties and at
-least three output tokens. The draft uses dense attention up to 2,048
+`{"type":"set_mtp","enabled":true,"depth":2}`. Allow at least three
+output tokens. The draft uses dense attention up to 2,048
 positions. The target can keep generating past that boundary using ordinary
-decoding. Nano MTP rebuilds its prompt state each turn and skips speculation
-for images, logit bias, constrained JSON, tools or active reasoning. Set
+decoding. Nano skips speculation for images, logit bias, constrained JSON,
+tools or active reasoning. Set
 `"mtp":false` on a request to disable it for that turn.
 
-To try sampled Nano MTP, start the bridge with both
-`MLXL3_NEMO_MTP_COUPLED=1` and `--mtp`, then use a positive temperature.
-The draft proposes greedy candidates. The target samples once per output
-token and keeps only matching proposals. Check `stats.mtp_sampling` and
-`stats.mtp_proposed` to confirm that the path ran. The environment flag
-alone does not enable MTP. This mode is experimental and can be slower
-than ordinary sampling.
+With MTP enabled, a bridge that reports `ready.mtp_sampling_supported`
+can verify sampled text. The draft proposes greedy candidates. The target
+samples once per output token and keeps only matching proposals. Check
+`stats.mtp_sampling` and `stats.mtp_proposed` to confirm that this path ran.
+Set `MLXL3_NEMO_MTP_COUPLED=0` before launch to restrict Nano MTP to greedy
+requests. The environment flag alone does not enable MTP.
+
+After four or more verification blocks, Nano switches to ordinary decoding
+for the rest of the turn if fewer than 75% of the draft slots contributed
+a token. Short or unpredictable replies can still be slower.
 
 For a CPU reference check with the original Unlimited-SVG EXL3 8 bpw
 weights, set `TB_SVG_CHECKPOINT` to the checkpoint directory when running

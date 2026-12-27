@@ -2,6 +2,7 @@
 
 Examples: --arms all --pairs 2 --case fr --case weather
           --arms blood-dflash --case doc127 --tokens 128
+          --arms blood --temperature 0.7 --draft-width 7 --case cancel --cancel-prefill
 Provide --model, --draft for speculation, --output and --blood/--blood-rev
 or --rust/--rust-rev for each selected engine. The GPU lock covers every arm.
 """
@@ -119,7 +120,7 @@ def command(
         argv.extend(("--registry", str(registry)))
     argv.extend(("bridge", str(model), "--context-length", str(CONTEXT)))
     if arm.width and not arm.rust:
-        argv.extend(("--dflash2", str(draft), "--draft-width", "15"))
+        argv.extend(("--dflash2", str(draft), "--draft-width", str(arm.width)))
     return argv, env
 
 
@@ -130,14 +131,19 @@ def request(
     step: int,
     tokens: int,
     history: list[Row],
+    *,
+    temperature: float = 0.0,
+    presence: float = 0.0,
+    cancel_prefill: bool = False,
 ) -> Row:
-    prompt = PROMPTS[case][step]
+    prefill = cancel_prefill and case == "cancel" and step == 0
+    prompt = PROMPTS["doc127"][0] if prefill else PROMPTS[case][step]
     cap = 64 if case.startswith("hello-") else tokens
     body = stock.request(
         prompt,
         bool(arm.width),
         max_tokens=cap,
-        temperature=0,
+        temperature=temperature,
         top_k=40,
         repetition_penalty=1.0,
         seed=42,
@@ -147,12 +153,17 @@ def request(
         messages=[*history, {"role": "user", "content": prompt}],
         conversation_id=f"muse-{case}",
         reuse_prompt_cache=case in ("fr", "cancel"),
+        presence_penalty=presence,
         reasoning_effort="xhigh" if case == "hello-xhigh" else "low",
     )
+    if prefill:
+        body["prefill_progress"] = True
     if arm.rust and arm.width:
         body.update(dflash_draft_path=str(draft), dflash_mode=15)
     else:
         body.pop("dflash_mode")
+        if arm.width:
+            body["draft_width"] = arm.width
     if case == "weather":
         body["client_tools" if arm.rust else "tools"] = [WEATHER]
     return body
@@ -221,6 +232,8 @@ def measure(
     chunks: list[str] = []
     hidden = unknown = 0
     interrupt = case == "cancel" and step == 0
+    during_prefill = interrupt and body.get("prefill_progress") is True
+    cancel_position = None
     start = time.monotonic()
     deadline = start + timeout
     client.send_json(body, deadline)
@@ -234,6 +247,21 @@ def measure(
             raise qb.EngineError("generation")
         if kind in ("complete", "cancelled"):
             break
+        if during_prefill and sent is None:
+            if kind == "generation_status" and event.get("phase") == "prefill":
+                done, total = event.get("completed"), event.get("total")
+                if (
+                    type(done) is not int
+                    or type(total) is not int
+                    or not 0 < done < total <= CONTEXT
+                ):
+                    raise qb.ProtocolError("invalid prefill status")
+                cancel_position = done
+                sent = time.monotonic()
+                client.proc.send_signal(signal.SIGUSR1)
+            elif kind in ("delta", "thinking_delta"):
+                raise qb.ProtocolError("decode before requested prefill cancellation")
+            continue
         if kind not in ("delta", "thinking_delta") or not event.get("text"):
             continue
         if first is None:
@@ -260,6 +288,8 @@ def measure(
         "case": case,
         "step": step + 1,
         "budget": body["max_tokens"],
+        "temperature": body["temperature"],
+        "presence_penalty": body["presence_penalty"],
         "effort": body["reasoning_effort"],
         "cache": body["reuse_prompt_cache"],
         "prompt_sha": bt.digest(
@@ -285,6 +315,7 @@ def measure(
         confirmed = kind == "cancelled" and sent is not None
         row.update(
             status="cancelled" if confirmed else "missed_cancel",
+            cancel_after_prefill=cancel_position,
             cancel_ms=elapsed_ms(sent, now) if confirmed and sent is not None else None,
         )
         return row, ""
@@ -292,6 +323,8 @@ def measure(
         raise qb.ProtocolError("unexpected cancellation")
     stats = event["stats"]
     metrics = bt.metrics(stats, body["max_tokens"])
+    if "draft_width" in body:
+        bt.check_muse_draft(stats, body["draft_width"])
     if metrics["in"] + metrics["out"] > CONTEXT:
         raise qb.ProtocolError("context accounting")
     # Keep only numeric observations, never arbitrary strings from the child.
@@ -375,13 +408,25 @@ def run_arm(cfg: argparse.Namespace, arm: bt.Arm, base: Row, out: TextIO) -> Non
                     "metal_before_mib": before["gpu"]["in_use_mib"],
                     "battery_start": before["power"]["battery_percent"],
                     "dflash_ready": ready.get("dflash_active") is True,
+                    "dflash_sampling_supported": ready.get("dflash_sampling_supported")
+                    is True,
                 },
             )
             cases = (["hello-xhigh"] if cfg.warmup else []) + cfg.case
             for index, case in enumerate(cases):
                 history: list[Row] = []
                 for step in range(len(PROMPTS[case])):
-                    body = request(arm, cfg.draft, case, step, cfg.tokens, history)
+                    body = request(
+                        arm,
+                        cfg.draft,
+                        case,
+                        step,
+                        cfg.tokens,
+                        history,
+                        temperature=cfg.temperature,
+                        presence=cfg.presence_penalty,
+                        cancel_prefill=cfg.cancel_prefill,
+                    )
                     row, answer = measure(client, body, case, step, cfg.timeout)
                     power = probes.power()
                     bt.check_power(power, cfg.power_source)
@@ -419,7 +464,8 @@ def run(cfg: argparse.Namespace, out: TextIO) -> None:
         binary = cfg.rust if rust else cfg.blood
         if binary not in binaries:
             binaries[binary] = qb.sha256_file(binary)
-        arms.append(bt.Arm(label, 15 if label.endswith("-dflash") else 0, binary, rust))
+        width = cfg.draft_width if label.endswith("-dflash") else 0
+        arms.append(bt.Arm(label, width, binary, rust))
     common = {
         "context": CONTEXT,
         "power_source": cfg.power_source,
@@ -477,6 +523,10 @@ def options(argv: list[str] | None = None) -> argparse.Namespace:
         "--arms", choices=("all", "ar", "dflash", "rust", "blood", *ARMS), default="all"
     )
     p.add_argument("--case", choices=CASES, action="append")
+    p.add_argument("--draft-width", type=int, default=15)
+    p.add_argument("--temperature", type=float, default=0.0)
+    p.add_argument("--presence-penalty", type=float, default=0.0)
+    p.add_argument("--cancel-prefill", action="store_true")
     p.add_argument(
         "--warmup",
         action="store_true",
@@ -489,10 +539,24 @@ def options(argv: list[str] | None = None) -> argparse.Namespace:
     cfg.case = cfg.case or list(CASES)
     if len(set(cfg.case)) != len(cfg.case):
         p.error("duplicate case")
+    if not (
+        1 <= cfg.draft_width <= 15
+        and 0 <= cfg.temperature <= 2
+        and -2 <= cfg.presence_penalty <= 2
+    ):
+        p.error("require width 1..15, temperature 0..2 and presence penalty -2..2")
+    if cfg.cancel_prefill and "cancel" not in cfg.case:
+        p.error("--cancel-prefill requires the cancel case")
+    if cfg.draft_width != 15 and cfg.arms != "blood" and cfg.arms != "blood-dflash":
+        p.error("a custom width requires Blood DFlash2")
     if not (1 <= cfg.tokens <= 4096 and 1 <= cfg.pairs and 0 < cfg.timeout <= 3600):
         p.error("require positive pairs, 1..4096 tokens and timeout in (0,3600]")
     for label in variants(cfg.arms):
         name = label.split("-")[0]
+        if name != "blood" and (
+            cfg.temperature or cfg.presence_penalty or cfg.cancel_prefill
+        ):
+            p.error("sampling or prefill cancellation requires Blood")
         if not re.fullmatch(r"[a-fA-F0-9]{7,64}", getattr(cfg, name + "_rev") or ""):
             p.error(f"provide a hexadecimal --{name}-rev")
         binary = getattr(cfg, name)

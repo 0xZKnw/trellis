@@ -2,6 +2,9 @@
 
 [CLI and model guide](../docs/CLI.md) · [Tiny CPU decoder](reference/README.md)
 
+For Apple silicon, the [Blood Engine 3.1.3 archive](../docs/CLI.md#standalone-blood-engine)
+includes the engine, CLI and server. Desktop includes its own copy.
+
 Build from the repository root with `make lfm3`. Run the engine tests with
 `make test-lfm3`. The standalone executable is `build/bin/lfm3_blood`. The
 desktop bundle keeps its own executable under `Contents/MacOS`.

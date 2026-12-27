@@ -51,20 +51,62 @@ def lengths(expr):
 
 # A prefix computed with a different budget or consumed with a different
 # length needs a new model, even if the arithmetic helpers did not change.
-cycle = body("MuseModel.cycle")
+cycle = body("MuseModel.cycle_target")
 for step in (
     "let n = muse_proposal_count(m.active_width, remaining, m.limit - m.pos)",
     "if n == 0 || !m.tensor",
     "m.reserve(m.pos + n + 1)?",
     "ids.push(anchor) for id in proposals { ids.push(id) }",
     "let target = muse_verify_rows(m, a, ids.view_of())?",
-    "let accepted = muse_finish_votes(proposals.view_of(), mut target, remaining)? let retained = target.len()",
+    "let accepted = if draw is .Some(seed)",
+    "let matched = muse_sample_rows(m, a, ids.view_of(), remaining, mut rng, mut target)?",
+    "draw = .Some(rng) matched } else { muse_finish_votes(proposals.view_of(), mut target, remaining)? }",
+    "let retained = target.len()",
     "a.draft.append(e, a.taps, m.pos, retained)?",
     "for i in 0u64..retained { m.history.push(ids[i]) } m.pos += retained",
 ):
     if cycle.count(step) != 1:
         raise ValueError(f"review use of {step}")
     cycle = cycle.split(step)[1]
+
+sample = body("muse_sample_rows")
+limit = re.search(
+    r"let count = if (.+?) \{ (.+?) \} else \{ (.+?) \} for i in 0u64\.\.count \{", sample
+)
+end = re.search(
+    r"tokens.push\(token\) if (.+?) \{ break \} accepted \+= 1 "
+    r'if nb_is_eos\("muse_glimmer", token\) \{ break \} \} accepted$', sample
+)
+if not limit or not end:
+    raise ValueError("review sampled Muse loop")
+for step in (
+    "if penalties { generated.push(ids[i]) }",
+    "let result = m.ranker.read_row(k, i)?",
+    "compact.read_f32(i * MUSE_VOCAB, mut dst)?",
+    "tokens.push(token)",
+):
+    assert sample.count(step) == 1
+def sample_len(value):
+    return value.replace("ids.len()", "rows")
+test, left, right = map(sample_len, limit.groups())
+mismatch = sample_len(end.group(1))
+bridge = (root.parent.parent / "bridge/nano_bridge.blood").read_text()
+eos = re.search(r'if arch == "muse_glimmer" \{ return (token == [0-9]+u32 \|\| token == [0-9]+u32) \}', bridge)
+if not eos:
+    raise ValueError("review Muse EOS")
+eos_check = eos.group(1).replace("u32", "u")
+msl = re.search(
+    r'kernel void muse_scores\([^{}]+\{[\s]*if \(([^)]+)\) return;\s*'
+    r'float raw = logits\[([^\]]+)\];\s*scores\[([^\]]+)\] =', src
+)
+if not msl:
+    raise ValueError("review compact Muse scores")
+skip, load, store = (x.replace("p.", "") for x in msl.groups())
+assert "const MD_LOGIT_STRIDE: u64 = 202112\n" in (root / "muse_draft_weights.blood").read_text()
+assert "const MUSE_VOCAB: u64 = 202048\n" in (root / "muse_model.blood").read_text()
+assert 'md_alloc(dev, mut w, "tmp_out", MD_BLOCK * MD_LOGIT_STRIDE * 4)' in (root / "muse_draft.blood").read_text()
+assert 'md_alloc(dev, mut w, "logits", MD_BLOCK * MD_LOGIT_STRIDE * 4)' in (root / "muse_draft.blood").read_text()
+assert "e.dispatch((MUSE_VOCAB + 255) / 256, count, 1, 256, 1, 1)?" in body("muse_vote_rows")
 
 # A witness for each exact budget is essential. A bound that prevents every
 # full match must not pass merely because it also prevents every overrun.
@@ -133,6 +175,49 @@ int main(void) {{
     __CPROVER_cover(accepted == 14 && count == 15 && retained == 15);
     __CPROVER_cover(count == 15 && accepted == count && retained == 16);
     __CPROVER_cover(limit == 1048576 && pos + retained == limit && retained == 2);
+#endif
+    // One sampled cycle. The chosen IDs are symbolic: the proof does not
+// model floating-point probabilities, the ranker or the RNG.
+    uint64_t rows = votes;
+    uint64_t decisions = ({test}) ? ({left}) : ({right});
+    assert(decisions == (remaining == count ? count : rows));
+    uint32_t ids[16];
+    __CPROVER_havoc_object(ids);
+    uint64_t kept = 0, matched = 0;
+    _Bool eos_seen = 0;
+    for (uint64_t i = 0; i < decisions; ++i) {{
+        assert(i < rows && i == matched);
+        if (i) assert(ids[i] == target[i-1]);
+        uint32_t token = target[i];
+        kept++;
+        if ({mismatch}) break;
+        matched++;
+        if ({eos_check}) {{ eos_seen = 1; break; }}
+    }}
+    assert(kept && kept <= rows && kept <= remaining && pos + kept <= limit);
+    assert(matched <= count && (kept == matched || kept == matched + 1));
+    if (matched < kept && kept < rows) assert(target[kept-1] != ids[kept]);
+    if (matched == kept) assert(kept == remaining || eos_seen);
+    if (i < matched) assert(ids[i+1] == target[i]);
+    if (i + (__uint128_t)1 < kept) assert(ids[i+1] == target[i]);
+    uint32_t x = nondet_u64(), y = nondet_u64();
+    __CPROVER_assume(x < 790u * 256u && y < rows);
+    assert(({skip}) == (x >= 202048u));
+    if (!({skip})) {{
+        uint32_t src = {load}, dst = {store};
+        assert(src == y * 202112u + x && dst == y * 202048u + x);
+        assert(src < rows * 202112u && dst < rows * 202048u);
+        assert(4 * (src + 1) <= 16 * 202112 * 4);
+        assert(4 * (dst + 1) <= 16 * 202112 * 4);
+    }}
+#ifdef WITNESS
+    __CPROVER_cover(matched == 0 && kept == 1 && count == 15);
+    __CPROVER_cover(kept == 16 && matched == 15);
+    __CPROVER_cover(kept == 15 && matched == 15 && remaining == 15 && !eos_seen);
+    __CPROVER_cover(kept == 1 && matched == 1 && eos_seen && remaining > 1);
+    __CPROVER_cover(kept == 15 && matched == 15 && eos_seen && remaining > 15);
+    __CPROVER_cover(x == 202047u && y == 15u);
+    __CPROVER_cover(x == 202239u && y == 15u);
 #endif
 }}
 """)

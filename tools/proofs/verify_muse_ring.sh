@@ -56,10 +56,10 @@ int main(void) {
     __CPROVER_assume(rd < first + count && (!sliding || rd + MUSE_SLIDING_WINDOW > first));
     check(limit, first, count, sliding, wr, rd);
 #ifdef COVER
-    __CPROVER_cover(first == 2047 && sliding && count == 64 && rd == 0 && wr == 2110);
+    __CPROVER_cover(first == 2047 && sliding && count == MUSE_BATCH && rd == 0 && wr == MUSE_RING_ROWS - 1);
     __CPROVER_cover(first + count == 32768 && !sliding && wr == rd);
-    __CPROVER_cover(first + count == 32768 && sliding && wr == 32767 && rd == 30657);
-    __CPROVER_cover(first + count == 1048576 && sliding && wr == 1048575 && rd == 1046465);
+    __CPROVER_cover(first + count == 32768 && sliding && wr == 32767 && rd == 32768 - MUSE_RING_ROWS);
+    __CPROVER_cover(first + count == 1048576 && sliding && wr == 1048575 && rd == 1048576 - MUSE_RING_ROWS);
     __CPROVER_cover(first + count == 1048576 && !sliding && wr == 1048575 && rd == 0);
 #endif
 }

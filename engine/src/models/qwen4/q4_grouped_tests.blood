@@ -1,0 +1,118 @@
+namespace lfm3
+
+// Use the original TensorOps pipeline, not the SIMT path, as the oracle:
+// SIMT has a different reduction tree. Exercise both production projections
+// with empty experts, a permuted slot map, and multiple 16-row chunks.
+priv fn q4_test_grouped_shape(dev: metal.Device, q: metal.Queue, g: Grouped,
+    stock: GroupedMpp, opt: GroupedMpp, rows: u64, cols: u64, reps: u64)
+    needs { metal.MetalSys } fails { metal.Error } {
+    let offsets = 2 * (rows + cols)
+    let stride = offsets + rows * cols / 4
+    let records = dev.new_buffer(3 * stride)?
+    defer records.close()
+    let seed = 937u32
+    let packed = Vec.with_capacity<u16>(3 * stride / 2)
+    for _ in 0u64..3u64 {
+        for _ in 0u64..(rows + cols) { packed.push(0x3c00u16) }
+        for _ in 0u64..(rows * cols / 8) {
+            seed = seed.wrapping_mul(1664525u32).wrapping_add(1013904223u32)
+            packed.push((seed >> 16).to_u16())
+        }
+    }
+    records.write_u16(0, packed.view_of())?
+    let map = dev.new_buffer(256 * 4)?
+    defer map.close()
+    let slots = std.bytes.Bytes.with_capacity(256 * 4)
+    for i in 0u64..256u64 {
+        slots.push_u32_le(if i == 255 { 0u32 } else if i == 78 { 1u32 } else { 2u32 })
+    }
+    map.write(0, slots.view_of())?
+    let ids = dev.new_buffer(1024 * 4)?
+    defer ids.close()
+    let routes = std.bytes.Bytes.with_capacity(1024 * 4)
+    for i in 0u64..1024u64 {
+        routes.push_u32_le(if i % 3 == 0 { 255u32 } else if i % 3 == 1 { 78u32 } else { 1u32 })
+    }
+    ids.write(0, routes.view_of())?
+    let x = dev.new_buffer(rows * 1024 * 4)?
+    defer x.close()
+    let values = Vec.with_capacity<f32>(rows * 1024)
+    for _ in 0u64..(rows * 1024) {
+        seed = seed.wrapping_mul(1664525u32).wrapping_add(1013904223u32)
+        values.push(seed.to_f32() / 4294967296.0f32 - 0.5f32)
+    }
+    x.write_f32(0, values.view_of())?
+    let n = 1025 * cols
+    let y = dev.new_buffer(n * 4)?
+    defer y.close()
+    let expected = Vec.filled<f32>(n, 0.0f32)
+    let actual = Vec.filled<f32>(n, 0.0f32)
+    let raw_stock = Vec.filled<f32>(n, 0.0f32)
+    let raw_opt = Vec.filled<f32>(n, 0.0f32)
+    let guard = Vec.filled<f32>(n, -1.0e20f32)
+    let sizes: [u64; 8] = [1, 3, 5, 45, 48, 49, 99, 1024]
+    for count in sizes {
+        for arm in 0u64..2u64 {
+            y.write_f32(0, guard[0..(count + 1) * cols])?
+            g.tmp_out.write_f32(0, guard[0..count * cols])?
+            let cb = q.new_command_buffer()?
+            defer cb.close()
+            let enc = cb.compute_encoder()?
+            defer enc.close()
+            g.prepare_records_batch_lists(enc, count, ids)?
+            let mpp = if arm == 0 { stock } else { opt }
+            g.project_records_batch_mpp_prepared(mpp, enc, rows, cols, count,
+                records, stride, 0, rows * 2, offsets, map, ids, x, y, reps)?
+            enc.end()?
+            cb.commit()?
+            cb.wait()?
+            if arm == 0 {
+                let dst = expected.slice_mut(0, (count + 1) * cols)
+                y.read_f32(0, mut dst)?
+                let raw = raw_stock.slice_mut(0, count * cols)
+                g.tmp_out.read_f32(0, mut raw)?
+            } else {
+                let dst = actual.slice_mut(0, (count + 1) * cols)
+                y.read_f32(0, mut dst)?
+                let raw = raw_opt.slice_mut(0, count * cols)
+                g.tmp_out.read_f32(0, mut raw)?
+            }
+        }
+        let nonzero = false
+        for i in 0u64..(count * cols) {
+            assert raw_stock[i].is_finite() && raw_stock[i] != guard[i]
+            assert raw_opt[i].to_bits() == raw_stock[i].to_bits()
+            assert expected[i].is_finite() && expected[i] != guard[i]
+            assert actual[i].to_bits() == expected[i].to_bits()
+            if actual[i] != 0.0f32 { nonzero = true }
+        }
+        assert nonzero
+        for i in (count * cols)..((count + 1) * cols) {
+            assert expected[i] == guard[i] && actual[i] == guard[i]
+        }
+    }
+}
+
+test "Qwen grouped TensorOps matches the original pipeline across expert tails" {
+    provide { std.sys.Host, metal.MetalSys } {
+        if std.sys.Env.var("TB_QWEN4_GROUPED") != .Some("1") { return }
+        let dev = metal.Device.system_default()?
+        defer dev.close()
+        let q = dev.new_queue()?
+        defer q.close()
+        let g = Grouped.new_qwen(dev, false)?
+        defer g.close()
+        let .Some(stock) = GroupedMpp.new(dev) else {
+            fail metal.Error { message: "missing stock TensorOps" }
+        }
+        defer stock.close()
+        let .Some(opt) = GroupedMpp.new_qwen_opt(dev, true) else {
+            fail metal.Error { message: "missing optimized TensorOps" }
+        }
+        defer opt.close()
+        assert opt.has_opt && !stock.has_opt
+        q4_test_grouped_shape(dev, q, g, stock, opt, 128, 128, 1)?
+        q4_test_grouped_shape(dev, q, g, stock, opt, 2048, 512, 8)?
+        q4_test_grouped_shape(dev, q, g, stock, opt, 512, 2048, 1)?
+    }
+}

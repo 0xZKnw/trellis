@@ -3,6 +3,7 @@ import math
 import sys
 import tempfile
 import unittest
+from argparse import Namespace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -39,6 +40,91 @@ def measured(which, i, ms):
 
 
 class Benchmark(unittest.TestCase):
+    def test_muse_draft_launch_and_request(self):
+        cfg = Namespace(
+            family="muse_glimmer",
+            model=Path("Muse"),
+            draft=Path("assistant"),
+            context_length=2048,
+        )
+        case = bt.Case.parse("text:32:16:0")
+        for width in (0, 1, 15):
+            arm = bt.Arm("blood", width, Path("engine"))
+            with tempfile.TemporaryDirectory() as work:
+                cmd, _ = bt.launch(cfg, arm, Path(work))
+            self.assertNotIn("--mtp", cmd)
+            body = bt.request(case, arm, cfg.family, 42, "m")
+            self.assertEqual(body["dflash2"], bool(width))
+            self.assertFalse(body["mtp"])
+            self.assertNotIn("lfm3_dflash_width", body)
+            if width:
+                self.assertEqual(
+                    cmd[-4:], ["--dflash2", "assistant", "--draft-width", str(width)]
+                )
+                self.assertEqual(body["dflash_mode"], width)
+                self.assertEqual(body["draft_width"], width)
+            else:
+                self.assertNotIn("--dflash2", cmd)
+                self.assertNotIn("draft_width", body)
+        sampled = bt.request(bt.Case("text", 32, 16, 0.6), arm, cfg.family, 42, "m")
+        self.assertTrue(sampled["dflash2"])
+        self.assertFalse(sampled["mtp"])
+        self.assertEqual(sampled["temperature"], 0.6)
+        self.assertEqual(sampled["top_k"], 40)
+        self.assertEqual(sampled["seed"], 42)
+        self.assertEqual(sampled["draft_width"], 15)
+        for family in ("qwen4_moe", "nemochonk"):
+            body = bt.request(case, bt.Arm("mtp", 1, Path("engine")), family, 42, "m")
+            self.assertTrue(body["mtp"])
+            self.assertFalse(body["dflash2"])
+        for bad in (
+            bt.Arm("bad", 16, Path("engine")),
+            bt.Arm("rust", 1, Path("r"), True),
+        ):
+            with tempfile.TemporaryDirectory() as work, self.assertRaises(ValueError):
+                bt.launch(cfg, bad, Path(work))
+        cfg.draft = None
+        with tempfile.TemporaryDirectory() as work, self.assertRaises(ValueError):
+            bt.launch(cfg, arm, Path(work))
+
+    def test_muse_rejects_mislabeled_runs(self):
+        stats = {
+            "dflash_mode": 15,
+            "dflash_active": True,
+            "dflash_blocks": 3,
+            "dflash_proposed": 27,
+            "dflash_accepted": 4,
+            "generated_tokens": 8,
+        }
+        bt.check_muse_draft(stats, 15)
+        for bad in (
+            {"dflash_mode": 3},
+            {"dflash_active": False},
+            {"dflash_blocks": True},
+            {"dflash_blocks": 0},
+            {"dflash_proposed": 46},
+            {"dflash_blocks": 9},
+            {"dflash_proposed": 2},
+            {"dflash_accepted": 28},
+            {"dflash_accepted": -1},
+            {"dflash_proposed": None},
+            {"mtp_active": True},
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                bt.check_muse_draft({**stats, **bad}, 15)
+        for key in stats:
+            with self.assertRaises(ValueError):
+                bt.check_muse_draft({k: v for k, v in stats.items() if k != key}, 15)
+        early = {
+            **stats,
+            "dflash_blocks": 0,
+            "dflash_proposed": 0,
+            "dflash_accepted": 0,
+        }
+        bt.check_muse_draft({**early, "generated_tokens": 1}, 15)
+        with self.assertRaises(ValueError):
+            bt.check_muse_draft(early, 15)
+
     def test_require_stable_power_across_arms_and_pairs(self):
         state = {"source": "Battery", "lowpowermode": 0}
         bt.check_power(state, "Battery")
@@ -98,7 +184,7 @@ class Benchmark(unittest.TestCase):
         self.assertEqual(
             (vals["evaluated"], vals["ttft_ms"], vals["accepted"]), (54, 250, 4)
         )
-        for bad in [
+        invalid: list[dict[str, float]] = [
             {"generated_tokens": 1.5},
             {"prompt_tokens": True},
             {"mtp_blocks": 10},
@@ -108,7 +194,8 @@ class Benchmark(unittest.TestCase):
             {"decode_tps": math.inf},
             {"mtp_proposed_tokens": 0},
             {"mtp_accepted_tokens": 7},
-        ]:
+        ]
+        for bad in invalid:
             with self.assertRaises(ValueError):
                 bt.metrics({**s, **bad}, 8)
 

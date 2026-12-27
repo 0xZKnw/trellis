@@ -1,14 +1,26 @@
 /// Muse-Glimmer 1.5 30B. FP16 KV (2048-token window on the 39 sliding
 /// layers, incremental growth on 13 global layers) with online softmax up to 1 Mi,
-/// cross-turn prefix reuse and batched prefill (MUSE_BATCH=64).
+/// cross-turn prefix reuse and batched TensorOps prefill.
 namespace lfm3
 
-const MUSE_BATCH: u64 = 64
+const MUSE_BATCH: u64 = 128
+const MUSE_BASE_ROWS: u64 = 64
 const MUSE_SLIDING_WINDOW: u64 = 2048
 // The entire chunk is written before any query reads the prefix. Keep
 // window - 1 previous rows and the entire incoming chunk in separate slots.
 const MUSE_RING_ROWS: u64 = MUSE_SLIDING_WINDOW - 1 + MUSE_BATCH
 const MUSE_LIMIT: u64 = 1_048_576
+// Scratch lifetimes are delimited by the barriers in normalize, linear
+// and block. The embedding is consumed before pre-norm. Once Q/K/V and
+// the attention gate are projected, attention can overwrite norm. Both
+// the attention projection and MLP down write after the gate's last read.
+// Keep exactly one owning allocation for each physical buffer.
+const MUSE_EMBED_ROWS: str = "norm"
+const MUSE_QUERY: str = "mlp.gate"
+const MUSE_ATTN_GATE: str = "mlp.up"
+const MUSE_ATTN_ROWS: str = "norm"
+const MUSE_PROJECTED: str = "mlp.up"
+
 const MUSE_VOCAB: u64 = 202048
 const MUSE_ROOT: str = "model.language_model"
 
@@ -143,6 +155,7 @@ struct MuseModel {
     ordered: bool,
     assist: Option<MuseAssist> = .None,
     active_width: u64 = 0,
+    exact_verify: bool = false,
     blocks: u64 = 0,
     proposed: u64 = 0,
     accepted: u64 = 0,
@@ -207,20 +220,15 @@ fn MuseModel.load(dev: metal.Device, dir: str, limit: u64) -> MuseModel needs { 
     errdefer { if move mpp is .Some(mp) { mp.close() } }
     let selector = sampling_metal.Greedy.new(dev, MUSE_VOCAB)?
     errdefer selector.close()
-    let ranker = sampling_metal.TopK.new(dev, MUSE_VOCAB)?
+    let ranker = sampling_metal.TopK.new_rows(dev, MUSE_VOCAB, MD_BLOCK)?
     errdefer ranker.close()
     let b = MoeBank.open(dev, dir)?
     errdefer b.close()
     let embed = b.shards.locate("$MUSE_ROOT.embed_tokens.weight", "BF16", [MUSE_VOCAB, 6656])?
-    b.alloc("embedding", 6656 * 2 * MUSE_BATCH)?
     b.alloc("state", 6656 * 4 * MUSE_BATCH)?
     b.alloc("norm", 6656 * 4 * MUSE_BATCH)?
-    b.alloc("out", 6656 * 4 * MUSE_BATCH)?
-    b.alloc("q", 4096 * 4 * MUSE_BATCH)?
     b.alloc("k", 256 * 4 * MUSE_BATCH)?
     b.alloc("v", 256 * 4 * MUSE_BATCH)?
-    b.alloc("gate", 4096 * 4 * MUSE_BATCH)?
-    b.alloc("attention", 4096 * 4 * MUSE_BATCH)?
     b.alloc("mlp.gate", 19968 * 4 * MUSE_BATCH)?
     b.alloc("mlp.up", 19968 * 4 * MUSE_BATCH)?
     b.alloc("logits", 202112 * 4)?
@@ -325,6 +333,17 @@ fn MuseModel.linear(m: MuseModel, enc: metal.Encoder, key: str, x: str, y: str, 
     let dst = m.bank.get(y)?
     if count == 1 && mat.rate2 % 2 == 0 && mat.rows <= 12288 {
         m.bank.project(enc, key, src, dst)?
+    } else if count > 1 && m.exact_verify && m.assist is .Some(a) {
+        let w = m.bank.get("$key.trellis")?
+        let su = m.bank.get("$key.suh")?
+        let sv = m.bank.get("$key.svh")?
+        let tin = m.bank.get("wide_input")?
+        let tout = m.bank.get("wide_output")?
+        if mat.rate2 % 2 == 0 && mat.rows <= 12288 {
+            a.batch.project_batch(enc, mat, w, su, sv, src, dst, tin, tout, count)?
+        } else {
+            m.fractional.project_mul1_verify(enc, mat, w, su, sv, src, dst, tin, tout, count)?
+        }
     } else if count > 1 && m.tensor && m.qmm is .Some(q) {
         q.project_batch_ordered(enc, mat, m.bank.get("$key.trellis")?, m.bank.get("$key.suh")?, m.bank.get("$key.svh")?, src, dst, m.bank.get("wide_input")?, m.bank.get("wide_output")?, count, m.ordered)?
     } else if count > 1 && mat.book == 2u32 && (mat.rate2 == 6u64 || mat.rate2 == 8u64 || mat.rate2 == 10u64) && m.mpp is .Some(mp) {
@@ -338,7 +357,7 @@ fn MuseModel.linear(m: MuseModel, enc: metal.Encoder, key: str, x: str, y: str, 
 fn MuseModel.normalize(m: MuseModel, e: metal.Encoder, w: str, mode: u32, count: u64) needs { metal.MetalSys } fails { metal.Error } {
     e.set_pipeline(m.norm)?
     let last = if mode == 3 { (count - 1) * 6656 * 4 } else { 0u64 }
-    e.set_buffer(0, m.bank.get(if mode == 1 || mode == 3 { "state" } else { "out" })?, last)?
+    e.set_buffer(0, m.bank.get(if mode == 1 || mode == 3 { "state" } else { MUSE_PROJECTED })?, last)?
     e.set_buffer(1, m.bank.get(w)?, 0)?
     e.set_buffer(2, m.bank.get(if mode == 1 || mode == 3 { "norm" } else { "state" })?, 0)?
     e.set_u32s(3, [mode])?
@@ -349,14 +368,14 @@ fn MuseModel.normalize(m: MuseModel, e: metal.Encoder, w: str, mode: u32, count:
 fn MuseModel.block(m: MuseModel, e: metal.Encoder, i: u64, count: u64) needs { metal.MetalSys } fails { metal.Error } {
     let p = "$MUSE_ROOT.layers.$i"
     m.normalize(e, "$p.input_layernorm.weight", 1, count)?
-    m.linear(e, "$p.self_attn.q_proj", "norm", "q", count)?
+    m.linear(e, "$p.self_attn.q_proj", "norm", MUSE_QUERY, count)?
     m.linear(e, "$p.self_attn.k_proj", "norm", "k", count)?
     m.linear(e, "$p.self_attn.v_proj", "norm", "v", count)?
-    m.linear(e, "$p.self_attn.gate_proj", "norm", "gate", count)?
+    m.linear(e, "$p.self_attn.gate_proj", "norm", MUSE_ATTN_GATE, count)?
     let sliding = if i % 4 == 3 { 0u32 } else { 1u32 }
     let kv = m.bank.get("$p.kv")?
     e.set_pipeline(m.qk)?
-    e.set_buffer(0, m.bank.get("q")?, 0)?
+    e.set_buffer(0, m.bank.get(MUSE_QUERY)?, 0)?
     e.set_buffer(1, m.bank.get("k")?, 0)?
     e.set_buffer(2, m.bank.get("v")?, 0)?
     e.set_buffer(3, kv, 0)?
@@ -364,14 +383,14 @@ fn MuseModel.block(m: MuseModel, e: metal.Encoder, i: u64, count: u64) needs { m
     e.dispatch(34, count, 1, 32, 1, 1)?
     e.memory_barrier(.Buffers)?
     e.set_pipeline(m.attn)?
-    e.set_buffer(0, m.bank.get("q")?, 0)?
+    e.set_buffer(0, m.bank.get(MUSE_QUERY)?, 0)?
     e.set_buffer(1, kv, 0)?
-    e.set_buffer(2, m.bank.get("gate")?, 0)?
-    e.set_buffer(3, m.bank.get("attention")?, 0)?
+    e.set_buffer(2, m.bank.get(MUSE_ATTN_GATE)?, 0)?
+    e.set_buffer(3, m.bank.get(MUSE_ATTN_ROWS)?, 0)?
     e.set_u32s(4, [m.pos.to_u32(), sliding])?
     e.dispatch(32, count, 1, 256, 1, 1)?
     e.memory_barrier(.Buffers)?
-    m.linear(e, "$p.self_attn.o_proj", "attention", "out", count)?
+    m.linear(e, "$p.self_attn.o_proj", MUSE_ATTN_ROWS, MUSE_PROJECTED, count)?
     m.normalize(e, "$p.post_attention_layernorm.weight", 2, count)?
     m.normalize(e, "$p.pre_feedforward_layernorm.weight", 1, count)?
     m.linear(e, "$p.mlp.gate_proj", "norm", "mlp.gate", count)?
@@ -381,7 +400,7 @@ fn MuseModel.block(m: MuseModel, e: metal.Encoder, i: u64, count: u64) needs { m
     e.set_buffer(1, m.bank.get("mlp.up")?, 0)?
     e.dispatch(78 * count, 1, 1, 256, 1, 1)?
     e.memory_barrier(.Buffers)?
-    m.linear(e, "$p.mlp.down_proj", "mlp.gate", "out", count)?
+    m.linear(e, "$p.mlp.down_proj", "mlp.gate", MUSE_PROJECTED, count)?
     m.normalize(e, "$p.post_feedforward_layernorm.weight", 2, count)?
     if m.active_width > 0 && i < 50 && i % 12 == 1 && m.assist is .Some(a) {
         muse_capture_layer(a, e, m.bank.get("state")?, i, count)?
@@ -396,7 +415,7 @@ fn muse_embeddings(mut bank: MoeBank, embed: NanoTensorLoc, ids: [u32])
     needs { std.sys.Fs, std.os.Libc, metal.MetalSys } fails { metal.Error } {
     // Read only the requested BF16 rows; the full table would cost 2.69 GB.
     let row = std.bytes.Bytes.new()
-    let table = bank.get("embedding")?
+    let table = bank.get(MUSE_EMBED_ROWS)?
     for i in 0..ids.len() {
         let token = ids[i].to_u64()
         if token >= MUSE_VOCAB { fail metal.Error { message: "Muse token out of range" } }
@@ -416,7 +435,7 @@ fn MuseModel.chunk(mut m: MuseModel, ids: [u32], want: bool) -> Vec<f32> needs {
     defer cb.close()
     let e = cb.compute_encoder()?
     defer e.close()
-    m.normalize(e, "embedding", 0, count)?
+    m.normalize(e, MUSE_EMBED_ROWS, 0, count)?
     for i in 0..52u64 { m.block(e, i, count)? }
     if m.active_width > 0 && m.assist is .Some(a) {
         a.draft.append(e, a.taps, m.pos, count)?
@@ -456,14 +475,25 @@ fn MuseModel.chunk(mut m: MuseModel, ids: [u32], want: bool) -> Vec<f32> needs {
     out
 }
 
+// Coalesce complete 64-row blocks only. Keep the final partial block
+// separate: 1 and 2..16 rows have distinct reduction paths. The original
+// non-TensorOps projections still require batches of at most 64 rows.
+fn muse_prefill_rows(remaining: u64, tensor: bool) -> u64 {
+    if remaining < MUSE_BASE_ROWS { return remaining }
+    if !tensor { return MUSE_BASE_ROWS }
+    if remaining >= MUSE_BATCH { return MUSE_BATCH }
+    remaining - remaining % MUSE_BASE_ROWS
+}
+
 fn MuseModel.prefill(mut m: MuseModel, ids: [u32], want: bool) -> Vec<f32> needs { std.sys.Fs, std.os.Libc, metal.MetalSys } fails { metal.Error } {
     if ids.is_empty() || ids.len() > m.limit - m.pos { fail metal.Error { message: "Invalid Muse prompt length" } }
     let at = 0u64
-    while ids.len() - at > MUSE_BATCH {
-        let _ = m.chunk(ids[at..(at + MUSE_BATCH)], false)?
-        at += MUSE_BATCH
+    loop {
+        let end = at + muse_prefill_rows(ids.len() - at, m.tensor)
+        if end == ids.len() { return m.chunk(ids[at..], want)? }
+        let _ = m.chunk(ids[at..end], false)?
+        at = end
     }
-    m.chunk(ids[at..], want)?
 }
 
 /// Prefill a prompt containing expanded `<|patch|>` tokens, injecting
@@ -490,12 +520,12 @@ fn MuseModel.prefill_vision(
     let at = 0u64
     while at < ids.len() {
         let rem = ids.len() - at
-        let count = if rem > MUSE_BATCH { MUSE_BATCH } else { rem }
+        let count = muse_prefill_rows(rem, false)
         let is_last = at + count == ids.len()
         m.reserve(at + count)?
         let chunk_ids = ids[at..(at + count)]
         let row = std.bytes.Bytes.new()
-        let table = m.bank.get("embedding")?
+        let table = m.bank.get(MUSE_EMBED_ROWS)?
         for i in 0..count {
             let token = chunk_ids[i].to_u64()
             if token >= MUSE_VOCAB { fail metal.Error { message: "Muse token out of range" } }
@@ -506,7 +536,7 @@ fn MuseModel.prefill_vision(
         let e = cb.compute_encoder()?
         let inj_tmp: Option<(metal.Buffer, metal.Buffer)> = .None
         let enc_err: Option<str> = try {
-            m.normalize(e, "embedding", 0, count)?
+            m.normalize(e, MUSE_EMBED_ROWS, 0, count)?
             inj_tmp = mv_inject_chunk(m.bank.dev, e, inject_pipe, img_buf, m.bank.get("state")?, vis_pos, at, count)?
             for i in 0..52u64 { m.block(e, i, count)? }
             if want && is_last {

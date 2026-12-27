@@ -65,3 +65,89 @@ test "Muse TensorOps full logits and active KV on real target" {
         }
     }
 }
+
+// Compare the production prefill against the former 64-row partition. These
+// short prefixes precede both ring wraps, so committed slots are contiguous.
+priv fn muse_batch_assistant(m: MuseModel) -> Vec<u16> needs { metal.MetalSys } fails { metal.Error } {
+    if m.active_width == 0 { return [] }
+    let .Some(a) = m.assist else { fail metal.Error { message: "Expected Muse assistant" } }
+    assert m.pos > 0 && m.pos <= MD_WINDOW
+    let n = 2 * MD_KV_DIM * m.pos
+    let out = Vec.filled<u16>(MD_LAYERS * n, 0u16)
+    for i in 0u64..MD_LAYERS {
+        let dst = out.slice_mut(i * n, (i + 1) * n)
+        a.draft.w.get("layers.$i.kv")?.read_u16(0, mut dst)?
+    }
+    out
+}
+
+priv fn muse_batch_compare_kv(base: [u16], actual: [u16], size: u64) {
+    assert base.len() == size && actual.len() == size && size > 0
+    for i in 0u64..size {
+        assert (base[i] & 0x7c00u16) != 0x7c00u16 && base[i] == actual[i]
+    }
+}
+
+priv fn muse_batch_oracle(mut m: MuseModel, ids: [u32])
+    needs { std.sys.Fs, std.os.Libc, metal.MetalSys } fails { metal.Error, sampling.Error } {
+    let n = ids.len()
+    m.reset()?
+    let at = 0u64
+    while n - at > 64 {
+        let _ = m.chunk(ids[at..at+64], false)?
+        at += 64
+    }
+    let scores = m.chunk(ids[at..], true)?
+    assert m.pos == n && scores.len() == MUSE_VOCAB
+    let anchor = sampling.greedy(scores.view_of())?
+    let votes = if m.active_width > 0 { m.cycle(anchor, 16)? } else { Vec.with_capacity<u32>(0) }
+    let next = m.step(991, true)?
+    let end = m.pos
+    let kv = muse_kv_snapshot(m)?
+    let assistant = muse_batch_assistant(m)?
+    m.reset()?
+    let result = m.prefill(ids, true)?
+    assert m.pos == n && result.len() == MUSE_VOCAB
+    if m.active_width > 0 {
+        let actual = m.cycle(anchor, 16)?
+        assert !votes.is_empty() && actual.len() == votes.len()
+        for i in 0u64..votes.len() { assert votes[i] == actual[i] }
+    }
+    let continuation = m.step(991, true)?
+    assert end == n + votes.len() + 1 && m.pos == end
+    assert next.len() == MUSE_VOCAB && continuation.len() == MUSE_VOCAB
+    for i in 0u64..MUSE_VOCAB {
+        assert scores[i].is_finite() && scores[i].to_bits() == result[i].to_bits()
+        assert next[i].is_finite() && next[i].to_bits() == continuation[i].to_bits()
+    }
+    let other = muse_kv_snapshot(m)?
+    muse_batch_compare_kv(kv.view_of(), other.view_of(), 52 * 512 * end)
+    if m.active_width > 0 {
+        let draft = muse_batch_assistant(m)?
+        muse_batch_compare_kv(assistant.view_of(), draft.view_of(), MD_LAYERS * 2 * MD_KV_DIM * end)
+    }
+}
+
+test "Muse batch preserves logits, live caches and DFlash2 decisions" {
+    provide { std.sys.Host, std.os.Libc, metal.MetalSys } {
+        let .Some(dir) = std.sys.Env.var("TB_MUSE_BATCH_CHECKPOINT") else { return }
+        let dev = metal.Device.system_default()?
+        defer dev.close()
+        let m = MuseModel.load(dev, dir, MUSE_LIMIT)?
+        defer m.close()
+        assert m.tensor
+        let ids = Vec.with_capacity<u32>(523)
+        for i in 0u64..523 { ids.push(((i * 317 + 123) % MUSE_VOCAB).to_u32()) }
+        for n in [128u64, 129u64, 192u64, 193u64, 256u64, 269u64, 523u64] {
+            muse_batch_oracle(mut m, ids[0..n])?
+        }
+        if std.sys.Env.var("TB_MUSE_BATCH_DRAFT") is .Some(draft) {
+            m.attach(draft, 15)?
+            m.active_width = 15
+            for n in [128u64, 192u64, 269u64, 523u64] {
+                muse_batch_oracle(mut m, ids[0..n])?
+            }
+            assert m.blocks == 8 && m.proposed == 120
+        }
+    }
+}

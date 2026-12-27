@@ -121,6 +121,7 @@ priv enum AgentProtoWant { Any, File, Dir }
 
 priv struct AgentProtoSearch {
     query: str,
+    grep: bool = false,
     out: str,
     files: u64,
     scanned: u64,
@@ -1872,34 +1873,28 @@ priv fn agent_read_head(abs: str, max_bytes: u64) -> Option<AgentProtoHead> need
     .Some(agent_checked_head(abs, max_bytes) ?? return .None)
 }
 
-/// Keep only complete lines when the read window was cut; the flag tells that
-/// more content follows.
-priv fn agent_complete_lines(text: str, cut: bool) -> (str, bool) {
-    if !cut { return (text.clone(), false) }
-    let at: Option<u64> = try { .Some(std.text.rfind(text, "\n")?) } catch { NotFound { .. } => .None }
-    if at is .Some(ix) {
-        return (text[0..ix + 1u64].clone(), true)
-    }
-    ("", true)
+// A clipped read ends at the last complete line, possibly at byte 0.
+priv fn agent_complete_end(text: str, cut: bool) -> u64 {
+    if !cut { return text.len() }
+    let bytes: [u8] = text
+    if std.bytes.rfind_byte(bytes, 10u8) is .Some(i) { return i + 1u64 }
+    0u64
 }
 
-/// Clip a line for display on a UTF-8 boundary, adding `…` when shortened.
-priv fn agent_clip(s: str, width: u64) -> str {
-    if s.len() <= width { return s.clone() }
-    let end = s.floor_char_boundary(width)
-    let out = s[0..end].clone()
+// Copy just the visible line, trimming a single CR and keeping the
+// UTF-8 byte budget even when its boundary cuts a multibyte character.
+priv fn agent_excerpt(text: str, first: u64, nl: u64, width: u64) -> str {
+    let end = if nl > first && text.byte(nl - 1u64) == 13u8 { nl - 1u64 } else { nl }
+    if end - first <= width { return text[first..end].clone() }
+    let cut = text.floor_char_boundary(first + width)
+    let out = text[first..cut].clone()
     out.push("…")
     out
 }
 
-priv fn agent_line(raw: str) -> str {
-    if raw.ends_with("\r") { return raw[0..raw.len() - 1u64].clone() }
-    raw.clone()
-}
-
 priv fn agent_format_read(body: str, beyond: bool, offset: u64, limit: u64) -> str fails { AgentReadFailure } {
     let out = ""
-    let len = body.len()
+    let len = agent_complete_end(body, beyond)
     let pos = 0u64
     let line_no = 0u64
     let emitted = 0u64
@@ -1910,9 +1905,7 @@ priv fn agent_format_read(body: str, beyond: bool, offset: u64, limit: u64) -> s
         line_no += 1u64
         if line_no >= offset {
             if !stopped && emitted < limit {
-                let raw_line = body[pos..nl].clone()
-                let clean_line = agent_line(raw_line)
-                let shown = agent_clip(clean_line, AGENT_PROTO_READ_LINE_WIDTH)
+                let shown = agent_excerpt(body, pos, nl, AGENT_PROTO_READ_LINE_WIDTH)
                 let entry = "${line_no}| ${shown}"
                 if emitted > 0u64 && out.len() + entry.len() + 1u64 > AGENT_PROTO_READ_OUT_MAX {
                     stopped = true
@@ -1956,8 +1949,7 @@ priv fn agent_tool_read(root: str, args: Vec<(str, str)>) -> str needs { std.sys
     }
     let p = agent_checked_target(root, rel, .File)?
     let head = agent_checked_head(p.abs, AGENT_PROTO_READ_BYTES_MAX)?
-    let (body, beyond) = agent_complete_lines(head.text, head.cut)
-    agent_format_read(body, beyond, offset, limit)?
+    agent_format_read(head.text, head.cut, offset, limit)?
 }
 
 priv fn agent_tool_list(root: str, args: Vec<(str, str)>) -> str needs { std.sys.Fs } fails { AgentReadFailure, std.sys.IoError } {
@@ -2000,26 +1992,31 @@ priv fn agent_search_file(mut st: AgentProtoSearch, abs: str, rel: str, direct: 
     if st.full || st.files >= AGENT_PROTO_SEARCH_FILES_MAX || st.scanned >= AGENT_PROTO_SEARCH_SCAN_MAX { return }
     st.files += 1u64
     let head = agent_checked_head(abs, AGENT_PROTO_SEARCH_FILE_BYTES)?
-    let (body, _beyond) = agent_complete_lines(head.text, head.cut)
-    st.scanned += body.len()
-    let len = body.len()
+    let len = agent_complete_end(head.text, head.cut)
+    st.scanned += len
+    let matches = if st.grep { AGENT_PROTO_GREP_MATCHES_MAX } else { AGENT_PROTO_SEARCH_MATCHES_MAX }
+    let budget = if st.grep { AGENT_PROTO_GREP_OUT_MAX } else { AGENT_PROTO_SEARCH_OUT_MAX }
+    let width = if st.grep { AGENT_PROTO_GREP_LINE_WIDTH } else { AGENT_PROTO_SEARCH_LINE_WIDTH }
+    // Both tools validate a nonempty pattern without CR or LF. A match
+    // cannot cross a line break. Skip non-matching lines without copying
+    // them, and advance over the entire matched line even on repeated hits.
+    let bytes: [u8] = head.text
     let pos = 0u64
     let line_no = 0u64
     while pos < len {
-        let nl = std.text.find_byte_in(body, pos, len, 10u8)
-        line_no += 1u64
-        let raw_line = body[pos..nl].clone()
-        let clean = agent_line(raw_line)
-        if std.text.contains(clean, st.query) {
-            if st.matches >= AGENT_PROTO_SEARCH_MATCHES_MAX || st.out.len() >= AGENT_PROTO_SEARCH_OUT_MAX {
-                st.full = true
-                return
-            }
-            let entry = "${rel}:${line_no}: ${agent_clip(clean, AGENT_PROTO_SEARCH_LINE_WIDTH)}"
-            if st.matches > 0u64 { st.out.push("\n") }
-            st.out.push(entry)
-            st.matches += 1u64
+        let hit = try { std.text.find_from(head.text, st.query, pos)? } catch { NotFound { .. } => break }
+        if hit >= len { break }
+        if st.matches >= matches || st.out.len() >= budget {
+            st.full = true
+            return
         }
+        let skipped = bytes[pos..hit]
+        line_no += std.bytes.count_byte(skipped, 10u8) + 1u64
+        let first = if std.bytes.rfind_byte(skipped, 10u8) is .Some(i) { pos + i + 1u64 } else { pos }
+        let nl = std.text.find_byte_in(head.text, hit, len, 10u8)
+        if st.matches > 0u64 { st.out.push("\n") }
+        st.out.push("${rel}:${line_no}: ${agent_excerpt(head.text, first, nl, width)}")
+        st.matches += 1u64
         if nl >= len { break }
         pos = nl + 1u64
     }
@@ -2091,45 +2088,7 @@ priv fn agent_tool_search(root: str, args: Vec<(str, str)>) -> str needs { std.s
     st.out
 }
 
-struct AgentGrepState {
-    pattern: str,
-    out: str,
-    files: u64,
-    scanned: u64,
-    matches: u64,
-    full: bool,
-}
-
-priv fn agent_grep_file(mut st: AgentGrepState, abs: str, rel: str, direct: bool) needs { std.sys.Fs } fails { AgentReadFailure, std.sys.IoError } {
-    if st.full || st.files >= AGENT_PROTO_SEARCH_FILES_MAX || st.scanned >= AGENT_PROTO_SEARCH_SCAN_MAX { return }
-    st.files += 1u64
-    let head = agent_checked_head(abs, AGENT_PROTO_SEARCH_FILE_BYTES)?
-    let (body, _beyond) = agent_complete_lines(head.text, head.cut)
-    st.scanned += body.len()
-    let len = body.len()
-    let pos = 0u64
-    let line_no = 0u64
-    while pos < len {
-        let nl = std.text.find_byte_in(body, pos, len, 10u8)
-        line_no += 1u64
-        let clean = agent_line(body[pos..nl].clone())
-        if std.text.contains(clean.clone(), st.pattern.clone()) {
-            if st.matches >= AGENT_PROTO_GREP_MATCHES_MAX || st.out.len() >= AGENT_PROTO_GREP_OUT_MAX {
-                st.full = true
-                return
-            }
-            let entry = "${rel}:${line_no}: ${agent_clip(clean, AGENT_PROTO_GREP_LINE_WIDTH)}"
-            if st.matches > 0u64 { st.out.push("\n") }
-            st.out.push(entry)
-            st.matches += 1u64
-        }
-        if nl >= len { break }
-        pos = nl + 1u64
-    }
-    if st.scanned >= AGENT_PROTO_SEARCH_SCAN_MAX || (direct && head.cut) { st.full = true }
-}
-
-priv fn agent_grep_dir(mut st: AgentGrepState, abs: str, rel: str, depth: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn agent_grep_dir(mut st: AgentProtoSearch, abs: str, rel: str, depth: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
     if st.full || st.files >= AGENT_PROTO_SEARCH_FILES_MAX || st.scanned >= AGENT_PROTO_SEARCH_SCAN_MAX || depth > AGENT_PROTO_SEARCH_DEPTH_MAX { return }
     let entries = std.sys.Fs.list(abs)?
     let names: Vec<str> = []
@@ -2147,7 +2106,7 @@ priv fn agent_grep_dir(mut st: AgentGrepState, abs: str, rel: str, depth: u64) n
             try { agent_grep_dir(mut st, child_abs, child_rel, depth + 1u64)? } catch { std.sys.IoError { .. } => continue }
         } else if info.kind is .File {
             // Skip binary or unreadable children only during a directory walk.
-            agent_grep_file(mut st, child_abs, child_rel, false) ?? continue
+            agent_search_file(mut st, child_abs, child_rel, false) ?? continue
         }
     }
 }
@@ -2161,11 +2120,11 @@ priv fn agent_tool_grep(root: str, args: Vec<(str, str)>) -> str needs { std.sys
     if chosen.is_empty() { fail .Arguments("A nonempty pattern is required.") }
     agent_check_pattern(chosen)?
     let p = agent_checked_target(root, agent_arg(args, "path") ?? "", .Any)?
-    let st = AgentGrepState { pattern: chosen, out: "", files: 0u64, scanned: 0u64, matches: 0u64, full: false }
+    let st = AgentProtoSearch { query: chosen, grep: true, out: "", files: 0u64, scanned: 0u64, matches: 0u64, full: false }
     if p.directory {
         agent_grep_dir(mut st, p.abs, p.rel, 0u64)?
     } else {
-        agent_grep_file(mut st, p.abs, p.rel, true)?
+        agent_search_file(mut st, p.abs, p.rel, true)?
     }
     if st.matches == 0u64 {
         if st.full { return "(no matches in the searched part; grep limit reached)" }

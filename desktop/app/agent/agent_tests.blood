@@ -83,6 +83,20 @@ priv fn agent_t_write(path: str, text: str) needs { std.sys.Fs } {
     try { std.sys.write_text(path, text)? } catch { std.sys.IoError { .. } => () }
 }
 
+// These files are new, private to the test and read only after close.
+// Avoid an atomic replacement and disk flush per entry in large fixtures.
+priv fn agent_t_create(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .CreateNew)?
+    let bytes: [u8] = text
+    try { std.sys.Fs.write_all(fd, bytes)? } catch {
+        std.sys.IoError { kind, path: file } => {
+            std.sys.Fs.close_quiet(move fd)
+            fail std.sys.IoError { kind, path: file }
+        }
+    }
+    std.sys.Fs.close(move fd)?
+}
+
 priv fn agent_t_mkdir(path: str) needs { std.sys.Fs } {
     try { std.sys.Fs.make_dir_all(path)? } catch { std.sys.IoError { .. } => () }
 }
@@ -428,7 +442,7 @@ test "Agent: liste triée, sans liens ni évasion" {
         assert agent_t_run(root, "list", [("query", "x")]) == ""
         // Entry cap (500) then byte cap (8192).
         std.sys.Fs.make_dir_all("$root/many")?
-        for i in 0..505u64 { std.sys.write_text("$root/many/f$i", "x")? }
+        for i in 0..505u64 { agent_t_create("$root/many/f$i", "x")? }
         let many = agent_t_run(root, "list", [("path", "many")])
         let many_lines = many.split("\n")
         assert many_lines.len() == 501u64
@@ -437,7 +451,7 @@ test "Agent: liste triée, sans liens ni évasion" {
         let wide_name = std.text.repeat("w", 91u64)
         for i in 0..120u64 {
             let digits = if i < 10u64 { "00" } else if i < 100u64 { "0" } else { "" }
-            std.sys.write_text("$root/wide/f${digits}${i}${wide_name}", "x")?
+            agent_t_create("$root/wide/f${digits}${i}${wide_name}", "x")?
         }
         let wide = agent_t_run(root, "list", [("path", "wide")])
         let wide_lines = wide.split("\n")
@@ -510,7 +524,7 @@ test "Agent: recherche sur fichiers longs, ligne géante, profondeur et plafonds
         for i in 1..=18u64 {
             path.push("/d$i")
             std.sys.Fs.make_dir_all(path)?
-            std.sys.write_text("$path/f.txt", "d$i zdeep\n")?
+            agent_t_create("$path/f.txt", "d$i zdeep\n")?
         }
         let deep = agent_t_run(root, "search", [("query", "zdeep"), ("path", "depth")])
         assert deep.contains("depth/d1/d2/d3/f.txt:1: d3 zdeep")
@@ -527,7 +541,7 @@ test "Agent: recherche sur fichiers longs, ligne géante, profondeur et plafonds
         let block = std.text.repeat("a", 63u64)
         block.push("\n")
         let full = std.text.repeat(block, 4096u64)
-        for i in 0..40u64 { std.sys.write_text("$root/scan/a$i", full.clone())? }
+        for i in 0..40u64 { agent_t_create("$root/scan/a$i", full.clone())? }
         std.sys.write_text("$root/scan/zz.txt", "zscan late\n")?
         assert agent_t_run(root, "search", [("query", "zscan"), ("path", "scan")]) == "(no matches in the searched part; search limit reached)"
         // Naming the skipped file explicitly still finds it.
@@ -1103,4 +1117,55 @@ test "Agent: longue session — historique récent prioritaire, budget respecté
     let bp = agent_request_prompt(broad, transcript)
     assert bp.contains(std.text.repeat("y", 12000u64))
     assert !bp.contains("tool output shortened")
+}
+
+test "Agent search and grep report one hit per logical line across UTF8 CRLF and skipped rows" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("agent-lines")?
+        defer td.close_quiet()
+        let root = std.path.resolve(td.path())?
+        // The reference numbers lines as they are written. A matched line
+        // has several occurrences, including a version ending at EOF.
+        let text = ""
+        let want = ""
+        for j in 0..96u64 {
+            let yes = j % 3u64 == 1u64 || j == 0u64 || j == 95u64
+            let row = if yes { "à🐝$j mot mot, mot" } else if j % 2u64 == 0u64 { "" } else { "møt" }
+            text.push(row)
+            if j < 95u64 { text.push(if j % 2u64 == 0u64 { "\r\n" } else { "\n" }) }
+            if yes {
+                if !want.is_empty() { want.push("\n") }
+                want.push("lignes:${j + 1u64}: $row")
+            }
+        }
+        std.sys.write_text("$root/lignes", text)?
+        for tool in ["search", "grep"] {
+            for query in ["mot", "à🐝", "mot, mot"] {
+                let call = AgentProtoCall { name: tool.clone(), args: [("path", "lignes"), ("query", query.clone())] }
+                assert agent_execute_readonly(call, root)? == want
+            }
+            assert agent_t_run(root, tool, [("path", "lignes"), ("query", "mot")]) == want
+        }
+        // A final incomplete line beyond the read window is never searched.
+        std.sys.write_text("$root/long", "a\r\n${std.text.repeat("é", 99u64)}🐝mot\r\nmot${std.text.repeat("x", 262_144u64)}")?
+        let prefix = std.text.repeat("é", 99u64)
+        assert agent_t_run(root, "search", [("path", "long"), ("query", "mot")]) ==
+            "long:2: ${prefix}…\n[... search truncated]"
+        assert agent_t_run(root, "grep", [("path", "long"), ("pattern", "mot")]) ==
+            "long:2: ${prefix}🐝mot\n[... grep truncated]"
+    }
+}
+
+test "Agent large fixtures create fresh files without replacing existing entries" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("agent-fresh")?
+        defer td.close_quiet()
+        let file = "${td.path()}/entry"
+        agent_t_create(file, "café")?
+        let existing = try {
+            agent_t_create(file, "replaced")?
+            false
+        } catch { std.sys.IoError { kind, .. } => kind is .Exists }
+        assert existing && std.sys.Fs.read_text(file)? == "café"
+    }
 }

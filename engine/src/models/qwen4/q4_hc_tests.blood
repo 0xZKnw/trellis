@@ -75,3 +75,117 @@ test "Qwen down projection reference across batch tails" {
         }
     }
 }
+
+priv fn hc_check_tile(buf: metal.Buffer, expected: Vec<f32>, n: u64, written: u64, mix: bool)
+    needs { metal.MetalSys } fails { metal.Error } {
+    let got = Vec.filled<f32>(128 * n, 0.0f32)
+    {
+        let v = got.slice_mut(0, 128 * n)
+        buf.read_f32(0, mut v)?
+    }
+    for i in 0u64..written {
+        assert expected[i].is_finite() && expected[i] != -500.0f32
+        if mix {
+            assert got[i].is_finite()
+            assert (got[i] - expected[i]).abs() < 1.0e-5f32
+        } else {
+            assert got[i].to_bits() == expected[i].to_bits()
+        }
+    }
+    for i in written..(128 * n) { assert got[i] == -500.0f32 }
+}
+
+priv fn hc_outputs(buf: metal.Buffer, n: u64) -> Vec<f32>
+    needs { metal.MetalSys } fails { metal.Error } {
+    let out = Vec.filled<f32>(n, 0.0f32)
+    {
+        let v = out.slice_mut(0, n)
+        buf.read_f32(0, mut v)?
+    }
+    return out
+}
+
+test "Qwen verifier pair and prefill tiles preserve the gate and final readout" {
+    provide { std.sys.Host, metal.MetalSys } {
+        if std.sys.Env.var("TB_QWEN4_HC") != .Some("1") { return }
+        let dev = metal.Device.system_default()?
+        defer dev.close()
+        let q = dev.new_queue()?
+        defer q.close()
+        let ops = Q4Ops.new(dev)?
+        defer ops.close()
+        let x = dev.new_buffer(128 * 8192 * 4)?
+        defer x.close()
+        let w = dev.new_buffer(256 * 8192 * 2)?
+        defer w.close()
+        let gate = dev.new_buffer(128 * 4 * 4)?
+        defer gate.close()
+        let y = dev.new_buffer(128 * 2048 * 4)?
+        defer y.close()
+        let seed = 169117u32
+        let xv = Vec.with_capacity<f32>(128 * 8192)
+        for _ in 0u64..(128 * 8192) {
+            seed = seed.wrapping_mul(1664525u32).wrapping_add(1013904223u32)
+            xv.push(seed.to_f32() / 2147483648.0f32 - 1.0f32)
+        }
+        let wv = Vec.with_capacity<u16>(256 * 8192)
+        for _ in 0u64..(256 * 8192) {
+            seed = seed.wrapping_mul(1664525u32).wrapping_add(1013904223u32)
+            wv.push(((seed.to_f32() / 2147483648.0f32 - 1.0f32) / 32.0f32).to_f16().to_bits())
+        }
+        x.write_f32(0, xv.view_of())?
+        w.write_u16(0, wv.view_of())?
+        let blank_active = Vec.filled<f32>(128 * 256, -500.0f32)
+        let blank_gate = Vec.filled<f32>(128 * 4, -500.0f32)
+        let blank_y = Vec.filled<f32>(128 * 2048, -500.0f32)
+        // 128 grid rows run the original scalar Metal pipelines.
+        {
+            let cb = q.new_command_buffer()?
+            defer cb.close()
+            let enc = cb.compute_encoder()?
+            defer enc.close()
+            ops.read_batch(enc, x, w, w, w, w, gate, y, false, 128, .Verify)?
+            enc.end()?
+            cb.commit()?
+            cb.wait()?
+        }
+        let expected_active = hc_outputs(ops.batch_active, 128 * 256)?
+        let expected_gate = hc_outputs(gate, 128 * 4)?
+        let expected_y = hc_outputs(y, 128 * 2048)?
+        // Prefill uses an explicit shuffle tree for y. Keep the bitwise
+        // fingerprint as well as comparison to independent scalar rows.
+        let sha = std.crypto.Sha256.new()
+        let count = 0u64
+        for t in [1u64, 2u64, 3u64, 7u64, 8u64, 9u64, 15u64, 16u64, 17u64,
+                  63u64, 64u64, 65u64, 72u64, 96u64, 127u64, 128u64] {
+            for mode in [Q4BatchMode.Prefill, Q4BatchMode.Verify] {
+                if mode == .Verify && t != 2 { continue }
+                for final_readout in [false, true] {
+                    ops.batch_active.write_f32(0, blank_active.view_of())?
+                    gate.write_f32(0, blank_gate.view_of())?
+                    y.write_f32(0, blank_y.view_of())?
+                    let cb = q.new_command_buffer()?
+                    defer cb.close()
+                    let enc = cb.compute_encoder()?
+                    defer enc.close()
+                    ops.read_batch(enc, x, w, w, w, w, gate, y, final_readout, t, mode)?
+                    enc.end()?
+                    cb.commit()?
+                    cb.wait()?
+                    hc_check_tile(ops.batch_active, expected_active, 256, t * 256, false)?
+                    hc_check_tile(gate, expected_gate, 4, if final_readout { 0u64 } else { t*4 }, false)?
+                    hc_check_tile(y, expected_y, 2048, t * 2048, mode == .Prefill)?
+                    let raw = Vec.filled<u8>(t * 2048 * 4, 0)
+                    {
+                        let dst = raw.slice_mut(0, raw.len())
+                        y.read(0, mut dst)?
+                    }
+                    sha.update(raw.view_of())
+                    count += t * 2048
+                }
+            }
+        }
+        let digest = std.enc.hex_32(sha.finish())
+        std.sys.Stdio.eprintln("q5-up $count $digest")
+    }
+}

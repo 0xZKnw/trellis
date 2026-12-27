@@ -78,11 +78,16 @@ priv fn nmt_configure(mut model: NbModel, depth: u64) needs { std.sys.Fs, metal.
 
 priv fn nmt_norm(m: NanoModel, enc: metal.Encoder, x: str, weight: str, y: str, offset: u64)
     needs { metal.MetalSys } fails { metal.Error } {
+    nmt_norm_at(m, enc, m.bank.get(x)?, 0, m.bank.get("$weight.weight")?, m.bank.get(y)?, offset, 1)?
+}
+
+priv fn nmt_norm_at(m: NanoModel, enc: metal.Encoder, x: metal.Buffer, start: u64,
+    weight: metal.Buffer, y: metal.Buffer, offset: u64, rows: u64) needs { metal.MetalSys } fails { metal.Error } {
     let .Some(pipe) = m.mt_norm else { fail metal.Error { message: "Nano MTP not loaded" } }
     enc.set_pipeline(pipe)?
-    enc.set_buffers(0u64, [m.bank.get(x)?.at(0u64), m.bank.get("$weight.weight")?.at(0u64), m.bank.get(y)?.at(offset)])?
+    enc.set_buffers(0u64, [x.at(start), weight.at(0), y.at(offset)])?
     enc.set_u32s(3u64, [3072u32])?
-    enc.dispatch(1u64, 1u64, 1u64, 256u64, 1u64, 1u64)?
+    enc.dispatch(rows, 1u64, 1u64, 256u64, 1u64, 1u64)?
     enc.memory_barrier(.Buffers)?
 }
 
@@ -99,21 +104,64 @@ priv fn nmt_append(m: NanoModel, enc: metal.Encoder, hidden: str, token: u32, po
     m.mixer.mqa(enc, b.get("q")?, b.get("k")?, b.get("v")?, b.get("mtp.keys")?, b.get("mtp.values")?, b.get("mixed")?, pos)?
 }
 
-// Called before the next prefill chunk overwrites the target's wide streams.
-// The previous row is retained across chunk boundaries, including a single
-// token final chunk. Rejected proposals are overwritten at their absolute KV
-// positions on the next append and can never be attended by an earlier row.
-priv fn nmt_prime(m: NanoModel, ids: [u32], base: u64) needs { metal.MetalSys } fails { metal.Error } {
-    if ids.is_empty() || base + ids.len() > NANO_DENSE_CONTEXT { fail metal.Error { message: "invalid Nano MTP prefix" } }
-    let cb = m.bank.queue.new_command_buffer()?
+// The wide target stream and token buffers still hold exactly the last
+// prefill chunk (or its retained prefix). Scratch from the completed layers
+// is free. Keep the draft's single-row SIMT reduction even on TensorOps Macs.
+priv fn nmt_project_rows(m: NanoModel, enc: metal.Encoder, key: str, x: metal.Buffer, y: metal.Buffer, rows: u64)
+    needs { metal.MetalSys } fails { metal.Error } {
+    let b = m.bank
+    if rows == 1 { b.project(enc, key, x, y)?; return }
+    m.pf.proj.project_batch(enc, b.weights.matrix(key)?, b.get("$key.trellis")?,
+        b.get("$key.suh")?, b.get("$key.svh")?, x, y, m.pf.tmp_in, m.pf.tmp_out, rows)?
+}
+
+priv fn nmt_capture_fits(count: u64, base: u64) -> bool {
+    count > 0 && count <= NANO_PF_MAX_T && base <= NANO_DENSE_CONTEXT - count
+}
+
+priv fn nmt_prime(m: NanoModel, count: u64, base: u64, anchored: bool) needs { metal.MetalSys } fails { metal.Error } {
+    if !nmt_capture_fits(count, base) { fail metal.Error { message: "invalid Nano MTP prefix" } }
+    let b = m.bank
+    let pf = m.pf
+    let cb = b.queue.new_command_buffer()?
     defer cb.close()
     let enc = cb.compute_encoder()?
     defer enc.close()
-    for i in 0..ids.len() {
-        if i + base > 0u64 { nmt_append(m, enc, "mtp.prev", ids[i], base + i - 1u64)? }
-        m.pf.read_last(enc, m.pf.streams, m.bank.get("$NANO_ROOT.wide_residual_readout.read_logit")?,
-            m.bank.get("$NANO_ROOT.norm.weight")?, m.bank.get("mtp.prev")?, i + 1u64)?
+    let read = b.get("$NANO_ROOT.wide_residual_readout.read_logit")?
+    let norm = b.get("$NANO_ROOT.norm.weight")?
+    let prev = b.get("mtp.prev")?
+    // Pair each token with the previous target readout. The first token
+    // of the prompt has no predecessor. Other chunks carry it in prev.
+    // During commit, the depth-zero proposal has already stored the
+    // anchor's exact K/V at base-1. Later proposals use predicted hidden
+    // states, so all subsequent pairs must be replaced with target rows.
+    let first = if base == 0 || anchored { 1u64 } else { 0u64 }
+    let rows = count - first
+    if rows > 0 {
+        pf.embed_batch(enc, b.get("$NANO_ROOT.embed_tokens.trellis")?, b.get("$NANO_ROOT.embed_tokens.signs")?,
+            pf.tokens, pf.k, count)?
+        if count > 1 { pf.read_rows(enc, pf.streams, read, norm, pf.x, count - 1, count - 1)? }
+        let ew = b.get("mtp.pre_fc_norm_embedding.weight")?
+        let hw = b.get("mtp.pre_fc_norm_hidden.weight")?
+        for r in 0u64..rows {
+            let i = first + r
+            let dst = r * 2 * NANO_PF_DIM * 4
+            nmt_norm_at(m, enc, pf.k, i * NANO_PF_STREAM_ELEMS * 4, ew, pf.ff, dst, 1)?
+            if i == 0 {
+                nmt_norm_at(m, enc, prev, 0, hw, pf.ff, dst + NANO_PF_DIM * 4, 1)?
+            } else {
+                nmt_norm_at(m, enc, pf.x, (i - 1) * NANO_PF_DIM * 4, hw, pf.ff, dst + NANO_PF_DIM * 4, 1)?
+            }
+        }
+        nmt_project_rows(m, enc, "mtp.fc", pf.ff, pf.y, rows)?
+        nmt_norm_at(m, enc, pf.y, 0, b.get("$NMT_LAYER.attention_norm.weight")?, pf.x, 0, rows)?
+        // Only K and V are live across calls. No query or attention output
+        // is needed until nmt_propose appends a new token.
+        nmt_project_rows(m, enc, "$NMT_LAYER.mixer.k_proj", pf.x, pf.k, rows)?
+        nmt_project_rows(m, enc, "$NMT_LAYER.mixer.v_proj", pf.x, pf.v, rows)?
+        pf.mqa_store(enc, pf.k, pf.v, b.get("mtp.keys")?, b.get("mtp.values")?, base + first - 1, rows)?
     }
+    pf.read_last(enc, pf.streams, read, norm, prev, count)?
     enc.end()?
     cb.commit()?
     cb.wait()?
@@ -172,25 +220,91 @@ priv fn nmt_propose(mut m: NanoModel, token: u32, depth: u64) -> u32
     m.argmax.read(NANO_LOGIT_COUNT)?
 }
 
-priv fn nmt_gdp(m: NanoModel, restore: bool) needs { metal.MetalSys } fails { metal.Error } {
+// The slot order matches the live GDP blits. The eight MQA layers have
+// append-only KV and must never consume a snapshot slot.
+priv fn nmt_gdp_offset(layer: u64) -> Option<u64> {
+    let count = 0u64
+    let ordinal = 0u64
+    for i in 0u64..NANO_PATTERN.len() {
+        let c = NANO_PATTERN.byte(i)
+        if c != 'M' && c != '*' { continue }
+        if count == layer {
+            if c != 'M' || ordinal >= NANO_LONG_GDP_LAYERS { return .None }
+            return .Some(ordinal * (NANO_LONG_GDP_HISTORY_BYTES + NANO_LONG_GDP_STATE_BYTES))
+        }
+        if c == 'M' { ordinal += 1 }
+        count += 1
+    }
+    .None
+}
+
+priv fn nmt_forward(mut m: NanoModel, ids: [u32])
+    needs { std.sys.Fs, std.os.Libc, metal.MetalSys } fails { metal.Error } {
+    if ids.is_empty() || ids.len() > NMT_MAX_DEPTH + 1 || m.pos == 0 || m.pos >= NANO_DENSE_CONTEXT
+        || ids.len() > NANO_DENSE_CONTEXT - m.pos || m.pf.retain_rows != 0 {
+        fail metal.Error { message: "invalid Nano MTP verification rows" }
+    }
+    if ids.len() == 3 && m.bank.weights.name_index.lookup_str("mtp.gdp.2") is .None {
+        m.bank.alloc("mtp.gdp.2", nano_long_gdp_total_bytes())?
+    }
+    // The usual W scratch already holds two full vocabulary rows. Only
+    // depth two needs more space, once, before the next command is encoded.
+    let bytes = ids.len() * NANO_LOGIT_COUNT * 4
+    if m.pf.pool_tmp_in.length() < bytes {
+        let wider = m.bank.dev.new_buffer(bytes)?
+        let old = move m.pf.pool_tmp_in
+        m.pf.pool_tmp_in = move wider
+        old.close()
+    }
+    m.pf.retain_rows = ids.len() - 1
+    defer { m.pf.retain_rows = 0 }
+    let empty = Vec.new<f32>()
+    // Both verification modes must use the same reduction order as the
+    // serial target. Initial prompt prefill still uses the accelerator.
+    let saved = move m.pf.mul1_mpp
+    m.pf.mul1_mpp = .None
+    let _ = try { m.prefill_into(ids, false, mut empty)? } catch {
+        metal.Error { message } => { m.pf.mul1_mpp = saved; fail metal.Error { message } }
+    }
+    m.pf.mul1_mpp = saved
+}
+
+priv fn nmt_commit(mut m: NanoModel, inputs: [u32], base: u64, retained: u64)
+    needs { metal.MetalSys } fails { metal.Error } {
+    if retained == 0 || retained > inputs.len() || inputs.len() > NMT_MAX_DEPTH + 1
+        || base >= NANO_DENSE_CONTEXT || base + inputs.len() != m.pos || m.pos > NANO_DENSE_CONTEXT {
+        fail metal.Error { message: "invalid Nano MTP committed prefix" }
+    }
+    if retained < inputs.len() {
+        nmt_restore_gdp(m, retained)?
+        m.pos = base + retained
+    }
+    // The verified stream rows are still available, in prefix order.
+    nmt_prime(m, retained, base, true)?
+}
+
+priv fn nmt_restore_gdp(m: NanoModel, retained: u64) needs { metal.MetalSys } fails { metal.Error } {
+    let backup = m.bank.get(if retained == 1 { "mtp.gdp" } else { "mtp.gdp.2" })?
+    if backup.length() != nano_long_gdp_total_bytes() {
+        fail metal.Error { message: "invalid Nano GDP snapshot size" }
+    }
     let cb = m.bank.queue.new_command_buffer()?
     defer cb.close()
     let blit = cb.blit_encoder()?
     defer blit.close()
-    let backup = m.bank.get("mtp.gdp")?
     let offset = 0u64
     for layer in 0..40u64 {
         let (gdp, _) = nano_pf_kind(layer)
         if !gdp { continue }
         for item in ["history", "state"] {
-            let src = m.bank.get("$NANO_ROOT.layers.$layer.mixer.$item")?
+            let dst = m.bank.get("$NANO_ROOT.layers.$layer.mixer.$item")?
             let size = if item == "history" { NANO_LONG_GDP_HISTORY_BYTES } else { NANO_LONG_GDP_STATE_BYTES }
-            if restore { blit.copy_buffer(backup, offset, src, 0u64, size)? }
-            else { blit.copy_buffer(src, 0u64, backup, offset, size)? }
+            blit.copy_buffer(backup, offset, dst, 0u64, size)?
             offset += size
         }
     }
     blit.end()?
+    if offset != backup.length() { fail metal.Error { message: "incomplete Nano GDP snapshot" } }
     cb.commit()?
     cb.wait()?
 }
@@ -217,6 +331,44 @@ priv fn nmt_choose_row(m: NanoModel, row: u64, mut logits: Vec<f32>) -> u32 need
     nano_checked_argmax(logits.view_of())?
 }
 
+// All target rows are available after verification. Reuse the two expert
+// temporaries until the next forward, without overwriting the wide streams
+// needed for commit. Only read maxima or scores up to the first rejection.
+priv fn nmt_score_rows(m: NanoModel, rows: u64, greedy: bool) needs { metal.MetalSys } fails { metal.Error } {
+    if rows == 0 || rows > NMT_MAX_DEPTH + 1 { fail metal.Error { message: "invalid Nano MTP score count" } }
+    if rows == 1 { return }
+    let pf = m.pf
+    let b = m.bank
+    let cb = b.queue.new_command_buffer()?
+    defer cb.close()
+    let enc = cb.compute_encoder()?
+    defer enc.close()
+    pf.read_rows(enc, pf.streams, b.get("$NANO_ROOT.wide_residual_readout.read_logit")?,
+        b.get("$NANO_ROOT.norm.weight")?, pf.x, rows, rows)?
+    pf.proj.project_batch(enc, b.weights.matrix("lm_head")?, b.get("lm_head.trellis")?,
+        b.get("lm_head.suh")?, b.get("lm_head.svh")?,
+        pf.x, pf.pool_tmp_in, pf.tmp_in, pf.pool_tmp_out, rows)?
+    if greedy { m.argmax.encode_rows(enc, pf.pool_tmp_in, NANO_LOGIT_COUNT, rows)? }
+    enc.end()?
+    cb.commit()?
+    cb.wait()?
+}
+
+priv fn nmt_read_row(m: NanoModel, rows: u64, row: u64, mut logits: Vec<f32>)
+    -> u32 needs { metal.MetalSys } fails { metal.Error } {
+    if row >= rows || rows > NMT_MAX_DEPTH + 1 {
+        fail metal.Error { message: "invalid Nano MTP score row" }
+    }
+    if rows == 1 { return nmt_choose_row(m, row, mut logits)? }
+    if logits.is_empty() { return m.argmax.read_row(NANO_LOGIT_COUNT, row)? }
+    if logits.len() != NANO_LOGIT_COUNT { fail metal.Error { message: "invalid Nano MTP row size" } }
+    {
+        let dst = logits.slice_mut(0, NANO_LOGIT_COUNT)
+        m.pf.pool_tmp_in.read_f32(row * NANO_LOGIT_COUNT, mut dst)?
+    }
+    nano_checked_argmax(logits.view_of())?
+}
+
 priv fn nmt_width(pos: u64, remaining: u64, depth: u64) -> u64 {
     if pos == 0u64 || pos >= NANO_DENSE_CONTEXT - 1u64 || remaining < 2u64 || depth > NMT_MAX_DEPTH { return 0u64 }
     let room = NANO_DENSE_CONTEXT - pos - 1u64
@@ -224,36 +376,40 @@ priv fn nmt_width(pos: u64, remaining: u64, depth: u64) -> u64 {
     if cap < depth { cap } else { depth }
 }
 
+// On this M5 a verification block costs roughly 2 (depth 1) or 2.5
+// (depth 2) ordinary steps. Once the warmup has passed, go back to
+// serial decoding if fewer than three quarters of its slots were useful.
+// No new blocks are counted in serial mode. reset() clears the counters.
+priv fn nmt_keep_speculating(blocks: u64, accepted: u64, depth: u64) -> bool {
+    if depth == 0 || depth > NMT_MAX_DEPTH || blocks > NANO_DENSE_CONTEXT { return false }
+    let slots = blocks * depth
+    accepted <= slots && (blocks < 4 || accepted >= slots - slots / 4)
+}
+
 priv fn nmt_cycle(mut m: NanoModel, anchor: u32, remaining: u64) -> Vec<u32>
     needs { std.sys.Fs, std.os.Libc, metal.MetalSys } fails { metal.Error } {
     let base = m.pos
     let width = nmt_width(base, remaining, m.mt_depth)
-    if width == 0u64 { return [m.step_argmax(anchor)?] }
+    if width == 0u64 || !nmt_keep_speculating(m.mt_blocks, m.mt_accepted, m.mt_depth) {
+        return [m.step_argmax(anchor)?]
+    }
     let inputs: Vec<u32> = [anchor]
     for d in 0..width {
         let id = nmt_propose(mut m, inputs[d], d)?
         inputs.push(id)
         if nb_is_eos("nemochonk", id) { break }
     }
-    // MQA writes only new positions in the dense prefix. GDP has mutable
-    // history and recurrent state, so restore it and replay only committed
-    // inputs if an early mismatch made some verification rows unreachable.
-    nmt_gdp(m, false)?
     m.mt_prime = false
+    nmt_forward(mut m, inputs.view_of())?
     let empty = Vec.new<f32>()
-    let _ = m.prefill_into(inputs.view_of(), false, mut empty)?
+    nmt_score_rows(m, inputs.len(), true)?
     let out = Vec.new<u32>()
     for row in 0..inputs.len() {
-        let next = nmt_choose_row(m, row, mut empty)?
+        let next = nmt_read_row(m, inputs.len(), row, mut empty)?
         out.push(next)
         if nb_is_eos("nemochonk", next) || row + 1u64 == inputs.len() || next != inputs[row + 1u64] { break }
     }
-    if out.len() < inputs.len() {
-        nmt_gdp(m, true)?
-        m.pos = base
-        let _ = m.prefill_into(inputs[0..out.len()], false, mut empty)?
-    }
-    nmt_prime(m, inputs[0..out.len()], base)?
+    nmt_commit(mut m, inputs.view_of(), base, out.len())?
     m.mt_blocks += 1u64
     m.mt_proposed += inputs.len() - 1u64
     m.mt_accepted += out.len() - 1u64
@@ -304,19 +460,6 @@ priv fn nmt_selected(mut w: NmtWindow, token: u32, history_len: u64, more: bool)
     NmtChoice { compared, advance, retained }
 }
 
-// Use the per-token SIMT reduction order for verification and replay only.
-// The original prompt prefill keeps its normal accelerator and chunking.
-priv fn nmt_coupled_forward(mut m: NanoModel, ids: [u32])
-    needs { std.sys.Fs, std.os.Libc, metal.MetalSys } fails { metal.Error } {
-    let empty = Vec.new<f32>()
-    let saved = move m.pf.mul1_mpp
-    m.pf.mul1_mpp = .None
-    let _ = try { m.prefill_into(ids, false, mut empty)? } catch {
-        metal.Error { message } => { m.pf.mul1_mpp = saved; fail metal.Error { message } }
-    }
-    m.pf.mul1_mpp = saved
-}
-
 priv fn nmt_coupled_begin(mut m: NanoModel, mut w: NmtWindow, mut logits: Vec<f32>)
     needs { std.sys.Fs, std.os.Libc, metal.MetalSys } fails { metal.Error } {
     w.base = m.pos
@@ -326,12 +469,12 @@ priv fn nmt_coupled_begin(mut m: NanoModel, mut w: NmtWindow, mut logits: Vec<f3
         fail metal.Error { message: "invalid Nano coupled inputs" }
     }
     if w.inputs.len() > 1u64 {
-        nmt_gdp(m, false)?
         m.mt_blocks += 1u64
     }
     m.mt_prime = false
-    nmt_coupled_forward(mut m, w.inputs.view_of())?
-    let _ = nmt_choose_row(m, 0u64, mut logits)?
+    nmt_forward(mut m, w.inputs.view_of())?
+    nmt_score_rows(m, w.inputs.len(), false)?
+    let _ = nmt_read_row(m, w.inputs.len(), 0, mut logits)?
 }
 
 priv fn nmt_coupled_select(mut m: NanoModel, mut w: NmtWindow, id: u32, history_len: u64, more: bool, mut logits: Vec<f32>)
@@ -341,17 +484,12 @@ priv fn nmt_coupled_select(mut m: NanoModel, mut w: NmtWindow, id: u32, history_
     if choice.compared { m.mt_proposed += 1u64 }
     if choice.advance {
         m.mt_accepted += 1u64
-        let _ = nmt_choose_row(m, w.row, mut logits)?
+        let _ = nmt_read_row(m, w.inputs.len(), w.row, mut logits)?
         return true
     }
     // A mismatch, a stop or a bonus closes the window. The final output is
     // not yet an input. Commit the anchor and only the earlier matches.
-    if choice.retained < w.inputs.len() {
-        nmt_gdp(m, true)?
-        m.pos = w.base
-        nmt_coupled_forward(mut m, w.inputs[0..choice.retained])?
-    }
-    nmt_prime(m, w.inputs[0..choice.retained], w.base)?
+    nmt_commit(mut m, w.inputs.view_of(), w.base, choice.retained)?
     w.inputs.clear()
     false
 }
@@ -362,7 +500,7 @@ priv fn nmt_coupled_next(mut m: NanoModel, mut w: NmtWindow, id: u32, history_le
     if m.pos + 1u64 != history_len { fail metal.Error { message: "invalid Nano coupled prefix" } }
     if remaining == 0u64 { return }
     let width = nmt_width(m.pos, remaining, m.mt_depth)
-    if width == 0u64 {
+    if width == 0u64 || !nmt_keep_speculating(m.mt_blocks, m.mt_accepted, m.mt_depth) {
         let _ = m.step_into(id, true, mut logits)?
         return
     }

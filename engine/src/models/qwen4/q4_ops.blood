@@ -236,6 +236,81 @@ kernel void q4_hc_up_mix(device const float* active [[buffer(0)]],
     }
 }
 
+// The width-one MTP verifier always has two target rows. Each lane uses
+// the same weight for both rows. Keep both simd_sum stages of the scalar
+// kernels, including the final eight nonzero lanes.
+inline float2 q4_hc_pair_dot(device const float* normalized,
+                            device const half* weight,
+                            threadgroup float2* partial,
+                            uint tid, uint lane, uint sg) {
+    float2 acc = 0.0f;
+    for (uint c = tid; c < Q4_WIDTH; c += Q4_THREADS) {
+        acc += float(weight[c]) * float2(normalized[c], normalized[Q4_WIDTH + c]);
+    }
+    acc = simd_sum(acc);
+    if (lane == 0u) partial[sg] = acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) return simd_sum(lane < 8u ? partial[lane] : float2(0.0f)) * 0.25f;
+    return 0.0f;
+}
+
+kernel void q4_hc_down_pair(device const float* normalized [[buffer(0)]],
+                            device const half* weight [[buffer(1)]],
+                            device float* active [[buffer(2)]],
+                            uint row [[threadgroup_position_in_grid]],
+                            uint tid [[thread_index_in_threadgroup]],
+                            uint lane [[thread_index_in_simdgroup]],
+                            uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float2 partial[8];
+    const float2 y = q4_hc_pair_dot(normalized, weight + row * Q4_WIDTH, partial, tid, lane, sg);
+    if (tid == 0u) {
+        active[row] = y.x * q4_sigmoid(y.x);
+        active[Q4_LOWRANK + row] = y.y * q4_sigmoid(y.y);
+    }
+}
+
+kernel void q4_hc_up_mix_pair(device const float* active [[buffer(0)]],
+                              device const half* weight [[buffer(1)]],
+                              device const float* normalized [[buffer(2)]],
+                              device float* mixed [[buffer(3)]],
+                              device const half* inject [[buffer(4)]],
+                              device float* gate [[buffer(5)]],
+                              uint group [[threadgroup_position_in_grid]],
+                              uint tid [[thread_index_in_threadgroup]],
+                              uint lane [[thread_index_in_simdgroup]],
+                              uint sg [[simdgroup_index_in_threadgroup]]) {
+#pragma clang fp contract(off)
+    if (group < 256u) {
+        const uint h = group * 8u + sg;
+        float2 total = 0.0f;
+        for (uint s = 0u; s < 4u; ++s) {
+            const uint row = s * Q4_DIM + h;
+            float2 mine = 0.0f;
+            for (uint part = 0u; part < 8u; ++part) {
+                const uint idx = part * 32u + lane;
+                const float2 a = float2(active[idx], active[Q4_LOWRANK + idx]);
+                const float2 p = simd_sum(float(weight[row * Q4_LOWRANK + idx]) * a);
+                if (lane == part) mine = p;
+            }
+            const float2 z = simd_sum(lane < 8u ? mine : float2(0.0f));
+            const float2 g = float2(q4_sigmoid_stable(z.x), q4_sigmoid_stable(z.y));
+            total = g * float2(normalized[row], normalized[Q4_WIDTH + row]) + total;
+        }
+        if (lane == 0u) {
+            mixed[h] = total.x * 0.25f;
+            mixed[Q4_DIM + h] = total.y * 0.25f;
+        }
+        return;
+    }
+    const uint row = group - 256u;
+    threadgroup float2 partial[8];
+    const float2 y = q4_hc_pair_dot(normalized, inject + row * Q4_WIDTH, partial, tid, lane, sg);
+    if (tid == 0u) {
+        gate[row] = 2.0f * q4_sigmoid(y.x);
+        gate[Q4_STREAMS + row] = 2.0f * q4_sigmoid(y.y);
+    }
+}
+
 // streams[stream, h] += gate[stream] * y[h] in place over FP32 [4, 2048].
 kernel void q4_write(device float* streams [[buffer(0)]],
                      device const float* gate [[buffer(1)]],
@@ -605,9 +680,9 @@ kernel void q4_hc_down_batch(device const float* normalized [[buffer(0)]],
 }
 
 // Batch hyper-connection up projection, stream mix and injection gate.
-// Grid (256 + 4, ceil(T / Q4_UP_TILE)) = (260, ceil(T/16)) groups of 256
-// threads (or (256, ceil(T/16)) for the final readout). Each up-mix warp
-// handles one column h (h = group.x*8 + sg) and a 16-token chunk. Its 32 lanes
+// Grid (256 + 4, ceil(T / Q4_UP_TILE)) = (260, ceil(T/64)) groups of 256
+// threads (or (256, ceil(T/64)) for the final readout). Each up-mix warp
+// handles one column h (h = group.x*8 + sg) and a 64-token chunk. Its 32 lanes
 // hold the (4 streams x 8 parts) of the 256-term dot product: lane = s*8 + p
 // computes the 32 products of part p and reduces them locally with the exact
 // binary tree of the baseline's 32-lane simd_sum (pairs l,l+16 then
@@ -1278,6 +1353,8 @@ pub struct Q4Ops {
     hc_norm_pipe: metal.Pipeline,
     hc_down_pipe: metal.Pipeline,
     hc_up_mix_pipe: metal.Pipeline,
+    hc_down_pair_pipe: metal.Pipeline,
+    hc_up_mix_pair_pipe: metal.Pipeline,
     write_pipe: metal.Pipeline,
     dense_pipe: metal.Pipeline,
     dense_warp_pipe: metal.Pipeline,
@@ -1335,6 +1412,10 @@ pub fn Q4Ops.new(dev: metal.Device) -> Q4Ops needs { metal.MetalSys } fails { me
     errdefer hc_down_pipe.close()
     let hc_up_mix_pipe = q4_ops_pipeline(dev, lib, "q4_hc_up_mix", 256u64)?
     errdefer hc_up_mix_pipe.close()
+    let hc_down_pair_pipe = q4_ops_pipeline(dev, lib, "q4_hc_down_pair", 256u64)?
+    errdefer hc_down_pair_pipe.close()
+    let hc_up_mix_pair_pipe = q4_ops_pipeline(dev, lib, "q4_hc_up_mix_pair", 256u64)?
+    errdefer hc_up_mix_pair_pipe.close()
     let write_pipe = q4_ops_pipeline(dev, lib, "q4_write", 256u64)?
     errdefer write_pipe.close()
     let dense_pipe = q4_ops_pipeline(dev, lib, "q4_dense", 256u64)?
@@ -1384,6 +1465,8 @@ pub fn Q4Ops.new(dev: metal.Device) -> Q4Ops needs { metal.MetalSys } fails { me
         hc_norm_pipe,
         hc_down_pipe,
         hc_up_mix_pipe,
+        hc_down_pair_pipe,
+        hc_up_mix_pair_pipe,
         write_pipe,
         dense_pipe,
         dense_warp_pipe,
@@ -1434,6 +1517,8 @@ pub fn Q4Ops.close(move o: Q4Ops) needs { metal.MetalSys } {
     o.dense_warp_pipe.close()
     o.dense_pipe.close()
     o.write_pipe.close()
+    o.hc_up_mix_pair_pipe.close()
+    o.hc_down_pair_pipe.close()
     o.hc_up_mix_pipe.close()
     o.hc_down_pipe.close()
     o.hc_norm_pipe.close()
@@ -1514,7 +1599,7 @@ pub fn Q4Ops.read(
     o.mix_rows(enc, o.normalized, o.active, down, up, inject, gate, y, final_layer, 1u64)?
 }
 
-// Run the original per-token reductions with one grid row per target token.
+// Run the original per-token reductions, sharing weights for a pair of rows.
 // The vectorized prefill up-mix emulates simd_sum using shuffle_xor and
 // rounds differently on M5. Verification must use the decode tree instead.
 priv fn Q4Ops.mix_rows(
@@ -1522,14 +1607,23 @@ priv fn Q4Ops.mix_rows(
     down: metal.Buffer, up: metal.Buffer, inject: metal.Buffer, gate: metal.Buffer,
     y: metal.Buffer, final_layer: bool, count: u64,
 ) needs { metal.MetalSys } fails { metal.Error } {
-    enc.set_pipeline(o.hc_down_pipe)?
+    let groups = if count == 2u64 { 1u64 } else { count }
+    if count == 2u64 {
+        enc.set_pipeline(o.hc_down_pair_pipe)?
+    } else {
+        enc.set_pipeline(o.hc_down_pipe)?
+    }
     enc.set_buffer(0u64, normalized, 0u64)?
     enc.set_buffer(1u64, down, 0u64)?
     enc.set_buffer(2u64, active, 0u64)?
-    enc.dispatch(Q4_LOWRANK, count, 1u64, Q4_THREADS, 1u64, 1u64)?
+    enc.dispatch(Q4_LOWRANK, groups, 1u64, Q4_THREADS, 1u64, 1u64)?
     enc.memory_barrier(.Buffers)?
 
-    enc.set_pipeline(o.hc_up_mix_pipe)?
+    if count == 2u64 {
+        enc.set_pipeline(o.hc_up_mix_pair_pipe)?
+    } else {
+        enc.set_pipeline(o.hc_up_mix_pipe)?
+    }
     enc.set_buffer(0u64, active, 0u64)?
     enc.set_buffer(1u64, up, 0u64)?
     enc.set_buffer(2u64, normalized, 0u64)?
@@ -1539,11 +1633,11 @@ priv fn Q4Ops.mix_rows(
         // buffers so Metal validation is satisfied without touching inject/gate.
         enc.set_buffer(4u64, up, 0u64)?
         enc.set_buffer(5u64, y, 0u64)?
-        enc.dispatch(Q4_HIDDEN / 8u64, count, 1u64, Q4_THREADS, 1u64, 1u64)?
+        enc.dispatch(Q4_HIDDEN / 8u64, groups, 1u64, Q4_THREADS, 1u64, 1u64)?
     } else {
         enc.set_buffer(4u64, inject, 0u64)?
         enc.set_buffer(5u64, gate, 0u64)?
-        enc.dispatch(Q4_HIDDEN / 8u64 + Q4_STREAMS, count, 1u64, Q4_THREADS, 1u64, 1u64)?
+        enc.dispatch(Q4_HIDDEN / 8u64 + Q4_STREAMS, groups, 1u64, Q4_THREADS, 1u64, 1u64)?
     }
     enc.memory_barrier(.Buffers)?
 }
@@ -1798,8 +1892,8 @@ pub fn Q4Ops.hc_norm_batch(
 /// three kernel chains as [Q4Ops.read] (RMSNorm -> down+activate -> fused
 /// up/mix+gate), bit-identical per token. Grids: (4, T) norm,
 /// (256/8, ceil(T/8)) down (8-row x 8-token register tile reusing weights and
-/// activations) and (260, ceil(T/16)) up/mix+gate (or (256, ceil(T/16)) for
-/// final_readout, each warp handling one column h and a 16-token chunk with
+/// activations) and (260, ceil(T/64)) up/mix+gate (or (256, ceil(T/64)) for
+/// final_readout, each warp handling one column h and a 64-token chunk with
 /// 8-token sigmoid batches). Batch-major layouts: streams [T, 8192],
 /// gate [T, 4], y [T, 2048] with gate[t*4 + row] and y[t*2048 + h]; scratch
 /// is internal Q4Ops memory of 128 * 8192 and 128 * 256 FP32. When final_readout
@@ -1847,7 +1941,7 @@ pub fn Q4Ops.read_batch(
 /// on the updated streams. Saves one dispatch, one buffer barrier and the
 /// reload of the updated streams (2 MiB at T=64). Grids: write+norm
 /// (4, T) groups of 512 threads, down (32, ceil(T/8)), up/mix+gate
-/// (260, ceil(T/16)) or (256, ceil(T/16)) for final_readout.
+/// (260, ceil(T/64)) or (256, ceil(T/64)) for final_readout.
 pub fn Q4Ops.read_batch_write(
     o: Q4Ops,
     enc: metal.Encoder,

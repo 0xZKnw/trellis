@@ -61,54 +61,148 @@ inline bool topk_better(TopKCandidate a, TopKCandidate b) {
     return a.id < b.id;
 }
 
+inline TopKCandidate topk_load(device const float* logits, constant TopKParams& p,
+                                uint id, thread uint& bad) {
+    if (id >= p.count) return topk_sentinel();
+    float v = logits[id];
+    if ((as_type<uint>(v) & 0x7f800000u) == 0x7f800000u) {
+        bad = 1u;
+        return topk_sentinel();
+    }
+    if (p.repetition != 1.0f || as_type<uint>(p.presence) != 0u) {
+        for (uint r = 0u; r < p.recent_count; ++r) {
+            if (p.recent[r] == id) {
+                v -= p.presence;
+                v = v >= 0.0f ? v / p.repetition : v * p.repetition;
+                break;
+            }
+        }
+        if ((as_type<uint>(v) & 0x7f800000u) == 0x7f800000u) {
+            bad = 1u;
+            return topk_sentinel();
+        }
+    }
+    return topk_candidate(v, id);
+}
+
+inline void topk_pair(thread TopKCandidate& a, thread TopKCandidate& b, bool down) {
+    if (down ? topk_better(b, a) : topk_better(a, b)) {
+        const TopKCandidate t = a;
+        a = b;
+        b = t;
+    }
+}
+
+inline TopKCandidate topk_lane(TopKCandidate a, uint lane, uint stride, bool down) {
+    TopKCandidate b;
+    b.score = simd_shuffle_xor(a.score, ushort(stride));
+    b.id = simd_shuffle_xor(a.id, ushort(stride));
+    const bool high = ((lane & stride) == 0u) == down;
+    return (high ? topk_better(b, a) : topk_better(a, b)) ? b : a;
+}
+
+// The four entries per lane are 32 positions apart. The first two
+// distances of the 128-way bitonic merge stay in the lane's registers.
+inline void topk_finish128(thread TopKCandidate* x, uint lane, bool down) {
+    topk_pair(x[0], x[2], down);
+    topk_pair(x[1], x[3], down);
+    topk_pair(x[0], x[1], down);
+    topk_pair(x[2], x[3], down);
+    #pragma unroll
+    for (uint d = 16u; d; d >>= 1u) {
+        #pragma unroll
+        for (uint j = 0; j < 4u; ++j) x[j] = topk_lane(x[j], lane, d, down);
+    }
+}
+
+inline void topk_sort128(thread TopKCandidate* x, uint lane, bool down) {
+    #pragma unroll
+    for (uint n = 2u; n <= 32u; n <<= 1u) {
+        #pragma unroll
+        for (uint d = n >> 1u; d; d >>= 1u) {
+            #pragma unroll
+            for (uint j = 0; j < 4u; ++j)
+                x[j] = topk_lane(x[j], lane, d, ((32u*j + lane) & n) == 0u);
+        }
+    }
+    topk_pair(x[0], x[1], true);
+    topk_pair(x[2], x[3], false);
+    #pragma unroll
+    for (uint d = 16u; d; d >>= 1u) {
+        #pragma unroll
+        for (uint j = 0; j < 4u; ++j) x[j] = topk_lane(x[j], lane, d, j < 2u);
+    }
+    topk_finish128(x, lane, down);
+}
+
 kernel void topk_select(device const float* logits [[buffer(0)]],
                         device TopKCandidate* out [[buffer(1)]],
                         device uint2* out_bad [[buffer(2)]],
                         constant TopKParams& p [[buffer(3)]],
                         uint group [[threadgroup_position_in_grid]],
-                        uint tid [[thread_index_in_threadgroup]]) {
+                        uint tid [[thread_index_in_threadgroup]],
+                        uint lane [[thread_index_in_simdgroup]],
+                        uint sg [[simdgroup_index_in_threadgroup]],
+                        uint width [[threads_per_simdgroup]]) {
     uint start = group * TOPK_TILE;
-    uint remaining = p.count - start;
-    uint len = min(TOPK_TILE, remaining);
     threadgroup TopKCandidate sh[TOPK_TILE];
     threadgroup uint bads[256];
     uint local_bad = 0u;
 
-    for (uint idx = tid; idx < TOPK_TILE; idx += 256u) {
-        if (idx < len) {
-            uint id = start + idx;
-            float v = logits[id];
-            if ((as_type<uint>(v) & 0x7f800000u) == 0x7f800000u) {
-                local_bad = 1u;
-                sh[idx] = topk_sentinel();
-            } else {
-                bool recent = false;
-                for (uint r = 0u; r < p.recent_count; ++r) {
-                    if (p.recent[r] == id) {
-                        recent = true;
-                        break;
-                    }
-                }
-                float score = v;
-                if (recent) {
-                    score = score - p.presence;
-                    if (score >= 0.0f) {
-                        score = score / p.repetition;
-                    } else {
-                        score = score * p.repetition;
-                    }
-                }
-                if ((as_type<uint>(score) & 0x7f800000u) == 0x7f800000u) {
-                    local_bad = 1u;
-                    sh[idx] = topk_sentinel();
-                } else {
-                    sh[idx] = topk_candidate(score, id);
-                }
-            }
-        } else {
-            sh[idx] = topk_sentinel();
+    if (width == 32u) {
+        TopKCandidate a[4], b[4];
+        uint base = start + sg * 256u + lane;
+        #pragma unroll
+        for (uint j = 0; j < 4u; ++j) {
+            a[j] = topk_load(logits, p, base + j*32u, local_bad);
+            b[j] = topk_load(logits, p, base + j*32u + 128u, local_bad);
         }
+        uint invalid = simd_or(local_bad);
+        if (!lane) bads[sg] = invalid;
+        topk_sort128(a, lane, true);
+        topk_sort128(b, lane, false);
+        #pragma unroll
+        for (uint j = 0; j < 4u; ++j) if (topk_better(b[j], a[j])) a[j] = b[j];
+        topk_finish128(a, lane, true);
+
+        // Only the best 128 of each union can reach the output. Each
+        // right-hand SIMD writes its own segment, reversed, exactly once.
+        #pragma unroll
+        for (uint step = 1u; step <= 4u; step <<= 1u) {
+            uint side = sg & (2u*step-1u);
+            if (side == step) {
+                #pragma unroll
+                for (uint j = 0; j < 4u; ++j)
+                    sh[sg*128u + 127u - (32u*j + lane)] = a[j];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (side == 0u) {
+                #pragma unroll
+                for (uint j = 0; j < 4u; ++j) {
+                    TopKCandidate v = sh[(sg+step)*128u + 32u*j + lane];
+                    if (topk_better(v, a[j])) a[j] = v;
+                }
+                topk_finish128(a, lane, true);
+            }
+        }
+        if (!sg) {
+            #pragma unroll
+            for (uint j = 0; j < 4u; ++j) {
+                uint i = 32u*j + lane;
+                if (i < p.k) out[group*p.k + i] = a[j];
+            }
+            if (!lane) {
+                uint any_bad = 0u;
+                for (uint t = 0u; t < 8u; ++t) any_bad |= bads[t];
+                out_bad[group] = uint2(any_bad, p.k);
+            }
+        }
+        return;
     }
+
+    // Portable fallback for devices with a different execution width.
+    for (uint idx = tid; idx < TOPK_TILE; idx += 256u)
+        sh[idx] = topk_load(logits, p, start + idx, local_bad);
     bads[tid] = local_bad;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid == 0u) {
@@ -153,31 +247,36 @@ kernel void topk_merge(device const TopKCandidate* src [[buffer(0)]],
                        constant TopKMerge& m [[buffer(4)]],
                        uint group [[threadgroup_position_in_grid]],
                        uint tid [[thread_index_in_threadgroup]]) {
-    if (tid != 0u) return;
     uint left = group * 2u;
     uint right = left + 1u;
     bool has_right = right < m.lists;
-    uint merged_bad = src_bad[left].x;
-    if (has_right) {
-        merged_bad |= src_bad[right].x;
+    if (tid == 0u) {
+        uint merged_bad = src_bad[left].x;
+        if (has_right) merged_bad |= src_bad[right].x;
+        out_bad[group] = uint2(merged_bad, m.k);
     }
-    out_bad[group] = uint2(merged_bad, m.k);
 
-    uint i = 0u;
-    uint j = 0u;
     uint left_base = left * m.k;
     uint right_base = right * m.k;
     uint out_base = group * m.k;
-    for (uint o = 0u; o < m.k; ++o) {
-        TopKCandidate l = (i < m.k) ? src[left_base + i] : topk_sentinel();
-        TopKCandidate r = (has_right && j < m.k) ? src[right_base + j] : topk_sentinel();
-        if (topk_better(r, l)) {
-            out[out_base + o] = r;
-            j += 1u;
-        } else {
-            out[out_base + o] = l;
-            i += 1u;
+    for (uint o = tid; o < m.k; o += 32u) {
+        if (!has_right) {
+            out[out_base + o] = src[left_base + o];
+            continue;
         }
+        // Partition the first o outputs. A tie (two sentinels) goes
+        // left, just as in the sequential merge. Both lists have k slots.
+        uint lo = 0u, hi = o;
+        while (lo < hi) {
+            uint mid = (lo + hi) >> 1u;
+            TopKCandidate r = src[right_base + (o - mid - 1u)];
+            TopKCandidate l = src[left_base + mid];
+            if (topk_better(r, l)) hi = mid;
+            else lo = mid + 1u;
+        }
+        TopKCandidate l = src[left_base + lo];
+        TopKCandidate r = src[right_base + (o - lo)];
+        out[out_base + o] = topk_better(r, l) ? r : l;
     }
 }
 """

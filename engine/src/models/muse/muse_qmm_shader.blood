@@ -37,7 +37,7 @@ inline float4 muse_rotate(float4 v, uint lane, bool extend) {
 
 kernel void muse_qmm_in(
     device const float *x [[buffer(0)]], device const half *su [[buffer(1)]],
-    device half *xhat [[buffer(2)]], constant uint2 &shape [[buffer(3)]],
+    device half *xhat [[buffer(2)]], constant uint4 &shape [[buffer(3)]],
     uint2 group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
     uint col = group.x * 128u + lane;
     uint start = group.y * shape.x + col;
@@ -49,7 +49,12 @@ kernel void muse_qmm_in(
         v = half4(muse_rotate(float4(v), lane, false));
     }
     #pragma unroll
-    for (uint i = 0u; i < 4u; ++i) xhat[start + 32u * i] = v[i];
+    for (uint i = 0u; i < 4u; ++i) {
+        uint at = start + 32u * i;
+        if (shape.z == 1u && shape.x % 256u == 0u)
+            at = (at & ~255u) | ((at & 112u) << 1u) | ((at & 128u) >> 3u) | (at & 15u);
+        xhat[at] = v[i];
+    }
 }
 
 kernel void muse_qmm_out(
@@ -77,6 +82,17 @@ inline half muse_mul1(uint state) {
     uint pairs = bits - 255u * ((bits >> 8u) & 0x00ff00ffu);
     ushort h = ushort(0x6400u + (pairs & 65535u) + (pairs >> 16u));
     return fma(as_type<half>(h), as_type<half>(ushort(0x1eee)), as_type<half>(ushort(0xc931)));
+}
+
+// Rows r and r+8 are two symbols apart, even at a fractional rate.
+// The low 16+rate bits after a single wide shift cover both complete states.
+inline half2 muse_mul1_pair(uint tail, uint rate) {
+    uint2 states = uint2(tail >> rate, tail);
+    uint2 bits = (states & 0xffffu) * 0x83dcd12du;
+    uint2 pairs = bits - 255u * ((bits >> 8u) & 0x00ff00ffu);
+    ushort2 h = ushort2(0x6400u + (pairs & 65535u) + (pairs >> 16u));
+    return fma(as_type<half2>(h), half2(as_type<half>(ushort(0x1eee))),
+               half2(as_type<half>(ushort(0xc931))));
 }
 
 // Generic right-coordinate decoder. One trellis tile has 128 pairs of
@@ -155,8 +171,9 @@ inline void muse_small(device half *xhat, device const uint *trellis, device hal
                 for (uint half_tile = 0u; half_tile < 2u; ++half_tile) {
                     uint start = half_tile * packed_words;
                     ulong pair = (ulong(w[start + a.x]) << 32u) | ulong(w[start + a.y]);
-                    right[ushort(half_tile * 8u + c)] = muse_mul1(uint(pair >> a.z));
-                    right[ushort(half_tile * 8u + c + 4u)] = muse_mul1(uint(pair >> a.w));
+                    half2 values = muse_mul1_pair(uint(pair >> a.w), rate);
+                    right[ushort(half_tile * 8u + c)] = values.x;
+                    right[ushort(half_tile * 8u + c + 4u)] = values.y;
                 }
             }
         } else {
@@ -187,18 +204,84 @@ inline void muse_small(device half *xhat, device const uint *trellis, device hal
     }
 }
 
+// Two K16 tiles of the same split are adjacent in xhat after the input
+// rotation. Reuse the group's 512 partial sums as its 1024 FP16 weights.
+inline void muse_split(device half *xhat, device const uint *trellis, device half *yhat,
+                       uint4 shape, uint column, uint lane, uint sg, threadgroup float *partials) {
+    constexpr uint BM = 16u, BN = 32u, SK = 8u;
+    constexpr auto desc = tensor_ops::matmul2d_descriptor(BM, BN, 32, false, false, false,
+        tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    using Op = tensor_ops::matmul2d<desc, execution_simdgroup>;
+    Op op;
+    using Right = tensor<threadgroup half, dextents<int, 2>, tensor_inline>;
+    using Left = tensor<device half, dextents<int, 2>, tensor_inline>;
+    auto acc = op.template get_destination_cooperative_tensor<Left, Right, float>();
+    for (ushort j = 0; j < acc.get_capacity(); ++j)
+        if (acc.is_valid_element(j)) acc[j] = 0.0f;
+
+    uint K = shape.x, N = shape.y, rate = shape.z;
+    uint stride = (N / 16u) * (4u * rate);
+    threadgroup half *buf = reinterpret_cast<threadgroup half*>(partials + sg * BM * BN);
+    uint3 addresses[8];
+    #pragma unroll
+    for (uint j = 0u; j < 8u; ++j) addresses[j] = muse_address(j + 8u, lane, rate);
+    for (uint tile = sg; tile < K / 16u; tile += 2u * SK) {
+        #pragma unroll
+        for (uint u = 0u; u < 2u; ++u) {
+            uint src = tile + u * SK;
+            device const uint *w = trellis + ulong(src) * stride + column * 8u * rate;
+            #pragma unroll
+            for (uint j = 0u; j < 8u; ++j) {
+                uint3 a = addresses[j];
+                ulong pair = (ulong(w[a.x]) << 32u) | ulong(w[a.y]);
+                half2 values = muse_mul1_pair(uint(pair >> a.z), rate);
+                uint slot = u * 512u + j * BN + lane;
+                buf[slot] = values.x;
+                buf[slot + 256u] = values.y;
+            }
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        uint start = (tile + sg) * 16u;
+        auto left = tensor(xhat + start, dextents<int, 2>{32, 16}, array<int, 2>{1, int(K)});
+        auto right = tensor(buf, dextents<int, 2>{int(BN), 32}, array<int, 2>{1, int(BN)});
+        op.run(left, right, acc);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (ushort j = 0; j < acc.get_capacity(); ++j) {
+        if (!acc.is_valid_element(j)) continue;
+        auto xy = acc.get_multidimensional_index(j);
+        uint r = uint(xy[1]), c = uint(xy[0]);
+        partials[sg * BM * BN + r * BN + c] = acc[j];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint idx = sg * 32u + lane; idx < BM * BN; idx += SK * 32u) {
+        float sum = 0.0f;
+        #pragma unroll
+        for (uint split = 0u; split < SK; ++split) sum += partials[split * BM * BN + idx];
+        yhat[ulong(idx / BN) * N + column * BN + idx % BN] = half(sum);
+    }
+}
+
+// A full K128 double buffer uses 16 KiB. Scale it down when
+// only one or two SIMD groups share a 32-row block.
+constexpr uint muse_steps(uint BM, uint GROUP) {
+    return BM == 64u ? 8u : GROUP == 1u ? 2u : GROUP == 2u ? 4u : 8u;
+}
+
 // Rows above 16: one or more row blocks share each decoded [16,32] tile.
 // All SIMD groups take part in the decode and barrier, even in a short tail.
 template<uint BM, uint GROUP>
 inline void muse_prefill(device half *xhat, device const uint *trellis, device half *yhat,
                          uint4 shape, uint2 pos, uint lane, uint sg, threadgroup half *shared) {
-    constexpr uint BN = 32u, THREADS = 32u * GROUP, PER_THREAD = 512u / THREADS;
-    constexpr auto desc = tensor_ops::matmul2d_descriptor(BM, 32, 16, false, false, false,
+    constexpr uint BN = 32u, THREADS = 32u * GROUP, PER_THREAD = 256u / THREADS;
+    // The host validates K % 128 == 0. Keep adjacent K tiles together
+    // and let TensorOps take the right operand directly from shared memory.
+    constexpr uint STEPS = muse_steps(BM, GROUP), BK = 16u * STEPS;
+    constexpr auto desc = tensor_ops::matmul2d_descriptor(BM, 32, BK, false, false, false,
         tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
     using Op = tensor_ops::matmul2d<desc, execution_simdgroup>;
     Op op;
-    auto right = op.template get_right_input_cooperative_tensor<half, half, float>();
-    using Right = typename Op::template cooperative_tensor_right_input_t<half, half, float>;
+    using Right = tensor<threadgroup half, dextents<int, 2>, tensor_inline>;
     using Left = tensor<device half, dextents<int, 2>, tensor_inline>;
     auto acc = op.template get_destination_cooperative_tensor<Left, Right, float>();
     for (ushort j = 0; j < acc.get_capacity(); ++j)
@@ -212,31 +295,29 @@ inline void muse_prefill(device half *xhat, device const uint *trellis, device h
     uint3 addresses[PER_THREAD];
     for (uint j = 0u; j < PER_THREAD; ++j) {
         uint e = tid + j * THREADS;
-        addresses[j] = muse_address(e / BN, e % BN, rate);
+        addresses[j] = muse_address(e / BN + 8u, e % BN, rate);
     }
-    ushort slot[16];
-    for (ushort j = 0; j < 16u && j < right.get_capacity(); ++j) {
-        if (!right.is_valid_element(j)) continue;
-        auto xy = right.get_multidimensional_index(j);
-        slot[j] = ushort(uint(xy[1]) * BN + uint(xy[0]));
-    }
-    for (uint tile = 0u; tile < K / 16u; ++tile) {
-        threadgroup half *buf = shared + (tile & 1u) * 512u;
-        device const uint *w = trellis + ulong(tile) * stride + pos.x * 8u * rate;
-        for (uint j = 0u; j < PER_THREAD; ++j)
-            buf[tid + j * THREADS] = muse_at(w, addresses[j]);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (!active) continue;
-        for (ushort j = 0; j < right.get_capacity(); ++j) {
-            if (!right.is_valid_element(j)) continue;
-            if (j < 16u) right[j] = buf[slot[j]];
-            else {
-                auto xy = right.get_multidimensional_index(j);
-                right[j] = buf[uint(xy[1]) * BN + uint(xy[0])];
+    for (uint base = 0u; base < K / 16u; base += STEPS) {
+        threadgroup half *bank = shared + ((base / STEPS) & 1u) * STEPS * 512u;
+        #pragma unroll
+        for (uint u = 0u; u < STEPS; ++u) {
+            uint tile = base + u;
+            threadgroup half *buf = bank + u * 512u;
+            device const uint *w = trellis + ulong(tile) * stride + pos.x * 8u * rate;
+            for (uint j = 0u; j < PER_THREAD; ++j) {
+                uint3 a = addresses[j];
+                ulong pair = (ulong(w[a.x]) << 32u) | ulong(w[a.y]);
+                half2 values = muse_mul1_pair(uint(pair >> a.z), rate);
+                buf[tid + j * THREADS] = values.x;
+                buf[tid + j * THREADS + 256u] = values.y;
             }
         }
-        auto left = tensor(xhat + ulong(block * BM) * K + tile * 16u,
-                            dextents<int, 2>{16, int(BM)}, array<int, 2>{1, int(K)});
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (!active) continue;
+        auto left = tensor(xhat + ulong(block * BM) * K + base * 16u,
+                            dextents<int, 2>{int(BK), int(BM)}, array<int, 2>{1, int(K)});
+        auto right = tensor(bank, dextents<int, 2>{int(BN), int(BK)},
+                            array<int, 2>{1, int(BN)});
         op.run(left, right, acc);
     }
     if (!active) return;
@@ -254,9 +335,12 @@ kernel void muse_qmm_small(MUSE_ARGS) {
 }
 kernel void muse_qmm_split8(MUSE_ARGS) {
     threadgroup float partials[8u * 16u * 32u];
-    muse_small<8u>(xhat, trellis, yhat, shape, pos.x, lane, sg, partials);
+    if (shape.x % 256u == 0u)
+        muse_split(xhat, trellis, yhat, shape, pos.x, lane, sg, partials);
+    else
+        muse_small<8u>(xhat, trellis, yhat, shape, pos.x, lane, sg, partials);
 }
-#define MUSE_PREFILL(NAME, BM, GROUP) kernel void NAME(MUSE_ARGS) { threadgroup half shared[1024]; muse_prefill<BM, GROUP>(xhat, trellis, yhat, shape, pos, lane, sg, shared); }
+#define MUSE_PREFILL(NAME, BM, GROUP) kernel void NAME(MUSE_ARGS) { threadgroup half shared[1024u * muse_steps(BM, GROUP)]; muse_prefill<BM, GROUP>(xhat, trellis, yhat, shape, pos, lane, sg, shared); }
 MUSE_PREFILL(muse_qmm_32x1, 32u, 1u)
 MUSE_PREFILL(muse_qmm_32x2, 32u, 2u)
 MUSE_PREFILL(muse_qmm_32x4, 32u, 4u)

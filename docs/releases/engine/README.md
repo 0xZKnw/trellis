@@ -1,6 +1,15 @@
 # Engine release notes
 
-[Documentation](../../README.md)
+[Documentation](../../README.md) · [CLI guide](../../CLI.md#standalone-blood-engine)
+
+## Blood Engine for Apple silicon
+
+[Trellis Blood Engine 3.1.3](release-blood-engine-v3.1.3.md) · [Download 3.1.3](https://github.com/0xZKnw/trellis/releases/tag/blood-engine-v3.1.3)
+
+[Desktop 3.1.3](../desktop/release-v3.1.3.md) already includes this engine.
+The `blood-engine-v` channel is independent of the earlier `engine-v` packages.
+
+## Earlier engine releases
 
 [Trellis Engine 2.0.67 · Mistral 5 Nano for Mac](release-engine-v2.0.67.md) · [Download](https://github.com/0xZKnw/trellis/releases/tag/engine-v2.0.67)
 

@@ -234,6 +234,57 @@ kernel void svg_lm_router(device const float *x [[buffer(0)]],
     }
 }
 
+// Eight independent dot products per SIMD group, same 32-way tree as
+// svg_lm_router. The first group merges the 64 probabilities. Keep the
+// sequential sum in expert order and resolve ties by the lowest id.
+kernel void svg_lm_router64(device const float *x [[buffer(0)]],
+                            device const half *gate_w [[buffer(1)]],
+                            device uint *indices [[buffer(2)]],
+                            device float *scores [[buffer(3)]],
+                            constant uint4 &cfg [[buffer(4)]],
+                            uint row [[threadgroup_position_in_grid]],
+                            uint sg [[simdgroup_index_in_threadgroup]],
+                            uint lane [[thread_index_in_simdgroup]]) {
+    if (row >= cfg.x || cfg.y != 1280u || cfg.z != 64u || cfg.w > 16u) return;
+    threadgroup float logits[64];
+    float acc[8] = {};
+    #pragma unroll 4
+    for (uint i = lane; i < 1280u; i += 32u) {
+        float a = x[row * 1280u + i];
+        #pragma unroll
+        for (uint j = 0u; j < 8u; ++j)
+            acc[j] += a * float(gate_w[(sg + 8u*j) * 1280u + i]);
+    }
+    #pragma unroll
+    for (uint j = 0u; j < 8u; ++j) {
+        float val = simd_sum(acc[j]);
+        if (lane == 0u) logits[sg + 8u*j] = val;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg != 0u) return;
+    float a = logits[lane], b = logits[lane + 32u];
+    float mx = simd_max(max(a, b));
+    a = exp(a - mx);
+    b = exp(b - mx);
+    float sum = 0.0f;
+    #pragma unroll
+    for (ushort j = 0; j < 32; ++j) sum += simd_broadcast(a, j);
+    #pragma unroll
+    for (ushort j = 0; j < 32; ++j) sum += simd_broadcast(b, j);
+    a /= sum;
+    b /= sum;
+    for (uint slot = 0; slot < cfg.w; ++slot) {
+        float best_p = simd_max(max(a, b));
+        uint best = simd_min(a == best_p ? lane : (b == best_p ? lane + 32u : 64u));
+        if (lane == 0u) {
+            indices[row * cfg.w + slot] = isfinite(sum) ? best : 0u;
+            scores[row * cfg.w + slot] = isfinite(sum) ? best_p : -INFINITY;
+        }
+        if (lane == best) a = -INFINITY;
+        if (lane + 32u == best) b = -INFINITY;
+    }
+}
+
 // Gather selected rows from src [*, width] into dst [count, width].
 kernel void svg_lm_gather(device const float *src [[buffer(0)]],
                           device const uint *row_ids [[buffer(1)]],
@@ -470,7 +521,7 @@ pub struct SvgLmGpu {
     final_norm: metal.Buffer,
     lm_head: metal.Buffer,
     layers: Vec<SvgLmLayer>,
-    // Scratch (sized for SVG_LM_PREFILL_CHUNK = 64)
+    // Scratch (sized for SVG_LM_PREFILL_CHUNK)
     hidden_buf: metal.Buffer,
     norm_buf: metal.Buffer,
     q_buf: metal.Buffer,
@@ -552,7 +603,9 @@ pub fn SvgLmGpu.load(d: metal.Device, model_dir: str, kv_capacity: u64)
     errdefer p_attn.close()
     let p_swiglu = q4_ops_pipeline(d, lib, "svg_lm_swiglu", 256)?
     errdefer p_swiglu.close()
-    let p_router = q4_ops_pipeline(d, lib, "svg_lm_router", 32)?
+    let router64 = cfg.n_routed_experts == 64 && h == 1280
+    let p_router = if router64 { q4_ops_pipeline(d, lib, "svg_lm_router64", 256)? }
+        else { q4_ops_pipeline(d, lib, "svg_lm_router", 32)? }
     errdefer p_router.close()
     let p_gather = q4_ops_pipeline(d, lib, "svg_lm_gather", 256)?
     errdefer p_gather.close()
@@ -759,6 +812,103 @@ priv fn SvgLmGpu.encode_mlp(m: SvgLmGpu, enc: metal.Encoder, mlp: SvgLmMlp,
     mlp.down.project(m.exl3_k, enc, m.ffn_act, y, m.tmp_in, m.tmp_out, batch)?
 }
 
+// Only routing requires a round trip. The previous command completed
+// before CPU reads and writes to the shared work buffers in this function.
+priv fn SvgLmGpu.encode_routed(m: SvgLmGpu, e: metal.Encoder, l: SvgLmLayer, rows: u64)
+    needs { metal.MetalSys } fails { metal.Error } {
+    let h = m.cfg.hidden_size
+    let topk = m.cfg.num_experts_per_tok
+    let n_experts = m.cfg.n_routed_experts
+    // Read router decisions (rows * topk * 4 bytes each).
+    let nsel = rows * topk
+    let id_raw = Vec.filled<u8>(nsel * 4u64, 0u8)
+    let id_dst = id_raw.slice_mut(0, id_raw.len())
+    m.idx_buf.read(0, mut id_dst)?
+    let sc_vals = Vec.filled<f32>(nsel, 0.0f32)
+    let sc_dst = sc_vals.slice_mut(0, sc_vals.len())
+    m.score_buf.read_f32(0, mut sc_dst)?
+    let id_reader = std.bytes.Reader.new(id_raw.view_of())
+    let sel_ids = Vec.with_capacity<u32>(nsel)
+    for _ in 0..nsel { sel_ids.push(id_reader.u32_le() ?? 0u32) }
+
+    // Pack all active experts' row assignments once, then execute every
+    // active expert + shared experts + residual in a single command buffer.
+    let all_ids = std.bytes.Bytes.with_capacity(nsel * 4u64)
+    let all_wts = Vec.with_capacity<f32>(nsel)
+    let ex_off = Vec.with_capacity<u64>(n_experts)
+    let ex_cnt = Vec.with_capacity<u64>(n_experts)
+    let cursor = 0u64
+    for ex_i in 0..n_experts {
+        let start = cursor
+        let eid = ex_i.to_u32()
+        for r in 0..rows {
+            for s_i in 0..topk {
+                let at = r * topk + s_i
+                if sel_ids[at] == eid {
+                    all_ids.push_u32_le(r.to_u32())
+                    all_wts.push(sc_vals[at])
+                    cursor += 1u64
+                }
+            }
+        }
+        ex_off.push(start)
+        ex_cnt.push(cursor - start)
+    }
+    if cursor > 0u64 {
+        m.row_ids_buf.write(0, all_ids.view_of())?
+        m.row_wts_buf.write_f32(0, all_wts.view_of())?
+    }
+
+    let .Some(sh) = l.shared else { fail metal.Error { message: "missing shared experts" } }
+    for ex_i in 0..n_experts {
+        let cnt = ex_cnt[ex_i]
+        if cnt == 0u64 { continue }
+        let byte_off = ex_off[ex_i] * 4u64
+        let total = cnt * h
+        // A single selected row is already contiguous in norm_buf.
+        let input = if rows == 1 && cnt == 1 {
+            m.norm_buf
+        } else {
+            e.set_pipeline(m.p_gather)?
+            e.set_buffer(0, m.norm_buf, 0)?
+            e.set_buffer(1, m.row_ids_buf, byte_off)?
+            e.set_buffer(2, m.moe_in, 0)?
+            e.set_u32s(3, [cnt.to_u32()])?
+            e.set_u32s(4, [h.to_u32()])?
+            e.dispatch((total + 255u64) / 256u64, 1, 1, 256, 1, 1)?
+            e.memory_barrier(.Buffers)?
+            m.moe_in
+        }
+        m.encode_mlp(e, l.experts[ex_i], input, m.moe_out, cnt)?
+        e.memory_barrier(.Buffers)?
+        e.set_pipeline(m.p_scatter_add)?
+        e.set_buffer(0, m.moe_out, 0)?
+        e.set_buffer(1, m.row_ids_buf, byte_off)?
+        e.set_buffer(2, m.row_wts_buf, byte_off)?
+        e.set_buffer(3, m.moe_acc, 0)?
+        e.set_u32s(4, [cnt.to_u32()])?
+        e.set_u32s(5, [h.to_u32()])?
+        e.dispatch((total + 255u64) / 256u64, 1, 1, 256, 1, 1)?
+        e.memory_barrier(.Buffers)?
+    }
+
+    // Shared experts + routed sum + residual.
+    m.encode_mlp(e, sh, m.norm_buf, m.ffn_out, rows)?
+    e.memory_barrier(.Buffers)?
+    let total = rows * h
+    e.set_pipeline(m.p_add)?
+    e.set_buffer(0, m.moe_acc, 0)?
+    e.set_buffer(1, m.ffn_out, 0)?
+    e.set_u32s(2, [total.to_u32()])?
+    e.dispatch((total + 255u64) / 256u64, 1, 1, 256, 1, 1)?
+    e.memory_barrier(.Buffers)?
+    e.set_pipeline(m.p_add)?
+    e.set_buffer(0, m.hidden_buf, 0)?
+    e.set_buffer(1, m.moe_acc, 0)?
+    e.set_u32s(2, [total.to_u32()])?
+    e.dispatch((total + 255u64) / 256u64, 1, 1, 256, 1, 1)?
+}
+
 priv fn SvgLmGpu.run_chunk(mut m: SvgLmGpu, tokens: [u32], img_first: u64, img_rows: u64, want_logits: bool)
     needs { metal.MetalSys } fails { metal.Error } {
     let rows = tokens.len()
@@ -768,39 +918,39 @@ priv fn SvgLmGpu.run_chunk(mut m: SvgLmGpu, tokens: [u32], img_first: u64, img_r
     let eps = m.cfg.rms_norm_eps.to_f32()
     let theta = m.cfg.rope_theta.to_f32()
     let scale = std.f32.pow(head_dim.to_f32(), -0.5f32)
-    let topk = m.cfg.num_experts_per_tok
-    let n_experts = m.cfg.n_routed_experts
     let prefix = m.offset
 
-    // 1. Embed tokens (+ optional image features slice inside g.feat_buf).
+    // Upload once. The last command also finishes before this scratch is reused.
     let tb = std.bytes.Bytes.with_capacity(rows * 4)
     for t in tokens { tb.push_u32_le(t) }
     m.tokens_buf.write(0, tb.view_of())?
-    {
+    let topk = m.cfg.num_experts_per_tok
+    let n_experts = m.cfg.n_routed_experts
+    let next = 0u64
+    loop {
         let cb = m.queue.new_command_buffer()?
         defer cb.close()
         let e = cb.compute_encoder()?
         defer e.close()
-        let total = rows * h
-        e.set_pipeline(m.p_embed)?
-        e.set_buffer(0, m.embed, 0)?
-        e.set_buffer(1, m.tokens_buf, 0)?
-        e.set_buffer(2, m.feat_buf, 0)?
-        e.set_buffer(3, m.hidden_buf, 0)?
-        e.set_u32s(4, [rows.to_u32(), h.to_u32(), img_first.to_u32(), img_rows.to_u32()])?
-        e.dispatch((total + 255u64) / 256u64, 1, 1, 256, 1, 1)?
-        svg_lm_commit(e, cb)?
-    }
+        if next == 0 {
+            let total = rows * h
+            e.set_pipeline(m.p_embed)?
+            e.set_buffer(0, m.embed, 0)?
+            e.set_buffer(1, m.tokens_buf, 0)?
+            e.set_buffer(2, m.feat_buf, 0)?
+            e.set_buffer(3, m.hidden_buf, 0)?
+            e.set_u32s(4, [rows.to_u32(), h.to_u32(), img_first.to_u32(), img_rows.to_u32()])?
+            e.dispatch((total + 255u64) / 256u64, 1, 1, 256, 1, 1)?
+        } else {
+            // Complete the experts for the last router before reusing
+            // norm_buf or advancing the hidden state to the next layer.
+            m.encode_routed(e, m.layers[next-1], rows)?
+        }
 
-    // 2. Transformer layers.
-    for li in 0..m.layers.len() {
-        let l = m.layers[li]
-        // Attention + pre-norm + residual + post-norm (+ router if MoE) in one submission.
-        {
-            let cb = m.queue.new_command_buffer()?
-            defer cb.close()
-            let e = cb.compute_encoder()?
-            defer e.close()
+        let routed = false
+        while next < m.layers.len() {
+            let l = m.layers[next]
+            next += 1
             e.set_pipeline(m.p_rmsnorm)?
             e.set_buffer(0, m.hidden_buf, 0)?
             e.set_buffer(1, m.oproj_buf, 0)?
@@ -865,135 +1015,43 @@ priv fn SvgLmGpu.run_chunk(mut m: SvgLmGpu, tokens: [u32], img_first: u64, img_r
                 e.set_buffer(2, m.idx_buf, 0)?
                 e.set_buffer(3, m.score_buf, 0)?
                 e.set_u32s(4, [rows.to_u32(), h.to_u32(), n_experts.to_u32(), topk.to_u32()])?
-                e.dispatch(rows, 1, 1, 32, 1, 1)?
+                let threads = if n_experts == 64 && h == 1280 { 256u64 } else { 32u64 }
+                e.dispatch(rows, 1, 1, threads, 1, 1)?
                 let total = rows * h
                 e.set_pipeline(m.p_zero)?
                 e.set_buffer(0, m.moe_acc, 0)?
                 e.set_u32s(1, [total.to_u32()])?
                 e.dispatch((total + 255u64) / 256u64, 1, 1, 256, 1, 1)?
             }
-            svg_lm_commit(e, cb)?
+            if l.is_moe {
+                routed = true
+                break
+            }
         }
+        if !routed && want_logits {
+            let last_off = (rows - 1u64) * h * 4u64
+            e.set_pipeline(m.p_rmsnorm)?
+            e.set_buffer(0, m.hidden_buf, last_off)?
+            e.set_buffer(1, m.hidden_buf, last_off)?
+            e.set_buffer(2, m.final_norm, 0)?
+            e.set_buffer(3, m.norm_buf, 0)?
+            e.set_u32s(4, [h.to_u32()])?
+            e.set_u32s(5, [eps.to_bits()])?
+            e.set_u32s(6, [0u32])?
+            e.dispatch(1, 1, 1, 128, 1, 1)?
 
-        if l.is_moe {
-            // Read router decisions (rows * topk * 4 bytes each).
-            let nsel = rows * topk
-            let id_raw = Vec.filled<u8>(nsel * 4u64, 0u8)
-            let id_dst = id_raw.slice_mut(0, id_raw.len())
-            m.idx_buf.read(0, mut id_dst)?
-            let sc_vals = Vec.filled<f32>(nsel, 0.0f32)
-            let sc_dst = sc_vals.slice_mut(0, sc_vals.len())
-            m.score_buf.read_f32(0, mut sc_dst)?
-            let id_reader = std.bytes.Reader.new(id_raw.view_of())
-            let sel_ids = Vec.with_capacity<u32>(nsel)
-            for _ in 0..nsel { sel_ids.push(id_reader.u32_le() ?? 0u32) }
-
-            // Pack all active experts' row assignments once, then execute every
-            // active expert + shared experts + residual in a single command buffer.
-            let all_ids = std.bytes.Bytes.with_capacity(nsel * 4u64)
-            let all_wts = Vec.with_capacity<f32>(nsel)
-            let ex_off = Vec.with_capacity<u64>(n_experts)
-            let ex_cnt = Vec.with_capacity<u64>(n_experts)
-            let cursor = 0u64
-            for ex_i in 0..n_experts {
-                let start = cursor
-                let eid = ex_i.to_u32()
-                for r in 0..rows {
-                    for s_i in 0..topk {
-                        let at = r * topk + s_i
-                        if sel_ids[at] == eid {
-                            all_ids.push_u32_le(r.to_u32())
-                            all_wts.push(sc_vals[at])
-                            cursor += 1u64
-                        }
-                    }
-                }
-                ex_off.push(start)
-                ex_cnt.push(cursor - start)
-            }
-            if cursor > 0u64 {
-                m.row_ids_buf.write(0, all_ids.view_of())?
-                m.row_wts_buf.write_f32(0, all_wts.view_of())?
-            }
-
-            let .Some(sh) = l.shared else { fail metal.Error { message: "missing shared experts" } }
-            let cb = m.queue.new_command_buffer()?
-            defer cb.close()
-            let e = cb.compute_encoder()?
-            defer e.close()
-            for ex_i in 0..n_experts {
-                let cnt = ex_cnt[ex_i]
-                if cnt == 0u64 { continue }
-                let byte_off = ex_off[ex_i] * 4u64
-                let total = cnt * h
-                e.set_pipeline(m.p_gather)?
-                e.set_buffer(0, m.norm_buf, 0)?
-                e.set_buffer(1, m.row_ids_buf, byte_off)?
-                e.set_buffer(2, m.moe_in, 0)?
-                e.set_u32s(3, [cnt.to_u32()])?
-                e.set_u32s(4, [h.to_u32()])?
-                e.dispatch((total + 255u64) / 256u64, 1, 1, 256, 1, 1)?
-                e.memory_barrier(.Buffers)?
-                m.encode_mlp(e, l.experts[ex_i], m.moe_in, m.moe_out, cnt)?
-                e.memory_barrier(.Buffers)?
-                e.set_pipeline(m.p_scatter_add)?
-                e.set_buffer(0, m.moe_out, 0)?
-                e.set_buffer(1, m.row_ids_buf, byte_off)?
-                e.set_buffer(2, m.row_wts_buf, byte_off)?
-                e.set_buffer(3, m.moe_acc, 0)?
-                e.set_u32s(4, [cnt.to_u32()])?
-                e.set_u32s(5, [h.to_u32()])?
-                e.dispatch((total + 255u64) / 256u64, 1, 1, 256, 1, 1)?
-                e.memory_barrier(.Buffers)?
-            }
-
-            // Shared experts + routed sum + residual.
-            m.encode_mlp(e, sh, m.norm_buf, m.ffn_out, rows)?
-            e.memory_barrier(.Buffers)?
-            let total = rows * h
-            e.set_pipeline(m.p_add)?
-            e.set_buffer(0, m.moe_acc, 0)?
-            e.set_buffer(1, m.ffn_out, 0)?
-            e.set_u32s(2, [total.to_u32()])?
-            e.dispatch((total + 255u64) / 256u64, 1, 1, 256, 1, 1)?
-            e.memory_barrier(.Buffers)?
-            e.set_pipeline(m.p_add)?
-            e.set_buffer(0, m.hidden_buf, 0)?
-            e.set_buffer(1, m.moe_acc, 0)?
-            e.set_u32s(2, [total.to_u32()])?
-            e.dispatch((total + 255u64) / 256u64, 1, 1, 256, 1, 1)?
-            svg_lm_commit(e, cb)?
+            e.set_pipeline(m.p_head)?
+            e.set_buffer(0, m.norm_buf, 0)?
+            e.set_buffer(1, m.lm_head, 0)?
+            e.set_buffer(2, m.logits_buf, 0)?
+            e.set_u32s(3, [m.cfg.vocab_size.to_u32()])?
+            e.set_u32s(4, [(h / 4u64).to_u32()])?
+            e.dispatch((m.cfg.vocab_size + 3u64) / 4u64, 1, 1, 128, 1, 1)?
         }
-    }
-
-    m.offset = prefix + rows
-
-    // 3. Final norm + lm_head on the last row only.
-    if want_logits {
-        let cb = m.queue.new_command_buffer()?
-        defer cb.close()
-        let e = cb.compute_encoder()?
-        defer e.close()
-        let last_off = (rows - 1u64) * h * 4u64
-        e.set_pipeline(m.p_rmsnorm)?
-        e.set_buffer(0, m.hidden_buf, last_off)?
-        e.set_buffer(1, m.hidden_buf, last_off)?
-        e.set_buffer(2, m.final_norm, 0)?
-        e.set_buffer(3, m.norm_buf, 0)?
-        e.set_u32s(4, [h.to_u32()])?
-        e.set_u32s(5, [eps.to_bits()])?
-        e.set_u32s(6, [0u32])?
-        e.dispatch(1, 1, 1, 128, 1, 1)?
-
-        e.set_pipeline(m.p_head)?
-        e.set_buffer(0, m.norm_buf, 0)?
-        e.set_buffer(1, m.lm_head, 0)?
-        e.set_buffer(2, m.logits_buf, 0)?
-        e.set_u32s(3, [m.cfg.vocab_size.to_u32()])?
-        e.set_u32s(4, [(h / 4u64).to_u32()])?
-        e.dispatch((m.cfg.vocab_size + 3u64) / 4u64, 1, 1, 128, 1, 1)?
         svg_lm_commit(e, cb)?
+        if !routed { break }
     }
+    m.offset = prefix + rows
 }
 
 /// Prefill the official prompt `BOS <image>*1057 " SVG:"` with [1057, 1280] vision features.

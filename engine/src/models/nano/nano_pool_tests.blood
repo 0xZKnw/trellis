@@ -1,0 +1,145 @@
+namespace lfm3
+
+// Check the full batched path against the three separate single-row
+// operations. This oracle has no shared pair lists, fused activation or
+// scratch buffers. The second weight matrix uses different data.
+test "Nano routed pool matches unbatched W1 activation W2 at wave boundaries" {
+    provide { std.sys.Host, metal.MetalSys } {
+        if std.sys.Env.var("TB_NANO_POOL_METAL") != .Some("1") { return }
+        let dev = metal.Device.system_default()?
+        defer dev.close()
+        let q = dev.new_queue()?
+        defer q.close()
+        let g = Grouped.new(dev)?
+        defer g.close()
+        let ops = NanoOps.new(dev)?
+        defer ops.close()
+        let bytes = 10u64 * 768u64 * 4096u64 / 4u64
+        let up = dev.new_buffer(bytes)?
+        defer up.close()
+        let down = dev.new_buffer(bytes)?
+        defer down.close()
+        let seed = 7981u32
+        let words = Vec.with_capacity<u16>(bytes / 2)
+        for _ in 0u64..(bytes / 2) {
+            seed = seed.wrapping_mul(1664525u32).wrapping_add(1013904223u32)
+            words.push((seed >> 16).to_u16())
+        }
+        up.write_u16(0, words.view_of())?
+        for i in 0u64..words.len() { words[i] = words[i] ^ 0x87a9u16 }
+        down.write_u16(0, words.view_of())?
+        let scales = dev.new_buffer(10 * 4096 * 2)?
+        defer scales.close()
+        let signs = dev.new_buffer(10 * 4096 * 2)?
+        defer signs.close()
+        let sv = Vec.filled<u16>(10 * 4096, 0x2800u16)
+        scales.write_u16(0, sv.view_of())?
+        let su = Vec.filled<u16>(10 * 4096, 0x3c00u16)
+        for i in 0u64..su.len() { if i % 3 == 2 { su[i] = 0xbc00u16 } }
+        let ids = dev.new_buffer(320 * 4)?
+        defer ids.close()
+        let routes = std.bytes.Bytes.with_capacity(320 * 4)
+        for i in 0u64..320u64 { routes.push_u32_le(((i * 3 + 7) % 10).to_u32()) }
+        ids.write(0, routes.view_of())?
+        let x = dev.new_buffer(33 * 768 * 4)?
+        defer x.close()
+        let x1 = dev.new_buffer(768 * 4)?
+        defer x1.close()
+        let y = dev.new_buffer(321 * 768 * 4)?
+        defer y.close()
+        let hidden = dev.new_buffer(10 * 4096 * 4)?
+        defer hidden.close()
+        let y1 = dev.new_buffer(10 * 768 * 4)?
+        defer y1.close()
+        let t1 = dev.new_buffer(320 * 4096 * 2)?
+        defer t1.close()
+        let t2 = dev.new_buffer(320 * 4096 * 4)?
+        defer t2.close()
+        // A 128-point constant block overflows at the last narrow add
+        // (128 * 1024). The wide arm rescales to half(sqrt(128)/2).
+        // Rounded tanh gives 5.43359375, followed by square, half, /32
+        // and the normalized Walsh transform of one impulse (0x2d38).
+        let overflow = Vec.filled<f32>(4096, 1024.0f32)
+        t2.write_f32(0, overflow.view_of())?
+        let low_scale = Vec.filled<u16>(10 * 4096, 0x1000u16)
+        signs.write_u16(0, low_scale.view_of())?
+        let shape: [u32; 9] = [768, 4096, 10, 0, 0, 0, 0, 0, 0]
+        let wide_cb = q.new_command_buffer()?
+        defer wide_cb.close()
+        let wide_enc = wide_cb.compute_encoder()?
+        defer wide_enc.close()
+        wide_enc.set_pipeline(g.nano_w1_pipe)?
+        wide_enc.set_buffers(0, [t2.at(0), signs.at(0), ids.at(0), scales.at(0), t1.at(0)])?
+        wide_enc.set_u32s(5, shape)?
+        wide_enc.dispatch(8, 1, 1, 128, 1, 1)?
+        wide_enc.end()?
+        wide_cb.commit()?
+        wide_cb.wait()?
+        let wide = Vec.filled<u16>(4096, 0u16)
+        let view = wide.slice_mut(0, 4096)
+        t1.read_u16(0, mut view)?
+        for h in wide { assert h == 0x2d38u16 }
+        signs.write_u16(0, su.view_of())?
+        let inrow = Vec.filled<f32>(768, 0.0f32)
+        let reference = Vec.filled<f32>(4 * 10 * 768, -1.0e20f32)
+        for row in 0u64..4u64 {
+            for i in 0u64..768u64 {
+                seed = seed.wrapping_mul(1664525u32).wrapping_add(1013904223u32)
+                let v = seed.to_f32() / 4294967296.0f32 - 0.5f32
+                inrow[i] = if row == 3 { v * 256.0f32 } else { v }
+            }
+            x1.write_f32(0, inrow.view_of())?
+            for j in 0u64..8u64 { x.write_f32((1 + row + 4 * j) * 768, inrow.view_of())? }
+            let cb = q.new_command_buffer()?
+            defer cb.close()
+            let enc = cb.compute_encoder()?
+            defer enc.close()
+            g.project(enc, 768, 4096, 10, up, signs, scales, ids, x1, hidden, true)?
+            ops.relu2(enc, hidden, 10 * 4096, true)?
+            g.project(enc, 4096, 768, 10, down, scales, scales, ids, hidden, y1, false)?
+            enc.end()?
+            cb.commit()?
+            cb.wait()?
+            let dst = reference.slice_mut(row * 7680, (row + 1) * 7680)
+            y1.read_f32(0, mut dst)?
+        }
+        let output = Vec.filled<f32>(321 * 768, 0.0f32)
+        let guard = Vec.filled<f32>(321 * 768, -1.0e20f32)
+        for n in [1u64, 2u64, 3u64, 4u64, 5u64, 16u64, 17u64, 32u64] {
+            let count = n * 10
+            y.write_f32(0, guard.view_of())?
+            let cb = q.new_command_buffer()?
+            defer cb.close()
+            let enc = cb.compute_encoder()?
+            defer enc.close()
+            g.prepare_pool_lists(enc, count, ids)?
+            for off in [1u64, (34 - n) * 768 * 4, 18446744073709551612u64] {
+                let ok = try {
+                    g.project_pool_batch_prepared(enc, 10, count, up, signs, scales,
+                        down, scales, scales, ids, x, off, y, t1, t2)?
+                    true
+                } catch { metal.Error { .. } => false }
+                assert !ok
+            }
+            g.project_pool_batch_prepared(enc, 10, count, up, signs, scales,
+                down, scales, scales, ids, x, 768 * 4, y, t1, t2)?
+            enc.end()?
+            cb.commit()?
+            cb.wait()?
+            let dst = output.slice_mut(0, (count + 1) * 768)
+            y.read_f32(0, mut dst)?
+            let nonzero = false
+            for i in 0u64..(count * 768) {
+                let want = reference[i % reference.len()]
+                if !want.is_finite() || want == guard[i] {
+                    std.sys.Stdio.eprintln("invalid Nano reference $n $i ${want.to_bits()} ${output[i].to_bits()}")
+                }
+                assert want.is_finite() && want != guard[i]
+                assert want.to_bits() == output[i].to_bits()
+                if want != 0.0f32 { nonzero = true }
+            }
+            assert nonzero
+            for i in (count * 768)..((count + 1) * 768) { assert output[i] == guard[i] }
+        }
+    }
+}

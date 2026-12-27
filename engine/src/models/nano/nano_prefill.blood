@@ -13,14 +13,13 @@
 ///     the exact nm_mqa_attend body per (head, token) with causal count
 ///     pos+1, so token t reads only cache rows <= base_pos + t.
 /// Dense Mul1 projections reuse MoeProjectionBatch (or exl3.Mul1Mpp on M5)
-/// with batch = T; routed experts reuse Grouped pair-batching in waves of
-/// at most 16 tokens (160 pairs, <= 224 pool slots).
+/// with batch = T. Share expert weights across all T rows when at most
+/// 224 distinct experts are needed, otherwise split at the 16th row.
 namespace lfm3
 
 pub const NANO_PF_MAX_T: u64 = 32u64
 pub const NANO_PF_WAVE_TOKENS: u64 = 16u64
-pub const NANO_PF_MAX_PAIRS: u64 = 160u64
-pub const NANO_PF_WAVE_BYTES: u64 = NANO_PF_WAVE_TOKENS * 4u64
+pub const NANO_PF_MAX_PAIRS: u64 = 320u64
 pub const NANO_PF_DIM: u64 = 3072u64
 pub const NANO_PF_STREAM_ELEMS: u64 = 9216u64
 pub const NANO_PF_LATENT: u64 = 768u64
@@ -253,34 +252,46 @@ kernel void np_write_batch(
     *reinterpret_cast<device float4*>(streams + sb) = kept + added;
 }
 
-// Dense FP16 projection for T tokens: y[t, row] = dot(weight[row], x[t]).
-// grid (n, T), 256 threads; identical reduction per (t, row).
+// Each group covers 8 output rows and 4 tokens. Every output keeps
+// nano_dense's 256-way partition, accumulation order and two SIMD sums.
+// Clamp reads in partial tiles, then discard the padded results.
 kernel void np_dense_batch(
     device const float* x [[buffer(0)]],
     device const half* weight [[buffer(1)]],
     device float* y [[buffer(2)]],
-    constant uint& n [[buffer(3)]],
+    constant uint2& shape [[buffer(3)]],
     uint2 group [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]])
 {
-    threadgroup float partial[8];
-    const uint row = group.x;
-    const uint token = group.y;
-    const ulong base = ulong(row) * ulong(NP_DIM);
-    device const float* xp = x + ulong(token) * ulong(NP_DIM);
-    float acc = 0.0f;
+    const uint rows = shape.x;
+    const uint first = group.y * 4u;
+    const uint base = group.x * 8u;
+    const uint last = min(3u, shape.y - first - 1u);
+    const uint4 offset = min(uint4(0, 1, 2, 3), last) * NP_DIM;
+    x += first * NP_DIM;
+    float4 acc[8] = {};
+    #pragma clang loop unroll(disable)
     for (uint k = tid; k < NP_DIM; k += NP_THREADS) {
-        acc += float(weight[base + ulong(k)]) * xp[k];
+        const float4 v = float4(x[offset.x + k], x[offset.y + k], x[offset.z + k], x[offset.w + k]);
+        #pragma unroll
+        for (uint r = 0u; r < 8u; ++r) {
+            const uint row = min(base + r, rows - 1u);
+            acc[r] += float(weight[ulong(row) * NP_DIM + k]) * v;
+        }
     }
-    acc = simd_sum(acc);
-    if (lane == 0u) partial[sg] = acc;
+    threadgroup float4 partial[8 * 8];
+    #pragma unroll
+    for (uint r = 0u; r < 8u; ++r) {
+        const float4 sum = simd_sum(acc[r]);
+        if (lane == 0u) partial[r * 8u + sg] = sum;
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg == 0u) {
-        const float p = lane < 8u ? partial[lane] : 0.0f;
-        const float total = simd_sum(p);
-        if (lane == 0u) y[ulong(token) * ulong(n) + ulong(row)] = total;
+    if (base + sg < rows) {
+        const float4 p = lane < 8u ? partial[sg * 8u + lane] : float4(0.0f);
+        const float4 total = simd_sum(p);
+        if (lane <= last) y[ulong(first + lane) * rows + base + sg] = total[lane & 3u];
     }
 }
 
@@ -467,13 +478,16 @@ kernel void np_read_last(
     device const ushort* read_logit [[buffer(1)]],
     device const ushort* norm [[buffer(2)]],
     device float* y [[buffer(3)]],
-    constant uint& row [[buffer(4)]],
+    constant uint& first [[buffer(4)]],
+    uint local_row [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]])
 {
     threadgroup float partial[8];
     threadgroup float inverse[1];
+    uint row = first + local_row;
+    y += local_row * NP_DIM;
     device const float* st = streams + ulong(row) * ulong(NP_STREAM_ELEMS);
     const float c0 = np_sigmoid(np_bf16(read_logit[0]));
     const float c1 = np_sigmoid(np_bf16(read_logit[1]));
@@ -539,7 +553,9 @@ kernel void np_gdp_batch(
     device const float* gate_all [[buffer(10)]],
     device float* state [[buffer(11)]],
     device float* y_all [[buffer(12)]],
-    constant uint& tokens [[buffer(13)]],
+    constant uint2& shape [[buffer(13)]],
+    device float* after_anchor [[buffer(14)]],
+    device float* after_first [[buffer(15)]],
     uint head [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]])
@@ -552,7 +568,19 @@ kernel void np_gdp_batch(
     threadgroup float sh_decay[1];
     threadgroup float sh_yraw[NP_VAL_DIM];
 
+    const uint tokens = shape.x;
+    device float* saved = state + head * NP_KEY_DIM * NP_VAL_DIM;
+    float column[NP_KEY_DIM];
+    if (tid < NP_VAL_DIM) {
+        #pragma unroll 4
+        for (uint i = 0u; i < NP_KEY_DIM; ++i)
+            column[i] = saved[i * NP_VAL_DIM + tid];
+    }
     for (uint tt = 0u; tt < tokens; ++tt) {
+        // Only a verification window has non-final rows that can become
+        // the committed prefix. Each head writes its own history and state.
+        const bool save = tt < shape.y;
+        device float* target = tt == 0u ? after_anchor : after_first;
         device const float* xq = xq_all + ulong(tt) * 3072ul;
         device const float* xk = xk_all + ulong(tt) * 9216ul;
         device const float* xv = xv_all + ulong(tt) * 4608ul;
@@ -584,6 +612,11 @@ kernel void np_gdp_batch(
             *reinterpret_cast<device float4*>(history + g) = h1;
             *reinterpret_cast<device float4*>(history + NP_TOTAL_CHANNELS + g) = h2;
             *reinterpret_cast<device float4*>(history + 2u * NP_TOTAL_CHANNELS + g) = inp;
+            if (save) {
+                *reinterpret_cast<device float4*>(target + g) = h1;
+                *reinterpret_cast<device float4*>(target + NP_TOTAL_CHANNELS + g) = h2;
+                *reinterpret_cast<device float4*>(target + 2u * NP_TOTAL_CHANNELS + g) = inp;
+            }
             const float d0 = np_conv_silu(h0.x, h1.x, h2.x, inp.x, conv_weight, g);
             float total = 0.0f;
             total += d0 * d0;
@@ -610,6 +643,11 @@ kernel void np_gdp_batch(
             *reinterpret_cast<device float4*>(history + g) = h1;
             *reinterpret_cast<device float4*>(history + NP_TOTAL_CHANNELS + g) = h2;
             *reinterpret_cast<device float4*>(history + 2u * NP_TOTAL_CHANNELS + g) = inp;
+            if (save) {
+                *reinterpret_cast<device float4*>(target + g) = h1;
+                *reinterpret_cast<device float4*>(target + NP_TOTAL_CHANNELS + g) = h2;
+                *reinterpret_cast<device float4*>(target + 2u * NP_TOTAL_CHANNELS + g) = inp;
+            }
             const float d0 = np_conv_silu(h0.x, h1.x, h2.x, inp.x, conv_weight, g);
             float total = 0.0f;
             total += d0 * d0;
@@ -636,6 +674,11 @@ kernel void np_gdp_batch(
             *reinterpret_cast<device float2*>(history + g) = h1;
             *reinterpret_cast<device float2*>(history + NP_TOTAL_CHANNELS + g) = h2;
             *reinterpret_cast<device float2*>(history + 2u * NP_TOTAL_CHANNELS + g) = inp;
+            if (save) {
+                *reinterpret_cast<device float2*>(target + g) = h1;
+                *reinterpret_cast<device float2*>(target + NP_TOTAL_CHANNELS + g) = h2;
+                *reinterpret_cast<device float2*>(target + 2u * NP_TOTAL_CHANNELS + g) = inp;
+            }
             const uint o = wv * NP_VAL_DIM + lane * 2u;
             sh_v[o] = np_conv_silu(h0.x, h1.x, h2.x, inp.x, conv_weight, g) * 1.0f;
             sh_v[o + 1u] = np_conv_silu(h0.y, h1.y, h2.y, inp.y, conv_weight, g + 1u) * 1.0f;
@@ -643,27 +686,36 @@ kernel void np_gdp_batch(
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         if (tid < NP_VAL_DIM) {
-            device float* s = state + head * NP_KEY_DIM * NP_VAL_DIM;
             const float decay = sh_decay[0];
+            // The column belongs to this lane throughout the recurrence.
+            // Consume each update immediately in the next ordered dot.
+            float dot = 0.0f;
+            #pragma unroll 4
             for (uint i = 0u; i < NP_KEY_DIM; ++i) {
-                s[i * NP_VAL_DIM + tid] *= decay;
+                float v = column[i] * decay;
+                column[i] = v;
+                dot += sh_k[i] * v;
             }
             for (uint j = 0u; j < 3u; ++j) {
                 threadgroup const float* kj = sh_k + j * NP_KEY_DIM;
-                float dot = 0.0f;
-                for (uint i = 0u; i < NP_KEY_DIM; ++i) {
-                    dot += kj[i] * s[i * NP_VAL_DIM + tid];
-                }
+                threadgroup const float* next = j == 2u ? sh_q : kj + NP_KEY_DIM;
                 float change = (sh_v[j * NP_VAL_DIM + tid] - dot) * sh_beta[j];
+                dot = 0.0f;
+                #pragma unroll 4
                 for (uint i = 0u; i < NP_KEY_DIM; ++i) {
-                    s[i * NP_VAL_DIM + tid] += kj[i] * change;
+                    float v = column[i] + kj[i] * change;
+                    column[i] = v;
+                    dot += next[i] * v;
                 }
             }
-            float yraw = 0.0f;
-            for (uint i = 0u; i < NP_KEY_DIM; ++i) {
-                yraw += sh_q[i] * s[i * NP_VAL_DIM + tid];
+            if (save) {
+                uint start = 3u * NP_TOTAL_CHANNELS + head * NP_KEY_DIM * NP_VAL_DIM;
+                #pragma unroll 4
+                for (uint i = 0u; i < NP_KEY_DIM; ++i) {
+                    target[start + i * NP_VAL_DIM + tid] = column[i];
+                }
             }
-            sh_yraw[tid] = yraw * 0.08838834764831845f;
+            sh_yraw[tid] = dot * 0.08838834764831845f;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -686,6 +738,11 @@ kernel void np_gdp_batch(
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (tid < NP_VAL_DIM) {
+        #pragma unroll 4
+        for (uint i = 0u; i < NP_KEY_DIM; ++i)
+            saved[i * NP_VAL_DIM + tid] = column[i];
     }
 }
 
@@ -781,21 +838,6 @@ kernel void np_mqa_attend_batch(
 """
 
 /// Pure wave/plan helpers (host-testable).
-pub fn nano_pf_wave_count(t: u64) -> u64 {
-    (t + NANO_PF_WAVE_TOKENS - 1u64) / NANO_PF_WAVE_TOKENS
-}
-
-pub fn nano_pf_wave_start(wave: u64) -> u64 {
-    wave * NANO_PF_WAVE_TOKENS
-}
-
-pub fn nano_pf_wave_tokens(t: u64, wave: u64) -> u64 {
-    let start = wave * NANO_PF_WAVE_TOKENS
-    if start >= t { return 0u64 }
-    let rem = t - start
-    if rem > NANO_PF_WAVE_TOKENS { NANO_PF_WAVE_TOKENS } else { rem }
-}
-
 pub fn nano_pf_chunk_count(total: u64) -> u64 {
     (total + NANO_PF_MAX_T - 1u64) / NANO_PF_MAX_T
 }
@@ -807,20 +849,46 @@ pub fn nano_pf_chunk_tokens(total: u64, chunk: u64) -> u64 {
     if rem > NANO_PF_MAX_T { NANO_PF_MAX_T } else { rem }
 }
 
-pub fn nano_pf_route_ok(raw: [u8], t: u64) -> bool {
-    if t == 0u64 || t > NANO_PF_MAX_T || raw.len() != t * NANO_PF_TOP * 4u64 { return false }
-    for token in 0..t {
-        for k in 0..NANO_PF_TOP {
-            let off = (token * NANO_PF_TOP + k) * 4u64
-            let id = read_u32_le(raw[off..off + 4u64])
-            if id >= NANO_PF_EXPERTS.to_u32() { return false }
-            for h in 0..k {
-                let prev = (token * NANO_PF_TOP + h) * 4u64
-                if read_u32_le(raw[prev..prev + 4u64]) == id { return false }
-            }
+struct NanoWaveRoutes {
+    indices: [u32; 320],
+    experts: [u32; 320],
+    pairs: u64,
+    unique: u64,
+}
+
+// Validate the entire chunk before mutating any pool slot. "last" holds
+// pair index + 1, so a second occurrence on the same row is invalid and
+// an occurrence in an earlier row can reuse its rank without a linear scan.
+fn nano_wave_routes(raw: [u8], t: u64, capacity: u64) -> Option<NanoWaveRoutes> {
+    if t == 0 || t > NANO_PF_MAX_T || raw.len() != t * NANO_PF_TOP * 4 { return .None }
+    let indices: [u32; 320] = [0; 320]
+    let experts: [u32; 320] = [0; 320]
+    let last: [u32; 512] = [0; 512]
+    let pairs = t * NANO_PF_TOP
+    let unique = 0u64
+    let first = 0u64
+    for pair in 0u64..pairs {
+        let off = pair * 4
+        let id = read_u32_le(raw[off..off+4]).to_u64()
+        if id >= NANO_PF_EXPERTS { return .None }
+        let prev = last[id].to_u64()
+        if prev > pair - pair % NANO_PF_TOP { return .None }
+        if prev == 0 {
+            experts[unique] = id.to_u32()
+            indices[pair] = unique.to_u32()
+            unique += 1
+        } else {
+            indices[pair] = indices[prev - 1]
         }
+        last[id] = (pair + 1).to_u32()
+        if pair + 1 == NANO_PF_WAVE_TOKENS * NANO_PF_TOP { first = unique }
     }
-    true
+    if unique > capacity {
+        if t <= NANO_PF_WAVE_TOKENS || first > capacity { return .None }
+        unique = first
+        pairs = NANO_PF_WAVE_TOKENS * NANO_PF_TOP
+    }
+    .Some(NanoWaveRoutes { indices, experts, pairs, unique })
 }
 
 priv fn nano_pf_pipeline(dev: metal.Device, lib: metal.Library, name: str) -> metal.Pipeline needs { metal.MetalSys } fails { metal.Error } {
@@ -835,6 +903,9 @@ priv fn nano_pf_pipeline(dev: metal.Device, lib: metal.Library, name: str) -> me
 }
 
 pub struct NanoBatch {
+    // Set just for an MTP target submission. A normal prefill never
+    // allocates or writes prefix snapshots, even when it has 2-3 rows.
+    retain_rows: u64 = 0u64,
     proj: MoeProjectionBatch,
     mul1_mpp: Option<exl3.Mul1Mpp>,
     embed_pipe: metal.Pipeline,
@@ -869,7 +940,6 @@ pub struct NanoBatch {
     combined: metal.Buffer,
     routed: metal.Buffer,
     slots: metal.Buffer,
-    e_hidden: metal.Buffer,
     e_down: metal.Buffer,
     tmp_in: metal.Buffer,
     tmp_out: metal.Buffer,
@@ -950,8 +1020,6 @@ pub fn NanoBatch.new(dev: metal.Device) -> NanoBatch needs { metal.MetalSys } fa
     errdefer routed.close()
     let slots = dev.new_buffer(NANO_PF_MAX_PAIRS * 4u64)?
     errdefer slots.close()
-    let e_hidden = dev.new_buffer(NANO_PF_MAX_PAIRS * 4096u64 * 4u64)?
-    errdefer e_hidden.close()
     let e_down = dev.new_buffer(NANO_PF_MAX_PAIRS * NANO_PF_LATENT * 4u64)?
     errdefer e_down.close()
     let tmp_in = dev.new_buffer(NANO_PF_MAX_T * 12288u64 * 2u64)?
@@ -970,7 +1038,7 @@ pub fn NanoBatch.new(dev: metal.Device) -> NanoBatch needs { metal.MetalSys } fa
         mqa_attend_pipe,
         tokens, streams, x, xh, y, last, q, k, v, gate, beta, decay,
         mixed, ff, scores, ids, weights, latent, combined, routed, slots,
-        e_hidden, e_down, tmp_in, tmp_out, pool_tmp_in, pool_tmp_out,
+        e_down, tmp_in, tmp_out, pool_tmp_in, pool_tmp_out,
     }
 }
 
@@ -980,7 +1048,6 @@ pub fn NanoBatch.close(move b: NanoBatch) needs { metal.MetalSys } {
     b.tmp_out.close()
     b.tmp_in.close()
     b.e_down.close()
-    b.e_hidden.close()
     b.slots.close()
     b.routed.close()
     b.combined.close()
@@ -1090,11 +1157,11 @@ pub fn NanoBatch.dense_batch(
     nano_pf_need(x, n * NANO_PF_DIM * 4u64, "dense x")?
     nano_pf_need(weight, rows * NANO_PF_DIM * 2u64, "dense weight")?
     nano_pf_need(y, n * rows * 4u64, "dense y")?
-    let p: [u32; 1] = [rows.to_u32()]
+    let p: [u32; 2] = [rows.to_u32(), n.to_u32()]
     enc.set_pipeline(b.dense_pipe)?
     enc.set_buffers(0u64, [x.at(0u64), weight.at(0u64), y.at(0u64)])?
     enc.set_u32s(3u64, p)?
-    enc.dispatch(rows, n, 1u64, NANO_PF_THREADS, 1u64, 1u64)?
+    enc.dispatch((rows + 7) / 8, (n + 3) / 4, 1u64, NANO_PF_THREADS, 1u64, 1u64)?
     enc.memory_barrier(.Buffers)?
 }
 
@@ -1153,17 +1220,27 @@ pub fn NanoBatch.read_last(
     b: NanoBatch, enc: metal.Encoder, streams: metal.Buffer, read_logit: metal.Buffer,
     norm: metal.Buffer, y: metal.Buffer, t: u64,
 ) needs { metal.MetalSys } fails { metal.Error } {
+    b.read_rows(enc, streams, read_logit, norm, y, t, 1)?
+}
+
+// Read a contiguous suffix from the wide streams, preserving the per-row
+// reduction. The last row of the suffix is t-1.
+fn NanoBatch.read_rows(
+    b: NanoBatch, enc: metal.Encoder, streams: metal.Buffer, read_logit: metal.Buffer,
+    norm: metal.Buffer, y: metal.Buffer, t: u64, rows: u64,
+) needs { metal.MetalSys } fails { metal.Error } {
     let n = nano_pf_t(t)?
+    if rows == 0 || rows > n { fail metal.Error { message: "invalid Nano readout range" } }
     nano_pf_need(streams, n * NANO_PF_STREAM_ELEMS * 4u64, "read_last streams")?
     nano_pf_need(read_logit, 6u64, "read_last logit")?
     nano_pf_need(norm, NANO_PF_DIM * 2u64, "read_last norm")?
-    nano_pf_need(y, NANO_PF_DIM * 4u64, "read_last y")?
-    let row = (n - 1u64).to_u32()
+    nano_pf_need(y, rows * NANO_PF_DIM * 4u64, "read_last y")?
+    let row = (n - rows).to_u32()
     let p: [u32; 1] = [row]
     enc.set_pipeline(b.read_last_pipe)?
     enc.set_buffers(0u64, [streams.at(0u64), read_logit.at(0u64), norm.at(0u64), y.at(0u64)])?
     enc.set_u32s(4u64, p)?
-    enc.dispatch(1u64, 1u64, 1u64, NANO_PF_THREADS, 1u64, 1u64)?
+    enc.dispatch(rows, 1u64, 1u64, NANO_PF_THREADS, 1u64, 1u64)?
     enc.memory_barrier(.Buffers)?
 }
 
@@ -1172,7 +1249,7 @@ pub fn NanoBatch.gdp_batch(
     xq: metal.Buffer, xk: metal.Buffer, xv: metal.Buffer, gate: metal.Buffer,
     beta: metal.Buffer, decay: metal.Buffer, conv_weight: metal.Buffer,
     a_log: metal.Buffer, dt_bias: metal.Buffer, o_norm: metal.Buffer,
-    history: metal.Buffer, state: metal.Buffer, y: metal.Buffer, t: u64,
+    history: metal.Buffer, state: metal.Buffer, y: metal.Buffer, t: u64, bank: MoeBank, layer: u64,
 ) needs { metal.MetalSys } fails { metal.Error } {
     let n = nano_pf_t(t)?
     nano_pf_need(xq, n * 3072u64 * 4u64, "gdp xq")?
@@ -1188,7 +1265,10 @@ pub fn NanoBatch.gdp_batch(
     nano_pf_need(history, 3u64 * 16896u64 * 4u64, "gdp history")?
     nano_pf_need(state, 24u64 * 128u64 * 64u64 * 4u64, "gdp state")?
     nano_pf_need(y, n * 1536u64 * 4u64, "gdp y")?
-    let p: [u32; 1] = [n.to_u32()]
+    if b.retain_rows > 0 && (b.retain_rows > NMT_MAX_DEPTH || b.retain_rows + 1 != n) {
+        fail metal.Error { message: "invalid Nano GDP verification length" }
+    }
+    let p: [u32; 2] = [n.to_u32(), b.retain_rows.to_u32()]
     enc.set_pipeline(b.gdp_pipe)?
     enc.set_buffers(0u64, [
         xq.at(0u64), xk.at(0u64), xv.at(0u64), history.at(0u64),
@@ -1197,7 +1277,46 @@ pub fn NanoBatch.gdp_batch(
         gate.at(0u64), state.at(0u64), y.at(0u64),
     ])?
     enc.set_u32s(13u64, p)?
+    // Metal requires valid bindings even for outputs never dereferenced.
+    if b.retain_rows == 0 {
+        enc.set_buffers(14u64, [b.tokens.at(0), b.slots.at(0)])?
+    } else {
+        let .Some(offset) = nmt_gdp_offset(layer) else {
+            fail metal.Error { message: "invalid Nano GDP snapshot layer" }
+        }
+        let first = bank.get("mtp.gdp")?
+        let size = offset + NANO_LONG_GDP_HISTORY_BYTES + NANO_LONG_GDP_STATE_BYTES
+        nano_pf_need(first, size, "first GDP checkpoint")?
+        enc.set_buffer(14, first, offset)?
+        if b.retain_rows == 2 {
+            let second = bank.get("mtp.gdp.2")?
+            nano_pf_need(second, size, "second GDP checkpoint")?
+            enc.set_buffer(15, second, offset)?
+        } else {
+            enc.set_buffer(15, b.tokens, 0)?
+        }
+    }
     enc.dispatch(24u64, 1u64, 1u64, NANO_PF_THREADS, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+}
+
+fn NanoBatch.mqa_store(
+    b: NanoBatch, enc: metal.Encoder, k: metal.Buffer, v: metal.Buffer,
+    kcache: metal.Buffer, vcache: metal.Buffer, base_pos: u64, t: u64,
+) needs { metal.MetalSys } fails { metal.Error } {
+    let n = nano_pf_t(t)?
+    if base_pos > NANO_DENSE_CONTEXT - n {
+        fail metal.Error { message: "lfm3: NanoBatch MQA positions exceed 2048" }
+    }
+    nano_pf_need(k, n * 256u64 * 4u64, "mqa k")?
+    nano_pf_need(v, n * 256u64 * 4u64, "mqa v")?
+    nano_pf_need(kcache, (base_pos + n) * 256u64 * 4u64, "mqa kcache")?
+    nano_pf_need(vcache, (base_pos + n) * 256u64 * 4u64, "mqa vcache")?
+    let p: [u32; 1] = [base_pos.to_u32()]
+    enc.set_pipeline(b.mqa_store_pipe)?
+    enc.set_buffers(0u64, [k.at(0u64), v.at(0u64), kcache.at(0u64), vcache.at(0u64)])?
+    enc.set_u32s(4u64, p)?
+    enc.dispatch(1u64, n, 1u64, NANO_PF_THREADS, 1u64, 1u64)?
     enc.memory_barrier(.Buffers)?
 }
 
@@ -1208,21 +1327,10 @@ pub fn NanoBatch.mqa_batch(
     base_pos: u64, t: u64,
 ) needs { metal.MetalSys } fails { metal.Error } {
     let n = nano_pf_t(t)?
-    if base_pos + n > 2048u64 {
-        fail metal.Error { message: "lfm3: NanoBatch MQA positions exceed 2048" }
-    }
     nano_pf_need(q, n * 4096u64 * 4u64, "mqa q")?
-    nano_pf_need(k, n * 256u64 * 4u64, "mqa k")?
-    nano_pf_need(v, n * 256u64 * 4u64, "mqa v")?
     nano_pf_need(y, n * 4096u64 * 4u64, "mqa y")?
-    nano_pf_need(kcache, (base_pos + n) * 256u64 * 4u64, "mqa kcache")?
-    nano_pf_need(vcache, (base_pos + n) * 256u64 * 4u64, "mqa vcache")?
+    b.mqa_store(enc, k, v, kcache, vcache, base_pos, n)?
     let p: [u32; 1] = [base_pos.to_u32()]
-    enc.set_pipeline(b.mqa_store_pipe)?
-    enc.set_buffers(0u64, [k.at(0u64), v.at(0u64), kcache.at(0u64), vcache.at(0u64)])?
-    enc.set_u32s(4u64, p)?
-    enc.dispatch(1u64, n, 1u64, NANO_PF_THREADS, 1u64, 1u64)?
-    enc.memory_barrier(.Buffers)?
     enc.set_pipeline(b.mqa_attend_pipe)?
     enc.set_buffers(0u64, [q.at(0u64), kcache.at(0u64), vcache.at(0u64), y.at(0u64)])?
     enc.set_u32s(4u64, p)?

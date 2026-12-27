@@ -114,13 +114,14 @@ def _stage_package(
         )
         rel_dir = root_path.relative_to(src)
         in_shim = include_shim and bool(rel_dir.parts) and rel_dir.parts[0] == "shim"
+        parent = dst / rel_dir
         for name in sorted(files):
+            if not (name.endswith(".blood") or in_shim):
+                continue
             path = root_path / name
             if not path.is_file():
                 continue
-            if not (name.endswith(".blood") or in_shim):
-                continue
-            target = dst / rel_dir / name
+            target = parent / name
             if flat:
                 if path.is_symlink():
                     raise StageError(f"linked engine source: {path}")
@@ -131,8 +132,15 @@ def _stage_package(
                         raise StageError(f"conflicting engine source name: {path}")
                     names.add(name.casefold())
                     target = dst / name
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(path, target)
+            if target.parent != dst:
+                target.parent.mkdir(parents=True, exist_ok=True)
+            if in_shim:
+                shutil.copy2(path, target)
+            else:
+                # Staged sources are disposable. Keep their timestamps fresh
+                # and the manifests writable, even from a read-only checkout.
+                with path.open("rb") as source, target.open("wb") as out:
+                    shutil.copyfileobj(source, out)
     if not (dst / "package.blood").is_file():
         raise StageError(f"missing package manifest: {src / 'package.blood'}")
 

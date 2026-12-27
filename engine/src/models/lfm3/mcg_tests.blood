@@ -1,0 +1,182 @@
+namespace lfm3
+
+// A one-hot vector isolates one decoded weight, so no change of the
+// accumulation tree can hide a wrong word offset or lane permutation.
+priv fn mcg_wide_case(dev: metal.Device, q: metal.Queue, packed: metal.Buffer,
+    k: exl3.Kernels, wide: exl3.Mpp, rate: u64, rows: u64, cols: u64)
+    needs { metal.MetalSys } fails { metal.Error } {
+    let m = exl3.Matrix.new(rows, cols, 2 * rate, .Mcg)?
+    let x = dev.new_buffer(128 * rows * 2)?
+    defer x.close()
+    let short = dev.new_buffer(128 * rows * 2 - 2)?
+    defer short.close()
+    let ref = dev.new_buffer(128 * cols * 2)?
+    defer ref.close()
+    let y = dev.new_buffer(129 * cols * 2)?
+    defer y.close()
+    let input = Vec.filled<u16>(128 * rows, 0)
+    for i in 0u64..128u64 {
+        // Sweep every K tile at 2048, and every position at 128.
+        let col = if rows == 128 { (i * 43) % 128 } else { i * 16 + (i * 7) % 16 }
+        input[i * rows + col] = 0x3c00u16
+    }
+    x.write_u16(0, input.view_of())?
+    let expected = Vec.filled<u16>(128 * cols, 0x7e00u16)
+    ref.write_u16(0, expected.view_of())?
+    {
+        let cb = q.new_command_buffer()?
+        defer cb.close()
+        let enc = cb.compute_encoder()?
+        defer enc.close()
+        let valid = try {
+            wide.qmm_wide_splits(enc, m, packed, short, y, 65, 1)?
+            true
+        } catch { metal.Error { .. } => false, }
+        assert !valid
+        k.qmm(enc, m, packed, x, ref, 128)?
+        enc.end()?
+        cb.commit()?
+        cb.wait()?
+        let dst = expected.slice_mut(0, 128 * cols)
+        ref.read_u16(0, mut dst)?
+    }
+    let blank = Vec.filled<u16>(129 * cols, 0x7e00u16)
+    let got = Vec.filled<u16>(129 * cols, 0u16)
+    for batch in [65u64, 95u64, 96u64, 97u64, 127u64, 128u64] {
+        y.write_u16(0, blank.view_of())?
+        let cb = q.new_command_buffer()?
+        defer cb.close()
+        let enc = cb.compute_encoder()?
+        defer enc.close()
+        wide.qmm_wide_splits(enc, m, packed, x, y, batch, 1)?
+        enc.end()?
+        cb.commit()?
+        cb.wait()?
+        {
+            let dst = got.slice_mut(0, 129 * cols)
+            y.read_u16(0, mut dst)?
+        }
+        for i in 0u64..(batch * cols) {
+            assert (expected[i] & 0x7c00u16) != 0x7c00u16
+            assert got[i] == expected[i]
+        }
+        for i in (batch * cols)..(129 * cols) { assert got[i] == 0x7e00u16 }
+    }
+}
+
+// Compare the single-row fused projection with the separately encoded
+// input transform, either ordered verifier and output transform on 2–7 rows.
+priv fn mcg_verification_case(dev: metal.Device, q: metal.Queue, packed: metal.Buffer,
+    k: exl3.Kernels, rate: u64, rows: u64, cols: u64, fused: bool)
+    needs { metal.MetalSys } fails { metal.Error } {
+    assert cols <= rows
+    let m = exl3.Matrix.new(rows, cols, 2 * rate, .Mcg)?
+    let x = dev.new_buffer(8 * rows * 4)?
+    defer x.close()
+    let x1 = dev.new_buffer(rows * 4)?
+    defer x1.close()
+    let y = dev.new_buffer(8 * cols * 4)?
+    defer y.close()
+    let su = dev.new_buffer(rows * 2)?
+    defer su.close()
+    let sv = dev.new_buffer(rows * 2)?
+    defer sv.close()
+    let ti = dev.new_buffer(8 * rows * 2)?
+    defer ti.close()
+    let tout = dev.new_buffer(8 * cols * 2)?
+    defer tout.close()
+    let scale = Vec.filled<u16>(rows, 0x3800u16)
+    for i in 0u64..rows {
+        if i % 3 == 0 { scale[i] = 0xbc00u16 }
+    }
+    su.write_u16(0, scale.view_of())?
+    sv.write_u16(0, scale.view_of())?
+    let input = Vec.filled<f32>(rows, 0.0f32)
+    let seed = 937421u32
+    let reference = Vec.filled<f32>(7 * cols, 1.0e20f32)
+    let blank = Vec.filled<f32>(8 * cols, -1.0e20f32)
+    let got = Vec.filled<f32>(8 * cols, 0.0f32)
+    for b in 0u64..7u64 {
+        for j in 0u64..rows {
+            seed = seed.wrapping_mul(1664525u32).wrapping_add(1013904223u32)
+            input[j] = seed.to_f32() / 4294967296.0f32 - 0.5f32
+        }
+        x.write_f32(b * rows, input.view_of())?
+        x1.write_f32(0, input.view_of())?
+        y.write_f32(0, blank.view_of())?
+        let cb = q.new_command_buffer()?
+        defer cb.close()
+        let enc = cb.compute_encoder()?
+        defer enc.close()
+        if fused { k.project_fused(enc, m, packed, su, sv, x1, y)? }
+        else { k.project(enc, m, packed, su, sv, x1, y, ti, tout)? }
+        enc.end()?
+        cb.commit()?
+        cb.wait()?
+        let dst = reference.slice_mut(b * cols, (b + 1) * cols)
+        y.read_f32(0, mut dst)?
+    }
+    for f in reference { assert f.is_finite() && f > -1.0e20f32 && f < 1.0e20f32 }
+    let limit = if fused { 9u64 } else { 8u64 }
+    let poison = Vec.filled<u16>(8 * cols, 0x7e00u16)
+    for batch in 1u64..limit {
+        tout.write_u16(0, poison.view_of())?
+        y.write_f32(0, blank.view_of())?
+        let cb = q.new_command_buffer()?
+        defer cb.close()
+        let enc = cb.compute_encoder()?
+        defer enc.close()
+        let valid = try {
+            k.project_batch_ordered(enc, m, packed, su, sv, x, y, ti, tout, batch, fused)?
+            true
+        } catch { metal.Error { .. } => false, }
+        assert valid == (!fused || (batch >= 2 && batch <= 7))
+        enc.end()?
+        cb.commit()?
+        cb.wait()?
+        {
+            let dst = got.slice_mut(0, 8 * cols)
+            y.read_f32(0, mut dst)?
+        }
+        let count = if valid { batch * cols } else { 0u64 }
+        for i in 0u64..count { assert got[i].to_bits() == reference[i].to_bits() }
+        for i in count..(8 * cols) { assert got[i] == -1.0e20f32 }
+    }
+}
+
+test "LFM3 MCG prefill and ordered projection match independent Metal paths" {
+    provide { std.sys.Host, metal.MetalSys } {
+        if std.sys.Env.var("TB_LFM3_MPP") != .Some("1") { return }
+        let dev = metal.Device.system_default()?
+        defer dev.close()
+        let q = dev.new_queue()?
+        defer q.close()
+        let k = exl3.Kernels.new_with_verifier(dev, true)?
+        defer k.close()
+        let .Some(wide) = exl3.Mpp.new(dev) else { assert false; return }
+        defer wide.close()
+        let words = Vec.with_capacity<u16>(2048 * 1024 / 2)
+        let seed = 724951u32
+        for _ in 0u64..(2048 * 1024 / 2) {
+            seed = seed.wrapping_mul(1664525u32).wrapping_add(1013904223u32)
+            words.push((seed >> 16).to_u16())
+        }
+        let packed = dev.new_buffer(2048 * 1024)?
+        defer packed.close()
+        packed.write_u16(0, words.view_of())?
+        for rate in 4u64..9u64 {
+            for rows in [128u64, 2048u64, 4096u64] {
+                mcg_verification_case(dev, q, packed, k, rate, rows, 128, true)?
+            }
+            for cols in [512u64, 1024u64] {
+                mcg_verification_case(dev, q, packed, k, rate, 2048, cols, false)?
+            }
+            for rows in [128u64, 2048u64] {
+                // The wide matrix also exercises the coalesced SIMT decoder.
+                for cols in [96u64, 1024u64] {
+                    mcg_wide_case(dev, q, packed, k, wide, rate, rows, cols)?
+                }
+            }
+        }
+    }
+}

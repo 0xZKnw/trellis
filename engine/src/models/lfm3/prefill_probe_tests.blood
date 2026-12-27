@@ -1,0 +1,119 @@
+namespace lfm3
+
+// Fixed IDs and a fresh cache at every length. Only active rows belong to the
+// state, unused capacity and uncommitted draft rows are intentionally absent.
+priv fn lfm_probe_buffer(b: metal.Buffer, n: u64, fp16: bool) -> str
+    needs { metal.MetalSys } fails { metal.Error } {
+    assert n > 0
+    let bytes = std.bytes.Bytes.with_capacity(n * 4)
+    if fp16 {
+        let v = Vec.filled<u16>(n, 0)
+        {
+            let dst = v.slice_mut(0, n)
+            b.read_u16(0, mut dst)?
+        }
+        for x in v {
+            assert (x & 0x7c00u16) != 0x7c00u16
+            bytes.push_u16_le(x)
+        }
+    } else {
+        let v = Vec.filled<f32>(n, 0.0f32)
+        {
+            let dst = v.slice_mut(0, n)
+            b.read_f32(0, mut dst)?
+        }
+        for x in v {
+            assert x.is_finite()
+            bytes.push_u32_le(x.to_bits())
+        }
+    }
+    let h = std.crypto.Sha256.new()
+    h.update(bytes.view_of())
+    std.enc.hex_32(h.finish())
+}
+
+priv fn lfm_probe_state(m: Model, n: u64, label: str, scores: [f32])
+    needs { std.sys.Stdio, metal.MetalSys } fails { metal.Error } {
+    assert m.valid && m.history.len() == m.pos && m.pos >= n
+    assert scores.len() == MODEL_VOCAB_SIZE
+    let bytes = std.bytes.Bytes.with_capacity(4 * MODEL_VOCAB_SIZE)
+    for v in scores {
+        assert v.is_finite()
+        bytes.push_u32_le(v.to_bits())
+    }
+    let row = std.crypto.Sha256.new()
+    row.update(bytes.view_of())
+    let logits = std.enc.hex_32(row.finish())
+    let state = std.crypto.Sha256.new()
+    let count = 0u64
+    for i in 0u64..CONV_LAYERS {
+        let c = lfm_probe_buffer(m.state.conv_states[i], CONV_STATE_ELEMS, false)?
+        state.update(std.bytes.of_str(c).view_of())
+        count += CONV_STATE_ELEMS * 4
+    }
+    for i in 0u64..ATTENTION_LAYERS {
+        let live = if i % 2 == 1 && m.pos > SLIDING_ROWS { SLIDING_ROWS } else { m.pos }
+        let k = lfm_probe_buffer(m.state.keys[i], live * KV_DIM, false)?
+        let v = lfm_probe_buffer(m.state.vals[i], live * KV_DIM, false)?
+        state.update(std.bytes.of_str(k).view_of())
+        state.update(std.bytes.of_str(v).view_of())
+        count += live * KV_DIM * 8
+    }
+    if m.drafting {
+        let .Some(s) = m.speculation else { fail metal.Error { message: "missing LFM3 draft" } }
+        for i in 0u64..DF_LAYERS {
+            let k = lfm_probe_buffer(s.draft.cache_k[i], m.pos * DF_KV_DIM, true)?
+            let v = lfm_probe_buffer(s.draft.cache_v[i], m.pos * DF_KV_DIM, true)?
+            state.update(std.bytes.of_str(k).view_of())
+            state.update(std.bytes.of_str(v).view_of())
+            count += m.pos * DF_KV_DIM * 4
+        }
+    }
+    let digest = std.enc.hex_32(state.finish())
+    std.sys.Stdio.eprintln("lfm-v1 ${m.drafting} $n $label ${m.pos} $count $logits $digest")
+}
+
+priv fn lfm_probe_prefix(mut m: Model, n: u64)
+    needs { std.sys.Stdio, metal.MetalSys } fails { metal.Error, sampling.Error } {
+    m.valid = false
+    let _ = m.prepare([])?
+    let ids = Vec.with_capacity<u32>(n)
+    for i in 0u64..n { ids.push(((i * 197 + 35) % MODEL_VOCAB_SIZE).to_u32()) }
+    let prefix = Vec.new<f32>()
+    while m.pos < n {
+        let end = if n - m.pos > PREFILL_CHUNK { m.pos + PREFILL_CHUNK } else { n }
+        prefix = m.forward(ids[m.pos..end], if end == n { .Logits } else { .Hidden })?
+    }
+    assert m.pos == n
+    lfm_probe_state(m, n, "prefix", prefix.view_of())?
+    let anchor = sampling.greedy(prefix.view_of())?
+    if m.drafting {
+        let batch = greedy_block(mut m, anchor, 16)?
+        assert batch.len() > 0 && batch.len() <= 4 && m.pos == n + batch.len()
+        let next = m.forward([batch[batch.len() - 1]], .Logits)?
+        lfm_probe_state(m, n, "verified", next.view_of())?
+    } else {
+        let next = m.forward([anchor], .Logits)?
+        assert m.pos == n + 1
+        lfm_probe_state(m, n, "step", next.view_of())?
+    }
+}
+
+test "LFM3 full prefill fingerprints include live convolution, attention and draft state" {
+    provide { std.sys.Host, std.os.Libc, metal.MetalSys } {
+        if std.sys.Env.var("TB_LFM3_PROBE") != .Some("1") { return }
+        let .Some(dir) = std.sys.Env.var("TB_LFM3_CHECKPOINT") else { assert false; return }
+        let .Some(draft) = std.sys.Env.var("TB_LFM3_DRAFT") else { assert false; return }
+        let dev = metal.Device.system_default()?
+        defer dev.close()
+        let m = Model.load_with_options(dev, std.path.join(dir, "model.safetensors"), 1024, .Full)?
+        defer m.close()
+        assert m.mpp is .Some(_)
+        for n in [64u64, 65u64, 127u64, 128u64, 129u64, 255u64, 256u64, 257u64, 512u64, 523u64] {
+            lfm_probe_prefix(mut m, n)?
+        }
+        m.speculation = .Some(load_speculation(dev, draft, 1024, 3, m.bundle.lm_head)?)
+        m.drafting = true
+        for n in [65u64, 128u64, 257u64, 512u64] { lfm_probe_prefix(mut m, n)? }
+    }
+}

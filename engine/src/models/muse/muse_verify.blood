@@ -10,6 +10,15 @@ kernel void muse_capture(device const float *x [[buffer(0)]], device float *taps
     taps[(id.y*5u+tap)*6656u+id.x]=x[id.y*6656u+id.x];
 }
 
+// Padded columns of the projection are not part of the target distribution.
+// The row ranker consumes compact logits with a stride of exactly 202048.
+kernel void muse_scores(device const float *logits [[buffer(0)]], device float *scores [[buffer(1)]],
+                        uint2 p [[thread_position_in_grid]]) {
+    if (p.x >= 202048u) return;
+    float raw = logits[p.y * 202112u + p.x];
+    scores[p.y * 202048u + p.x] = isfinite(raw) ? 20.f*tanh(raw*(0.19611613513818404f/20.f)) : INFINITY;
+}
+
 // Only 202048 out of 202112 output rows are tokens. Break ties in favor
 // of the smallest vocabulary ID and propagate non-finite rows as an error.
 kernel void muse_vote(device const float *logits [[buffer(0)]], device uint *out [[buffer(1)]],
@@ -38,9 +47,11 @@ kernel void muse_vote(device const float *logits [[buffer(0)]], device uint *out
 """
 
 struct MuseAssist {
+    batch: MoeProjectionBatch,
     draft: MuseDraft,
     capture: metal.Pipeline,
     vote: metal.Pipeline,
+    scores: metal.Pipeline,
     taps: metal.Buffer,
     dir: str,
     width: u64,
@@ -59,15 +70,21 @@ fn MuseAssist.load(dev: metal.Device, dir: str, width: u64) -> MuseAssist
     errdefer capture.close()
     let vote = q4_ops_pipeline(dev, lib, "muse_vote", 256)?
     errdefer vote.close()
+    let scores = q4_ops_pipeline(dev, lib, "muse_scores", 256)?
+    errdefer scores.close()
     let taps = dev.new_buffer(MUSE_BATCH * MD_TAP_DIM * 4)?
     errdefer taps.close()
+    let batch = MoeProjectionBatch.new(dev)?
+    errdefer batch.close()
     let draft = MuseDraft.load(dev, dir)?
-    MuseAssist { draft, capture, vote, taps, dir: dir.clone(), width, enabled: true }
+    MuseAssist { batch, draft, capture, vote, scores, taps, dir: dir.clone(), width, enabled: true }
 }
 
 fn MuseAssist.close(move a: MuseAssist) needs { std.sys.Fs, metal.MetalSys } {
+    a.batch.close()
     a.draft.close()
     a.capture.close()
+    a.scores.close()
     a.vote.close()
     a.taps.close()
 }
@@ -100,10 +117,33 @@ priv fn muse_vote_rows(m: MuseModel, a: MuseAssist, e: metal.Encoder, count: u64
     e.dispatch(count, 1, 1, 256, 1, 1)?
     e.memory_barrier(.Buffers)?
     let logits = a.draft.w.get("logits")?
-    qmm.project_batch_ordered(e, m.bank.weights.matrix("lm_head")?, m.bank.get("lm_head.trellis")?,
-        m.bank.get("lm_head.suh")?, m.bank.get("lm_head.svh")?, norm, logits,
-        m.bank.get("wide_input")?, a.draft.w.get("tmp_out")?, count, m.ordered)?
+    if m.exact_verify {
+        a.batch.project_batch(e, m.bank.weights.matrix("lm_head")?, m.bank.get("lm_head.trellis")?,
+            m.bank.get("lm_head.suh")?, m.bank.get("lm_head.svh")?, norm, logits,
+            m.bank.get("wide_input")?, a.draft.w.get("tmp_out")?, count)?
+    } else {
+        qmm.project_batch_ordered(e, m.bank.weights.matrix("lm_head")?, m.bank.get("lm_head.trellis")?,
+            m.bank.get("lm_head.suh")?, m.bank.get("lm_head.svh")?, norm, logits,
+            m.bank.get("wide_input")?, a.draft.w.get("tmp_out")?, count, m.ordered)?
+    }
     e.memory_barrier(.Buffers)?
+    if m.exact_verify {
+        let compact = a.draft.w.get("tmp_out")?
+        e.set_pipeline(a.scores)?
+        e.set_buffer(0, logits, 0)?
+        e.set_buffer(1, compact, 0)?
+        e.dispatch((MUSE_VOCAB + 255) / 256, count, 1, 256, 1, 1)?
+        e.memory_barrier(.Buffers)?
+        if m.output is .Ranked { k, repetition, presence } {
+            if repetition != 1.0f32 || presence != 0.0f32 {
+                fail metal.Error { message: "Muse penalties require full scores" }
+            }
+            for i in 0u64..count {
+                m.ranker.encode_row(e, compact, MUSE_VOCAB, k, [], repetition, presence, i)?
+            }
+        }
+        return
+    }
     e.set_pipeline(a.vote)?
     e.set_buffer(0, logits, 0)?
     e.set_buffer(1, a.draft.w.get("tokens")?, 0)?
@@ -120,12 +160,13 @@ priv fn muse_verify_rows(m: MuseModel, a: MuseAssist, ids: [u32]) -> Vec<u32>
     defer cb.close()
     let e = cb.compute_encoder()?
     defer e.close()
-    m.normalize(e, "embedding", 0, count)?
+    m.normalize(e, MUSE_EMBED_ROWS, 0, count)?
     for i in 0u64..52 { m.block(e, i, count)? }
     muse_vote_rows(m, a, e, count)?
     e.end()?
     cb.commit()?
     cb.wait()?
+    if m.exact_verify { return Vec.with_capacity<u32>(count) }
     let raw: [f32; 16] = [0.0f32; 16]
     a.draft.w.get("tokens")?.read_f32(0, mut raw)?
     let out = Vec.with_capacity<u32>(count)
@@ -165,7 +206,55 @@ fn muse_finish_votes(proposals: [u32], mut target: Vec<u32>, remaining: u64) -> 
     accepted
 }
 
+// The proposal is deterministic. Draw from the ordinary target row and
+// retain it unconditionally. Only a match makes the next row usable.
+priv fn muse_sample_rows(m: MuseModel, a: MuseAssist, ids: [u32], remaining: u64,
+    mut draw: TargetDraw, mut tokens: Vec<u32>) -> u64
+    needs { metal.MetalSys } fails { metal.Error } {
+    if ids.len() < 2 || ids.len() > MD_BLOCK || ids.len() - 1 > remaining ||
+        draw.prompt_len > m.history.len() || m.history.len() != m.pos || !tokens.is_empty() ||
+        m.output == .Greedy || m.output != target_mode(draw.settings) {
+        fail metal.Error { message: "Invalid Muse target sampling window" }
+    }
+    let opts = draw.settings
+    let penalties = opts.sampling_options.repetition_penalty != 1.0f32 ||
+        opts.presence != 0.0f32 || opts.frequency != 0.0f32
+    let generated = Vec.new<u32>()
+    if penalties {
+        for j in draw.prompt_len..m.history.len() { generated.push(m.history[j]) }
+    }
+    let row = Vec.filled<f32>(if m.output == .Logits { MUSE_VOCAB } else { 0u64 }, 0.0f32)
+    let compact = a.draft.w.get("tmp_out")?
+    let accepted = 0u64
+    let count = if remaining < ids.len() { remaining } else { ids.len() }
+    for i in 0u64..count {
+        if penalties { generated.push(ids[i]) }
+        let token = if m.output is .Ranked { k, .. } {
+            let result = m.ranker.read_row(k, i)?
+            sample_ranked_token(result.ids.view_of(), result.scores.view_of(), mut draw)?
+        } else {
+            {
+                let dst = row.slice_mut(0, MUSE_VOCAB)
+                compact.read_f32(i * MUSE_VOCAB, mut dst)?
+            }
+            target_pick(mut draw, mut row, generated.view_of())?
+        }
+        tokens.push(token)
+        if i+1 == ids.len() || token != ids[i+1] { break }
+        accepted += 1
+        if nb_is_eos("muse_glimmer", token) { break }
+    }
+    accepted
+}
+
 fn MuseModel.cycle(mut m: MuseModel, anchor: u32, remaining: u64) -> Vec<u32>
+    needs { std.sys.Fs, std.os.Libc, metal.MetalSys } fails { metal.Error } {
+    let greedy: Option<TargetDraw> = .None
+    m.cycle_target(anchor, remaining, mut greedy)?
+}
+
+fn MuseModel.cycle_target(mut m: MuseModel, anchor: u32, remaining: u64,
+    mut draw: Option<TargetDraw>) -> Vec<u32>
     needs { std.sys.Fs, std.os.Libc, metal.MetalSys } fails { metal.Error } {
     let n = muse_proposal_count(m.active_width, remaining, m.limit - m.pos)
     if n == 0 || !m.tensor { fail metal.Error { message: "Inactive Muse DFlash2 verifier" } }
@@ -176,8 +265,17 @@ fn MuseModel.cycle(mut m: MuseModel, anchor: u32, remaining: u64) -> Vec<u32>
     ids.push(anchor)
     for id in proposals { ids.push(id) }
     muse_embeddings(mut m.bank, m.embed, ids.view_of())?
+    m.exact_verify = draw is .Some(_)
+    defer { m.exact_verify = false }
     let target = muse_verify_rows(m, a, ids.view_of())?
-    let accepted = muse_finish_votes(proposals.view_of(), mut target, remaining)?
+    let accepted = if draw is .Some(seed) {
+        let rng = seed
+        let matched = muse_sample_rows(m, a, ids.view_of(), remaining, mut rng, mut target)?
+        draw = .Some(rng)
+        matched
+    } else {
+        muse_finish_votes(proposals.view_of(), mut target, remaining)?
+    }
     let retained = target.len()
     let cb = m.bank.queue.new_command_buffer()?
     defer cb.close()
@@ -197,12 +295,12 @@ fn MuseModel.cycle(mut m: MuseModel, anchor: u32, remaining: u64) -> Vec<u32>
     target
 }
 
-fn NbModel.muse_cycle(mut model: NbModel, anchor: u32, remaining: u64) -> Vec<u32>
+fn NbModel.muse_cycle(mut model: NbModel, anchor: u32, remaining: u64, mut draw: Option<TargetDraw>) -> Vec<u32>
     needs { std.sys.Fs, std.os.Libc, metal.MetalSys } fails { metal.Error } {
     match move model {
         .Muse(m) => {
             let m = move m
-            let tokens = try { m.cycle(anchor, remaining)? } catch {
+            let tokens = try { m.cycle_target(anchor, remaining, mut draw)? } catch {
                 metal.Error { message } => {
                     // A partial submit can leave either ring advanced.
                     m.prepare_owner("")

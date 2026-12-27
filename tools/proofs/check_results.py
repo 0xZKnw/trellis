@@ -20,6 +20,7 @@ BOUNDS = {
     "dflash_projection": ((12,), (5,)),
     "embed_attention": ((46,), (3,)),
     "embed_gemm": ((31, 32), (3, 4)),
+    "lfm_compact": ((26,), (5,)),
     "mul1": ((106,) * 24, (3,)),
     "muse_down": ((5,), (8,)),
     "muse_draft": ((12, 93), (8, 4)),

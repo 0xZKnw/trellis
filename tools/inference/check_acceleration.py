@@ -26,6 +26,10 @@ def timeout(*_: object) -> None:
     raise TimeoutError("bridge did not return a terminal event")
 
 
+def nano_sampling_enabled() -> bool:
+    return os.environ.get("MLXL3_NEMO_MTP_COUPLED", "1") == "1"
+
+
 @contextmanager
 def bridge(binary: Path, model: Path, *options: str) -> Iterator[subprocess.Popen[str]]:
     args = [str(binary), "bridge", str(model), "--context-length", "2048", *options]
@@ -39,7 +43,13 @@ def bridge(binary: Path, model: Path, *options: str) -> Iterator[subprocess.Pope
             args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env
         ) as process:
             try:
-                exchange(process, "ready")
+                ready = exchange(process, "ready")
+                if (
+                    ready.get("mtp_experimental")
+                    and ready.get("mtp_sampling_supported")
+                    is not nano_sampling_enabled()
+                ):
+                    raise ValueError("unexpected Nano sampling capability")
                 yield process
             finally:
                 if process.stdin:
@@ -131,11 +141,10 @@ def verify(binary: Path, model: Path, draft: Path | None) -> None:
         prompts.append(
             (0.0, "What is the capital of Portugal? Answer in one sentence.")
         )
-        if os.environ.get("MLXL3_NEMO_MTP_COUPLED") == "1":
-            prompts += [
-                (0.6, "Count from 1 to 25 in English. Only give the numbers."),
-                (0.85, "Explique en français les couleurs du ciel au crépuscule."),
-            ]
+        prompts += [
+            (0.6, "Count from 1 to 25 in English. Only give the numbers."),
+            (0.85, "Explique en français les couleurs du ciel au crépuscule."),
+        ]
     # On LFM3 v2 5 bpw the different reduction order of wide EXL3 projections
     # first changed ID 123 of a 516-token code prompt. Keep the whole turn.
     cases = [(t, text, 75 if family == "lfm3" else 16) for t, text in prompts]
@@ -144,7 +153,7 @@ def verify(binary: Path, model: Path, draft: Path | None) -> None:
     if family == "qwen4_moe":
         # A 523-token prefill exposed a verification-only reduction mismatch.
         cases.append((0.0, Case("text", 454, 128, 0).prompt(), 128))
-    if family == "nemochonk" and os.environ.get("MLXL3_NEMO_MTP_COUPLED") == "1":
+    if family == "nemochonk":
         cases.append((0.55, Case("text", 454, 64, 0.55).prompt(), 64))
     with bridge(binary, model, *options) as process:
         for index, (temperature, text, limit) in enumerate(cases):
@@ -173,23 +182,45 @@ def verify(binary: Path, model: Path, draft: Path | None) -> None:
                     messages=[{"role": "user", "content": text}],
                 )
                 stats = result["stats"]
+                active = bool(width)
                 if family == "nemochonk" and temperature:
-                    assert stats["mtp_sampling"] is bool(width), stats
+                    active = active and nano_sampling_enabled()
+                    if (
+                        stats.get("mtp_sampling") is not active
+                        or stats.get("mtp_active") is not active
+                    ):
+                        raise ValueError("unexpected Nano MTP sampling status")
+                    if (
+                        width
+                        and not active
+                        and stats.get("mtp_mode_reason") != "nano_greedy_only"
+                    ):
+                        raise ValueError("unexpected Nano MTP fallback")
                 proposed = stats[mode + "_proposed"]
                 accepted = stats[mode + "_accepted"]
                 print(
                     model.name, temperature, width, accepted, "/", proposed, flush=True
                 )
-                assert (proposed > 0) == bool(width) and 0 <= accepted <= proposed, (
-                    stats
-                )
+                if (
+                    type(proposed) is not int
+                    or type(accepted) is not int
+                    or (proposed > 0) != active
+                    or not 0 <= accepted <= proposed
+                ):
+                    raise ValueError("unexpected speculation counts")
                 signature = (
                     result["token_hash"],
                     result["stop_reason"],
                     stats["generated_tokens"],
                     result["assistant_context"],
                 )
-                assert signature[0] and signature[1]
+                if (
+                    not signature[0]
+                    or not signature[1]
+                    or type(signature[2]) is not int
+                    or not 1 <= signature[2] <= limit
+                ):
+                    raise ValueError("missing or invalid generation signature")
                 if width == 0:
                     baseline = signature
                 elif signature != baseline:

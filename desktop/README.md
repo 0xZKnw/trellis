@@ -144,11 +144,13 @@ entry point and shared state live in `package.blood`, `main.blood` and
   The negotiated capacity does not guarantee room for a full prompt of
   that size on a given Mac. The native Metal path supports prefix reuse,
   TensorOps on compatible hardware and EXL3 vision.
-  Pick the matching Muse assistant as a separate draft for DFlash2.
+  On TensorOps hardware, pick the matching Muse assistant as a separate
+  draft for DFlash2.
   New Muse profiles request maximum context and greedy sampling. Saved
-  custom tuning takes precedence. The draft uses widths 1–15 (default 15)
-  with temperature 0 or top-k 1, repetition 1 and presence 0. For a saved
-  non-greedy preset, **Apply** in model settings selects compatible sampling.
+  custom tuning takes precedence. Muse verifies draft tokens with the selected
+  sampling settings. Widths 1–15 are supported (default 15). Try 7 for sampled
+  text. The optional **Greedy decoding** preset sets temperature to 0,
+  repetition to 1 and presence to 0 without reloading the model.
   The draft is skipped for images, constrained JSON and logit bias.
   Mistral 5 Nano (NemoChonk turboderp or WynnD QAD), Qwen4 35B-A3B and
   Cyber-Frost 35B use sharded EXL3 Mul1 weights. The desktop does not hard-cap
@@ -162,11 +164,15 @@ entry point and shared state live in `package.blood`, `main.blood` and
 - **Models & DFlash** controls speculative decoding. LFM3 supports a draft
   width of 1–15 (default 3). Qwen4/Cyber-Frost supports MTP depths 1–3.
   Nano shows an experimental MTP toggle only when the loaded bridge reports
-  a compatible head. It starts disabled and supports depths 1–2. Nano uses
-  MTP for greedy text generation within the first 2,048 tokens, with
-  temperature 0, repetition penalty 1, no presence or frequency penalty,
-  no logit bias or JSON constraint, and at least three tokens left to generate.
-  Other requests use standard decoding. Enabling MTP leaves sampling unchanged.
+  a compatible head. It starts disabled and supports depths 1–2. Nano can
+  verify greedy or sampled text within the first 2,048 tokens. The target
+  model chooses every token with your current sampling settings. MTP requires
+  at least three tokens left to generate. Requests with images, tools,
+  reasoning, logit bias or constrained JSON use standard decoding.
+  The engine switches back to standard decoding after four
+  or more verification blocks if fewer than 75% of the draft slots have
+  contributed a token. Short or unpredictable replies can still be slower.
+  Set `MLXL3_NEMO_MTP_COUPLED=0` to restrict Nano MTP to greedy requests.
   The desktop remembers sampling, context and acceleration settings per model.
 - The native Blood **Agent** supports unsandboxed `bash`
   (inherits user `PATH`/`HOME`, timeout 60 s default / 600 s max, real-time

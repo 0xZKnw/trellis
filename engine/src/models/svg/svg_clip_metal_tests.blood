@@ -34,3 +34,88 @@ test "svg Metal CLIP checkpoint from five and 1025 positions" {
         }
     }
 }
+
+// One-query kernel before K/V sharing.
+priv const SVG_REF_CLIP: str = r#"
+#include <metal_stdlib>
+using namespace metal;
+kernel void svg_clip_attend(device const float2 *qkv [[buffer(0)]],
+                            device float2 *out [[buffer(1)]],
+                            constant uint &n [[buffer(2)]],
+                            uint job [[threadgroup_position_in_grid]],
+                            uint lane [[thread_index_in_simdgroup]]) {
+    uint r=job/16, h=job%16;
+    uint col=h*32+lane;
+    float2 q=qkv[r*1536+col];
+    float hi=-INFINITY, den=0.0f;
+    float2 acc=float2(0.0f);
+    for(uint i=0;i<n;++i) {
+        float s=simd_sum(dot(q,qkv[i*1536+512+col]))*0.125f;
+        float next=max(s,hi);
+        float old=exp(hi-next), p=exp(s-next);
+        acc = acc*old + p*qkv[i*1536+1024+col];
+        den = den*old+p;
+        hi = next;
+    }
+    out[r*512+col]=acc/den;
+}
+"#
+
+test "svg four-query CLIP keeps the scalar row order including the final partial group" {
+    provide { std.sys.Host, metal.MetalSys } {
+        if std.sys.Env.var("TB_SVG_METAL") != .Some("1") { return }
+        let d = metal.Device.system_default()?
+        defer d.close()
+        let opts = metal.CompileOptions.new()
+        defer opts.close()
+        opts.set_fast_math(false)
+        let lib = d.new_library_with_options(SVG_MSL_CLIP, opts)?
+        defer lib.close()
+        let reference = d.new_library_with_options(SVG_REF_CLIP, opts)?
+        defer reference.close()
+        let old = q4_ops_pipeline(d, reference, "svg_clip_attend", 32)?
+        defer old.close()
+        let fast = q4_ops_pipeline(d, lib, "svg_clip_attend", 32)?
+        defer fast.close()
+        let q = d.new_queue()?
+        defer q.close()
+        let x = d.new_buffer(1025*3072*4)?
+        defer x.close()
+        let input = Vec.with_capacity<f32>(1025*3072)
+        for i in 0u64..1025u64*3072u64 {
+            input.push((((i*167+i/11) % 739).to_f32() - 346.0f32) * 0.0083f32)
+        }
+        x.write_f32(0, input.view_of())?
+        for n in [2u64, 3u64, 4u64, 5u64, 7u64, 8u64, 17u64, 32u64, 33u64, 1024u64, 1025u64] {
+            let count = (n+4)*1024
+            let out = d.new_buffer(count*4)?
+            defer out.close()
+            let poison = Vec.filled<f32>(count, -9917.0f32)
+            let expected = Vec.new<f32>()
+            for tiled in [false,true] {
+                out.write_f32(0, poison.view_of())?
+                let cb = q.new_command_buffer()?
+                defer cb.close()
+                let e = cb.compute_encoder()?
+                defer e.close()
+                e.set_pipeline(if tiled { fast } else { old })?
+                e.set_buffer(0, x, 0)?
+                e.set_buffer(1, out, 0)?
+                e.set_u32s(2, [n.to_u32()])?
+                e.dispatch(if tiled { svg_clip_groups(n) } else { n*16 }, 1, 1, 32, 1, 1)?
+                svg_vis_commit(e,cb)?
+                let got = Vec.filled<f32>(count, 0.0f32)
+                {
+                    let dst = got.slice_mut(0,count)
+                    out.read_f32(0,mut dst)?
+                }
+                for i in 0u64..count {
+                    assert got[i].is_finite()
+                    assert (got[i] == -9917.0f32) == (i >= n*1024)
+                    if tiled { assert got[i].to_bits() == expected[i].to_bits() }
+                }
+                if !tiled { expected = got }
+            }
+        }
+    }
+}

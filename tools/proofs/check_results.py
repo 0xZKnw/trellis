@@ -60,6 +60,7 @@ CONTRACTS = {
     "stress_api.window_size": 3,
     "stress_api.schedule": 4,
     "bench_context.window": 3,
+    "bench_trellis.muse_counts": 3,
     "bench_pairs.percentile_index": 2,
     "bench_media.token_count_ok": 2,
     "bench_media_generation.svg_progress_valid": 3,

@@ -217,6 +217,8 @@ class Meter(qb.BridgeClient):
         self._sample_rss(True)
         stats = e["stats"]
         summary = metrics(stats, body["max_tokens"])
+        if "draft_width" in body:
+            check_muse_draft(stats, body["draft_width"])
         answer = e.get("assistant_context") or "".join(chunks)
         return {
             **summary,
@@ -305,10 +307,48 @@ def metrics(s: dict[str, Any], limit: int) -> dict[str, Any]:
     return result
 
 
+def muse_counts(
+    width: int, tokens: int, blocks: int, proposed: int, accepted: int
+) -> bool:
+    """Muse can stop at the first token, before any draft verification.
+
+    post: not __return__ or 1 <= width <= 15 and 0 <= blocks <= tokens
+    post: not __return__ or blocks <= proposed <= blocks * width and 0 <= accepted <= proposed
+    post: not __return__ or tokens == 1 or 1 <= blocks and tokens <= 1 + blocks + accepted
+    """
+    return (
+        1 <= width <= 15
+        and tokens > 0
+        and 0 <= blocks <= tokens
+        and blocks <= proposed <= blocks * width
+        and 0 <= accepted <= proposed
+        and tokens <= 1 + blocks + accepted
+    )
+
+
+def check_muse_draft(stats: dict[str, Any], width: int) -> None:
+    fields = ("generated_tokens", "dflash_blocks", "dflash_proposed", "dflash_accepted")
+    if (
+        stats.get("dflash_active") is not True
+        or stats.get("mtp_active", False) is not False
+        or type(stats.get("dflash_mode")) is not int
+        or stats["dflash_mode"] != width
+        or any(type(stats.get(key)) is not int for key in fields)
+        or not muse_counts(width, *(stats[key] for key in fields))
+    ):
+        raise ValueError("unexpected Muse DFlash2 mode or counters")
+
+
 def launch(
     cfg: argparse.Namespace, arm: Arm, root: Path
 ) -> tuple[list[str], dict[str, str]]:
-    draft = cfg.family == "lfm3" and arm.width > 0
+    if (
+        cfg.family == "muse_glimmer"
+        and arm.width
+        and (arm.rust or not 1 <= arm.width <= 15)
+    ):
+        raise ValueError("Muse DFlash2 requires Blood and width 1..15")
+    draft = cfg.family in ("lfm3", "muse_glimmer") and arm.width > 0
     if draft and not cfg.draft:
         raise ValueError("supply --draft for DFlash2")
     if arm.rust:
@@ -341,7 +381,7 @@ def launch(
 
 
 def request(case: Case, arm: Arm, family: str, seed: int, rid: str) -> dict[str, Any]:
-    draft = family == "lfm3" and arm.width > 0
+    draft = family in ("lfm3", "muse_glimmer") and arm.width > 0
     b = qs.request(
         case.prompt(),
         draft,
@@ -352,7 +392,9 @@ def request(case: Case, arm: Arm, family: str, seed: int, rid: str) -> dict[str,
         seed=seed,
         request_id=rid,
     )
-    if draft and not arm.rust:
+    if draft and family == "muse_glimmer":
+        b.update(dflash_mode=arm.width, draft_width=arm.width)
+    elif draft and not arm.rust:
         b["lfm3_dflash_width"] = arm.width
     if arm.width and not draft:
         b.update(mtp=True, mtp_depth=arm.width)
@@ -483,7 +525,9 @@ def main() -> None:
     )
     p.add_argument("--draft", type=Path)
     p.add_argument(
-        "--compact-head", type=Path, metavar="KEY_DIRECTORY",
+        "--compact-head",
+        type=Path,
+        metavar="KEY_DIRECTORY",
         help="stage one Qwen4 SHA-256 directory in each fresh profile (default: empty)",
     )
     p.add_argument(
@@ -520,7 +564,12 @@ def main() -> None:
     if len({a.label for a in arms}) != len(arms):
         p.error("variant labels must be unique")
     for a in arms:
-        max_width = {"lfm3": 15, "nemochonk": 2, "qwen4_moe": 3}.get(cfg.family, 0)
+        max_width = {
+            "lfm3": 15,
+            "muse_glimmer": 15,
+            "nemochonk": 2,
+            "qwen4_moe": 3,
+        }.get(cfg.family, 0)
         if (
             not re.fullmatch(r"[a-zA-Z0-9._-]+", a.label)
             or not 0 <= a.width <= max_width
@@ -528,6 +577,8 @@ def main() -> None:
             p.error("invalid label or width")
         if a.rust and cfg.family == "lfm3" and a.width not in (0, 3):
             p.error("stock DFlash2 uses the configured default mode only")
+        if cfg.family == "muse_glimmer" and a.width and (a.rust or not cfg.draft):
+            p.error("Muse DFlash2 requires Blood and --draft")
     if cfg.compact_head is not None:
         if cfg.family != "qwen4_moe" or not any(a.width for a in arms):
             p.error("--compact-head requires a Qwen4 MTP variant")

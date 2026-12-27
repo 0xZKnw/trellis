@@ -21,6 +21,7 @@ BOUNDS = {
     "embed_attention": ((46,), (3,)),
     "embed_gemm": ((31, 32), (3, 4)),
     "grouped_lists": ((33,), (6,)),
+    "grouped_windows": ((14,), (6,)),
     "lfm_compact": ((26,), (5,)),
     "lfm_mcg": ((53,), (3,)),
     "lfm_qmm": ((80,), (6,)),

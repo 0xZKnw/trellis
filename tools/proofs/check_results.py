@@ -34,6 +34,7 @@ BOUNDS = {
     "qwen_hc": ((48,), (3,)),
     "qwen_projection": ((129,), (265,)),
     "qwen_tail": ((71,), (3,)),
+    "topk": ((63,), (10,)),
     "vision": ((13,), (6,)),
 }
 OPTIONAL_CBMC = {"mul1", "muse_ring", "qwen_argmax", "qwen_bt4", "qwen_tail"}

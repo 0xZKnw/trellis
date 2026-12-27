@@ -17,6 +17,7 @@ ROOT = HERE.parents[1]
 # witness pass, in script order. Reducing a bound needs a reviewed change here.
 BOUNDS = {
     "agent_batch": ((25,), (34,)),
+    "desktop_runtime": ((29,), (14,)),
     "dflash_projection": ((13,), (8,)),
     "embed_attention": ((77,), (5,)),
     "embed_gemm": ((31, 32), (3, 4)),

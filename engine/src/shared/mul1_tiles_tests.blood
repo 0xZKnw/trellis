@@ -1,0 +1,105 @@
+namespace lfm3
+
+// These signed rows become one-hot in the 128-point input transform.
+// Thus the serial path and TensorOps must agree even if they split K
+// differently. Dense inputs additionally pin all results across builds.
+priv fn mul1_tiles_case(dev: metal.Device, q: metal.Queue, k: exl3.Kernels,
+    mpp: exl3.Mul1Mpp, rate: u64, rows: u64, large: bool)
+    needs { metal.MetalSys, std.sys.Stdio } fails { metal.Error } {
+    let cols = 128u64
+    let m = exl3.Matrix.new(rows, cols, 2 * rate, .Mul1)?
+    let packed = dev.new_buffer(m.packed_bytes())?; defer packed.close()
+    let su = dev.new_buffer(rows * 2)?; defer su.close()
+    let sv = dev.new_buffer(cols * 2)?; defer sv.close()
+    su.write_u16(0, Vec.filled<u16>(rows, 0x3c00u16).view_of())?
+    sv.write_u16(0, Vec.filled<u16>(cols, 0x3c00u16).view_of())?
+    let seed = 937u32
+    let words = Vec.with_capacity<u16>(m.packed_bytes() / 2)
+    for _ in 0u64..(m.packed_bytes() / 2) {
+        seed = seed.wrapping_mul(1664525u32).wrapping_add(1013904223u32)
+        words.push((seed >> 16).to_u16())
+    }
+    packed.write_u16(0, words.view_of())?
+    let n = 129 * cols
+    let x = dev.new_buffer(128 * rows * 4)?; defer x.close()
+    let a = dev.new_buffer(128 * rows * 2)?; defer a.close()
+    let b = dev.new_buffer(n * 2)?; defer b.close()
+    let y = dev.new_buffer(n * 4)?; defer y.close()
+    let expected = Vec.filled<f32>(n, 0.0f32)
+    let got = Vec.filled<f32>(n, 0.0f32)
+    let guard = Vec.filled<f32>(n, -99999.0f32)
+    let sha = std.crypto.Sha256.new()
+    let checked = 0u64
+    for dense in [false, true] {
+        let v = Vec.filled<f32>(128 * rows, 0.0f32)
+        for t in 0u64..128u64 {
+            for j in 0u64..rows {
+                if dense {
+                    seed = seed.wrapping_mul(1664525u32).wrapping_add(1013904223u32)
+                    v[t*rows+j] = seed.to_f32() / 4294967296.0f32 - 0.5f32
+                } else if j / 128 == t % (rows / 128) {
+                    let bits = j & ((t * 37 + 31) % 128)
+                    for _ in 0u64..7u64 {
+                        if (bits & 1) != 0 { v[t*rows+j] = 1.0f32 - v[t*rows+j] }
+                        bits = bits >> 1
+                    }
+                    v[t*rows+j] = if v[t*rows+j] == 0.0f32 { 0.125f32 } else { -0.125f32 }
+                }
+            }
+        }
+        x.write_f32(0, v.view_of())?
+        if !dense {
+            let cb = q.new_command_buffer()?; defer cb.close()
+            let e = cb.compute_encoder()?; defer e.close()
+            k.project_batch(e, m, packed, su, sv, x, y, a, b, 128)?
+            e.end()?; cb.commit()?; cb.wait()?
+            let dst = expected.slice_mut(0, 128 * cols)
+            y.read_f32(0, mut dst)?
+        }
+        for t in [1u64, 2u64, 3u64, 8u64, 15u64, 16u64, 17u64, 31u64, 32u64,
+                  33u64, 64u64, 65u64, 95u64, 96u64, 97u64, 127u64, 128u64] {
+            if (t > 64) != large { continue }
+            y.write_f32(0, guard.view_of())?
+            let cb = q.new_command_buffer()?; defer cb.close()
+            let e = cb.compute_encoder()?; defer e.close()
+            mpp.project_batch(e, m, packed, su, sv, x, y, a, b, t)?
+            e.end()?; cb.commit()?; cb.wait()?
+            {
+                let dst = got.slice_mut(0, n)
+                y.read_f32(0, mut dst)?
+            }
+            let bytes = std.bytes.Bytes.with_capacity(t * cols * 4)
+            let active = 0u64
+            for i in 0u64..(t * cols) {
+                assert got[i].is_finite() && got[i] != guard[i]
+                if !dense { assert got[i].to_bits() == expected[i].to_bits() }
+                if got[i] != 0.0f32 { active += 1 }
+                bytes.push_u32_le(got[i].to_bits())
+            }
+            for i in (t * cols)..n { assert got[i] == guard[i] }
+            assert active > 0
+            sha.update(bytes.view_of())
+            checked += t * cols
+        }
+    }
+    let digest = std.enc.hex_32(sha.finish())
+    std.sys.Stdio.eprintln("mul1-tiles $rate $rows $large $checked $digest")
+}
+
+test "Mul1 MPP split tiles preserve the input transform and reduction order" {
+    provide { std.sys.Host, metal.MetalSys } {
+        if std.sys.Env.var("TB_MUL1_TILES") != .Some("1") { return }
+        let dev = metal.Device.system_default()?; defer dev.close()
+        let q = dev.new_queue()?; defer q.close()
+        let k = exl3.Kernels.new_with_verifier(dev, true)?; defer k.close()
+        let .Some(small) = exl3.Mul1Mpp.new(dev) else { assert false; return }
+        defer small.close()
+        let .Some(wide) = exl3.Mul1Mpp.new_qwen_m128(dev) else { assert false; return }
+        defer wide.close()
+        assert wide.supports_m128()
+        for rows in [128u64, 384u64, 2048u64] {
+            for rate in 2u64..7u64 { mul1_tiles_case(dev, q, k, small, rate, rows, false)? }
+            mul1_tiles_case(dev, q, k, wide, 5, rows, true)?
+        }
+    }
+}

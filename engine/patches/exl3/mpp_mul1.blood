@@ -41,9 +41,9 @@ inline half mul1_mpp_lookup(ushort s) {
 
 // One threadgroup owns one 32-column block (two 16-column EXL3 tiles).
 // R SIMD groups own R blocks of BM rows (effective rows = R*BM), S splits
-// divide the K=16 row tiles. All R*32 threads of a split decode its shared
-// double-buffered [BK=16, BN=32] half weight tile once per K step, then each
-// SIMD group runs matmul2d<M=BM, N=32, K=16> (half x half -> float) on its
+// divide the K=16 row tiles. The M32 bucket pairs consecutive steps
+// of one split, reusing a single K32 bank within a SIMD group. The
+// others use two K16 banks. Each SIMD group runs matmul2d on its
 // own BM rows. The S partial float accumulators are reduced through
 // threadgroup memory by the last split.
 //
@@ -61,7 +61,10 @@ inline void qmul1_mpp_body(device const uint* packed,
                            uint simd,
                            uint lane) {
     constexpr uint BN = 32;
-    constexpr uint BK = 16;
+    // Preserve each split's K16 order. Group only adjacent steps
+    // consumed by this split, with matching input FWHT stores.
+    constexpr uint STEPS = (BM == 32u && R == 1u && S == 4u) ? 2u : 1u;
+    constexpr uint BK = STEPS * 16u;
     constexpr uint PACKED_U32 = 8u * K;
     constexpr uint WINDOWS = 64u * (BN / 16u);
     constexpr uint NTHREADS = R * 32u;
@@ -71,7 +74,7 @@ inline void qmul1_mpp_body(device const uint* packed,
     const uint col_block = group;
     const uint tiles_n = m.cols >> 4;
     const uint col_tile0 = col_block * 2u;
-    const uint steps = (m.rows >> 4) / S;
+    const uint steps = m.rows / (BK * S);
     const uint split = simd / R;
     const uint r = simd % R;
     const uint tid = r * 32u + lane;
@@ -115,41 +118,49 @@ inline void qmul1_mpp_body(device const uint* packed,
 
     threadgroup half* tiles = reinterpret_cast<threadgroup half*>(shared);
     for (uint step = 0; step < steps; ++step) {
-        uint k_tile = split + step * S;
-        threadgroup half* tile = tiles + split * (2u * BK * BN) + (step & 1u) * (BK * BN);
+        threadgroup half* tile = tiles + split * (2u * 16u * BN) + (STEPS == 2u ? 0u : (step & 1u) * (BK * BN));
         #pragma unroll
-        for (uint n = 0; n < PER_THREAD; ++n) {
-            uint base = (k_tile * tiles_n + col_tile0 + col_local[n]) * PACKED_U32;
-            device const uint* ww = packed + base;
-            uint p0 = ww[word0[n]];
-            uint p1 = ww[word1[n]];
-            ulong merged = (ulong(p0) << 32) | ulong(p1);
-            uint sh = shifts[n];
-            uint bits = uint(merged >> sh);
-            uint cw3 = bits & 0xffffu;
-            uint cw2 = (bits >> K) & 0xffffu;
-            uint cw1 = (bits >> (2u * K)) & 0xffffu;
-            uint cw0;
-            if (K <= 5u) {
-                cw0 = (bits >> (3u * K)) & 0xffffu;
-            } else {
-                // K=6: sh is 0/8/16/24, so merged >> (sh+18) spans at most
-                // bits 42..57 and stays inside the two-word 64-bit window.
-                cw0 = uint(merged >> (sh + 3u * K)) & 0xffffu;
+        for (uint u = 0u; u < STEPS; ++u) {
+            uint k_tile = split + (step * STEPS + u) * S;
+            #pragma unroll
+            for (uint n = 0; n < PER_THREAD; ++n) {
+                uint base = (k_tile * tiles_n + col_tile0 + col_local[n]) * PACKED_U32;
+                device const uint* ww = packed + base;
+                uint p0 = ww[word0[n]];
+                uint p1 = ww[word1[n]];
+                ulong merged = (ulong(p0) << 32) | ulong(p1);
+                uint sh = shifts[n];
+                uint bits = uint(merged >> sh);
+                uint cw3 = bits & 0xffffu;
+                uint cw2 = (bits >> K) & 0xffffu;
+                uint cw1 = (bits >> (2u * K)) & 0xffffu;
+                uint cw0;
+                if (K <= 5u) {
+                    cw0 = (bits >> (3u * K)) & 0xffffu;
+                } else {
+                    // K=6: sh is 0/8/16/24, so merged >> (sh+18) spans at most
+                    // bits 42..57 and stays inside the two-word 64-bit window.
+                    cw0 = uint(merged >> (sh + 3u * K)) & 0xffffu;
+                }
+                uint slot = slots[n] + u * (16u * BN);
+                tile[slot] = mul1_mpp_lookup(ushort(cw0));
+                tile[slot + BN] = mul1_mpp_lookup(ushort(cw1));
+                tile[slot + 8u * BN] = mul1_mpp_lookup(ushort(cw2));
+                tile[slot + 9u * BN] = mul1_mpp_lookup(ushort(cw3));
             }
-            uint slot = slots[n];
-            tile[slot] = mul1_mpp_lookup(ushort(cw0));
-            tile[slot + BN] = mul1_mpp_lookup(ushort(cw1));
-            tile[slot + 8u * BN] = mul1_mpp_lookup(ushort(cw2));
-            tile[slot + 9u * BN] = mul1_mpp_lookup(ushort(cw3));
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        auto left = tensor(const_cast<device half*>(x) + row_base * m.rows + k_tile * BK,
+        // At R=1, only this SIMD group reads its split's weight
+        // banks. All groups still synchronize before reusing them
+        // for the FP32 partial sums below.
+        if constexpr (R == 1u) simdgroup_barrier(mem_flags::mem_threadgroup);
+        else threadgroup_barrier(mem_flags::mem_threadgroup);
+        auto left = tensor(const_cast<device half*>(x) + row_base * m.rows + (step * S + split) * BK,
                            dextents<int, 2>{int(BK), int(BM)},
                            array<int, 2>{1, int(m.rows)});
         auto right = tensor(tile, dextents<int, 2>{int(BN), int(BK)},
                             array<int, 2>{1, int(BN)});
         op.run(left, right, acc);
+        if constexpr (STEPS == 2u) simdgroup_barrier(mem_flags::mem_threadgroup);
     }
 
     if (S > 1u) {
@@ -229,10 +240,9 @@ QMUL1_MPP_KERNEL(qmul1_mpp_m64_k6, 6, 32, 2, 4, 6144)
 #endif
 
 // Extended-batch buckets (mpp-m128 + mpp-m72 overlay): batches 65..128 on the
-// same TensorOps Mul1 core, with the half [BK=16, BN=32] weight tile decoded
-// once per K step and shared in threadgroup memory by R row blocks of BM rows.
-// The legacy body above is untouched (preprocessed out unless an EXT macro
-// is defined), so all v10 <=64 kernels emit identical LLVM IR.
+// same TensorOps Mul1 core. M128 K5 decodes four K16 tiles per split
+// into a K64 bank. Smaller extended buckets retain their K16 banks.
+//
 //
 //   m72 : BM=24, R=3, S=2 -> 192 threads (6 warps), shared 9 KiB:
 //         tiles S*2*512 half = 4 KiB; split partials (S-1)*72*32 float =
@@ -243,7 +253,7 @@ QMUL1_MPP_KERNEL(qmul1_mpp_m64_k6, 6, 32, 2, 4, 6144)
 //         tiles S*2*512 half = 4 KiB; split partials (S-1)*96*32 float =
 //         12 KiB alias the shared region after the final step barrier.
 //   m128: BM=32, R=4, S=2 -> 256 threads (8 warps), shared 16 KiB:
-//         tiles 4 KiB; split partials (S-1)*128*32 float = 16 KiB alias.
+//         K5 tiles 16 KiB, aliased by 16 KiB of split partials.
 //
 // The 128 four-weight windows per [16,32] tile are distributed round-robin
 // over the R*32 decode threads of each split (PER_THREAD = ceil(128/(R*32)):
@@ -251,7 +261,7 @@ QMUL1_MPP_KERNEL(qmul1_mpp_m64_k6, 6, 32, 2, 4, 6144)
 // 0..31; 1 for R=4 (m128)).
 // Every window is decoded exactly once per k_tile, with the same lookup and
 // state extraction as the legacy body. Each split's R SIMD groups run
-// matmul2d<M=32, N=32, K=16> on their own 32 input rows; accumulators are
+// matmul2d<M=BM, N=32, K=BK> on their own BM input rows. Accumulators are
 // float per warp; split 1 adds split 0's float partials and writes only
 // out_row < batch rows as FP16 tmp_out[batch, cols].
 #if defined(EXL3_MUL1_MPP_EXT_M72) || defined(EXL3_MUL1_MPP_EXT_M72S4) || defined(EXL3_MUL1_MPP_EXT_ALT80) || defined(EXL3_MUL1_MPP_EXT_ALT80B) || defined(EXL3_MUL1_MPP_EXT_M96) || defined(EXL3_MUL1_MPP_EXT_M128)
@@ -265,7 +275,10 @@ inline void qmul1_mpp_body_ext(device const uint* packed,
                                uint simd,
                                uint lane) {
     constexpr uint BN = 32;
-    constexpr uint BK = 16;
+    // Preserve each split's K16 order. Group only adjacent steps
+    // consumed by this split, with matching input FWHT stores.
+    constexpr uint STEPS = (BM == 32u && R == 4u && S == 2u && K == 5u) ? 4u : 1u;
+    constexpr uint BK = STEPS * 16u;
     constexpr uint PACKED_U32 = 8u * K;
     constexpr uint WINDOWS = 64u * (BN / 16u);
     constexpr uint NTHREADS = R * 32u;
@@ -276,7 +289,7 @@ inline void qmul1_mpp_body_ext(device const uint* packed,
     const uint col_block = group;
     const uint tiles_n = m.cols >> 4;
     const uint col_tile0 = col_block * 2u;
-    const uint steps = (m.rows >> 4) / S;
+    const uint steps = m.rows / (BK * S);
     const uint split = simd / R;
     const uint r = simd % R;
     const uint tid = r * 32u + lane;
@@ -315,36 +328,39 @@ inline void qmul1_mpp_body_ext(device const uint* packed,
 
     threadgroup half* tiles = reinterpret_cast<threadgroup half*>(shared);
     for (uint step = 0; step < steps; ++step) {
-        uint k_tile = split + step * S;
         threadgroup half* tile = tiles + split * (2u * BK * BN) + (step & 1u) * (BK * BN);
         #pragma unroll
-        for (uint n = 0; n < PER_THREAD; ++n) {
-            uint w_raw = tid + n * NTHREADS;
-            if (w_raw >= WINDOWS) continue;
-            uint base = (k_tile * tiles_n + col_tile0 + col_local[n]) * PACKED_U32;
-            device const uint* ww = packed + base;
-            uint p0 = ww[word0[n]];
-            uint p1 = ww[word1[n]];
-            ulong merged = (ulong(p0) << 32) | ulong(p1);
-            uint sh = shifts[n];
-            uint bits = uint(merged >> sh);
-            uint cw3 = bits & 0xffffu;
-            uint cw2 = (bits >> K) & 0xffffu;
-            uint cw1 = (bits >> (2u * K)) & 0xffffu;
-            uint cw0;
-            if (K <= 5u) {
-                cw0 = (bits >> (3u * K)) & 0xffffu;
-            } else {
-                cw0 = uint(merged >> (sh + 3u * K)) & 0xffffu;
+        for (uint u = 0u; u < STEPS; ++u) {
+            uint k_tile = split + (step * STEPS + u) * S;
+            #pragma unroll
+            for (uint n = 0; n < PER_THREAD; ++n) {
+                uint w_raw = tid + n * NTHREADS;
+                if (w_raw >= WINDOWS) continue;
+                uint base = (k_tile * tiles_n + col_tile0 + col_local[n]) * PACKED_U32;
+                device const uint* ww = packed + base;
+                uint p0 = ww[word0[n]];
+                uint p1 = ww[word1[n]];
+                ulong merged = (ulong(p0) << 32) | ulong(p1);
+                uint sh = shifts[n];
+                uint bits = uint(merged >> sh);
+                uint cw3 = bits & 0xffffu;
+                uint cw2 = (bits >> K) & 0xffffu;
+                uint cw1 = (bits >> (2u * K)) & 0xffffu;
+                uint cw0;
+                if (K <= 5u) {
+                    cw0 = (bits >> (3u * K)) & 0xffffu;
+                } else {
+                    cw0 = uint(merged >> (sh + 3u * K)) & 0xffffu;
+                }
+                uint slot = slots[n] + u * (16u * BN);
+                tile[slot] = mul1_mpp_lookup(ushort(cw0));
+                tile[slot + BN] = mul1_mpp_lookup(ushort(cw1));
+                tile[slot + 8u * BN] = mul1_mpp_lookup(ushort(cw2));
+                tile[slot + 9u * BN] = mul1_mpp_lookup(ushort(cw3));
             }
-            uint slot = slots[n];
-            tile[slot] = mul1_mpp_lookup(ushort(cw0));
-            tile[slot + BN] = mul1_mpp_lookup(ushort(cw1));
-            tile[slot + 8u * BN] = mul1_mpp_lookup(ushort(cw2));
-            tile[slot + 9u * BN] = mul1_mpp_lookup(ushort(cw3));
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        auto left = tensor(const_cast<device half*>(x) + row_base * m.rows + k_tile * BK,
+        auto left = tensor(const_cast<device half*>(x) + row_base * m.rows + (step * S + split) * BK,
                            dextents<int, 2>{int(BK), int(BM)},
                            array<int, 2>{1, int(m.rows)});
         auto right = tensor(tile, dextents<int, 2>{int(BN), int(BK)},
@@ -479,6 +495,7 @@ QMUL1_MPP_EXT_KERNEL(qmul1_mpp_m128_k6, 6, 32, 4, 2, 4096)
 
 
 struct ProjectShape { uint width, blocks, batch; };
+struct Mul1Input { uint width, blocks, batch, steps; };
 inline float4 fwht128_warp(float4 v, uint lane) {
     // stride 1: lane bit 0
     {
@@ -574,7 +591,7 @@ inline float4 fwht128_warp(float4 v, uint lane) {
 kernel void project_in_batch(device const float* x [[buffer(0)]],
                              device const half* suh [[buffer(1)]],
                              device half* tmp [[buffer(2)]],
-                             constant ProjectShape& m [[buffer(3)]],
+                             constant Mul1Input& m [[buffer(3)]],
                              uint tid [[thread_index_in_threadgroup]],
                              uint gid [[threadgroup_position_in_grid]]) {
     uint lane = tid & 31u;
@@ -592,10 +609,22 @@ kernel void project_in_batch(device const float* x [[buffer(0)]],
     v.z = float(half(x[col + 64u]) * suh[local + 64u]);
     v.w = float(half(x[col + 96u]) * suh[local + 96u]);
     v = fwht128_warp(v, lane);
+    // Adjacent 16-element runs are stored in consumption order.
+    uint dy = 32u, dz = 64u;
+    if (m.steps == 4u) {
+        col += (lane >> 4u) * 48u;
+        dy = 16u;
+        dz = 32u;
+    }
+    if (m.steps == 2u) {
+        col += (lane >> 4u) * 16u;
+        dy = 64u;
+        dz = 16u;
+    }
     tmp[col] = half(float(half(v.x)) * 0.08838834764831845f);
-    tmp[col + 32u] = half(float(half(v.y)) * 0.08838834764831845f);
-    tmp[col + 64u] = half(float(half(v.z)) * 0.08838834764831845f);
-    tmp[col + 96u] = half(float(half(v.w)) * 0.08838834764831845f);
+    tmp[col + dy] = half(float(half(v.y)) * 0.08838834764831845f);
+    tmp[col + dz] = half(float(half(v.z)) * 0.08838834764831845f);
+    tmp[col + dy + dz] = half(float(half(v.w)) * 0.08838834764831845f);
 }
 
 kernel void project_out_batch(device const half* tmp [[buffer(0)]],
@@ -1515,7 +1544,10 @@ pub fn Mul1Mpp.project_batch(mpp: Mul1Mpp, enc: metal.Encoder, m: Matrix,
 
     // 1) Existing block-128 input FWHT (bit-identical to Kernels.project_batch).
     let in_blocks = batch * (m.rows / 128u64)
-    let in_shape: [u32; 3] = [m.rows.to_u32(), (m.rows / 128u64).to_u32(), batch.to_u32()]
+    let steps = if ext_pad == 128u64 && m.rate2 == 10u64 { 4u32 }
+        else if batch > 16u64 && batch <= 32u64 { 2u32 }
+        else { 1u32 }
+    let in_shape: [u32; 4] = [m.rows.to_u32(), (m.rows / 128u64).to_u32(), batch.to_u32(), steps]
     enc.set_pipeline(mpp.in_pipe)?
     enc.set_buffer(0, x, 0)?
     enc.set_buffer(1, suh, 0)?

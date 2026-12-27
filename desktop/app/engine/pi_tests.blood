@@ -178,3 +178,102 @@ test "Pi waits for settlement after a recoverable context error" {
         assert !s.busy && s.error.is_empty() && s.tasks[0].turns[1].content == "ok"
     }
 }
+
+test "Pi attributes engine timings to the reply even after two compaction calls" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("pi-metrics")?
+        defer tmp.close_quiet()
+        let s = pi_fixture(tmp.path())
+        s.draft = "test"
+        assert start_turn(mut s, false)
+        s.ready = true
+        s.submitted = true
+        s.pi.task = s.tasks[0].id.clone()
+        let channel = std.sys.PipePair { read: -1i32, write: -1i32 }
+        std.sys.ProcSys.pipe(mut channel)?
+        defer transport_close_fd(channel.write)
+        let t = Transport { running: true, is_server: true, ready: true, out_fd: channel.read }
+        defer transport_close(mut t)
+        assert transport_set_nonblocking(t.out_fd)
+        for event in [
+            r#"{"type":"desktop_stats","response_id":"chatcmpl-1","stats":{"decode_tps":11.5}}"#,
+            r#"{"type":"desktop_stats","response_id":"chatcmpl-2","stats":{"decode_tps":79.0,"prefill_tps":1858.5,"prefill_ns":450000,"decode_ns":2500000,"ttft_seconds":0.45,"dflash_blocks":2,"dflash_proposed":8,"dflash_accepted":6}}"#,
+            r#"{"type":"desktop_stats","response_id":"chatcmpl-3","stats":{"decode_tps":96.68}}"#,
+            r#"{"type":"desktop_stats","response_id":"chatcmpl-4","stats":{"decode_tps":95.56}}"#,
+        ] {
+            t.inbox.push_bytes(std.bytes.of_str("$event\n").view_of())
+        }
+        for event in [
+            r#"{"type":"message_end","message":{"role":"assistant","responseId":"chatcmpl-1","stopReason":"toolUse","usage":{"input":10,"output":2}}}"#,
+            r#"{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"ok"}}"#,
+            r#"{"type":"message_end","message":{"role":"assistant","responseId":"chatcmpl-2","stopReason":"stop","usage":{"input":42,"cacheRead":11,"output":12}}}"#,
+            r#"{"type":"compaction_start"}"#,
+            r#"{"type":"agent_settled","aborted":false}"#,
+        ] {
+            s.pi.rpc.inbox.push_bytes(std.bytes.of_str("$event\n").view_of())
+        }
+        pi_pump(mut s, mut t)
+        assert !s.busy && s.error.is_empty()
+        let turn = s.tasks[0].turns[1]
+        assert turn.content == "ok" && turn.stats == "14 tokens · 79.0 tok/s"
+        let obj = pi_json(turn.metrics)
+        assert wire_u64_opt(obj, "prompt_tokens") == .Some(63u64)
+        assert wire_u64_opt(obj, "cached_prompt_tokens") == .Some(11u64)
+        assert ws_json_f64(obj, "ttft_seconds") == .Some(0.45)
+        assert ws_json_f64(obj, "end_to_end_ttft_seconds").is_some()
+        assert wire_u64_opt(obj, "prefill_ns") == .Some(450000u64)
+        assert wire_u64_opt(obj, "decode_ns") == .Some(2500000u64)
+        assert wire_u64_opt(obj, "dflash_accepted") == .Some(6u64)
+        assert !turn.metrics.contains("chatcmpl")
+    }
+}
+
+test "Pi drains late reply stats once and omits expired, absent or malformed matches" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        for phase in 0..6u64 {
+            let tmp = std.r#test.TempDir.with_prefix("pi-late-metrics")?
+            defer tmp.close_quiet()
+            let s = pi_fixture(tmp.path())
+            s.draft = "test"
+            assert start_turn(mut s, false)
+            s.ready = true
+            s.submitted = true
+            s.pi.task = s.tasks[0].id.clone()
+            let channel = std.sys.PipePair { read: -1i32, write: -1i32 }
+            std.sys.ProcSys.pipe(mut channel)?
+            defer transport_close_fd(channel.write)
+            let t = Transport { running: true, is_server: true, ready: true, out_fd: channel.read }
+            defer transport_close(mut t)
+            assert transport_set_nonblocking(t.out_fd)
+            // Phase 0 puts the match just outside the first batch of control lines.
+            if phase == 0 {
+                for _ in 0..64u64 { t.inbox.push_bytes(std.bytes.of_str("{}\n").view_of()) }
+            }
+            if phase != 3 {
+                let key = if phase == 4 { "null" } else { "\"chatcmpl-1\"" }
+                let line = "{\"type\":\"desktop_stats\",\"response_id\":$key,\"stats\":{\"decode_tps\":42.0}}\n"
+                t.inbox.push_bytes(std.bytes.of_str(line).view_of())
+            }
+            let summaries = if phase == 1 { 7u64 } else if phase == 2 { 8u64 } else { 1u64 }
+            for i in 0..summaries {
+                let line = "{\"type\":\"desktop_stats\",\"response_id\":\"summary-$i\",\"stats\":{\"decode_tps\":999.0}}\n"
+                t.inbox.push_bytes(std.bytes.of_str(line).view_of())
+            }
+            let id = if phase == 5 { "" } else { "chatcmpl-1" }
+            for event in [
+                r#"{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"ok"}}"#,
+                "{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"responseId\":\"$id\",\"usage\":{\"output\":2}}}",
+                r#"{"type":"agent_settled","aborted":false}"#,
+            ] {
+                s.pi.rpc.inbox.push_bytes(std.bytes.of_str("$event\n").view_of())
+            }
+            pi_pump(mut s, mut t)
+            assert !s.busy && s.error.is_empty() && s.pi.stats.is_empty() && s.pi.response_id.is_empty()
+            let turn = s.tasks[0].turns[1]
+            let metrics = pi_json(turn.metrics)
+            assert turn.content == "ok" && wire_u64_opt(metrics, "generated_tokens") == .Some(2u64)
+            if phase <= 1 { assert ws_json_f64(metrics, "decode_tps") == .Some(42.0) }
+            else { assert metrics.get_view("decode_tps").is_none() }
+        }
+    }
+}

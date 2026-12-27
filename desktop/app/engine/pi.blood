@@ -13,7 +13,10 @@ struct PiRuntime {
     prompt: u64 = 0u64
     cached: u64 = 0u64
     tools: bool = true
-    stats: std.json.Value = .Null
+    // Pi may summarize the context after the last visible assistant message.
+    // The control pipe and the RPC pipe can deliver their events in either order.
+    response_id: str = ""
+    stats: Vec<(str, std.json.Value)> = []
     failure: str = ""
 }
 
@@ -22,6 +25,8 @@ priv fn pi_close(mut s: App) needs { std.sys.Host, std.sys.ProcSys, std.os.Libc 
     s.pi.rpc = Transport {}
     s.pi.dialog = ""
     s.pi.task = ""
+    s.pi.response_id = ""
+    s.pi.stats.clear()
     s.pi.batch_calls = 0u64
 }
 
@@ -170,7 +175,6 @@ priv fn pi_start(mut s: App) -> bool needs { std.sys.Host, std.sys.ProcSys, std.
     if !transport_send_request(mut s.pi.rpc, prompt, vision) { pi_close(mut s); return false }
     s.pi.task = s.tasks[s.active.to_u64()].id.clone()
     s.pi.failure = ""
-    s.pi.stats = .Null
     s.pi.output = 0u64
     s.pi.prompt = 0u64
     s.pi.cached = 0u64
@@ -304,6 +308,43 @@ priv fn pi_dialog(mut s: App, mut t: Transport, evt: std.json.Value) needs { std
     if name != "screenshot" { approve_call(mut s, mut t) }
 }
 
+priv fn pi_reply_index(pi: PiRuntime) -> Option<u64> {
+    if pi.response_id.is_empty() { return .None }
+    let i = pi.stats.len()
+    while i > 0u64 {
+        i -= 1u64
+        if pi.stats[i].0 == pi.response_id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn pi_server_frame(mut s: App, line: str, info: std.json.Value) {
+    let kind = wire_text(info, "type")
+    if kind == "desktop_stats" && s.busy && info.get_view("stats") is .Some(stats) {
+        let id = wire_text(info, "response_id")
+        if id.is_empty() || id.len() > 64 || line.len() > 8448 { return }
+        // Keep only a handful of bounded private frames. If an old id ages
+        // out, omit the rates instead of displaying another call's metrics.
+        if s.pi.stats.len() == 8 {
+            let _ = try { s.pi.stats.remove(0u64)? } catch { std.NotFound { .. } => return }
+        }
+        s.pi.stats.push((id, stats.to_owned()))
+    } else if kind == "generation_status" && s.busy && s.submitted && wire_text(info, "phase") == "prefill" {
+        let done = wire_u64_opt(info, "completed") ?? 0u64
+        let total = wire_u64_opt(info, "total") ?? 0u64
+        if total > 0u64 && done <= total {
+            s.last_event = std.perf.now_ns()
+            s.status = tr(s, "Lecture : $done / $total jetons", "Reading: $done / $total tokens")
+        }
+    } else if kind == "mtp_status" {
+        let _ = receive_line(mut s, line)
+    } else if kind == "dflash_status" {
+        s.dflash_loaded = info.get_view("dflash_active") is .Some(v) && v.as_bool() == .Some(true)
+    } else if kind == "error" {
+        s.error = wire_text(info, "message")
+    }
+}
+
 priv fn pi_complete(mut s: App) needs { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
     let ix = s.active.to_u64()
     let i = s.tasks[ix].turns.len() - 1u64
@@ -315,13 +356,17 @@ priv fn pi_complete(mut s: App) needs { std.sys.Host, std.sys.ProcSys, std.os.Li
     metrics.push("context_used", std.json.Value.from_u64(s.context_used))
     let elapsed = (std.perf.now_ns() - s.request_started_ns).to_f64() / 1e9
     metrics.push("elapsed_seconds", std.json.Value.from_f64(elapsed))
-    if s.first_text_ns > s.request_started_ns {
-        metrics.push("ttft_seconds", std.json.Value.from_f64((s.first_text_ns - s.request_started_ns).to_f64() / 1e9))
-    }
-    // Timings and throughput come from the engine's last completion. RPC
-    // wall time includes tools and must never be reported as decode speed.
-    for key in ["decode_tps", "prefill_tps", "prefill_seconds", "decode_seconds", "peak_memory_bytes", "model_bytes"] {
-        if s.pi.stats.get_view(key) is .Some(value) { metrics.push(key, value.to_owned()) }
+    // lab_stamp records end-to-end time to first text separately. Keep turn
+    // totals from Pi, but take engine timings only from its final reply.
+    if pi_reply_index(s.pi) is .Some(row) {
+        let reply = s.pi.stats[row].1
+        for key in ["decode_tps", "prefill_tps", "ttft_seconds", "prefill_ns", "decode_ns",
+            "prefill_seconds", "decode_seconds", "peak_memory_bytes", "model_bytes",
+            "dflash_active", "dflash_mode", "lfm3_dflash_width", "dflash_blocks",
+            "dflash_proposed", "dflash_accepted", "dflash_proposed_tokens", "dflash_accepted_tokens",
+            "mtp_active", "mtp_blocks", "mtp_proposed_tokens", "mtp_accepted_tokens"] {
+            if reply.get_view(key) is .Some(value) { metrics.push(key, value.to_owned()) }
+        }
     }
     let stats = metrics.finish()
     s.tasks[ix].turns[i].stats = wire_stats(stats)
@@ -362,6 +407,7 @@ priv fn pi_event(mut s: App, mut t: Transport, evt: std.json.Value) needs { std.
             return
         }
         s.pi.failure = ""
+        s.pi.response_id = wire_text(message, "responseId")
         if message.get_view("usage") is .Some(usage) {
             let input = (wire_u64_opt(usage, "input") ?? 0u64) + (wire_u64_opt(usage, "cacheWrite") ?? 0u64)
             let cached = wire_u64_opt(usage, "cacheRead") ?? 0u64
@@ -392,6 +438,15 @@ priv fn pi_event(mut s: App, mut t: Transport, evt: std.json.Value) needs { std.
             pi_fail(mut s, tr(s, "Le modèle n’a renvoyé aucune réponse.", "The model returned no answer."))
             return
         }
+        // The server can finish while this tick drains Pi's RPC events.
+        // Check already available control lines once more without waiting.
+        if s.ready && t.is_server && t.running && !s.pi.response_id.is_empty() && pi_reply_index(s.pi).is_none() {
+            for _ in 0..64 {
+                let .Some(line) = transport_poll(mut t) else { break }
+                pi_server_frame(mut s, line, pi_json(line))
+                if pi_reply_index(s.pi).is_some() { break }
+            }
+        }
         pi_complete(mut s)
     }
 }
@@ -400,24 +455,8 @@ priv fn pi_pump(mut s: App, mut t: Transport) needs { std.sys.Host, std.sys.Proc
     for _ in 0..64 {
         let .Some(line) = transport_poll(mut t) else { break }
         let info = pi_json(line)
-        let kind = wire_text(info, "type")
         if s.ready {
-            if kind == "desktop_stats" && s.busy && info.get_view("stats") is .Some(stats) {
-                s.pi.stats = stats.to_owned()
-            } else if kind == "generation_status" && s.busy && s.submitted && wire_text(info, "phase") == "prefill" {
-                let done = wire_u64_opt(info, "completed") ?? 0u64
-                let total = wire_u64_opt(info, "total") ?? 0u64
-                if total > 0u64 && done <= total {
-                    s.last_event = std.perf.now_ns()
-                    s.status = tr(s, "Lecture : $done / $total jetons", "Reading: $done / $total tokens")
-                }
-            } else if kind == "mtp_status" {
-                let _ = receive_line(mut s, line)
-            } else if kind == "dflash_status" {
-                s.dflash_loaded = info.get_view("dflash_active") is .Some(v) && v.as_bool() == .Some(true)
-            } else if kind == "error" {
-                s.error = wire_text(info, "message")
-            }
+            pi_server_frame(mut s, line, info)
             continue
         }
         let port = wire_u64_opt(info, "port") ?? 0u64

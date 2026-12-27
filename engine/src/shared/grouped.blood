@@ -1513,109 +1513,97 @@ pub fn Grouped.prepare_pool_lists(
     enc.memory_barrier(.Buffers)?
 }
 
-/// Pair-batched Mul1 K=2 projection over pool buffers, reusing the pair lists
-/// built by prepare_pool_lists for the same pair_count/ids. Each pair p reads
-/// expert slot ids[p]; x row is p/repeat (repeat=10 consumes Nano latent
-/// [tokens, 768] for routed w1; repeat=1 consumes per-pair hidden [pairs,
-/// 4096] for w2). x_byte_offset lets a wave start at latent row w0 without
-/// copying. Prologue/qmv/epilogue are the unchanged group kernels; the W1
-/// wide epilogue is selected for the 768x4096 Nano shape exactly like
-/// Grouped.project. Arithmetic per pair is bit-identical to project() with
-/// one expert per call.
+priv fn grouped_pool_qmv(
+    k: Grouped,
+    enc: metal.Encoder,
+    shape: [u32; 9],
+    packed: metal.Buffer,
+    ids: metal.Buffer,
+    tmp_in: metal.Buffer,
+    tmp_out: metal.Buffer,
+) needs { metal.MetalSys } fails { metal.Error } {
+    enc.set_pipeline(k.qmv_batch_pipe)?
+    enc.set_buffers(0u64, [packed.at(0u64), tmp_in.at(0u64), tmp_out.at(0u64), ids.at(0u64)])?
+    enc.set_u32s(4u64, shape)?
+    enc.set_buffers(5u64, [packed.at(0u64), ids.at(0u64), k.pair_counts.at(0u64), k.pair_lists.at(0u64)])?
+    enc.dispatch(shape[1].to_u64() / 32u64, shape[2].to_u64(), 1u64, 256u64, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+}
+
+/// Nano routed FFN, with prepare_pool_lists already encoded for these ids.
+/// Ten consecutive pairs share one 768-wide latent row. As in single-token
+/// decode, the W1 epilogue keeps its wide fallback and feeds ReLU² and the
+/// W2 prologue without a round trip through a [pairs, 4096] float buffer.
+/// Each QMV finishes reading tmp_in before it is reused for the next input.
 pub fn Grouped.project_pool_batch_prepared(
     k: Grouped,
     enc: metal.Encoder,
-    rows: u64,
-    cols: u64,
     capacity: u64,
     pair_count: u64,
-    packed: metal.Buffer,
-    suh: metal.Buffer,
-    svh: metal.Buffer,
+    packed1: metal.Buffer,
+    suh1: metal.Buffer,
+    svh1: metal.Buffer,
+    packed2: metal.Buffer,
+    suh2: metal.Buffer,
+    svh2: metal.Buffer,
     ids: metal.Buffer,
     x: metal.Buffer,
     x_byte_offset: u64,
     y: metal.Buffer,
     tmp_in: metal.Buffer,
     tmp_out: metal.Buffer,
-    repeat: u64,
 ) needs { metal.MetalSys } fails { metal.Error } {
-    if rows == 0u64 || cols == 0u64 || rows % 128u64 != 0u64 || cols % 128u64 != 0u64 {
-        fail metal.Error { message: "lfm3: Grouped pool batch requires positive 128-aligned rows and cols" }
-    }
-    if rows > 4096u64 || cols > 4096u64 {
-        fail metal.Error { message: "lfm3: Grouped pool batch rows/cols exceed 4096" }
-    }
-    if pair_count == 0u64 || pair_count > GROUPED_BATCH_PAIRS {
-        fail metal.Error { message: "lfm3: Grouped pool batch pair_count must be in 1..=1024" }
+    if pair_count == 0u64 || pair_count > GROUPED_BATCH_PAIRS || pair_count % 10u64 != 0u64 {
+        fail metal.Error { message: "lfm3: Grouped Nano batch requires complete groups of ten pairs" }
     }
     if capacity == 0u64 || capacity > 256u64 {
         fail metal.Error { message: "lfm3: Grouped pool batch capacity must be in 1..=256" }
     }
-    if repeat == 0u64 || repeat > 64u64 {
-        fail metal.Error { message: "lfm3: Grouped pool batch repeat must be in 1..=64" }
-    }
-    let packed_per_expert = rows * cols / 4u64
-    if packed.length() < capacity * packed_per_expert
-        || suh.length() < capacity * rows * 2u64
-        || svh.length() < capacity * cols * 2u64 {
+    let packed_bytes = capacity * 768u64 * 4096u64 / 4u64
+    if packed1.length() < packed_bytes || packed2.length() < packed_bytes
+        || suh1.length() < capacity * 768u64 * 2u64 || svh2.length() < capacity * 768u64 * 2u64
+        || svh1.length() < capacity * 4096u64 * 2u64 || suh2.length() < capacity * 4096u64 * 2u64 {
         fail metal.Error { message: "lfm3: Grouped pool batch pool buffers too small" }
     }
-    let tokens = grouped_batch_tokens(pair_count, repeat)
-    let x_bytes = tokens * rows * 4u64
-    if ids.length() < pair_count * 4u64
+    let x_bytes = (pair_count / 10u64) * 768u64 * 4u64
+    if ids.length() < pair_count * 4u64 || x_byte_offset % 4u64 != 0u64
         || x_byte_offset > x.length() || x.length() - x_byte_offset < x_bytes
-        || y.length() < pair_count * cols * 4u64
-        || tmp_in.length() < pair_count * rows * 2u64
-        || tmp_out.length() < pair_count * cols * 4u64 {
+        || y.length() < pair_count * 768u64 * 4u64
+        || tmp_in.length() < pair_count * 4096u64 * 2u64
+        || tmp_out.length() < pair_count * 4096u64 * 4u64 {
         fail metal.Error { message: "lfm3: Grouped pool batch buffer too small" }
     }
 
-    let shape: [u32; 9] = [
-        rows.to_u32(), cols.to_u32(), capacity.to_u32(), 0u32,
-        0u32, 0u32, 0u32, 0u32, 0u32,
+    let shape1: [u32; 9] = [
+        768u32, 4096u32, capacity.to_u32(), 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
     ]
-    let reps: [u32; 1] = [repeat.to_u32()]
-
+    let shape2: [u32; 9] = [
+        4096u32, 768u32, capacity.to_u32(), 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+    ]
+    let reps: [u32; 1] = [10u32]
     enc.set_pipeline(k.in_batch_pipe)?
-    enc.set_buffer(0u64, x, x_byte_offset)?
-    enc.set_buffer(1u64, suh, 0u64)?
-    enc.set_buffer(2u64, ids, 0u64)?
-    enc.set_buffer(3u64, tmp_in, 0u64)?
-    enc.set_u32s(4u64, shape)?
-    enc.set_buffer(5u64, packed, 0u64)?
-    enc.set_buffer(6u64, ids, 0u64)?
+    enc.set_buffers(0u64, [x.at(x_byte_offset), suh1.at(0u64), ids.at(0u64), tmp_in.at(0u64)])?
+    enc.set_u32s(4u64, shape1)?
+    enc.set_buffers(5u64, [packed1.at(0u64), ids.at(0u64)])?
     enc.set_u32s(7u64, reps)?
-    enc.dispatch((rows / 128u64 + 3u64) / 4u64, pair_count, 1u64, 128u64, 1u64, 1u64)?
+    enc.dispatch(2u64, pair_count, 1u64, 128u64, 1u64, 1u64)?
     enc.memory_barrier(.Buffers)?
 
-    enc.set_pipeline(k.qmv_batch_pipe)?
-    enc.set_buffer(0u64, packed, 0u64)?
-    enc.set_buffer(1u64, tmp_in, 0u64)?
-    enc.set_buffer(2u64, tmp_out, 0u64)?
-    enc.set_buffer(3u64, ids, 0u64)?
-    enc.set_u32s(4u64, shape)?
-    enc.set_buffer(5u64, packed, 0u64)?
-    enc.set_buffer(6u64, ids, 0u64)?
-    enc.set_buffer(7u64, k.pair_counts, 0u64)?
-    enc.set_buffer(8u64, k.pair_lists, 0u64)?
-    enc.dispatch(cols / 32u64, capacity, 1u64, 256u64, 1u64, 1u64)?
+    grouped_pool_qmv(k, enc, shape1, packed1, ids, tmp_in, tmp_out)?
+
+    enc.set_pipeline(k.nano_w1_pipe)?
+    enc.set_buffers(0u64, [tmp_out.at(0u64), svh1.at(0u64), ids.at(0u64), suh2.at(0u64), tmp_in.at(0u64)])?
+    enc.set_u32s(5u64, shape1)?
+    enc.dispatch(8u64, pair_count, 1u64, 128u64, 1u64, 1u64)?
     enc.memory_barrier(.Buffers)?
 
-    let out = if rows == 768u64 && cols == 4096u64 {
-        k.out_w1_pipe
-    } else {
-        k.out_pipe
-    }
-    enc.set_pipeline(out)?
-    enc.set_buffer(0u64, tmp_out, 0u64)?
-    enc.set_buffer(1u64, svh, 0u64)?
-    enc.set_buffer(2u64, ids, 0u64)?
-    enc.set_buffer(3u64, y, 0u64)?
-    enc.set_u32s(4u64, shape)?
-    enc.set_buffer(5u64, packed, 0u64)?
-    enc.set_buffer(6u64, ids, 0u64)?
-    enc.dispatch((cols / 128u64 + 3u64) / 4u64, pair_count, 1u64, 128u64, 1u64, 1u64)?
+    grouped_pool_qmv(k, enc, shape2, packed2, ids, tmp_in, tmp_out)?
+
+    enc.set_pipeline(k.out_pipe)?
+    enc.set_buffers(0u64, [tmp_out.at(0u64), svh2.at(0u64), ids.at(0u64), y.at(0u64)])?
+    enc.set_u32s(4u64, shape2)?
+    enc.set_buffers(5u64, [packed2.at(0u64), ids.at(0u64)])?
+    enc.dispatch(2u64, pair_count, 1u64, 128u64, 1u64, 1u64)?
     enc.memory_barrier(.Buffers)?
 }
 

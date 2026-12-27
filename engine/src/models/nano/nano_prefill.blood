@@ -13,14 +13,13 @@
 ///     the exact nm_mqa_attend body per (head, token) with causal count
 ///     pos+1, so token t reads only cache rows <= base_pos + t.
 /// Dense Mul1 projections reuse MoeProjectionBatch (or exl3.Mul1Mpp on M5)
-/// with batch = T; routed experts reuse Grouped pair-batching in waves of
-/// at most 16 tokens (160 pairs, <= 224 pool slots).
+/// with batch = T. Share expert weights across all T rows when at most
+/// 224 distinct experts are needed, otherwise split at the 16th row.
 namespace lfm3
 
 pub const NANO_PF_MAX_T: u64 = 32u64
 pub const NANO_PF_WAVE_TOKENS: u64 = 16u64
-pub const NANO_PF_MAX_PAIRS: u64 = 160u64
-pub const NANO_PF_WAVE_BYTES: u64 = NANO_PF_WAVE_TOKENS * 4u64
+pub const NANO_PF_MAX_PAIRS: u64 = 320u64
 pub const NANO_PF_DIM: u64 = 3072u64
 pub const NANO_PF_STREAM_ELEMS: u64 = 9216u64
 pub const NANO_PF_LATENT: u64 = 768u64
@@ -781,21 +780,6 @@ kernel void np_mqa_attend_batch(
 """
 
 /// Pure wave/plan helpers (host-testable).
-pub fn nano_pf_wave_count(t: u64) -> u64 {
-    (t + NANO_PF_WAVE_TOKENS - 1u64) / NANO_PF_WAVE_TOKENS
-}
-
-pub fn nano_pf_wave_start(wave: u64) -> u64 {
-    wave * NANO_PF_WAVE_TOKENS
-}
-
-pub fn nano_pf_wave_tokens(t: u64, wave: u64) -> u64 {
-    let start = wave * NANO_PF_WAVE_TOKENS
-    if start >= t { return 0u64 }
-    let rem = t - start
-    if rem > NANO_PF_WAVE_TOKENS { NANO_PF_WAVE_TOKENS } else { rem }
-}
-
 pub fn nano_pf_chunk_count(total: u64) -> u64 {
     (total + NANO_PF_MAX_T - 1u64) / NANO_PF_MAX_T
 }
@@ -807,20 +791,46 @@ pub fn nano_pf_chunk_tokens(total: u64, chunk: u64) -> u64 {
     if rem > NANO_PF_MAX_T { NANO_PF_MAX_T } else { rem }
 }
 
-pub fn nano_pf_route_ok(raw: [u8], t: u64) -> bool {
-    if t == 0u64 || t > NANO_PF_MAX_T || raw.len() != t * NANO_PF_TOP * 4u64 { return false }
-    for token in 0..t {
-        for k in 0..NANO_PF_TOP {
-            let off = (token * NANO_PF_TOP + k) * 4u64
-            let id = read_u32_le(raw[off..off + 4u64])
-            if id >= NANO_PF_EXPERTS.to_u32() { return false }
-            for h in 0..k {
-                let prev = (token * NANO_PF_TOP + h) * 4u64
-                if read_u32_le(raw[prev..prev + 4u64]) == id { return false }
-            }
+struct NanoWaveRoutes {
+    indices: [u32; 320],
+    experts: [u32; 320],
+    pairs: u64,
+    unique: u64,
+}
+
+// Validate the entire chunk before mutating any pool slot. "last" holds
+// pair index + 1, so a second occurrence on the same row is invalid and
+// an occurrence in an earlier row can reuse its rank without a linear scan.
+fn nano_wave_routes(raw: [u8], t: u64, capacity: u64) -> Option<NanoWaveRoutes> {
+    if t == 0 || t > NANO_PF_MAX_T || raw.len() != t * NANO_PF_TOP * 4 { return .None }
+    let indices: [u32; 320] = [0; 320]
+    let experts: [u32; 320] = [0; 320]
+    let last: [u32; 512] = [0; 512]
+    let pairs = t * NANO_PF_TOP
+    let unique = 0u64
+    let first = 0u64
+    for pair in 0u64..pairs {
+        let off = pair * 4
+        let id = read_u32_le(raw[off..off+4]).to_u64()
+        if id >= NANO_PF_EXPERTS { return .None }
+        let prev = last[id].to_u64()
+        if prev > pair - pair % NANO_PF_TOP { return .None }
+        if prev == 0 {
+            experts[unique] = id.to_u32()
+            indices[pair] = unique.to_u32()
+            unique += 1
+        } else {
+            indices[pair] = indices[prev - 1]
         }
+        last[id] = (pair + 1).to_u32()
+        if pair + 1 == NANO_PF_WAVE_TOKENS * NANO_PF_TOP { first = unique }
     }
-    true
+    if unique > capacity {
+        if t <= NANO_PF_WAVE_TOKENS || first > capacity { return .None }
+        unique = first
+        pairs = NANO_PF_WAVE_TOKENS * NANO_PF_TOP
+    }
+    .Some(NanoWaveRoutes { indices, experts, pairs, unique })
 }
 
 priv fn nano_pf_pipeline(dev: metal.Device, lib: metal.Library, name: str) -> metal.Pipeline needs { metal.MetalSys } fails { metal.Error } {
@@ -869,7 +879,6 @@ pub struct NanoBatch {
     combined: metal.Buffer,
     routed: metal.Buffer,
     slots: metal.Buffer,
-    e_hidden: metal.Buffer,
     e_down: metal.Buffer,
     tmp_in: metal.Buffer,
     tmp_out: metal.Buffer,
@@ -950,8 +959,6 @@ pub fn NanoBatch.new(dev: metal.Device) -> NanoBatch needs { metal.MetalSys } fa
     errdefer routed.close()
     let slots = dev.new_buffer(NANO_PF_MAX_PAIRS * 4u64)?
     errdefer slots.close()
-    let e_hidden = dev.new_buffer(NANO_PF_MAX_PAIRS * 4096u64 * 4u64)?
-    errdefer e_hidden.close()
     let e_down = dev.new_buffer(NANO_PF_MAX_PAIRS * NANO_PF_LATENT * 4u64)?
     errdefer e_down.close()
     let tmp_in = dev.new_buffer(NANO_PF_MAX_T * 12288u64 * 2u64)?
@@ -970,7 +977,7 @@ pub fn NanoBatch.new(dev: metal.Device) -> NanoBatch needs { metal.MetalSys } fa
         mqa_attend_pipe,
         tokens, streams, x, xh, y, last, q, k, v, gate, beta, decay,
         mixed, ff, scores, ids, weights, latent, combined, routed, slots,
-        e_hidden, e_down, tmp_in, tmp_out, pool_tmp_in, pool_tmp_out,
+        e_down, tmp_in, tmp_out, pool_tmp_in, pool_tmp_out,
     }
 }
 
@@ -980,7 +987,6 @@ pub fn NanoBatch.close(move b: NanoBatch) needs { metal.MetalSys } {
     b.tmp_out.close()
     b.tmp_in.close()
     b.e_down.close()
-    b.e_hidden.close()
     b.slots.close()
     b.routed.close()
     b.combined.close()

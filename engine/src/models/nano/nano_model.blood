@@ -817,17 +817,15 @@ pub fn NanoModel.step(mut m: NanoModel, token: u32, want_logits: bool) -> Vec<f3
 }
 
 // ---------------------------------------------------------------------------
-// Batched chunk prefill (T = 1..32, routed experts in waves of <= 16 tokens).
+// Batched chunk prefill (T = 1..32, routed experts in one or two waves).
 //
 // The chunk is processed layer by layer for all T tokens at once. A routed
 // layer splits the command stream once: the first command buffer contains
 // shortcut read, router gate, route, latent projection, attention branch and
 // shared expert branch for all T rows; after it completes the CPU reads the
-// [T, 10] routes, selects pool slots for the next wave (<= 160 pairs < 224
-// slots), and the next command buffer starts with the pair-batched routed
-// projections + combine for that wave before continuing with the following
-// layers. Chunks of 17..32 tokens run two routed waves with one extra wait
-// between them so the second select_wave never evicts experts still in use.
+// [T, 10] routes. A single wave suffices when every distinct expert fits.
+// Otherwise process 16 rows, wait for their GPU reads, then select the
+// remaining rows. No wave can evict an expert that is still in use.
 // ---------------------------------------------------------------------------
 
 priv fn nano_pf_kind(layer: u64) -> (bool, u8) {
@@ -1008,28 +1006,22 @@ priv fn nano_pf_routed_open(
 
 priv fn nano_pf_routed_wave(
     b: MoeBank,
-    o: NanoOps,
     g: Grouped,
     pf: NanoBatch,
     capacity: u64,
     enc: metal.Encoder,
     layer: u64,
-    wave: u64,
-    t: u64,
+    w0: u64,
+    n: u64,
 ) needs { metal.MetalSys } fails { metal.Error } {
     let f = "$NANO_ROOT.layers.$layer.ffn"
     let key = "pool.$layer"
-    let w0 = nano_pf_wave_start(wave)
-    let n = nano_pf_wave_tokens(t, wave)
     let pairs = n * 10u64
     g.prepare_pool_lists(enc, pairs, pf.slots)?
-    g.project_pool_batch_prepared(enc, 768u64, 4096u64, capacity, pairs,
-        b.get("$key.w1.trellis")?, b.get("$key.w1.suh")?, b.get("$key.w1.svh")?, pf.slots,
-        pf.latent, w0 * 768u64 * 4u64, pf.e_hidden, pf.pool_tmp_in, pf.pool_tmp_out, 10u64)?
-    o.relu2(enc, pf.e_hidden, pairs * 4096u64, true)?
-    g.project_pool_batch_prepared(enc, 4096u64, 768u64, capacity, pairs,
-        b.get("$key.w2.trellis")?, b.get("$key.w2.suh")?, b.get("$key.w2.svh")?, pf.slots,
-        pf.e_hidden, 0u64, pf.e_down, pf.pool_tmp_in, pf.pool_tmp_out, 1u64)?
+    g.project_pool_batch_prepared(enc, capacity, pairs,
+        b.get("$key.w1.trellis")?, b.get("$key.w1.suh")?, b.get("$key.w1.svh")?,
+        b.get("$key.w2.trellis")?, b.get("$key.w2.suh")?, b.get("$key.w2.svh")?,
+        pf.slots, pf.latent, w0 * 768u64 * 4u64, pf.e_down, pf.pool_tmp_in, pf.pool_tmp_out)?
     pf.combine_batch(enc, pf.e_down, pf.weights, b.get("$f.routed_expert_norm.weight")?,
         pf.combined, w0, n)?
 }
@@ -1255,8 +1247,8 @@ fn NanoModel.prefill_part_inner(mut m: NanoModel, ids: [u32], want_logits: bool,
         let started = false
         let pending = false
         let pending_layer = 0u64
-        let pending_wave = 0u64
-        let pending_waves = nano_pf_wave_count(t)
+        let wave_start = 0u64
+        let wave_size = 0u64
         let raw_ids: [u8; 1280] = [0; 1280]
         let finished = false
         while !finished {
@@ -1295,9 +1287,9 @@ fn NanoModel.prefill_part_inner(mut m: NanoModel, ids: [u32], want_logits: bool,
                     started = true
                 }
                 if pending {
-                    nano_pf_routed_wave(m.bank, m.ops, m.grouped, m.pf, m.cache.capacity,
-                        enc, pending_layer, pending_wave, t)?
-                    if pending_wave + 1u64 < pending_waves {
+                    nano_pf_routed_wave(m.bank, m.grouped, m.pf, m.cache.capacity,
+                        enc, pending_layer, wave_start, wave_size)?
+                    if wave_start + wave_size < t {
                         phase = 2u64
                     } else {
                         let fp = "$NANO_ROOT.layers.$pending_layer"
@@ -1364,9 +1356,8 @@ fn NanoModel.prefill_part_inner(mut m: NanoModel, ids: [u32], want_logits: bool,
                     m.pf.ids.read(0u64, mut raw_ids)?
                 }
                 let sel_layer = if phase == 1u64 { route_now } else { pending_layer }
-                let sel_wave = if phase == 1u64 { 0u64 } else { pending_wave + 1u64 }
-                let w0 = nano_pf_wave_start(sel_wave)
-                let nw = nano_pf_wave_tokens(t, sel_wave)
+                let w0 = if phase == 1u64 { 0u64 } else { wave_start + wave_size }
+                let nw = t - w0
                 let raw_off = w0 * 10u64 * 4u64
                 let raw_len = nw * 10u64 * 4u64
                 let prefix = "$NANO_ROOT.layers.$sel_layer.ffn.experts"
@@ -1377,13 +1368,10 @@ fn NanoModel.prefill_part_inner(mut m: NanoModel, ids: [u32], want_logits: bool,
                     slot_bytes.push_u32_le(slots[i])
                 }
                 m.pf.slots.write(0u64, slot_bytes.view_of())?
-                if phase == 1u64 {
-                    pending = true
-                    pending_layer = sel_layer
-                    pending_wave = 0u64
-                } else {
-                    pending_wave = sel_wave
-                }
+                pending = true
+                pending_layer = sel_layer
+                wave_start = w0
+                wave_size = slots.len() / NANO_PF_TOP
             } else if phase == 3u64 {
                 finished = true
             }

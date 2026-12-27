@@ -8,6 +8,29 @@ start in the repository root after [building Trellis](BUILD_AND_LICENSES.md).
 Set `MODEL_DIR` to an absolute path containing the weights and tokenizer.
 Use a checkpoint that matches one of the export formats listed below.
 
+## Standalone Blood engine
+
+On Apple silicon with macOS 15 or later, download the
+[3.1.3 archive](https://github.com/0xZKnw/trellis/releases/download/blood-engine-v3.1.3/Trellis-Blood-Engine-v3.1.3-arm64.tar.gz)
+and [checksum](https://github.com/0xZKnw/trellis/releases/download/blood-engine-v3.1.3/Trellis-Blood-Engine-v3.1.3-arm64.tar.gz.sha256)
+into a fresh directory. From that directory, check each result before continuing.
+
+```sh
+shasum -a 256 -c Trellis-Blood-Engine-v3.1.3-arm64.tar.gz.sha256
+tar -xzf Trellis-Blood-Engine-v3.1.3-arm64.tar.gz
+cd Trellis-Blood-Engine-v3.1.3-arm64
+shasum -a 256 -c SHA256SUMS
+./bin/lfm3_blood runtime-info
+./bin/trellis list --json
+```
+
+Keep `bin` and `Resources` together. The engine uses its sibling
+`trellis-server` for `serve`, `trellis` for Hub and MCP commands, and
+the bundled calibration corpus for conversion. Use `./bin/lfm3_blood`
+where the source examples use `build/bin/lfm3_blood`. Weights and draft
+models are separate. The binaries are signed ad hoc and have no Apple
+notarization. macOS may block them. See the [release notes](releases/engine/release-blood-engine-v3.1.3.md).
+
 ## Run the signed bundle from a terminal
 
 Use the installed app or [build a local copy](../desktop/README.md#build).

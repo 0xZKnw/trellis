@@ -4,11 +4,15 @@
 
 ## Trellis Desktop for Apple silicon
 
+[Trellis Desktop 3.1.3 · build 150](release-v3.1.3.md) · [Download 3.1.3](https://github.com/0xZKnw/trellis/releases/tag/v3.1.3)
+
+[Trellis Desktop 3.1.2 · build 149](release-v3.1.2.md) · [Download 3.1.2](https://github.com/0xZKnw/trellis/releases/tag/v3.1.2)
+
 [Trellis Desktop 3.1.1 · build 148](release-v3.1.1.md) · [Download 3.1.1](https://github.com/0xZKnw/trellis/releases/tag/v3.1.1)
 
 [Trellis Desktop 3.1.0 · build 147](release-v3.1.0.md) · [Download 3.1.0](https://github.com/0xZKnw/trellis/releases/tag/v3.1.0)
 
-The earlier [standalone Blood build 146](release-blood-v3.1.0.md) used a separate update channel. For upgrades from 3.0.9 or 3.1.0, use build 148.
+The earlier [standalone Blood build 146](release-blood-v3.1.0.md) used a separate update channel. For upgrades from 3.0.9 or 3.1.0 through 3.1.2, use build 150. The [migration guide](../../MIGRATION.md) covers both images.
 
 ## Trellis Desktop 3.0 and earlier
 

@@ -308,8 +308,12 @@ entry point and shared state live in `package.blood`, `main.blood` and
   page searches repositories, shows model cards, branches, tags and variants,
   and allows resuming a partial download after restart. Privacy shows local
   processing and image autosave. **Updates** selects the stable or beta
-  channel and checks GitHub Releases in `0xZKnw/trellis` for
-  `blood-v` desktop tags and `blood-engine-v` engine tags. Installation verifies the download,
+  channel. The installed app checks GitHub Releases in `0xZKnw/trellis`
+  once at launch for `v` desktop tags and `blood-engine-v` engine tags.
+  Turn off **Check at launch** under **Settings → Updates** for manual checks only.
+  This background request only fetches release metadata. A dot on Settings
+  opens Updates, where you can check again or choose a download. Previews
+  and unbundled runs skip the launch check. Installation verifies the download,
   stages the application or engine and keeps a rollback copy until the
   replacement reports a successful launch.
 - **Quantization Studio** loads a single dense LFM3 1.7B BF16 checkpoint,

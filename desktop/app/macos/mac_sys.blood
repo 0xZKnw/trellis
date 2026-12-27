@@ -45,6 +45,7 @@ const MAC_HF_API_MAX: u64 = 8_000_000u64
 const MAC_HF_FILE_MAX: u64 = 16_000_000_000u64
 
 pub struct HfDownloadState {
+    pub rate: TransferRate = TransferRate {}
     pub active: bool = false
     pub paused: bool = false
     pub phase: str = "" // "meta" | "file"
@@ -155,69 +156,76 @@ priv fn mac_parent_dir(path: str) -> str {
 // Async GitHub Releases update check
 // ---------------------------------------------------------------------------
 
-fn mac_update_start(mut s: App) needs { MacSys, std.sys.Fs, std.sys.Env } {
-    if s.update_checking || !s.update_job.phase.is_empty() { return }
-    let home = std.sys.Env.var("HOME") ?? ""
-    if home.is_empty() { return }
-    let tmp_dir = "$home/Library/Application Support/io.trellis.blood"
-    let _ = try { std.sys.Fs.make_dir_all(tmp_dir)?; true } catch { std.sys.IoError { .. } => false }
-    let out_path = "$tmp_dir/releases-check.json"
+// The normal transfer timeout covers very large models. Bound the small
+// releases request separately, including servers that keep trickling bytes.
+priv fn mac_update_expired(start: u64, now: u64) -> bool {
+    now >= start && now - start >= 15_000_000_000u64
+}
+
+fn mac_update_start(mut s: App) needs { MacSys, std.sys.Fs } {
+    if s.readonly || s.snapshot || s.update_checking || !s.update_job.phase.is_empty() { return }
+    let dir = updater_root(s)
+    let ok = !dir.is_empty() && (try { std.sys.Fs.make_dir_all(dir)?; true } catch { std.sys.IoError { .. } => false })
+    let start = std.perf.now_ns()
+    let path = "$dir/.releases-$start.json"
     let url = "https://api.github.com/repos/$UPDATER_REPO/releases"
-    let h = MacSys.https_start(url, "", out_path, MAC_UPDATER_JSON_MAX)
+    let h = if ok && updater_directory(dir) { MacSys.https_start(url, "", path, MAC_UPDATER_JSON_MAX) } else { 0u32 }
     if h == 0u32 {
-        s.update_status = tr(s, "Vérification impossible (URL ou accès disque).", "Update check failed (URL or disk access).")
-        s.dirty = true
+        s.update_status = tr(s, "Vérification impossible. Vérifiez l’accès au dossier des mises à jour.", "Unable to check. Check access to the updates folder.")
         return
     }
     s.update_checking = true
+    s.update_check_started = start
     s.update_handle = h
-    s.update_out_path = out_path
+    s.update_out_path = path
     s.update_status = tr(s, "Vérification en cours…", "Checking…")
+}
+
+priv fn mac_update_clean(mut s: App) needs { std.sys.Fs } {
+    if !s.update_out_path.is_empty() {
+        let _ = try { std.sys.Fs.remove(s.update_out_path)?; true } catch { std.sys.IoError { .. } => false }
+        s.update_out_path = ""
+    }
+    s.update_check_started = 0u64
+    s.update_handle = 0u32
+    s.update_checking = false
 }
 
 fn mac_update_cancel(mut s: App) needs { MacSys, std.sys.Fs } {
     updater_stop(mut s, false)
-    if s.update_handle != 0u32 {
-        MacSys.https_cancel(s.update_handle)
-        s.update_handle = 0u32
+    s.pending_update_check = false
+    if s.update_handle != 0u32 { MacSys.https_cancel(s.update_handle) }
+    mac_update_clean(mut s)
+}
+
+priv fn mac_update_result(mut s: App, code: i32) needs { std.sys.Fs } {
+    defer mac_update_clean(mut s)
+    if code != 200i32 {
+        s.update_status = if code == 403i32 || code == 429i32 {
+            tr(s, "GitHub limite les requêtes. Réessayez plus tard.", "GitHub is limiting requests. Try again later.")
+        } else if code > 0i32 {
+            tr(s, "Vérification impossible (HTTP $code).", "Update check failed (HTTP $code).")
+        } else {
+            tr(s, "Vérification impossible. Vérifiez la connexion et réessayez.", "Unable to check. Check your connection and try again.")
+        }
+        return
     }
-    if !s.update_out_path.is_empty() {
-        let _ = try { std.sys.Fs.remove(s.update_out_path.clone())?; true } catch { std.sys.IoError { .. } => false }
-        s.update_out_path = ""
+    let .Some(body) = mac_read_bounded_str(s.update_out_path, MAC_UPDATER_JSON_MAX) else {
+        s.update_status = tr(s, "Réponse de mise à jour illisible.", "Unreadable update response.")
+        return
     }
-    s.update_checking = false
+    let _ = updater_apply_check(mut s, body)
 }
 
 fn mac_update_poll(mut s: App) needs { MacSys, std.sys.Host } {
     updater_poll(mut s)
     if !s.update_checking || s.update_handle == 0u32 { return }
     let code = MacSys.https_poll(s.update_handle)
-    if code == 0i32 { return }
-    MacSys.https_release(s.update_handle)
-    s.update_handle = 0u32
-    s.update_checking = false
-    if code != 200i32 {
-        s.update_status = if code > 0i32 {
-            tr(s, "Vérification impossible (HTTP $code).", "Update check failed (HTTP $code).")
-        } else {
-            tr(s, "Vérification impossible (réseau ou délai dépassé).", "Update check failed (network or timeout).")
-        }
-        s.dirty = true
-        return
-    }
-    let out_path = s.update_out_path.clone()
-    s.update_out_path = ""
-    let .Some(body) = mac_read_bounded_str(out_path.clone(), MAC_UPDATER_JSON_MAX) else {
-        s.update_status = tr(s, "Réponse de mise à jour illisible.", "Unreadable update response.")
-        s.dirty = true
-        return
-    }
-    let _ = try { std.sys.Fs.remove(out_path)?; true } catch { std.sys.IoError { .. } => false }
-    let found = updater_apply_check(mut s, body)
-    if !found && s.update_status.is_empty() {
-        s.update_status = tr(s, "Trellis Desktop est à jour.", "Trellis Desktop is up to date.")
-    }
-    s.dirty = true
+    if code == 0i32 {
+        if !mac_update_expired(s.update_check_started, std.perf.now_ns()) { return }
+        MacSys.https_cancel(s.update_handle)
+    } else { MacSys.https_release(s.update_handle) }
+    mac_update_result(mut s, code)
 }
 
 // ---------------------------------------------------------------------------
@@ -391,6 +399,8 @@ priv fn mac_hf_start_next_file(mut s: App) -> bool needs { MacSys, std.sys.Fs, s
         s.hf_dl.phase = "file"
         s.hf_dl.handle = h
         s.hf_dl.received = offset
+        s.hf_dl.rate = TransferRate {}
+        transfer_sample(mut s.hf_dl.rate, offset, std.perf.now_ns())
         s.hf_dl.expected = exp_sz
         s.hub.initialized = false
         s.hf_download_status = mac_hf_progress_status(s)
@@ -586,7 +596,10 @@ fn mac_hf_poll(mut s: App) needs { MacSys, std.sys.Fs, std.sys.Env } {
         s.hf_dl.received = MacSys.https_received(s.hf_dl.handle)
         let exp = MacSys.https_expected(s.hf_dl.handle)
         if exp > 0u64 { s.hf_dl.expected = exp }
-        if s.hf_dl.phase == "file" { s.hf_download_status = mac_hf_progress_status(s) }
+        if s.hf_dl.phase == "file" {
+            transfer_sample(mut s.hf_dl.rate, s.hf_dl.received, std.perf.now_ns())
+            s.hf_download_status = mac_hf_progress_status(s)
+        }
         return
     }
     MacSys.https_release(s.hf_dl.handle)

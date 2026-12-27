@@ -35,6 +35,46 @@ static NSWindow *testWindow(void) {
     return window;
 }
 
+// Same standard full-size title bar as ui.app.WindowSpec.standard in Blood.
+// Measure the actual AppKit controls without ordering the window on screen.
+// The scene tests independently require every separator and app control to
+// stay out of this corner, including when a sidebar is moving.
+static void testTitlebarButtons(void) {
+    NSWindowStyleMask mask = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
+        NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable | NSWindowStyleMaskFullSizeContentView;
+    NSWindow *window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 1180, 780)
+        styleMask:mask backing:NSBackingStoreBuffered defer:NO];
+    window.releasedWhenClosed = NO;
+    window.titlebarAppearsTransparent = YES;
+    window.titleVisibility = NSWindowTitleHidden;
+    const NSWindowButton controls[] = {NSWindowCloseButton, NSWindowMiniaturizeButton, NSWindowZoomButton};
+    const NSSize sizes[] = {{640, 480}, {820, 600}, {1180, 780}, {1440, 900}};
+    for (NSAppearanceName theme in @[NSAppearanceNameAqua, NSAppearanceNameDarkAqua]) {
+        window.appearance = [NSAppearance appearanceNamed:theme];
+        for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); ++i) {
+            [window setContentSize:sizes[i]];
+            NSView *view = window.contentView;
+            [view.superview layoutSubtreeIfNeeded];
+            NSRect group = NSZeroRect;
+            for (size_t j = 0; j < sizeof(controls) / sizeof(controls[0]); ++j) {
+                NSButton *btn = [window standardWindowButton:controls[j]];
+                assert(btn && btn.window == window && btn.enabled && !btn.hidden);
+                NSRect box = [view convertRect:btn.bounds fromView:btn];
+                if (!view.isFlipped) box.origin.y = NSHeight(view.bounds) - NSMaxY(box);
+                assert(!NSIsEmptyRect(box) && NSContainsRect(view.bounds, box));
+                assert(j == 0 || NSMinX(box) >= NSMaxX(group));
+                group = NSUnionRect(group, box);
+            }
+            printf("AppKit %s %.0f x %.0f traffic lights %.1f..%.1f x %.1f..%.1f pt\n",
+                theme.UTF8String, sizes[i].width, sizes[i].height,
+                NSMinX(group), NSMaxX(group), NSMinY(group), NSMaxY(group));
+            assert(!window.isVisible && NSMaxX(group) <= 79 && NSMaxY(group) <= 36);
+        }
+    }
+    [window close];
+    puts("PASS native close, minimize and zoom button bounds");
+}
+
 static void testWindowPreferences(void) {
     NSRect visible = NSScreen.mainScreen.visibleFrame;
     assert(!NSIsEmptyRect(visible));
@@ -299,6 +339,7 @@ int main(int argc, char **argv) {
         if (argc != 2) return 1;
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyProhibited];
+        testTitlebarButtons();
         testWindowPreferences();
         testDrop(@(argv[1]));
         testEditor(@(argv[1]));

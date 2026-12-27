@@ -31,7 +31,7 @@ BOUNDS = {
     "muse_draft": ((13, 93), (9, 4)),
     "muse_qmm": ((266,) * 9, (11,)),
     "muse_ring": ((20,), (5,)),
-    "muse_votes": ((38,), (25,)),
+    "muse_votes": ((89,), (32,)),
     "qconvert_codec": ((113,) + (26,) * 7, (15,)),
     "qimg_attention": ((98,), (5,)),
     "qwen_argmax": ((10,), (3,)),

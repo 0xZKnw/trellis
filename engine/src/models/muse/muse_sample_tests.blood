@@ -1,0 +1,204 @@
+namespace lfm3
+
+// Keep the oracle autoregressive on the same weights. Compare every consumed
+// draw, not just the rendered text, and force the next two continuation rows.
+priv fn muse_sample_oracle(mut m: MuseModel, settings: TurnOptions, width: u64)
+    needs { std.sys.Stdio, std.sys.Fs, std.os.Libc, metal.MetalSys } fails { metal.Error } {
+    let ids: Vec<u32> = [200000, 17349, 290, 2182, 13940, 2968, 335, 1251, 3676, 64116, 1960,
+        277, 563, 702, 5990, 600, 322, 677, 4748, 198, 277, 677, 3831, 64116, 21, 756,
+        5654, 64116, 1333, 1251, 3676, 64116, 1960, 277, 563, 702, 5990, 600, 322, 677]
+    let n = ids.len()
+    let serial = TargetDraw.new(settings)
+    serial.prompt_len = n
+    m.reset()?
+    m.active_width = 0
+    let row = m.prefill(ids.view_of(), true)?
+    let expected = Vec.with_capacity<u32>(settings.limit)
+    let states = Vec.with_capacity<u64>(settings.limit)
+    for i in 0u64..settings.limit {
+        let id = target_pick(mut serial, mut row, expected.view_of())?
+        expected.push(id)
+        states.push(serial.random)
+        if nb_is_eos("muse_glimmer", id) || i + 1 == settings.limit { break }
+        row = m.step(id, true)?
+    }
+    assert expected.len() > 1 && m.pos == n + expected.len() - 1
+    let before = muse_kv_snapshot(m)?
+    let extra = Vec.new<str>()
+    for id in [991u32, 1111u32] {
+        let score = m.step(id, true)?
+        extra.push(muse_probe_scores(score.view_of()))
+    }
+
+    m.reset()?
+    m.active_width = width
+    m.blocks = 0
+    m.proposed = 0
+    m.accepted = 0
+    let prompt = m.prefill(ids.view_of(), true)?
+    let draw = TargetDraw.new(settings)
+    draw.prompt_len = n
+    let anchor = target_pick(mut draw, mut prompt, [])?
+    assert anchor == expected[0] && draw.random == states[0]
+    m.output = target_mode(settings)
+    let opt: Option<TargetDraw> = .Some(draw)
+    let count = 1u64
+    while count < expected.len() {
+        let left = settings.limit - count
+        let actual = m.cycle_target(anchor, left, mut opt)?
+        assert !m.exact_verify && !actual.is_empty() && actual.len() <= left
+        assert actual.len() <= width + 1 && count + actual.len() <= expected.len()
+        for token in actual {
+            assert token == expected[count]
+            anchor = token
+            count += 1
+        }
+        let .Some(updated) = opt else { fail metal.Error { message: "lost Muse RNG" } }
+        assert updated.random == states[count-1] && updated.prompt_len == n
+        assert m.pos == n + count - 1 && m.history.len() == m.pos
+    }
+    assert m.blocks > 0 && m.accepted <= m.proposed && m.proposed <= width * m.blocks
+    for i in 0u64..count-1 { assert m.history[n + i] == expected[i] }
+    let after = muse_kv_snapshot(m)?
+    assert !after.is_empty() && before.len() == after.len()
+    for i in 0u64..before.len() { assert before[i] == after[i] }
+    m.output = .Logits
+    let j = 0u64
+    for id in [991u32, 1111u32] {
+        let score = m.step(id, true)?
+        assert muse_probe_scores(score.view_of()) == extra[j]
+        j += 1
+    }
+    std.sys.Stdio.eprintln("muse-sample $width $count ${m.blocks} ${m.accepted} ${m.proposed} ${after.len()}")
+}
+
+priv fn muse_sample_edges(mut m: MuseModel) needs { metal.MetalSys } fails { metal.Error } {
+    m.reset()?
+    let .Some(a) = m.assist else { fail metal.Error { message: "missing assistant" } }
+    let settings = TurnOptions { sampling_options: sampling.Options { temperature: 0.7, top_k: 0 },
+        presence: 0.0, seed: 42, limit: 3 }
+    let rng = TargetDraw.new(settings)
+    let initial = rng.random
+    let tokens = Vec.new<u32>()
+    for mode in [Output.Greedy, Output.Hidden, Output.Logits] {
+        m.output = mode
+        for size in 0u64..18u64 {
+            let ids = Vec.filled<u32>(size, 55u32)
+            let ok = try {
+                let _ = muse_sample_rows(m, a, ids.view_of(), 0, mut rng, mut tokens)?
+                true
+            } catch { metal.Error { .. } => false }
+            assert !ok && tokens.is_empty() && rng.random == initial
+        }
+        if mode != .Logits {
+            let ok = try {
+                let _ = muse_sample_rows(m, a, [55u32, 44u32], 2, mut rng, mut tokens)?
+                true
+            } catch { metal.Error { .. } => false }
+            assert !ok && tokens.is_empty() && rng.random == initial
+        }
+    }
+    let row = Vec.filled<f32>(MUSE_VOCAB, -1000.0f32)
+    let compact = a.draft.w.get("tmp_out")?
+    for eos in [200008u32, 200001u32] {
+        row[eos.to_u64()] = 1.0f32
+        compact.write_f32(0, row.view_of())?
+        let expected = rng
+        let _ = target_uniform(mut expected)
+        tokens.clear()
+        let matched = muse_sample_rows(m, a, [55u32, eos, 33u32], 3, mut rng, mut tokens)?
+        assert matched == 1 && tokens.len() == 1 && tokens[0] == eos && rng.random == expected.random
+        row[eos.to_u64()] = -1000.0f32
+    }
+}
+
+// Force identical inputs even after a rejection would normally end a block.
+// The first rows cross the sliding window and the last block wraps the ring.
+// Retain only the digest of each finite serial FP32 row.
+priv fn muse_sample_ring_oracle(mut m: MuseModel)
+    needs { std.sys.Fs, std.os.Libc, metal.MetalSys } fails { metal.Error } {
+    let prefix = 2041u64
+    let end = prefix + 135u64
+    assert prefix < MUSE_SLIDING_WINDOW && end > MUSE_RING_ROWS
+    let ids = Vec.with_capacity<u32>(end)
+    for i in 0u64..end { ids.push(((i * 317 + 123) % MUSE_VOCAB).to_u32()) }
+    m.reset()?
+    m.active_width = 0
+    let initial = m.prefill(ids[0..prefix], true)?
+    let expected = Vec.with_capacity<str>(end - prefix)
+    for i in prefix..end {
+        let row = m.step(ids[i], true)?
+        expected.push(muse_probe_scores(row.view_of()))
+    }
+    assert expected.len() == 135 && m.pos == end
+    let serial = m.step(991, true)?
+
+    m.reset()?
+    m.active_width = MD_BLOCK - 1
+    let first = m.prefill(ids[0..prefix], true)?
+    assert m.pos == prefix && muse_probe_scores(first.view_of()) == muse_probe_scores(initial.view_of())
+    let row = Vec.filled<f32>(MUSE_VOCAB, 0.0f32)
+    for count in 2u64..(MD_BLOCK + 1) {
+        let start = m.pos
+        assert start + count <= end
+        m.reserve(start + count)?
+        let .Some(a) = m.assist else { fail metal.Error { message: "missing Muse assistant" } }
+        let next = ids[start..start+count]
+        muse_embeddings(mut m.bank, m.embed, next)?
+        m.exact_verify = true
+        let votes = muse_verify_rows(m, a, next)?
+        m.exact_verify = false
+        assert votes.is_empty()
+        let logits = a.draft.w.get("tmp_out")?
+        for j in 0u64..count {
+            {
+                let dst = row.slice_mut(0, MUSE_VOCAB)
+                logits.read_f32(j * MUSE_VOCAB, mut dst)?
+            }
+            assert muse_probe_scores(row.view_of()) == expected[start - prefix + j]
+            m.history.push(next[j])
+        }
+        let cb = m.bank.queue.new_command_buffer()?
+        defer cb.close()
+        let e = cb.compute_encoder()?
+        defer e.close()
+        a.draft.append(e, a.taps, start, count)?
+        e.end()?
+        cb.commit()?
+        cb.wait()?
+        m.pos += count
+    }
+    assert m.pos == end && m.history.len() == end
+    let final = m.step(991, true)?
+    assert m.pos == end + 1 && muse_probe_scores(final.view_of()) == muse_probe_scores(serial.view_of())
+}
+
+test "Muse sampled verifier retains exactly the serial draws and KV prefix" {
+    provide { std.sys.Host, std.os.Libc, metal.MetalSys } {
+        let .Some(dir) = std.sys.Env.var("TB_MUSE_SAMPLE_CHECKPOINT") else { return }
+        let .Some(draft) = std.sys.Env.var("TB_MUSE_BATCH_DRAFT") else {
+            fail metal.Error { message: "missing Muse assistant" }
+        }
+        let dev = metal.Device.system_default()?
+        defer dev.close()
+        let m = MuseModel.load(dev, dir, MUSE_LIMIT)?
+        defer m.close()
+        m.attach(draft, 15)?
+        muse_sample_edges(mut m)?
+        let opts = TurnOptions { sampling_options: sampling.Options {
+            temperature: 0.7, top_k: 40, top_p: 0.95 }, presence: 0.0, seed: 42, limit: 24 }
+        for width in [1u64, 3u64, 7u64, 15u64] {
+            muse_sample_oracle(mut m, opts, width)?
+        }
+        opts.sampling_options.top_k = 0
+        opts.sampling_options.min_p = 0.04
+        opts.seed = 372
+        muse_sample_oracle(mut m, opts, 7)?
+        opts.sampling_options.top_k = 64
+        opts.sampling_options.repetition_penalty = 1.1
+        opts.presence = 0.5
+        opts.frequency = 0.2
+        muse_sample_oracle(mut m, opts, 15)?
+        muse_sample_ring_oracle(mut m)?
+    }
+}

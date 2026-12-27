@@ -26,7 +26,7 @@ if rust:
     assert "--dflash2" not in args and os.path.isfile(args[1])
 else:
     if "--dflash2" in args:
-        assert args[-2:] == ["--draft-width", "15"]
+        assert args[-2] == "--draft-width" and args[-1] in ("15", "7")
 def emit(**kw):
     print(json.dumps(kw), flush=True)
 cancelled = False
@@ -34,11 +34,13 @@ def stop(sig, frame):
     global cancelled
     cancelled = True
 signal.signal(signal.SIGUSR1,stop)
-emit(type="ready",context_limit=1048576)
+emit(type="ready",context_limit=1048576,dflash_sampling_supported=not rust)
 for line in sys.stdin:
     r=json.loads(line)
     rid=r["request_id"]
-    assert r["temperature"] == 0 and not r["mcp_enabled"]
+    assert r["temperature"] in (0, 0.7) and not r["mcp_enabled"]
+    if r["temperature"]:
+        assert not rust and r["presence_penalty"] == 0.25
     assert (rid=="hello-xhigh-0") == (r["reasoning_effort"]=="xhigh")
     if rid.startswith("hello-"):
         assert r["max_tokens"]==64
@@ -46,14 +48,18 @@ for line in sys.stdin:
         if rust:
             assert r["dflash_mode"]==15 and r["dflash_draft_path"]
         else:
-            assert "--dflash2" in args and "dflash_mode" not in r
+            assert "--dflash2" in args and r["draft_width"] == int(args[-1])
     if rid.startswith("fr-"):
         assert r["reuse_prompt_cache"] and r["conversation_id"]=="muse-fr"
         if rid=="fr-1":
             assert len(r["messages"])==3 and r["messages"][1]["content"]=="Bien noté"
     if rid=="weather-0":
         assert r["client_tools" if rust else "tools"][0]["function"]["name"]=="weather"
-    emit(type="delta",phase="thinking",text="HIDDEN_CANARY",request_id=rid)
+    if r.get("prefill_progress"):
+        assert rid=="cancel-0" and len(r["messages"][0]["content"])>1000
+        emit(type="generation_status",phase="prefill",completed=128,total=2100,request_id=rid)
+    else:
+        emit(type="delta",phase="thinking",text="HIDDEN_CANARY",request_id=rid)
     if rid=="cancel-0":
         deadline=time.monotonic()+1
         while not cancelled and time.monotonic()<deadline:
@@ -68,7 +74,11 @@ for line in sys.stdin:
     stats=dict(prompt_tokens=21, generated_tokens=7, prefill_tps=350.0,decode_tps=11,
                cached_prompt_tokens=10 if rid=="fr-1" else 0,ttft_seconds=.01)
     if r["dflash2"]:
-        stats.update(dflash_blocks=1,dflash_proposed_tokens=6,dflash_accepted_tokens=4)
+        if rust:
+            stats.update(dflash_blocks=1,dflash_proposed_tokens=6,dflash_accepted_tokens=4)
+        else:
+            stats.update(dflash_blocks=1,dflash_proposed=6,dflash_accepted=5,
+                         dflash_active=True,dflash_mode=int(args[-1]))
     if answer:
         time.sleep(.002)
         emit(type="delta",text=answer,phase="answer",request_id=rid)
@@ -251,6 +261,65 @@ class MuseTests(unittest.TestCase):
             self.assertNotIn("PRIVATE_CANARY", data + err.getvalue())
             self.assertNotIn(work, data + err.getvalue())
 
+    @patch.object(m.stock, "OwnedProbes", Probes)
+    @patch.object(
+        m.bt,
+        "usage",
+        return_value={"read": 0, "rss": 32, "phys": 16, "peak_phys": 28, "pageins": 0},
+    )
+    @patch.object(m.bt, "system_memory", return_value=(1, 0.0))
+    def test_sampled_draft_and_prefill_recovery(self, _pressure, _usage):
+        with tempfile.TemporaryDirectory() as work:
+            cfg = private_config(
+                Path(work),
+                "--arms",
+                "blood",
+                "--temperature",
+                "0.7",
+                "--presence-penalty",
+                "0.25",
+                "--draft-width",
+                "7",
+                "--case",
+                "cancel",
+                "--cancel-prefill",
+            )
+            out = io.StringIO()
+            m.run(cfg, out)
+            rows = [json.loads(line) for line in out.getvalue().splitlines()]
+            self.assertEqual(rows[-1], {"phase": "finished", "pairs": 1, "arms": 2})
+            self.assertEqual(
+                [r["dflash_sampling_supported"] for r in rows if r["phase"] == "ready"],
+                [True, True],
+            )
+            turns = [r for r in rows if r["phase"] == "turn"]
+            self.assertEqual(len(turns), 4)
+            for i, width in ((0, 0), (2, 7)):
+                a, b = turns[i : i + 2]
+                self.assertEqual(a["status"], "cancelled")
+                self.assertEqual(a["cancel_after_prefill"], 128)
+                self.assertIsNone(a["first_ms"])
+                self.assertEqual(b["status"], "ok")
+                self.assertEqual(b["width"], width)
+                self.assertEqual(b["draft_used"], bool(width))
+                self.assertEqual(b["temperature"], 0.7)
+                self.assertEqual(b["presence_penalty"], 0.25)
+
+            for script in (
+                BRIDGE.replace("completed=128", "completed=2100"),
+                BRIDGE.replace("completed=128", "completed=False"),
+                BRIDGE.replace("completed=128", "completed=-2"),
+                BRIDGE.replace('type="generation_status"', 'type="delta",text="late"'),
+            ):
+                runner = cfg.blood
+                runner.write_text(f"#!{sys.executable}\n" + script, encoding="utf-8")
+                out = io.StringIO()
+                with self.assertRaises(m.qb.ProtocolError):
+                    m.run(cfg, out)
+                self.assertEqual(
+                    json.loads(out.getvalue().splitlines()[-1])["phase"], "failed"
+                )
+
     def test_invalid_isolation_and_explicit_cache(self):
         with tempfile.TemporaryDirectory() as work:
             cfg = private_config(Path(work), "--arms", "rust-dflash")
@@ -284,6 +353,12 @@ class MuseTests(unittest.TestCase):
                     ("--tokens", "0"),
                     ("--pairs", "0"),
                     ("--timeout", "nan"),
+                    ("--arms", "blood", "--draft-width", "16"),
+                    ("--arms", "blood", "--draft-width", "0"),
+                    ("--arms", "blood", "--temperature", "nan"),
+                    ("--arms", "blood", "--presence-penalty", "2.1"),
+                    ("--arms", "blood", "--case", "fr", "--cancel-prefill"),
+                    ("--arms", "rust-dflash", "--temperature", "0.7"),
                     ("--case", "fr", "--case", "fr"),
                     ("--blood-rev", "/personal"),
                 )

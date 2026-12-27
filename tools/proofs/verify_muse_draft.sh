@@ -31,12 +31,34 @@ static float arbitrary_f(void){float x; __CPROVER_havoc_object(&x); return x;}
 #endif
 """
 fns=''.join(func(n) for n in ('md_slot','md_context','md_visible_slot','md_coef_index'))
-checks="""
+batch = int((base / "muse_model.blood").read_text().split("const MUSE_BATCH: u64 = ", 1)[1].splitlines()[0])
+assert 64 <= batch <= 256
+draft = (base / "muse_draft.blood").read_text()
+assert "count > MUSE_BATCH" in draft
+assert 'md_alloc(dev, mut w, "logits", MD_BLOCK * MD_LOGIT_STRIDE * 4)' in draft
+assert 'x, d.w.get(y)?, d.w.get("logits")?, d.w.get("tmp_out")?, count)?' in draft
+constants = (base / "muse_draft_weights.blood").read_text()
+def value(name):
+    return int(constants.split("const " + name + ": u64 = ", 1)[1].splitlines()[0])
+assert value("MD_BLOCK") == 16 and value("MD_TAP_DIM") == 33280
+# Enforce the ordering used by the storage reuse. This does not model Metal.
+impl = (base / "muse_qmm.blood").read_text().split("fn MuseQmm.project_impl(", 1)[1].split("\n}", 1)[0]
+before, product, after = impl.split("enc.memory_barrier(.Buffers)?")
+assert "enc.set_buffer(2, tmp_in, 0)?" in before and "enc.dispatch(" in before
+assert "enc.set_buffer(0, tmp_in, 0)?" in product and "enc.dispatch(" in product
+assert "enc.set_buffer(2, y, 0)?" in after and "tmp_in" not in after
+checks=f"#define BATCH {batch}u\n#define LOGIT_STRIDE {value('MD_LOGIT_STRIDE')}u\n"+"""
 int main(void) {
     uint start=arbitrary(),row=arbitrary(),t=arbitrary(),append=arbitrary();
     uint c=arbitrary(),side=arbitrary(),tap=arbitrary();
-    __CPROVER_assume(start<=1048576u && row<16u && append<64u);
+    __CPROVER_assume(start<=1048576u && row<16u && append<BATCH);
     __CPROVER_assume(c<6656u && side<2u && tap<2u);
+    // Largest draft input, one arbitrary padded row and one FP16 element.
+    uint col=arbitrary();
+    __CPROVER_assume(col<33280u);
+    uint address=append*33280u+col;
+    assert(2u*(address+1u)<=16u*LOGIT_STRIDE*4u);
+    COVER(append==BATCH-1u && col==33279u);
     uint prefix=md_context(start,row);
     assert(prefix<=start && prefix+row<2048u);
     uint visible=start<2048u?start:2048u;
@@ -63,7 +85,7 @@ int main(void) {
     COVER(start==2048u && row==0u && t==0u);
     COVER(start==1048560u && row==15u && slot==2063u);
     COVER(start==4095u && t<prefix && slot==0u);
-    COVER(md_slot(start,append,0u)==2047u && append==63u);
+    COVER(md_slot(start,append,0u)==2047u && append==BATCH-1u);
     COVER(md_coef_index(row,side,tap,c)==16u*1664u-1u);
     return 0;
 }

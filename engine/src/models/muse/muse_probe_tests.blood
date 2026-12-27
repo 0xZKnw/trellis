@@ -1,0 +1,153 @@
+namespace lfm3
+
+// Same fixed token IDs and greedy decisions in each process. Compare these
+// signatures across binaries, never across different reduction modes.
+priv fn muse_probe_scores(row: [f32]) -> str {
+    assert row.len() == MUSE_VOCAB
+    let bytes = std.bytes.Bytes.with_capacity(MUSE_VOCAB * 4)
+    for x in row {
+        assert x.is_finite()
+        bytes.push_u32_le(x.to_bits())
+    }
+    let h = std.crypto.Sha256.new()
+    h.update(bytes.view_of())
+    std.enc.hex_32(h.finish())
+}
+
+priv fn muse_probe_kv(kv: [u16], expected: u64) -> str {
+    assert kv.len() == expected && expected > 0
+    let bytes = std.bytes.Bytes.with_capacity(expected * 2)
+    for x in kv {
+        assert (x & 0x7c00u16) != 0x7c00u16
+        bytes.push_u16_le(x)
+    }
+    let h = std.crypto.Sha256.new()
+    h.update(bytes.view_of())
+    std.enc.hex_32(h.finish())
+}
+
+priv fn muse_probe_state(m: MuseModel, n: u64, label: str, scores: [f32])
+    needs { std.sys.Stdio, metal.MetalSys } fails { metal.Error } {
+    let a = muse_probe_scores(scores)
+    let target = muse_kv_snapshot(m)?
+    let b = muse_probe_kv(target.view_of(), 52 * 512 * m.pos)
+    let c = "-"
+    if m.active_width > 0 {
+        let draft = muse_batch_assistant(m)?
+        c = muse_probe_kv(draft.view_of(), MD_LAYERS * 2 * MD_KV_DIM * m.pos)
+    }
+    std.sys.Stdio.eprintln("muse-v1 ${m.active_width} $n $label ${m.pos} $a $b $c")
+}
+
+priv fn muse_probe_batch(logits: metal.Buffer, n: u64, label: str, tokens: [u32])
+    needs { std.sys.Stdio, metal.MetalSys } fails { metal.Error } {
+    let count = if label == "target" { 16u64 } else { 15u64 }
+    assert tokens.len() > 0 && tokens.len() <= count
+    let row = Vec.filled<f32>(MUSE_VOCAB, 0.0f32)
+    let h = std.crypto.Sha256.new()
+    for i in 0u64..count {
+        let dst = row.slice_mut(0, MUSE_VOCAB)
+        logits.read_f32(i * MD_LOGIT_STRIDE, mut dst)?
+        let sig = muse_probe_scores(row.view_of())
+        h.update(std.bytes.of_str(sig).view_of())
+    }
+    let votes = std.bytes.Bytes.with_capacity(tokens.len() * 4)
+    for id in tokens {
+        assert id.to_u64() < MUSE_VOCAB
+        votes.push_u32_le(id)
+    }
+    h.update(votes.view_of())
+    let digest = std.enc.hex_32(h.finish())
+    std.sys.Stdio.eprintln("muse-v1 15 $n $label $count ${tokens.len()} $digest")
+}
+
+priv fn muse_probe_case(mut m: MuseModel, ids: [u32])
+    needs { std.sys.Stdio, std.sys.Fs, std.os.Libc, metal.MetalSys } fails { metal.Error, sampling.Error } {
+    m.reset()?
+    let n = ids.len()
+    let prefix = m.prefill(ids, true)?
+    assert m.pos == n
+    muse_probe_state(m, n, "prefix", prefix.view_of())?
+    let retained = 0u64
+    if m.active_width > 0 {
+        // Probe the proposal before the target reuses its logits buffer.
+        // On this short prefix, propose only writes the uncommitted tail.
+        m.reserve(n + MD_BLOCK)?
+        let .Some(a) = m.assist else { fail metal.Error { message: "missing assistant" } }
+        let anchor = sampling.greedy(prefix.view_of())?
+        let proposals = a.draft.propose(mut m.bank, m.embed, anchor, m.pos, 15)?
+        assert proposals.len() == 15
+        muse_probe_batch(a.draft.w.get("logits")?, n, "draft", proposals.view_of())?
+        // append reuses logits as FP16 scratch. Probe the verifier before
+        // append, then replay on the same uncommitted rows via the full cycle.
+        let inputs = Vec.with_capacity<u32>(MD_BLOCK)
+        inputs.push(anchor)
+        for id in proposals { inputs.push(id) }
+        muse_embeddings(mut m.bank, m.embed, inputs.view_of())?
+        let expected = muse_verify_rows(m, a, inputs.view_of())?
+        let _ = muse_finish_votes(proposals.view_of(), mut expected, MD_BLOCK)?
+        muse_probe_batch(a.draft.w.get("logits")?, n, "target", expected.view_of())?
+        let votes = m.cycle(anchor, 16)?
+        retained = votes.len()
+        assert retained > 0 && retained <= 16 && m.pos == n + retained
+        assert retained == expected.len()
+        for i in 0u64..retained { assert votes[i] == expected[i] }
+        for i in 1u64..retained { assert m.history[n + i] == proposals[i - 1] }
+    }
+    let next = m.step(991, true)?
+    assert m.pos == n + retained + 1
+    muse_probe_state(m, n, "step", next.view_of())?
+}
+
+test "Muse checkpoint probe compares target and assistant scores and state across builds" {
+    provide { std.sys.Host, std.os.Libc, metal.MetalSys } {
+        let .Some(dir) = std.sys.Env.var("TB_MUSE_QMM_PROBE") else { return }
+        assert !dir.is_empty()
+        let dev = metal.Device.system_default()?
+        defer dev.close()
+        let m = MuseModel.load(dev, dir, MUSE_LIMIT)?
+        defer m.close()
+        let ids = Vec.with_capacity<u32>(269)
+        for i in 0u64..269 { ids.push(((i * 317 + 123) % MUSE_VOCAB).to_u32()) }
+        std.sys.Stdio.eprintln("muse-v1-start ${m.tensor}")
+        for n in [7u64, 16u64, 128u64, 269u64] { muse_probe_case(mut m, ids[0..n])? }
+        if m.tensor {
+            let .Some(draft) = std.sys.Env.var("TB_MUSE_BATCH_DRAFT") else {
+                fail metal.Error { message: "missing Muse checkpoint probe draft" }
+            }
+            m.attach(draft, 15)?
+            m.active_width = 15
+            for n in [16u64, 128u64, 269u64] { muse_probe_case(mut m, ids[0..n])? }
+            assert m.blocks == 3 && m.proposed == 45
+        }
+        std.sys.Stdio.eprintln("muse-v1-end ${m.blocks}")
+    }
+}
+
+test "Muse vision probe injects on both sides of each 64-token boundary" {
+    provide { std.sys.Host, std.os.Libc, metal.MetalSys } {
+        let .Some(dir) = std.sys.Env.var("TB_MUSE_QMM_PROBE") else { return }
+        let dev = metal.Device.system_default()?; defer dev.close()
+        let opts = metal.CompileOptions.new(); defer opts.close()
+        opts.set_fast_math(false)
+        let lib = dev.new_library_with_options(MV_MSL, opts)?; defer lib.close()
+        let pipe = mv_pipe(dev, lib, "mv_inject_state")?; defer pipe.close()
+        let before = dev.current_allocated_size()
+        let m = MuseModel.load(dev, dir, MUSE_LIMIT)?; defer m.close()
+        let after = dev.current_allocated_size()
+        std.sys.Stdio.eprintln("muse-vision-load $before $after")
+        let ids = Vec.with_capacity<u32>(129)
+        for i in 0u64..129 { ids.push((i * 331 + 57).to_u32()) }
+        let positions: [u64; 5] = [0, 63, 64, 127, 128]
+        let image = Vec.with_capacity<f32>(5 * 6656)
+        for i in 0u64..(5 * 6656) {
+            image.push(((i * 577 + 1) % 1471).to_f32() / 735.0f32 - 1.0f32)
+        }
+        let scores = m.prefill_vision(ids.view_of(), image.view_of(), positions, pipe, true)?
+        assert m.pos == 129
+        muse_probe_state(m, 129, "vision", scores.view_of())?
+        let next = m.step(123, true)?
+        assert m.pos == 130
+        muse_probe_state(m, 129, "step", next.view_of())?
+    }
+}

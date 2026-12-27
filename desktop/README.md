@@ -1,7 +1,7 @@
 # Trellis Desktop for macOS
 
 Trellis uses Blood 0.0.24, `ui` / `ui.app` and a resident Blood/Metal engine.
-The 3.1.1 update replaces Desktop 3.0.9 or 3.1.0 in Applications. Its workspace
+The 3.1.2 update replaces Desktop 3.0.9, 3.1.0 or 3.1.1 in Applications. Its workspace
 is separate from the 3.0.9 conversation file. See [upgrading and importing
 chats](../docs/MIGRATION.md).
 

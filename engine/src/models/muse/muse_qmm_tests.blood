@@ -54,6 +54,12 @@ test "Muse QMM: all rates, padded head and draft scratch, one-byte truncations a
             }
         }
     }
+    let fc = exl3.Matrix.new(MD_TAP_DIM, MD_HIDDEN, 8, .Mul1)?
+    let space = MD_BLOCK * MD_LOGIT_STRIDE * 4
+    for count in 1u64..MUSE_BATCH + 1 {
+        assert muse_qmm_fits(fc, count, [fc.packed_bytes(), MD_TAP_DIM * 2, MD_HIDDEN * 2,
+            count * MD_TAP_DIM * 4, count * MD_HIDDEN * 4, space, space])
+    }
     let sizes = Vec.filled<u64>(7u64, 1000000000u64)
     let m = exl3.Matrix.new(6656, 256, 6, .Mul1)?
     assert !muse_qmm_fits(m, 0, sizes.view_of()) && !muse_qmm_fits(m, 257, sizes.view_of())
@@ -217,7 +223,10 @@ priv fn mq_case(dev: metal.Device, queue: metal.Queue, q: MuseQmm, k: exl3.Kerne
         if split && count > 16u64 { continue }
         let label = "M=$count K=$rows N=$cols rate=$rate split=$split"
         for pass in 0u64..3u64 {
-            if pass == 2 && count != 7 { continue }
+            // The draft head reuses the FP16 input workspace for the FP32
+            // result after the product dispatch. Check both split orders.
+            let shared = pass == 2 && cols == 202112
+            if pass == 2 && count != 7 && !shared { continue }
             let reference = pass == 0u64
             for i in rows * count..na { init_a[i] = if reference { 0u16 } else { 0x7e35u16 } }
             a.write_u16(0, init_a.view_of())?
@@ -227,6 +236,9 @@ priv fn mq_case(dev: metal.Device, queue: metal.Queue, q: MuseQmm, k: exl3.Kerne
             let enc = cb.compute_encoder()?; defer enc.close()
             if reference {
                 mq_oracle_dispatch(k, refs, enc, m, w, su, sv, x, y, a, b, count, split)?
+            } else if shared {
+                assert na <= ny * 2
+                q.project_impl(enc, m, w, su, sv, x, y, y, b, count, split)?
             } else if split && !muse_qmm_split_shape(m) {
                 q.project_impl(enc, m, w, su, sv, x, y, a, b, count, true)?
             } else if split || count > 16 {
@@ -235,7 +247,21 @@ priv fn mq_case(dev: metal.Device, queue: metal.Queue, q: MuseQmm, k: exl3.Kerne
                 q.project_batch_ordered(enc, m, w, su, sv, x, y, a, b, count, true)?
             }
             enc.end()?; cb.commit()?; cb.wait()?
-            mq_check_half(a, mut expected_a, reference, "input $label")?
+            if !shared { mq_check_half(a, mut expected_a, reference, "input $label")? }
+            if reference && split && rows % 256 == 0 {
+                // In each 256-value block the two halves contribute
+                // alternating sets of 16 lanes to the packed input.
+                let scratch = Vec.filled<u16>(256, 0)
+                for base in 0u64..(na / 256) {
+                    for i in 0u64..256u64 { scratch[i] = expected_a[256 * base + i] }
+                    for j in 0u64..8u64 {
+                        for i in 0u64..16u64 {
+                            expected_a[256 * base + 32 * j + i] = scratch[16 * j + i]
+                            expected_a[256 * base + 32 * j + 16 + i] = scratch[128 + 16 * j + i]
+                        }
+                    }
+                }
+            }
             mq_check_half(b, mut expected_b, reference, "product $label")?
             let result = Vec.filled<f32>(ny + 128u64, 0.0f32)
             let dst = result.slice_mut(0, result.len())
@@ -296,7 +322,9 @@ test "Muse QMM: Metal per-element oracle for split8, sequential, full and fracti
                     if mq_case(dev, queue, q, glue, refs, rows, cols, rate, count, mut seed)? { differences += 1u64 }
                 }
             }
-            let _ = mq_case(dev, queue, q, glue, refs, 384, 128, rate, 63, mut seed)?
+            for n in [17u64, 63u64, 97u64, 129u64] {
+                let _ = mq_case(dev, queue, q, glue, refs, 384, 128, rate, n, mut seed)?
+            }
         }
         assert differences > 0u64
         for count in 1u64..17u64 {
@@ -305,8 +333,53 @@ test "Muse QMM: Metal per-element oracle for split8, sequential, full and fracti
         for count in [17u64, 32u64, 33u64, 64u64, 65u64, 96u64, 97u64, 127u64, 128u64, 129u64, 192u64, 255u64, 256u64] {
             let _ = mq_case(dev, queue, q, glue, refs, 4096, 128, 7, count, mut seed)?
         }
-        let _ = mq_case(dev, queue, q, glue, refs, 33280, 128, 8, 64, mut seed)?
+        let _ = mq_case(dev, queue, q, glue, refs, 33280, 128, 8, 128, mut seed)?
         let _ = mq_case(dev, queue, q, glue, refs, 19968, 128, 6, 16, mut seed)?
         let _ = mq_case(dev, queue, q, glue, refs, 128, 202112, 12, 15, mut seed)?
+    }
+}
+
+priv const MUSE_QMM_PAIR_CHECK: str = r#"
+kernel void mq_pair_oracle(device ushort4 *out [[buffer(0)]], uint2 p [[thread_position_in_grid]]) {
+    constexpr uint rates[9] = {2,3,4,5,6,7,8,10,12};
+    uint rate = rates[p.y];
+    uint x = (p.x << rate) | ((1u << rate) - 1u);
+    uint y = p.x | 0xbeef0000u;
+    out[p.y * 65536u + p.x] = ushort4(as_type<ushort>(muse_mul1(p.x)),
+        as_type<ushort>(muse_mul1_pair(x, rate).x),
+        as_type<ushort>(muse_mul1_pair(y, rate).y), 0x5f77u);
+}
+"#
+
+test "Muse QMM: both packed lanes match all 65536 scalar Mul1 states at every rate" {
+    provide { std.sys.Host, metal.MetalSys } {
+        if std.sys.Env.var("TB_MUSE_QMM_METAL") != .Some("1") { return }
+        let dev = metal.Device.system_default()?; defer dev.close()
+        let q = dev.new_queue()?; defer q.close()
+        let opts = metal.CompileOptions.new(); defer opts.close()
+        opts.set_language_version(.V4_0)?
+        opts.set_fast_math(false)
+        let src = "$MUSE_QMM_MSL\n$MUSE_QMM_PAIR_CHECK"
+        let lib = dev.new_library_with_options(src, opts)?; defer lib.close()
+        let pipe = q4_ops_pipeline(dev, lib, "mq_pair_oracle", 256)?; defer pipe.close()
+        let count = 9u64 * 65536u64
+        let buf = dev.new_buffer(8 * count)?; defer buf.close()
+        let cb = q.new_command_buffer()?; defer cb.close()
+        let enc = cb.compute_encoder()?; defer enc.close()
+        enc.set_pipeline(pipe)?
+        enc.set_buffer(0, buf, 0)?
+        enc.dispatch(256, 9, 1, 256, 1, 1)?
+        enc.end()?
+        cb.commit()?
+        cb.wait()?
+        let data = Vec.filled<u16>(4 * count, 0u16)
+        let dst = data.slice_mut(0, data.len())
+        buf.read_u16(0, mut dst)?
+        for i in 0u64..count {
+            let at = i * 4
+            assert data[at + 3] == 0x5f77u16
+            assert (data[at] & 0x7c00u16) != 0x7c00u16
+            assert data[at] == data[at + 1] && data[at] == data[at + 2]
+        }
     }
 }

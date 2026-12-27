@@ -18,7 +18,7 @@ ROOT = HERE.parents[1]
 BOUNDS = {
     "agent_batch": ((25,), (34,)),
     "dflash_projection": ((13,), (8,)),
-    "embed_attention": ((46,), (3,)),
+    "embed_attention": ((77,), (5,)),
     "embed_gemm": ((31, 32), (3, 4)),
     "grouped_lists": ((33,), (6,)),
     "grouped_windows": ((14,), (6,)),

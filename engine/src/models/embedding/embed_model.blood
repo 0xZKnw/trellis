@@ -333,7 +333,7 @@ kernel void emb_rope(
 }
 
 // Bidirectional GQA attention with online softmax in FP32, isolated per sequence.
-// One threadgroup per query head and row. The 64-wide fast path uses
+// One threadgroup per query head (or GQA pair) and row. The 64-wide path uses
 // two columns per SIMD lane. Other geometries keep one thread per column.
 // cfg = [n, Hq, Hkv, hd]
 kernel void emb_attn(
@@ -359,6 +359,48 @@ kernel void emb_attn(
     uint groups = hq / hkv;
     uint kvh = h / groups;
     float scale = rsqrt(float(hd));
+    // Adjacent query heads in a 2:1 GQA block see the identical K/V
+    // stream. Keep each score reduction, mask and running softmax separate.
+    if (hd == 64u && tgs.x == 32u && groups == 2u) {
+        ulong first = (ulong(row) * hq + 2u*h) * hd + tid;
+        float2 query[2], acc[2];
+        float m[2], l[2];
+        #pragma unroll
+        for (uint j = 0u; j < 2u; ++j) {
+            ulong offset = first + j * 64u;
+            query[j] = float2(q[offset], q[offset + 32u]);
+            m[j] = -INFINITY;
+            l[j] = 0.0f;
+            acc[j] = float2(0.0f);
+        }
+        for (uint t = lo; t < hi; ++t) {
+            ulong kv = (ulong(t) * hkv + h) * hd + tid;
+            float2 key = float2(k[kv], k[kv + 32u]);
+            float2 value = float2(v[kv], v[kv + 32u]);
+            #pragma unroll
+            for (uint j = 0u; j < 2u; ++j) {
+                volatile float a = query[j].x * key.x;
+                volatile float b = query[j].y * key.y;
+                float z = a + b;
+                for (ushort s = 16; s > 0; s >>= 1)
+                    z += simd_shuffle_xor(z, s);
+                float score = simd_shuffle(z, ushort(0)) * scale;
+                float next = max(m[j], score);
+                float alpha = (l[j] == 0.0f) ? 0.0f : exp(m[j] - next);
+                float p = exp(score - next);
+                l[j] = l[j] * alpha + p;
+                acc[j] = acc[j] * alpha + p * value;
+                m[j] = next;
+            }
+        }
+        #pragma unroll
+        for (uint j = 0u; j < 2u; ++j) {
+            ulong offset = first + j * 64u;
+            out[offset] = EMB_ACT((l[j] > 0.0f) ? (acc[j].x / l[j]) : 0.0f);
+            out[offset + 32u] = EMB_ACT((l[j] > 0.0f) ? (acc[j].y / l[j]) : 0.0f);
+        }
+        return;
+    }
     ulong col = (ulong(row) * hq + h) * hd + tid;
     float q_val = q[col];
     if (hd == 64u && tgs.x == 32u) {
@@ -1128,6 +1170,10 @@ pub fn emb_unit_f64(vec: [f32]) -> Vec<f64> fails { metal.Error } {
     out
 }
 
+fn emb_attention_jobs(hq: u64, hkv: u64, hd: u64, threads: u64) -> u64 {
+    if hd == 64 && threads == 32 && hq % 2 == 0 && hq / 2 == hkv { hkv } else { hq }
+}
+
 fn emb_attention_threads(hd: u64, simd_width: u64) -> u64 {
     if hd == 64 && simd_width == 32 { 32 } else { hd }
 }
@@ -1164,6 +1210,7 @@ pub fn EmbedModel.encode_batch(mut m: EmbedModel, batch: [Vec<u32>]) -> Vec<Vec<
     let q_dim = hq * hd
     let kv_dim = hkv * hd
     let attn_threads = emb_attention_threads(hd, m.attn_pipe.thread_execution_width())
+    let attn_jobs = emb_attention_jobs(hq, hkv, hd, attn_threads)
 
     let need_alloc = match m.scratch {
         .Some(sc) => sc.cap_n < total_n || sc.cap_seqs < num_seqs,
@@ -1269,7 +1316,7 @@ pub fn EmbedModel.encode_batch(mut m: EmbedModel, batch: [Vec<u32>]) -> Vec<Vec<
                     enc.set_buffer(4, sc.end_buf, 0)?
                     enc.set_buffer(5, sc.attn_buf, 0)?
                     enc.set_u32s(6u64, acfg)?
-                    enc.dispatch(hq, total_n, 1u64, attn_threads, 1u64, 1u64)?
+                    enc.dispatch(attn_jobs, total_n, 1u64, attn_threads, 1u64, 1u64)?
                     enc.memory_barrier(.Buffers)?
                     emb_gemm(m, enc, sc.attn_buf, op, sc.x_buf, total_n, q_dim, d, 1u32)?
                 }

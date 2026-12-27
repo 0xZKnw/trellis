@@ -115,7 +115,8 @@ def make_release(folder: Path, payload: Path, tag: str) -> None:
             }
         ],
     }
-    (folder / "release.json").write_text(json.dumps(release))
+    # Desktop checks the /releases list, including when only one release exists.
+    (folder / "release.json").write_text(json.dumps([release]))
 
 
 def event(folder: Path, name: str) -> list[str]:

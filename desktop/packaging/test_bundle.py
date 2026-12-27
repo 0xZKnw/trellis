@@ -1,3 +1,4 @@
+import json
 import plistlib
 import tempfile
 import unittest
@@ -6,9 +7,30 @@ from unittest.mock import patch
 
 import atomic_swap
 import audit_macho
+import check_updater_launch
 
 
 class BundleTests(unittest.TestCase):
+    def test_updater_probe_serves_a_release_list_even_for_one_download(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            payload = root / "Trellis-Desktop-v1.2.3-b4-arm64.dmg"
+            payload.write_bytes(b"abc")
+            check_updater_launch.make_release(root, payload, "v1.2.3")
+            feed = json.loads((root / "release.json").read_text())
+        self.assertIsInstance(feed, list)
+        self.assertEqual(len(feed), 1)
+        self.assertEqual(feed[0]["tag_name"], "v1.2.3")
+        (asset,) = feed[0]["assets"]
+        self.assertEqual(asset["size"], 3)
+        self.assertEqual(
+            asset["digest"], "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        )
+        self.assertEqual(
+            asset["browser_download_url"],
+            f"https://github.com/0xZKnw/trellis/releases/download/v1.2.3/{payload.name}",
+        )
+
     def test_release_versions_match_the_installed_app(self):
         here = Path(__file__).parent
         root = here.parents[1]

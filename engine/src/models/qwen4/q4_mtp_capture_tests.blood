@@ -1,0 +1,383 @@
+namespace lfm3
+
+// Use the original per-token attention path, including the complete queries
+// and attention outputs. Transfer the final row through the host and never
+// use the batched KV-only implementation to compute its own reference.
+priv fn q4_test_capture_serial(mut mt: Q4Mtp, m: Q4Model, ids: [u32])
+    needs { metal.MetalSys } fails { metal.Error } {
+    if mt.has_hidden { mt.extend_one(m, mt.last_hidden, 0, ids[0])? }
+    if ids.len() > 1 {
+        q4mtp_extend_many(mut mt, m, m.batch.streams, 0, ids[1..])?
+    }
+    let bytes = Q4MD_WIDTH * 4
+    let row = q4_test_bytes(m.batch.streams, (ids.len()-1) * bytes, bytes)?
+    mt.last_hidden.write(0, row.view_of())?
+    mt.has_hidden = true
+}
+
+priv fn q4_test_capture_poison(buf: metal.Buffer) needs { metal.MetalSys } fails { metal.Error } {
+    let poison = Vec.filled<u8>(buf.length(), 255u8)
+    buf.write(0, poison.view_of())?
+}
+
+priv fn q4_test_capture_values(buf: metal.Buffer, start: u64, size: u64, half: bool)
+    -> Vec<u8> needs { metal.MetalSys } fails { metal.Error } {
+    let data = q4_test_bytes(buf, start, size)?
+    let width = if half { 2u64 } else { 4u64 }
+    assert size % width == 0
+    for i in 0u64..(size / width) {
+        let p = i * width
+        if half {
+            assert (data[p+1] & 124u8) != 124u8
+        } else {
+            assert f32.from_bits(read_u32_le(data.view_of()[p..p+4])).is_finite()
+        }
+    }
+    data
+}
+
+priv fn q4_test_head_state(mt: Q4Mtp, guard: bool) -> Vec<Vec<u8>> needs { metal.MetalSys } fails { metal.Error } {
+    let state = Vec.new<Vec<u8>>()
+    let stride = if mt.long_mode { 512u64 } else { 1024u64 }
+    assert mt.pos > 0 && mt.pos < mt.capacity
+    for head in 0u64..2u64 {
+        let off = head * mt.capacity * stride
+        let live = mt.pos * stride
+        state.push(q4_test_capture_values(mt.kcache, off, live, mt.long_mode)?)
+        state.push(q4_test_capture_values(mt.vcache, off, live, mt.long_mode)?)
+        if guard {
+            let k = q4_test_bytes(mt.kcache, off+live, stride)?
+            let v = q4_test_bytes(mt.vcache, off+live, stride)?
+            for i in 0u64..stride { assert k[i] == 255u8 && v[i] == 255u8 }
+        }
+    }
+    state.push(q4_test_capture_values(mt.last_hidden, 0, Q4MD_WIDTH * 4, false)?)
+    if mt.long_mode {
+        state.push(q4_test_capture_values(mt.blocks, 0, mt.pos / 4 * QL_INDEX_DIM * 2, true)?)
+        state.push(q4_test_capture_values(mt.itail, 0, mt.pos % 4 * QL_INDEX_DIM * 4, false)?)
+    }
+    state
+}
+
+priv fn q4_test_capture_run(mut m: Q4Model, mut mt: Q4Mtp, end: u64, serial: bool)
+    -> (Vec<Vec<u8>>, u32, f32, Vec<f32>)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, metal.MetalSys }
+    fails { metal.Error } {
+    m.reset()?
+    mt.reset()
+    q4_test_capture_poison(mt.last_hidden)?
+    q4_test_capture_poison(mt.kcache)?
+    q4_test_capture_poison(mt.vcache)?
+    if mt.long_mode {
+        q4_test_capture_poison(mt.blocks)?
+        q4_test_capture_poison(mt.itail)?
+    }
+    let sizes: [u64; 16] = [1, 2, 3, 4, 5, 6, 8, 9, 16, 17, 32, 63, 64, 127, 128, 128]
+    let turn = 0u64
+    while m.pos < end {
+        let base = m.pos
+        let take = if turn < sizes.len() { sizes[turn] } else { 128u64 }
+        let count = if take < end - base { take } else { end - base }
+        let ids = Vec.with_capacity<u32>(count)
+        for i in base..(base + count) { ids.push(((i * 197 + 31) % Q4MD_VOCAB).to_u32()) }
+        let _ = m.prefill(ids.view_of(), false)?
+        if serial {
+            q4_test_capture_serial(mut mt, m, ids.view_of())?
+        } else {
+            mt.capture_prefill_hidden(m, ids.view_of(), base, count)?
+        }
+        assert m.pos == base + count && mt.has_hidden && mt.pos+1 == m.pos
+        turn += 1
+    }
+    let state = q4_test_head_state(mt, true)?
+    let (id, prob) = q4mtp_draft_one(mut mt, mut m, mt.last_hidden, 456u32, 0u64)?
+    assert id.to_u64() < Q4MD_VOCAB && prob.is_finite() && mt.pos == end
+    let logits = m.step(456u32, true)?
+    assert logits.len() == Q4MD_VOCAB
+    for i in 0u64..logits.len() { assert logits[i].is_finite() }
+    (state, id, prob, logits)
+}
+
+priv fn q4_test_four_streams(dev: metal.Device, mt: Q4Mtp, m: Q4Model)
+    needs { metal.MetalSys } fails { metal.Error } {
+    let count = Q4MD_WIDTH * Q4MTP_MAX_VERIFY
+    let values = Vec.with_capacity<f32>(count)
+    for i in 0u64..count {
+        values.push(((i * 197 + i / 1024) % 691).to_f32() / 691.0f32 - 0.5f32)
+    }
+    mt.verify_streams.write_f32(0, values.view_of())?
+    let offset = count - Q4MD_WIDTH
+    let single = dev.new_buffer(Q4MD_WIDTH * 4)?
+    defer single.close()
+    single.write_f32(0, values.view_of()[offset..])?
+    let reference = dev.new_buffer(Q4MD_WIDTH * 4)?
+    defer reference.close()
+    {
+        let cb = mt.queue.new_command_buffer()?
+        defer cb.close()
+        let enc = cb.compute_encoder()?
+        defer enc.close()
+        q4mtp_encode_input(mt, m, enc, mt.verify_streams, offset, 103)?
+        enc.set_pipeline(mt.norm_hid_pipe)?
+        enc.set_buffer(0, single, 0)?
+        enc.set_buffer(1, mt.weights.get("mtp.pre_fc_norm_hidden.weight")?, 0)?
+        enc.set_buffer(2, reference, 0)?
+        enc.dispatch(1, 1, 1, 256, 1, 1)?
+        enc.end()?
+        cb.commit()?
+        cb.wait()?
+    }
+    let bytes = Q4MD_HIDDEN * 4
+    let slice = dev.new_buffer(bytes)?
+    defer slice.close()
+    let out = dev.new_buffer(bytes)?
+    defer out.close()
+    for stream in 0u64..Q4MD_HC {
+        let start = stream * bytes
+        let src = q4_test_capture_values(reference, start, bytes, false)?
+        slice.write(0, src.view_of())?
+        let cb = mt.queue.new_command_buffer()?
+        defer cb.close()
+        let enc = cb.compute_encoder()?
+        defer enc.close()
+        q4mtp_project(mt, enc, "mtp.fc_hidden", slice, out)?
+        enc.end()?
+        cb.commit()?
+        cb.wait()?
+        let got = q4_test_capture_values(mt.hid_proj, start, bytes, false)?
+        let expected = q4_test_capture_values(out, 0, bytes, false)?
+        for i in 0u64..bytes { assert got[i] == expected[i] }
+    }
+    for bad in [offset + 1, 18446744073709551615u64] {
+        let cb = mt.queue.new_command_buffer()?
+        defer cb.close()
+        let enc = cb.compute_encoder()?
+        defer enc.close()
+        let accepted = try { q4mtp_encode_input(mt, m, enc, mt.verify_streams, bad, 103)?; true }
+            catch { metal.Error { .. } => false }
+        enc.end()?
+        assert !accepted
+    }
+}
+
+test "Qwen MTP prefill matches serial cache proposal and continuation" {
+    provide { std.sys.Host, std.os.Libc, metal.MetalSys } {
+        let .Some(dir) = std.sys.Env.var("TB_QWEN4_CHECKPOINT") else { return }
+        if std.sys.Env.var("TB_QWEN4_MTP_CACHE") != .Some("1") { return }
+        let short = std.sys.Env.var("TB_QWEN4_SHORT") == .Some("1")
+        let capacity = if short { 2048u64 } else { 8192u64 }
+        let end = if short { 653u64 } else { 2050u64 }
+        let dev = metal.Device.system_default()?
+        defer dev.close()
+        let m = Q4Model.load(dev, dir, capacity)?
+        defer m.close()
+        let .Some(mt) = Q4Mtp.try_load_opts(dev, dir, mut m.bank, capacity, m.long is .Some(_), true, 1)
+            else { fail metal.Error { message: "Qwen4 MTP unavailable" } }
+        defer mt.close()
+        assert mt.long_mode == !short
+        q4_test_four_streams(dev, mt, m)?
+        let probe: [u32; 2] = [1u32, Q4MD_VOCAB.to_u32()]
+        for n in 0u64..4u64 {
+            let accepted = try {
+                mt.capture_prefill_hidden(m, probe, 0, n)?
+                true
+            } catch { metal.Error { .. } => false }
+            assert !accepted && mt.pos == 0 && !mt.has_hidden
+        }
+        let _ = m.prefill([1u32, 2u32], false)?
+        let invalid = try {
+            mt.capture_prefill_hidden(m, probe, 0, 2)?
+            true
+        } catch { metal.Error { .. } => false }
+        assert !invalid && mt.pos == 0 && !mt.has_hidden
+        let (a, aid, ap, logits) = q4_test_capture_run(mut m, mut mt, end, true)?
+        let (b, bid, bp, scores) = q4_test_capture_run(mut m, mut mt, end, false)?
+        assert a.len() == b.len() && a.len() >= 5
+        let bytes = 0u64
+        for i in 0u64..a.len() {
+            assert a[i].len() == b[i].len()
+            for j in 0u64..a[i].len() {
+                if a[i][j] != b[i][j] {
+                    std.sys.Stdio.eprintln("draft state $i differs at byte $j")
+                    fail metal.Error { message: "draft state $i differs at byte $j" }
+                }
+            }
+            bytes += a[i].len()
+        }
+        assert aid == bid && ap.to_bits() == bp.to_bits()
+        q4_test_scores(logits.view_of(), scores.view_of(), end)?
+        let digest = std.crypto.Sha256.new()
+        for i in 0u64..a.len() { digest.update(a[i].view_of()) }
+        let buf = std.bytes.Bytes.with_capacity(Q4MD_VOCAB * 4)
+        for x in logits { buf.push_u32_le(x.to_bits()) }
+        digest.update(buf.view_of())
+        let sum = std.enc.hex_32(digest.finish())
+        let raw = ap.to_bits()
+        std.sys.Stdio.eprintln("q4-mtp-cache $capacity $end $bytes $aid $raw $sum")
+    }
+}
+
+test "Qwen MTP prefill validates chunk boundaries and draft alignment" {
+    for capacity in [0u64, 1u64, 127u64, 128u64, 129u64, 2048u64] {
+        for start in [0u64, 1u64, 2u64, 127u64, 128u64, 129u64, 1920u64, 2048u64] {
+            for pos in [0u64, 1u64, start, if start > 0 { start-1 } else { 1u64 }] {
+                for live in [true, false] {
+                    for count in 0u64..131u64 {
+                        let expected = count > 0 && count <= 128 && start + count <= capacity
+                            && (if live { pos+1 == start } else { pos == 0 && start == 0 })
+                        assert q4mtp_capture_fits(pos, capacity, live, start, count) == expected
+                    }
+                }
+            }
+        }
+    }
+    let top = 18446744073709551615u64
+    assert q4mtp_capture_fits(top-2, top, true, top-1, 1)
+    assert !q4mtp_capture_fits(top-1, top, true, top, 1)
+    assert !q4mtp_capture_fits(top, top, true, 0, top)
+    assert !q4mtp_capture_fits(top, 0, true, top, top)
+}
+
+// Compare the real draft/verify/commit cycle with appending only accepted
+// input tokens one at a time. Speculative rows beyond the cursor are dead.
+priv fn q4_test_cycle_state(a: [Vec<u8>], b: [Vec<u8>], base: u64) fails { metal.Error } {
+    if a.len() != b.len() || a.is_empty() { fail metal.Error { message: "incomplete Qwen4 state" } }
+    for i in 0u64..a.len() {
+        let left = a[i].view_of()
+        let right = b[i].view_of()
+        if left.len() != right.len() { fail metal.Error { message: "wrong cache length at $base" } }
+        for j in 0u64..left.len() {
+            if left[j] != right[j] {
+                fail metal.Error { message: "Qwen4 cycle state $i differs at byte $j, prefix $base" }
+            }
+        }
+    }
+}
+
+priv fn q4_test_draft_cycle(mut m: Q4Model, mut mt: Q4Mtp, base: u64, depth: u64, narrow: bool, repeated: bool) -> u64
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, metal.MetalSys }
+    fails { metal.Error } {
+    let ids = Vec.with_capacity<u32>(base + 4)
+    for i in 0u64..base { ids.push(if repeated { 456u32 } else { ((i * 197 + 31) % Q4MD_VOCAB).to_u32() }) }
+    let opts = TurnOptions {
+        sampling_options: sampling.Options { temperature: 0.65f32, top_k: 40u32 },
+        presence: 0.0f32, seed: 42u64, limit: 32u64,
+    }
+    let draw = TargetDraw.new(opts)
+    let oracle = draw
+    m.reset()?
+    mt.reset()
+    mt.reset_stats()
+    mt.depth = depth
+    mt.evict = narrow
+    mt.lookup = false
+    if narrow {
+        mt.blocks_run = 4
+        mt.proposed = 8
+        mt.accepted = 5
+    }
+    let was = mt.proposed
+    if mt.long_mode {
+        q4_test_capture_poison(mt.itail)?
+        q4_test_capture_poison(mt.saved_itail)?
+    }
+    let _ = m.prefill(ids.view_of(), false)?
+    mt.capture_prefill_hidden(m, ids.view_of(), 0, base)?
+    let anchor = 456u32
+    ids.push(anchor)
+    let out = mt.cycle(mut m, anchor, 8, mut ids, base, mut draw)?
+    let n = out.len()
+    assert n >= 1u64 && n <= depth+1 && ids.len() == base+1
+    assert mt.proposed - was == (if narrow { 1u64 } else { depth })
+    assert m.pos == base+n && mt.pos+1 == m.pos
+    let trunk = q4_test_state(m, mt.last_hidden, base)?
+    let draft = q4_test_head_state(mt, false)?
+    let next = m.step(991, true)?
+
+    m.reset()?
+    mt.reset()
+    let _ = m.prefill(ids.view_of()[0..base], false)?
+    q4_test_capture_serial(mut mt, m, ids.view_of()[0..base])?
+    for row in 0u64..n {
+        let token = ids[base+row]
+        mt.extend_one(m, mt.last_hidden, 0, token)?
+        let logits = m.step(token, true)?
+        let check = Vec.filled<f32>(Q4MD_VOCAB, 0.0f32)
+        {
+            let dst = check.slice_mut(0, Q4MD_VOCAB)
+            mt.verify_logits.read_f32(row * Q4MD_VOCAB, mut dst)?
+        }
+        q4_test_scores(logits.view_of(), check.view_of(), base+row)?
+        let vote = target_pick(mut oracle, mut logits, ids.view_of()[base..])?
+        assert vote == out[row]
+        ids.push(vote)
+        let bytes = q4_test_bytes(m.bank.get("q4.streams")?, 0, Q4MD_WIDTH * 4)?
+        mt.last_hidden.write(0, bytes.view_of())?
+    }
+    assert m.pos == base+n && mt.pos+1 == m.pos && draw.random == oracle.random
+    let ar = q4_test_state(m, m.bank.get("q4.streams")?, base)?
+    let head = q4_test_head_state(mt, false)?
+    q4_test_cycle_state(draft.view_of(), head.view_of(), base)?
+    q4_test_cycle_state(trunk.view_of(), ar.view_of(), base)?
+    let final_row = m.step(991, true)?
+    q4_test_scores(next.view_of(), final_row.view_of(), base+n)?
+    n
+}
+
+test "Qwen MTP cycles preserve committed head and trunk across tail boundaries" {
+    provide { std.sys.Host, std.os.Libc, metal.MetalSys } {
+        let .Some(dir) = std.sys.Env.var("TB_QWEN4_CHECKPOINT") else { return }
+        if std.sys.Env.var("TB_QWEN4_MTP_CYCLES") != .Some("1") { return }
+        let capacity = if std.sys.Env.var("TB_QWEN4_SHORT") == .Some("1") { 2048u64 } else { 8192u64 }
+        let dev = metal.Device.system_default()?
+        defer dev.close()
+        let m = Q4Model.load(dev, dir, capacity)?
+        defer m.close()
+        let .Some(mt) = Q4Mtp.try_load_opts(dev, dir, mut m.bank, capacity, m.long is .Some(_), true, 3)
+            else { fail metal.Error { message: "Qwen4 MTP unavailable" } }
+        defer mt.close()
+        let rows = 0u64
+        let rejected = 0u64
+        for depth in 1u64..4u64 {
+            for base in 61u64..65u64 {
+                let n = q4_test_draft_cycle(mut m, mut mt, base, depth, false, false)?
+                rows += n + 1
+                if n < depth+1 { rejected += 1 }
+            }
+        }
+        let accepted = 0u64
+        for base in 61u64..65u64 {
+            let n = q4_test_draft_cycle(mut m, mut mt, base, 3, false, true)?
+            rows += n + 1
+            accepted += n - 1
+        }
+        for base in 61u64..65u64 {
+            rows += q4_test_draft_cycle(mut m, mut mt, base, 3, true, true)? + 1
+        }
+        assert rejected > 0 && accepted > 0
+        std.sys.Stdio.eprintln("q4-cycle $capacity rows=$rows rejected=$rejected accepted=$accepted")
+    }
+}
+
+test "Qwen MTP narrows only learned draft work after low sampled yield" {
+    for width in 0u64..4u64 {
+        for evict in [false, true] {
+            for sampled in [false, true] {
+                for n in 0u64..33u64 {
+                    for ok in 0u64..n + 1u64 {
+                        for blocks in [0u64, 3u64, 4u64, 12u64] {
+                            let keep = width < 2 || !evict || !sampled || blocks < 4 || ok * 4 >= n * 3
+                            let got = q4mtp_draft_width(width, evict, sampled, blocks, n, ok)
+                            assert got == (if keep { width } else { 1u64 })
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let top = 18446744073709551615u64
+    assert q4mtp_draft_width(3, true, true, top, top, top) == 3
+    assert q4mtp_draft_width(2, true, true, top, top, 0) == 1
+    assert q4mtp_draft_width(3, true, true, 4, 8, 5) == 1
+    assert q4mtp_draft_width(3, true, true, 8, 12, 9) == 3
+}

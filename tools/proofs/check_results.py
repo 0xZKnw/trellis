@@ -37,6 +37,8 @@ BOUNDS = {
     "qwen_argmax": ((10,), (3,)),
     "qwen_bounds": ((98,), (5,)),
     "qwen_bt4": ((102, 102), (5, 7)),
+    "qwen_capture": ((81,), (12,)),
+    "qwen_cycle": ((40,), (9,)),
     "qwen_grouped": ((122,), (6,)),
     "qwen_hc": ((76,), (5,)),
     "qwen_projection": ((129,), (265,)),

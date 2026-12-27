@@ -1,15 +1,15 @@
-# Upgrading to Trellis Desktop 3.1.2
+# Upgrading to Trellis Desktop 3.1.3
 
 Trellis Desktop keeps its name and location in Applications. The new app uses
 Blood for its workspace, inference engine, server and EXL3 converter.
 
 | Starting point | What to do |
 | --- | --- |
-| Trellis Desktop 3.1.0 or 3.1.1 | Open **Settings → Updates**. The updater chooses the native image and keeps your workspace. |
-| Trellis Desktop 3.0.9 on Apple silicon, macOS 26.2 or later | Use **Settings → Updates**. The updater chooses the [upgrade image](https://github.com/0xZKnw/trellis/releases/download/v3.1.2/MLXL3-Desktop-v3.1.2-b149-Apple-Silicon.dmg) and replaces the app. [History import](#import-conversations) runs automatically. |
-| New Mac installation or manual import on Apple silicon, macOS 15 or later | Download the [native image](https://github.com/0xZKnw/trellis/releases/download/v3.1.2/Trellis-Desktop-v3.1.2-b149-arm64.dmg) and verify it before installing. |
+| Trellis Desktop 3.1.0, 3.1.1 or 3.1.2 | Open **Settings → Updates**. The updater chooses the native image and keeps your workspace. |
+| Trellis Desktop 3.0.9 on Apple silicon, macOS 26.2 or later | Use **Settings → Updates**. The updater chooses the [upgrade image](https://github.com/0xZKnw/trellis/releases/download/v3.1.3/MLXL3-Desktop-v3.1.3-b150-Apple-Silicon.dmg) and replaces the app. [History import](#import-conversations) runs automatically. |
+| New Mac installation or manual import on Apple silicon, macOS 15 or later | Download the [native image](https://github.com/0xZKnw/trellis/releases/download/v3.1.3/Trellis-Desktop-v3.1.3-b150-arm64.dmg) and verify it before installing. |
 | Standalone Trellis Blood build 146 | Quit the standalone app and install the native image manually. Your existing Blood workspace takes priority. Open one app at a time. |
-| Windows x64 | Use the [3.0.9 release](https://github.com/0xZKnw/trellis/releases/tag/v3.0.9). Version 3.1.2 is for Mac. |
+| Windows x64 | Use the [3.0.9 release](https://github.com/0xZKnw/trellis/releases/tag/v3.0.9). Version 3.1.3 is for Mac. |
 
 Both images install **Trellis Desktop.app**. Choose one. Only the larger image
 includes the legacy 3.0.6 runtime that the 3.0.9 updater validates before
@@ -20,17 +20,17 @@ features in Quantization Studio require the external `hf` tool. See
 
 ## Verify the download
 
-For manual installation, save the [native DMG](https://github.com/0xZKnw/trellis/releases/download/v3.1.2/Trellis-Desktop-v3.1.2-b149-arm64.dmg)
-and [its checksum](https://github.com/0xZKnw/trellis/releases/download/v3.1.2/Trellis-Desktop-v3.1.2-b149-arm64.dmg.sha256)
+For manual installation, save the [native DMG](https://github.com/0xZKnw/trellis/releases/download/v3.1.3/Trellis-Desktop-v3.1.3-b150-arm64.dmg)
+and [its checksum](https://github.com/0xZKnw/trellis/releases/download/v3.1.3/Trellis-Desktop-v3.1.3-b150-arm64.dmg.sha256)
 to Downloads with their original filenames. In Terminal, run
 
 ```sh
 cd "$HOME/Downloads"
-shasum -a 256 -c Trellis-Desktop-v3.1.2-b149-arm64.dmg.sha256
+shasum -a 256 -c Trellis-Desktop-v3.1.3-b150-arm64.dmg.sha256
 ```
 
-Look for `Trellis-Desktop-v3.1.2-b149-arm64.dmg: OK`. The
-[release notes](releases/desktop/release-v3.1.2.md#artifacts) list both hashes.
+Look for `Trellis-Desktop-v3.1.3-b150-arm64.dmg: OK`. The
+[release notes](releases/desktop/release-v3.1.3.md#artifacts) list both hashes.
 If verification fails, discard the files. Both builds use ad hoc signing
 without Apple notarization. macOS may block them. You can also
 [build from source](BUILD_AND_LICENSES.md).
@@ -41,7 +41,7 @@ before launching the new app.
 
 ## Import conversations
 
-### Trellis Desktop 3.1.1 and 3.1.2
+### Trellis Desktop 3.1.1 and later
 
 Trellis automatically copies missing conversations from the 3.0.9 and Rune prototype profiles into the local workspace at launch. You can already have conversations in the new workspace. Trellis keeps your existing drafts, ignores duplicate IDs and remembers deletions. The original conversation files stay intact. Only folders you have already authorized in the new workspace can be reattached. Shell permissions and tool sessions are excluded.
 
@@ -88,7 +88,10 @@ Trellis Desktop 3.1.x reads `vX.Y.Z` releases from `0xZKnw/trellis` and selects
 `MLXL3-Desktop-vX.Y.Z-bN-Apple-Silicon.dmg` instead. The updater checks asset
 names, download URLs and SHA-256 digests.
 
-The native engine has a separate `blood-engine-vX.Y.Z` channel. The old
+The native engine has a separate `blood-engine-vX.Y.Z` channel.
+[Blood Engine 3.1.3](releases/engine/release-blood-engine-v3.1.3.md) can be
+installed on its own. Use the Desktop update for changes to the interface,
+Pi integration and the bundled server. The old
 `engine-vX.Y.Z` runtime and standalone `blood-v3.1.0` app are separate
 releases. The desktop image already includes its matching Blood engine.
 

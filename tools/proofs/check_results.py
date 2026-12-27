@@ -39,6 +39,7 @@ BOUNDS = {
     "nano_scores": ((115,), (18,)),
     "qconvert_codec": ((113,) + (26,) * 7, (15,)),
     "qimg_attention": ((98,), (5,)),
+    "qimg_qmm": ((91,), (6,)),
     "qwen_argmax": ((10,), (3,)),
     "qwen_bounds": ((98,), (5,)),
     "qwen_bt4": ((102, 102), (5, 7)),

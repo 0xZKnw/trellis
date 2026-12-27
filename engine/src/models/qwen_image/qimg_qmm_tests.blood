@@ -1,0 +1,113 @@
+namespace lfm3
+
+test "qimg: partial Hadamard and K128 tiles are rejected before dispatch" {
+    for h in [0u64, 1u64, 16u64, 64u64, 127u64, 128u64, 129u64, 4095u64, 4096u64, 12288u64, 12289u64] {
+        let ok = h == 128 || h == 4096 || h == 12288
+        assert qd_aligned_projection(128, h) == ok
+        assert qd_aligned_projection(h, 4096) == ok
+    }
+}
+
+// Use the original two-slice descriptor against the production kernel.
+// One-hot rows isolate decoded weights. Dense rows exercise accumulation.
+priv const QD_TEST_QMM: str = r#"
+kernel void qd_qmm_ref(
+    device const half *xhat [[buffer(0)]],
+    device const uint *trellis [[buffer(1)]],
+    device half *yhat [[buffer(2)]],
+    constant uint4 &cfg [[buffer(3)]],
+    uint2 tgpos [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    threadgroup half scratch[2u * 2u * 16u * 32u];
+    qd_exl3_qmm_impl<64u,4u,4u>(xhat,trellis,yhat,cfg,scratch,tgpos,sg,tid);
+}
+"#
+
+priv fn qd_test_k128(dev: metal.Device, q: metal.Queue, old: metal.Pipeline, prod: metal.Pipeline,
+    m: u64, k: u64, n: u64) needs { metal.MetalSys } fails { metal.Error } {
+    let count = k*n/4
+    let x = dev.new_buffer(m*k*2)?
+    defer x.close()
+    let packed = dev.new_buffer(count*2)?
+    defer packed.close()
+    let y = dev.new_buffer((m+1)*n*2)?
+    defer y.close()
+    let codes = Vec.with_capacity<u16>(count)
+    for i in 0u64..count { codes.push(((i*31469 + i/29 + i/281 + 1291) % 65536).to_u16()) }
+    packed.write_u16(0,codes.view_of())?
+    let v = Vec.filled<u16>(m*k,0)
+    // The first half covers all trellis residues. Use the other half
+    // for signed reductions with more than a single non-zero contribution.
+    for i in 0u64..m/2 { v[i*k + (i*117 + 13)%k] = 0x3c00u16 }
+    for i in m*k/2..m*k {
+        let sign = if i%7 < 3 { 0x8000u16 } else { 0u16 }
+        v[i] = sign | (0x2200u64 + (i*151 + i/23)%4608).to_u16()
+    }
+    x.write_u16(0,v.view_of())?
+    let sentinel = Vec.filled<u16>((m+1)*n,0x7e00u16)
+    for mcg in [0u32,1u32] {
+        let expected = Vec.new<u16>()
+        for wide in [false,true] {
+            y.write_u16(0,sentinel.view_of())?
+            let cb = q.new_command_buffer()?
+            defer cb.close()
+            let e = cb.compute_encoder()?
+            defer e.close()
+            e.set_pipeline(if wide { prod } else { old })?
+            e.set_buffer(0,x,0)?
+            e.set_buffer(1,packed,0)?
+            e.set_buffer(2,y,0)?
+            e.set_u32s(3,[m.to_u32(),k.to_u32(),n.to_u32(),mcg])?
+            e.dispatch(n/32,(m+255)/256,1,128,1,1)?
+            e.end()?
+            cb.commit()?
+            cb.wait()?
+            let got = Vec.filled<u16>((m+1)*n,0)
+            {
+                let dst = got.slice_mut(0,got.len())
+                y.read_u16(0,mut dst)?
+            }
+            for i in 0u64..m*n {
+                assert (got[i] & 0x7c00u16) != 0x7c00u16
+                if wide { assert got[i] == expected[i] }
+            }
+            for i in m*n..got.len() { assert got[i] == 0x7e00u16 }
+            if !wide { expected = got }
+        }
+    }
+}
+
+test "qimg: wide K128 projection agrees bitwise with sequential K16 and preserves guard rows" {
+    provide { std.sys.Host, metal.MetalSys } {
+        if std.sys.Env.var("TB_QIMG_METAL") != .Some("1") { return }
+        let dev = metal.Device.system_default()?
+        defer dev.close()
+        let q = dev.new_queue()?
+        defer q.close()
+        let opts = metal.CompileOptions.new()
+        defer opts.close()
+        opts.set_language_version(.V4_0)?
+        opts.set_fast_math(false)
+        let src = QD_MPP_MSL.clone()
+        src.push(QD_TEST_QMM)
+        let lib = dev.new_library_with_options(src,opts)?
+        defer lib.close()
+        let old_func = lib.new_function("qd_qmm_ref")?
+        defer old_func.close()
+        let old = dev.new_pipeline(old_func)?
+        defer old.close()
+        let prod_func = lib.new_function("qd_exl3_qmm_w4")?
+        defer prod_func.close()
+        let prod = dev.new_pipeline(prod_func)?
+        defer prod.close()
+        for m in [256u64, 320u64] {
+            for pair in [(128u64,128u64),(128u64,4096u64),(4096u64,128u64),
+                (4096u64,4096u64),(4096u64,12288u64),(12288u64,4096u64)] {
+                qd_test_k128(dev,q,old,prod,m,pair.0,pair.1)?
+            }
+        }
+        qd_test_k128(dev,q,old,prod,1024,4096,12288)?
+    }
+}

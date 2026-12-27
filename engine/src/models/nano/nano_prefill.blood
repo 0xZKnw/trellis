@@ -252,34 +252,46 @@ kernel void np_write_batch(
     *reinterpret_cast<device float4*>(streams + sb) = kept + added;
 }
 
-// Dense FP16 projection for T tokens: y[t, row] = dot(weight[row], x[t]).
-// grid (n, T), 256 threads; identical reduction per (t, row).
+// Each group covers 8 output rows and 4 tokens. Every output keeps
+// nano_dense's 256-way partition, accumulation order and two SIMD sums.
+// Clamp reads in partial tiles, then discard the padded results.
 kernel void np_dense_batch(
     device const float* x [[buffer(0)]],
     device const half* weight [[buffer(1)]],
     device float* y [[buffer(2)]],
-    constant uint& n [[buffer(3)]],
+    constant uint2& shape [[buffer(3)]],
     uint2 group [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]])
 {
-    threadgroup float partial[8];
-    const uint row = group.x;
-    const uint token = group.y;
-    const ulong base = ulong(row) * ulong(NP_DIM);
-    device const float* xp = x + ulong(token) * ulong(NP_DIM);
-    float acc = 0.0f;
+    const uint rows = shape.x;
+    const uint first = group.y * 4u;
+    const uint base = group.x * 8u;
+    const uint last = min(3u, shape.y - first - 1u);
+    const uint4 offset = min(uint4(0, 1, 2, 3), last) * NP_DIM;
+    x += first * NP_DIM;
+    float4 acc[8] = {};
+    #pragma clang loop unroll(disable)
     for (uint k = tid; k < NP_DIM; k += NP_THREADS) {
-        acc += float(weight[base + ulong(k)]) * xp[k];
+        const float4 v = float4(x[offset.x + k], x[offset.y + k], x[offset.z + k], x[offset.w + k]);
+        #pragma unroll
+        for (uint r = 0u; r < 8u; ++r) {
+            const uint row = min(base + r, rows - 1u);
+            acc[r] += float(weight[ulong(row) * NP_DIM + k]) * v;
+        }
     }
-    acc = simd_sum(acc);
-    if (lane == 0u) partial[sg] = acc;
+    threadgroup float4 partial[8 * 8];
+    #pragma unroll
+    for (uint r = 0u; r < 8u; ++r) {
+        const float4 sum = simd_sum(acc[r]);
+        if (lane == 0u) partial[r * 8u + sg] = sum;
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg == 0u) {
-        const float p = lane < 8u ? partial[lane] : 0.0f;
-        const float total = simd_sum(p);
-        if (lane == 0u) y[ulong(token) * ulong(n) + ulong(row)] = total;
+    if (base + sg < rows) {
+        const float4 p = lane < 8u ? partial[sg * 8u + lane] : float4(0.0f);
+        const float4 total = simd_sum(p);
+        if (lane <= last) y[ulong(first + lane) * rows + base + sg] = total[lane & 3u];
     }
 }
 
@@ -1096,11 +1108,11 @@ pub fn NanoBatch.dense_batch(
     nano_pf_need(x, n * NANO_PF_DIM * 4u64, "dense x")?
     nano_pf_need(weight, rows * NANO_PF_DIM * 2u64, "dense weight")?
     nano_pf_need(y, n * rows * 4u64, "dense y")?
-    let p: [u32; 1] = [rows.to_u32()]
+    let p: [u32; 2] = [rows.to_u32(), n.to_u32()]
     enc.set_pipeline(b.dense_pipe)?
     enc.set_buffers(0u64, [x.at(0u64), weight.at(0u64), y.at(0u64)])?
     enc.set_u32s(3u64, p)?
-    enc.dispatch(rows, n, 1u64, NANO_PF_THREADS, 1u64, 1u64)?
+    enc.dispatch((rows + 7) / 8, (n + 3) / 4, 1u64, NANO_PF_THREADS, 1u64, 1u64)?
     enc.memory_barrier(.Buffers)?
 }
 
@@ -1207,20 +1219,16 @@ pub fn NanoBatch.gdp_batch(
     enc.memory_barrier(.Buffers)?
 }
 
-pub fn NanoBatch.mqa_batch(
-    b: NanoBatch, enc: metal.Encoder,
-    q: metal.Buffer, k: metal.Buffer, v: metal.Buffer,
-    kcache: metal.Buffer, vcache: metal.Buffer, y: metal.Buffer,
-    base_pos: u64, t: u64,
+fn NanoBatch.mqa_store(
+    b: NanoBatch, enc: metal.Encoder, k: metal.Buffer, v: metal.Buffer,
+    kcache: metal.Buffer, vcache: metal.Buffer, base_pos: u64, t: u64,
 ) needs { metal.MetalSys } fails { metal.Error } {
     let n = nano_pf_t(t)?
-    if base_pos + n > 2048u64 {
+    if base_pos > NANO_DENSE_CONTEXT - n {
         fail metal.Error { message: "lfm3: NanoBatch MQA positions exceed 2048" }
     }
-    nano_pf_need(q, n * 4096u64 * 4u64, "mqa q")?
     nano_pf_need(k, n * 256u64 * 4u64, "mqa k")?
     nano_pf_need(v, n * 256u64 * 4u64, "mqa v")?
-    nano_pf_need(y, n * 4096u64 * 4u64, "mqa y")?
     nano_pf_need(kcache, (base_pos + n) * 256u64 * 4u64, "mqa kcache")?
     nano_pf_need(vcache, (base_pos + n) * 256u64 * 4u64, "mqa vcache")?
     let p: [u32; 1] = [base_pos.to_u32()]
@@ -1229,6 +1237,19 @@ pub fn NanoBatch.mqa_batch(
     enc.set_u32s(4u64, p)?
     enc.dispatch(1u64, n, 1u64, NANO_PF_THREADS, 1u64, 1u64)?
     enc.memory_barrier(.Buffers)?
+}
+
+pub fn NanoBatch.mqa_batch(
+    b: NanoBatch, enc: metal.Encoder,
+    q: metal.Buffer, k: metal.Buffer, v: metal.Buffer,
+    kcache: metal.Buffer, vcache: metal.Buffer, y: metal.Buffer,
+    base_pos: u64, t: u64,
+) needs { metal.MetalSys } fails { metal.Error } {
+    let n = nano_pf_t(t)?
+    nano_pf_need(q, n * 4096u64 * 4u64, "mqa q")?
+    nano_pf_need(y, n * 4096u64 * 4u64, "mqa y")?
+    b.mqa_store(enc, k, v, kcache, vcache, base_pos, n)?
+    let p: [u32; 1] = [base_pos.to_u32()]
     enc.set_pipeline(b.mqa_attend_pipe)?
     enc.set_buffers(0u64, [q.at(0u64), kcache.at(0u64), vcache.at(0u64), y.at(0u64)])?
     enc.set_u32s(4u64, p)?

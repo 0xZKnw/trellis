@@ -1,0 +1,136 @@
+namespace lfm3
+
+// Extra storage on both sides makes the 2048 limit independent of buffer
+// length. The MTP head calls mqa_store directly, without mqa_batch.
+test "Nano Metal MQA store stops at the last dense row for both caches" {
+    provide { std.sys.Host, metal.MetalSys } {
+        if std.sys.Env.var("TB_NANO_DENSE") != .Some("1") { return }
+        let dev = metal.Device.system_default()?; defer dev.close()
+        let q = dev.new_queue()?; defer q.close()
+        let pf = NanoBatch.new(dev)?; defer pf.close()
+        let k = dev.new_buffer(33 * 1024)?; defer k.close()
+        let v = dev.new_buffer(33 * 1024)?; defer v.close()
+        let kc = dev.new_buffer(2049 * 1024)?; defer kc.close()
+        let vc = dev.new_buffer(2049 * 1024)?; defer vc.close()
+        let src = Vec.with_capacity<f32>(33 * 256)
+        for i in 0u64..(33 * 256) { src.push(i.to_f32() + 1.0f32) }
+        k.write_f32(0, src.view_of())?
+        for i in 0u64..(33 * 256) { src[i] = -src[i] }
+        v.write_f32(0, src.view_of())?
+        let zeros = Vec.filled<f32>(34 * 256, 0.0f32)
+        let values = Vec.filled<f32>(34 * 256, std.f32.NAN)
+        for rows in [1u64, 2u64, 31u64, 32u64] {
+            let first = 2048u64 - rows
+            let offset = (first - 1) * 256
+            kc.write_f32(offset, zeros.view_of()[0..(rows+2)*256])?
+            vc.write_f32(offset, zeros.view_of()[0..(rows+2)*256])?
+            let cb = q.new_command_buffer()?; defer cb.close()
+            let enc = cb.compute_encoder()?; defer enc.close()
+            for (base, n) in [(first + 1, rows), (18446744073709551615u64, rows),
+                              (0u64, 0u64), (0u64, 33u64)] {
+                let accepted = try {
+                    pf.mqa_store(enc, k, v, kc, vc, base, n)?
+                    true
+                } catch { metal.Error { .. } => false }
+                assert !accepted
+            }
+            pf.mqa_store(enc, k, v, kc, vc, first, rows)?
+            enc.end()?; cb.commit()?; cb.wait()?
+            for key in [true, false] {
+                let dst = values.slice_mut(0, (rows+2)*256)
+                if key { kc.read_f32(offset, mut dst)? }
+                else { vc.read_f32(offset, mut dst)? }
+                for i in 0u64..256u64 {
+                    assert dst[i] == 0.0f32 && dst[(rows+1)*256+i] == 0.0f32
+                }
+                for i in 0u64..rows*256 {
+                    let expected = if key { -src[i] } else { src[i] }
+                    assert dst[256+i] == expected
+                }
+            }
+        }
+    }
+}
+
+// Use the independent AR single-row dispatch as the reference. The
+// generator spans both signs and varies by row, token and input lane.
+test "Nano Metal dense tiles match single token projections including partial groups" {
+    provide { std.sys.Host, metal.MetalSys } {
+        if std.sys.Env.var("TB_NANO_DENSE") != .Some("1") { return }
+        let dev = metal.Device.system_default()?; defer dev.close()
+        let q = dev.new_queue()?; defer q.close()
+        let pf = NanoBatch.new(dev)?; defer pf.close()
+        let o = NanoOps.new(dev)?; defer o.close()
+        let x = dev.new_buffer(32 * 3072 * 4)?; defer x.close()
+        let x1 = dev.new_buffer(3072 * 4)?; defer x1.close()
+        let w = dev.new_buffer(512 * 3072 * 2)?; defer w.close()
+        let y = dev.new_buffer(33 * 512 * 4)?; defer y.close()
+        let short = dev.new_buffer(1)?; defer short.close()
+        let seed = 7501u32
+        let a = Vec.with_capacity<f32>(32 * 3072)
+        for _ in 0u64..(32 * 3072) {
+            seed = seed.wrapping_mul(1664525u32).wrapping_add(1013904223u32)
+            a.push(seed.to_f32() / 2147483648.0f32 - 1.0f32)
+        }
+        let b = Vec.with_capacity<u16>(512 * 3072)
+        for _ in 0u64..(512 * 3072) {
+            seed = seed.wrapping_mul(1664525u32).wrapping_add(1013904223u32)
+            b.push((seed.to_f32() / 2147483648.0f32 - 1.0f32).to_f16().to_bits())
+        }
+        w.write_u16(0, b.view_of())?
+        x.write_f32(0, a.view_of())?
+        let expected = Vec.filled<f32>(32 * 512, std.f32.NAN)
+        for i in 0u64..32u64 {
+            x1.write_f32(0, a.view_of()[3072*i..3072*(i+1)])?
+            let cb = q.new_command_buffer()?; defer cb.close()
+            let enc = cb.compute_encoder()?; defer enc.close()
+            o.dense(enc, x1, w, y, 512)?
+            enc.end()?; cb.commit()?; cb.wait()?
+            let dst = expected.slice_mut(i*512, (i+1)*512)
+            y.read_f32(0, mut dst)?
+        }
+        let poison = Vec.filled<f32>(33 * 512, -99999.0f32)
+        let actual = Vec.filled<f32>(33 * 512, 0.0f32)
+        let checked = 0u64
+        for rows in [1u64, 3u64, 4u64, 5u64, 7u64, 8u64, 9u64, 24u64, 72u64, 511u64, 512u64] {
+            for t in [1u64, 2u64, 3u64, 4u64, 5u64, 7u64, 8u64, 9u64,
+                      15u64, 16u64, 17u64, 31u64, 32u64] {
+                y.write_f32(0, poison.view_of())?
+                let cb = q.new_command_buffer()?; defer cb.close()
+                let enc = cb.compute_encoder()?; defer enc.close()
+                pf.dense_batch(enc, x, w, y, rows, t)?
+                enc.end()?; cb.commit()?; cb.wait()?
+                {
+                    let dst = actual.slice_mut(0, 33 * 512)
+                    y.read_f32(0, mut dst)?
+                }
+                for i in 0u64..(t * rows) {
+                    let oracle = expected[(i / rows) * 512 + i % rows]
+                    assert oracle.is_finite() && oracle != poison[i]
+                    assert oracle.to_bits() == actual[i].to_bits()
+                }
+                for i in (t * rows)..(33 * 512) { assert actual[i] == poison[i] }
+                checked += rows * t
+            }
+        }
+        assert checked == 173400
+        let cb = q.new_command_buffer()?; defer cb.close()
+        let enc = cb.compute_encoder()?; defer enc.close()
+        for (n, t) in [(0u64, 1u64), (1u64, 0u64), (1u64, 33u64),
+                       (4294967296u64, 1u64), (513u64, 1u64)] {
+            assert nano_dense_refused(pf, enc, x, w, y, n, t)
+        }
+        assert nano_dense_refused(pf, enc, short, w, y, 1, 1)
+        assert nano_dense_refused(pf, enc, x, short, y, 1, 1)
+        assert nano_dense_refused(pf, enc, x, w, short, 1, 1)
+        enc.end()?
+    }
+}
+
+priv fn nano_dense_refused(pf: NanoBatch, enc: metal.Encoder, x: metal.Buffer,
+    w: metal.Buffer, y: metal.Buffer, n: u64, t: u64) -> bool needs { metal.MetalSys } {
+    try {
+        pf.dense_batch(enc, x, w, y, n, t)?
+        false
+    } catch { metal.Error { .. } => true }
+}

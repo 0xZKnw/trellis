@@ -32,6 +32,7 @@ BOUNDS = {
     "muse_qmm": ((266,) * 9, (11,)),
     "muse_ring": ((20,), (5,)),
     "muse_votes": ((89,), (32,)),
+    "nano_cache": ((29,), (8,)),
     "nano_dense": ((62,), (6,)),
     "nano_pool": ((62,), (6,)),
     "qconvert_codec": ((113,) + (26,) * 7, (15,)),

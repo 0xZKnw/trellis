@@ -27,13 +27,18 @@ assert "threadgroup float partials[8u * 16u * 32u]" in src
 assert "muse_split(xhat, trellis, yhat, shape, pos.x, lane, sg, partials)" in src
 assert "constexpr uint BM = 16u, BN = 32u, SK = 8u;" in split
 assert "partials + sg * BM * BN" in split
-assert "addresses[j] = muse_address(j + 8u, lane, rate)" in split
+assert "uint3 words[4];" in split and "uint shifts[8];" in split
+assert "uint odd = (rate + 1u) / 2u;" in split
+assert "uint3 a = muse_address(j + 8u, lane, rate);" in split
+assert "shifts[j + 1u] = a.z - odd;" in split
 assert "for (uint tile = sg; tile < K / 16u; tile += 2u * SK)" in split
 assert "uint stride = (N / 16u) * (4u * rate);" in split
 assert "trellis + ulong(src) * stride + column * 8u * rate" in split
-assert "uint3 a = addresses[j];" in split
-assert "half2 values = muse_mul1_pair(uint(pair >> a.z), rate)" in split
-assert "buf[slot] = values.x" in split and "buf[slot + 256u] = values.y" in split
+assert "uint3 a = words[k];" in split
+assert "half2 v0 = muse_mul1_pair(uint(pair >> shifts[j]), rate);" in split
+assert "half2 v1 = muse_mul1_pair(uint(pair >> shifts[j + 1u]), rate);" in split
+assert "buf[slot] = v0.x" in split and "buf[slot + 256u] = v0.y" in split
+assert "buf[slot + BN] = v1.x" in split and "buf[slot + BN + 256u] = v1.y" in split
 assert split.count("simdgroup_barrier(") == 2
 assert split.index("simdgroup_barrier(") < split.index("op.run(") < split.rindex("simdgroup_barrier(")
 assert split.rindex("simdgroup_barrier(") < split.index("partials[sg * BM * BN + r * BN + c]")
@@ -135,6 +140,10 @@ int main(void) {{
     assert((idx%256u)/32u<8u && (idx%256u)%32u<32u);
     uint BN0=32u, j0=nondet_uint();
     __CPROVER_assume(j0<8u);
+    uint je=(j0/2u)*2u;
+    addr s_even=scalar(je+8u,lane,rate), s_odd=scalar(je+9u,lane,rate);
+    assert(s_even.x==s_odd.x && s_even.y==s_odd.y);
+    assert(s_even.z==s_odd.z+(rate+1u)/2u);
     uint u0=nondet_uint(), sz=nondet_uint(), group0=nondet_uint(), x0=nondet_uint();
     __CPROVER_assume(u0<2u && sz>=256u && sz<=33280u && sz%256u==0 && group0<sz/256u && x0<16u);
     uint tile0=group0*16u+sg;
@@ -147,6 +156,8 @@ int main(void) {{
     assert((rotated/256u)*256u+(rotated%32u/16u)*128u+(rotated%256u/32u)*16u+rotated%16u==at);
     uint ix={expr("slot",split).replace("j","j0").replace("BN","BN0").replace("u *","u0 *",1)};
     assert(ix/512u==u0 && ix%512u<256u && ix%512u/32u==j0 && ix%32u==lane);
+    uint ixe=u0*512u+je*BN0+lane;
+    assert(ixe/512u==u0 && ixe%512u/32u==je && ixe%512u+BN0+256u<512u);
     uint off=sg*1024u+ix;
     assert(off/1024u==sg && (off+256u)/1024u==sg && off+256u<8192u);
     assert(ix+256u<1024u);

@@ -54,12 +54,21 @@ kernel void muse_norm(device const float *x [[buffer(0)]], device const ushort *
     }
 }
 
+// Cos/sin table for one chunk: float4(cos(i), cos(i+32), sin(i), sin(i+32)).
+kernel void muse_rope(device float4 *table [[buffer(0)]], constant uint &base [[buffer(1)]],
+                      uint row [[threadgroup_position_in_grid]], uint i [[thread_index_in_simdgroup]]) {
+    float2 ang=float(base+row)*pow(float2(500000.f),-float2(i,i+32u)/64.f);
+    float2 c=cos(ang),s=sin(ang);
+    table[row*32u+i]=float4(c.x,c.y,s.x,s.y);
+}
+
 // One SIMD group per head; sliding layers use split-half RoPE and a 2048-token
 // window. The ring also holds the rest of the in-flight chunk.
 // Global layers (13 of 52) have no positional rotation. FP16 KV.
 kernel void muse_qk(device float *q [[buffer(0)]], device const float *k [[buffer(1)]],
                     device const float *v [[buffer(2)]], device half *kv [[buffer(3)]],
-                    constant uint2 &p [[buffer(4)]], uint2 group [[threadgroup_position_in_grid]],
+                    constant uint2 &p [[buffer(4)]], device const float4 *rope [[buffer(5)]],
+                    uint2 group [[threadgroup_position_in_grid]],
                     uint i [[thread_index_in_simdgroup]]) {
     uint h=group.x, row=group.y, pos=p.x+row;
     q+=row*4096; k+=row*256; v+=row*256;
@@ -68,8 +77,8 @@ kernel void muse_qk(device float *q [[buffer(0)]], device const float *k [[buffe
     float4 z=float4(src[a],src[a+32],src[a+64],src[a+96]);
     z*=rsqrt(simd_sum(dot(z,z))/128.f+1e-5f)*(h<32?3.87f:1.f);
     if(p.y!=0) {
-        float2 ang=float(pos)*pow(float2(500000.f),-float2(i,i+32u)/64.f);
-        float2 c=cos(ang),s=sin(ang);
+        float4 cs=rope[row*32u+i];
+        float2 c=cs.xy,s=cs.zw;
         z=float4(z.xy*c-z.zw*s,z.zw*c+z.xy*s);
     }
     uint slot=p.y!=0?(pos%MUSE_RING_ROWS):pos;
@@ -165,6 +174,7 @@ struct MuseModel {
     history: Vec<u32>,
     norm: metal.Pipeline,
     qk: metal.Pipeline,
+    rope_pipe: metal.Pipeline,
     attn: metal.Pipeline,
     swiglu: metal.Pipeline,
     cap: metal.Pipeline,
@@ -208,6 +218,8 @@ fn MuseModel.load(dev: metal.Device, dir: str, limit: u64) -> MuseModel needs { 
     errdefer norm.close()
     let qk = q4_ops_pipeline(dev, lib, "muse_qk", 32)?
     errdefer qk.close()
+    let rope_pipe = q4_ops_pipeline(dev, lib, "muse_rope", 32)?
+    errdefer rope_pipe.close()
     let attn = q4_ops_pipeline(dev, lib, "muse_attention", 256)?
     errdefer attn.close()
     let swiglu = q4_ops_pipeline(dev, lib, "muse_swiglu", 256)?
@@ -227,6 +239,7 @@ fn MuseModel.load(dev: metal.Device, dir: str, limit: u64) -> MuseModel needs { 
     let embed = b.shards.locate("$MUSE_ROOT.embed_tokens.weight", "BF16", [MUSE_VOCAB, 6656])?
     b.alloc("state", 6656 * 4 * MUSE_BATCH)?
     b.alloc("norm", 6656 * 4 * MUSE_BATCH)?
+    b.alloc("rope", MUSE_BATCH * 32u64 * 16u64)?
     b.alloc("k", 256 * 4 * MUSE_BATCH)?
     b.alloc("v", 256 * 4 * MUSE_BATCH)?
     b.alloc("mlp.gate", 19968 * 4 * MUSE_BATCH)?
@@ -258,13 +271,14 @@ fn MuseModel.load(dev: metal.Device, dir: str, limit: u64) -> MuseModel needs { 
     let qmm = MuseQmm.new(dev)
     let tensor = qmm is .Some(_) && std.sys.Env.var("TB_MUSE_QMM") != .Some("0")
     let ordered = std.sys.Env.var("MLXL3_QMM_SMALL_SPLITK") == .Some("0")
-    MuseModel { bank: b, selector, ranker, history: Vec.with_capacity<u32>(global_rows), output: .Logits, fractional, mpp, qmm, tensor, ordered, norm, qk, attn, swiglu, cap, embed, owner: "", keep_prefix: false, limit, global_rows, pos: 0 }
+    MuseModel { bank: b, selector, ranker, history: Vec.with_capacity<u32>(global_rows), output: .Logits, fractional, mpp, qmm, tensor, ordered, norm, qk, rope_pipe, attn, swiglu, cap, embed, owner: "", keep_prefix: false, limit, global_rows, pos: 0 }
 }
 
 fn MuseModel.close(move m: MuseModel) needs { std.sys.Fs, metal.MetalSys } {
     if move m.assist is .Some(a) { a.close() }
     m.norm.close()
     m.qk.close()
+    m.rope_pipe.close()
     m.attn.close()
     m.swiglu.close()
     m.cap.close()
@@ -365,6 +379,14 @@ fn MuseModel.normalize(m: MuseModel, e: metal.Encoder, w: str, mode: u32, count:
     e.memory_barrier(.Buffers)?
 }
 
+fn MuseModel.rope_table(m: MuseModel, e: metal.Encoder, base: u64, count: u64) needs { metal.MetalSys } fails { metal.Error } {
+    e.set_pipeline(m.rope_pipe)?
+    e.set_buffer(0, m.bank.get("rope")?, 0)?
+    e.set_u32s(1, [base.to_u32()])?
+    e.dispatch(count, 1, 1, 32, 1, 1)?
+    e.memory_barrier(.Buffers)?
+}
+
 fn MuseModel.block(m: MuseModel, e: metal.Encoder, i: u64, count: u64) needs { metal.MetalSys } fails { metal.Error } {
     let p = "$MUSE_ROOT.layers.$i"
     m.normalize(e, "$p.input_layernorm.weight", 1, count)?
@@ -380,6 +402,7 @@ fn MuseModel.block(m: MuseModel, e: metal.Encoder, i: u64, count: u64) needs { m
     e.set_buffer(2, m.bank.get("v")?, 0)?
     e.set_buffer(3, kv, 0)?
     e.set_u32s(4, [m.pos.to_u32(), sliding])?
+    e.set_buffer(5, m.bank.get("rope")?, 0)?
     e.dispatch(34, count, 1, 32, 1, 1)?
     e.memory_barrier(.Buffers)?
     e.set_pipeline(m.attn)?
@@ -435,6 +458,7 @@ fn MuseModel.chunk(mut m: MuseModel, ids: [u32], want: bool) -> Vec<f32> needs {
     defer cb.close()
     let e = cb.compute_encoder()?
     defer e.close()
+    m.rope_table(e, m.pos, count)?
     m.normalize(e, MUSE_EMBED_ROWS, 0, count)?
     for i in 0..52u64 { m.block(e, i, count)? }
     if m.active_width > 0 && m.assist is .Some(a) {
@@ -536,6 +560,7 @@ fn MuseModel.prefill_vision(
         let e = cb.compute_encoder()?
         let inj_tmp: Option<(metal.Buffer, metal.Buffer)> = .None
         let enc_err: Option<str> = try {
+            m.rope_table(e, m.pos, count)?
             m.normalize(e, MUSE_EMBED_ROWS, 0, count)?
             inj_tmp = mv_inject_chunk(m.bank.dev, e, inject_pipe, img_buf, m.bank.get("state")?, vis_pos, at, count)?
             for i in 0..52u64 { m.block(e, i, count)? }

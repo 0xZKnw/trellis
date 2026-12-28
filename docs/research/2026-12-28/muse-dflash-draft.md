@@ -366,6 +366,11 @@ quantification ni de loi de tirage.
 - Décision : conserver MDF-3a/b/c (bit-à-bit validés, gain net à largeur 15
   lié à `qmm16c`, largeur 7 à confirmer sur secteur) ; refaire les paires AC
   au calme avant de conclure sur le débit. Intégration locale uniquement.
+- Preuve mise à jour après le premier passage CI : `tools/proofs/verify_mul1.sh`
+  vérifie désormais les nouvelles expressions `coal_weights`/`mul1_lookup_pair`
+  (24 appels × 114 obligations, 5/5 couvertures) ; la suite bornée complète
+  passe localement avec CBMC 6.11.0 : **37 harnais, 7 932 propriétés,
+  595 objectifs couverts** (`mdf6-ci-proofs-bounded.txt`).
 
 **MDF-3b — Port des décodeurs Mul1 regroupés dans `MoeProjectionBatch` et `coal_weights`.**
 

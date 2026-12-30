@@ -22,8 +22,19 @@ for name in ["r", "c", "t0", "words", "stride", "l_old"]:
     assert expr(v, name) == expr(m, name)
 assert "t += 8, w += stride, xp += 64" in v and "t += 8, w += stride, xp += 64" in m
 assert m.count("all_rows || b0 + b < m.batch") == 3
-assert "out.hi = weights(w, end + 2 * Rate, Rate, 2)" in body("coal_weights")
-assert "w, end, Rate, 2" in body("coal_weights")
+coal = body("coal_weights")
+assert "const uint odd = (Rate + 1u) / 2u;" in coal
+assert "uint lo = window(w, Rate, end);" in coal
+assert "uint hi = Rate <= 10u ? lo >> Rate : window(w, Rate, end - Rate);" in coal
+assert "half2 a = mul1_lookup_pair(ushort(hi >> odd), ushort(hi));" in coal
+assert "half2 b = mul1_lookup_pair(ushort(lo >> odd), ushort(lo));" in coal
+assert "lo = window(w, Rate, end + 2u * Rate);" in coal
+assert "hi = Rate <= 10u ? lo >> Rate : window(w, Rate, end + Rate);" in coal
+assert "out.lo = float4(fa.x, fa.y, fb.x, fb.y);" in coal
+assert "out.hi = float4(fa.x, fa.y, fb.x, fb.y);" in coal
+assert "return 0x6400u + (sums & 65535u) + (sums >> 16);" in body("mul1_half_bits")
+assert "half2 h = as_type<half2>(h0 | (h1 << 16u));" in body("mul1_lookup_pair")
+assert "return fma(h, as_type<half2>(0x1eee1eeeu), as_type<half2>(0xc931c931u));" in body("mul1_lookup_pair")
 for rate in range(5, 9):
     full = f"qmm_coal_fast<R, {rate}, true, true>"
     partial = f"qmm_coal_fast<R, {rate}, false, true>"

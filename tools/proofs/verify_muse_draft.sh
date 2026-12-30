@@ -37,6 +37,37 @@ draft = (base / "muse_draft.blood").read_text()
 assert "count > MUSE_BATCH" in draft
 assert 'md_alloc(dev, mut w, "logits", MD_BLOCK * MD_LOGIT_STRIDE * 4)' in draft
 assert 'x, d.w.get(y)?, d.w.get("logits")?, d.w.get("tmp_out")?, count)?' in draft
+# The draft caches the target mask embedding row per embedding tensor.
+assert 'd.mask_ready && d.mask_shard == embed.shard && d.mask_off == embed.file_off && d.mask_len == embed.byte_len' in draft
+assert 'table.write(row_bytes, bytes.view_of())?' in draft
+# RoPE is precomputed once per chunk and read from the float4 table.
+assert 'MdPipes { embed, norm, dense, conv, swiglu, qk, rope, attention, top, edges, pick }' in draft
+assert 'md_alloc(dev, mut w, "rope", MUSE_BATCH * 32 * 16)' in draft
+assert 'e.set_buffer(7, d.w.get("rope")?, 0)?' in draft
+assert 'd.rope_table(enc, start, count)?' in draft
+assert 'd.rope_table(e, start, MD_BLOCK)?' in draft
+assert 'float2 ang=float(base+row)*precise::pow(float2(500000.f),-float2(lane,lane+32u)/64.f);' in s
+assert 'float2 cs=precise::cos(ang),sn=precise::sin(ang);' in s
+assert 'float4 cs=rope[row*32u+lane];' in s
+assert 'device const float4 *rope [[buffer(7)]]' in s
+qk_body = s.split("kernel void md_qk", 1)[1].split("\n}", 1)[0]
+assert "precise::pow" not in qk_body and "precise::cos" not in qk_body and "precise::sin" not in qk_body
+# md_edges computes one predecessor context per candidate pair, without a
+# second context task for the upper eight edges.
+assert 'for(uint p=sg;p<(pos?16u:1u);p+=8u)' in s
+assert 'uint p=task/2u, c0=(task%2u)*8u;' not in s
+# No out buffer remains; projections write norm, both convolutions read norm,
+# and append normalizes norm in place after every input element was reduced.
+assert '"out"' not in draft
+assert 'md_alloc(dev, mut w, "out"' not in draft
+assert 'd.project(enc, d.w, "fc", taps, "norm", count)?' in draft
+assert 'd.norm(enc, "hidden_norm.weight", "norm", 0, count)?' in draft
+assert 'd.project(e, d.w, "$p.self_attn.o_proj", d.w.get("attended")?, "norm", MD_BLOCK)?' in draft
+assert 'd.project(e, d.w, "$p.mlp.down_proj", d.w.get("gate")?, "norm", MD_BLOCK)?' in draft
+assert 'e.set_buffer(0, d.w.get("norm")?, 0)?' in draft
+norm_body = s.split("kernel void md_norm", 1)[1].split("\n}", 1)[0]
+assert norm_body.index("sum+=x[i]*x[i];") < norm_body.index("threadgroup_barrier")
+assert norm_body.index("threadgroup_barrier") < norm_body.index("y[i]=md_half(x[i]*r*md_bf(weight[i]));")
 constants = (base / "muse_draft_weights.blood").read_text()
 def value(name):
     return int(constants.split("const " + name + ": u64 = ", 1)[1].splitlines()[0])

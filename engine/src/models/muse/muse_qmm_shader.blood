@@ -205,7 +205,9 @@ inline void muse_small(device half *xhat, device const uint *trellis, device hal
 }
 
 // Two K16 tiles of the same split are adjacent in xhat after the input
-// rotation. Reuse the group's 512 partial sums as its 1024 FP16 weights.
+// rotation. Decode both tiles directly into the right-input cooperative
+// tensor (BM=16, BN=32, BK=32); the accumulator, op.run order and reduction
+// remain fixed. A different cooperative layout uses the public coordinates.
 inline void muse_split(device half *xhat, device const uint *trellis, device half *yhat,
                        uint4 shape, uint column, uint lane, uint sg, threadgroup float *partials) {
     constexpr uint BM = 16u, BN = 32u, SK = 8u;
@@ -213,7 +215,8 @@ inline void muse_split(device half *xhat, device const uint *trellis, device hal
         tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
     using Op = tensor_ops::matmul2d<desc, execution_simdgroup>;
     Op op;
-    using Right = tensor<threadgroup half, dextents<int, 2>, tensor_inline>;
+    auto right = op.template get_right_input_cooperative_tensor<half, half, float>();
+    using Right = typename Op::template cooperative_tensor_right_input_t<half, half, float>;
     using Left = tensor<device half, dextents<int, 2>, tensor_inline>;
     auto acc = op.template get_destination_cooperative_tensor<Left, Right, float>();
     for (ushort j = 0; j < acc.get_capacity(); ++j)
@@ -221,45 +224,61 @@ inline void muse_split(device half *xhat, device const uint *trellis, device hal
 
     uint K = shape.x, N = shape.y, rate = shape.z;
     uint stride = (N / 16u) * (4u * rate);
-    threadgroup half *buf = reinterpret_cast<threadgroup half*>(partials + sg * BM * BN);
-    // Rows j and j+1 (even j) share the same two packed words for every
-    // supported rate; only their bit offsets differ by (rate+1)/2.
-    uint3 words[4];
-    uint shifts[8];
-    uint odd = (rate + 1u) / 2u;
+    uint packed_words = 4u * rate;
+    uint col_base = 4u * (lane & 1u) + 8u * ((lane >> 3u) & 1u);
+    uint row_base = ((lane >> 1u) & 3u) + 4u * ((lane >> 4u) & 1u);
+    bool layout = right.get_capacity() == 32u;
     #pragma unroll
-    for (uint k = 0u; k < 4u; ++k) {
-        uint j = 2u * k;
-        uint3 a = muse_address(j + 8u, lane, rate);
-        words[k] = a;
-        shifts[j] = a.z;
-        shifts[j + 1u] = a.z - odd;
-    }
-    for (uint tile = sg; tile < K / 16u; tile += 2u * SK) {
-        #pragma unroll
-        for (uint u = 0u; u < 2u; ++u) {
-            uint src = tile + u * SK;
-            device const uint *w = trellis + ulong(src) * stride + column * 8u * rate;
-            #pragma unroll
-            for (uint k = 0u; k < 4u; ++k) {
-                uint j = 2u * k;
-                uint3 a = words[k];
-                ulong pair = (ulong(w[a.x]) << 32u) | ulong(w[a.y]);
-                half2 v0 = muse_mul1_pair(uint(pair >> shifts[j]), rate);
-                half2 v1 = muse_mul1_pair(uint(pair >> shifts[j + 1u]), rate);
-                uint slot = u * 512u + j * BN + lane;
-                buf[slot] = v0.x;
-                buf[slot + 256u] = v0.y;
-                buf[slot + BN] = v1.x;
-                buf[slot + BN + 256u] = v1.y;
-            }
+    for (ushort j = 0; j < 32u; ++j) {
+        if (!right.is_valid_element(j)) layout = false;
+        else {
+            auto xy = right.get_multidimensional_index(j);
+            layout = layout
+                  && uint(xy[0]) == col_base + (j & 3u) + 16u * ((j >> 3u) & 1u)
+                  && uint(xy[1]) == row_base + 8u * ((j >> 2u) & 1u) + 16u * ((j >> 4u) & 1u);
         }
-        simdgroup_barrier(mem_flags::mem_threadgroup);
-        uint start = (tile + sg) * 16u;
-        auto left = tensor(xhat + start, dextents<int, 2>{32, 16}, array<int, 2>{1, int(K)});
-        auto right = tensor(buf, dextents<int, 2>{int(BN), 32}, array<int, 2>{1, int(BN)});
-        op.run(left, right, acc);
-        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    bool fast = simd_all(layout);
+    uint4 windows[4];
+    #pragma unroll
+    for (uint c = 0u; c < 4u; ++c) windows[c] = muse_window(lane, c, rate);
+    if (fast) {
+        for (uint tile = sg; tile < K / 16u; tile += 2u * SK) {
+            #pragma unroll
+            for (uint u = 0u; u < 2u; ++u) {
+                uint src = tile + u * SK;
+                device const uint *w = trellis + ulong(src) * stride + column * 8u * rate;
+                #pragma unroll
+                for (uint c = 0u; c < 4u; ++c) {
+                    uint4 a = windows[c];
+                    #pragma unroll
+                    for (uint half_tile = 0u; half_tile < 2u; ++half_tile) {
+                        uint offset = half_tile * packed_words;
+                        ulong pair = (ulong(w[offset + a.x]) << 32u) | ulong(w[offset + a.y]);
+                        half2 values = muse_mul1_pair(uint(pair >> a.w), rate);
+                        right[ushort(u * 16u + half_tile * 8u + c)] = values.x;
+                        right[ushort(u * 16u + half_tile * 8u + c + 4u)] = values.y;
+                    }
+                }
+            }
+            uint start = (tile + sg) * 16u;
+            auto left = tensor(xhat + start, dextents<int, 2>{32, 16}, array<int, 2>{1, int(K)});
+            op.run(left, right, acc);
+        }
+    } else {
+        for (uint tile = sg; tile < K / 16u; tile += 2u * SK) {
+            for (ushort j = 0; j < right.get_capacity(); ++j) {
+                if (!right.is_valid_element(j)) continue;
+                auto xy = right.get_multidimensional_index(j);
+                uint row = uint(xy[1]), col = uint(xy[0]);
+                uint src = tile + (row >> 4u) * SK;
+                device const uint *w = trellis + ulong(src) * stride + column * 8u * rate;
+                right[j] = muse_at(w, muse_address(row & 15u, col, rate));
+            }
+            uint start = (tile + sg) * 16u;
+            auto left = tensor(xhat + start, dextents<int, 2>{32, 16}, array<int, 2>{1, int(K)});
+            op.run(left, right, acc);
+        }
     }
     for (ushort j = 0; j < acc.get_capacity(); ++j) {
         if (!acc.is_valid_element(j)) continue;

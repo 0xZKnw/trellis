@@ -23,9 +23,15 @@ def expr(name, block):
 
 
 split = body("muse_split")
-assert "threadgroup float partials[8u * 16u * 32u]" in src
-assert "muse_split(xhat, trellis, yhat, shape, pos.x, lane, sg, partials)" in src
-assert "constexpr uint BM = 16u, BN = 32u, SK = 8u;" in split
+assert src.count("threadgroup float partials[8u * 16u * 32u]") == 2
+assert "template<uint BM>\ninline void muse_split(" in src
+assert "muse_split<16u>(xhat, trellis, yhat, shape, pos.x, lane, sg, partials)" in src
+assert "muse_split<8u>(xhat, trellis, yhat, shape, pos.x, lane, sg, partials)" in src
+assert "muse_small<1u, 8u>(xhat, trellis, yhat, shape, pos.x, lane, sg, dummy)" in src
+assert "muse_small<8u, 8u>(xhat, trellis, yhat, shape, pos.x, lane, sg, partials)" in src
+assert "constexpr uint BN = 32u, SK = 8u;" in split
+assert "matmul2d_descriptor(BM, BN, 32, false, false, false," in split
+assert "dextents<int, 2>{32, int(BM)}" in split
 assert "auto right = op.template get_right_input_cooperative_tensor<half, half, float>();" in split
 assert "using Right = typename Op::template cooperative_tensor_right_input_t<half, half, float>;" in split
 assert "auto acc = op.template get_destination_cooperative_tensor<Left, Right, float>();" in split
@@ -54,16 +60,21 @@ assert "uint src = tile + (row >> 4u) * SK;" in split
 assert "right[j] = muse_at(w, muse_address(row & 15u, col, rate));" in split
 assert split.count("op.run(left, right, acc);") == 2
 assert "uint start = (tile + sg) * 16u;" in split
-assert "auto left = tensor(xhat + start, dextents<int, 2>{32, 16}, array<int, 2>{1, int(K)});" in split
-assert split.rindex("op.run(") < split.index("partials[sg * BM * BN + r * BN + c]")
-assert split.index("partials[sg * BM * BN + r * BN + c]") < split.index("threadgroup_barrier(")
-assert "for (uint split = 0u; split < SK; ++split) sum += partials[split * BM * BN + idx]" in split
+assert split.rindex("op.run(") < split.index("partials[sg * 512u + r * BN + c]")
+assert split.index("partials[sg * 512u + r * BN + c]") < split.index("threadgroup_barrier(")
+assert "for (uint split = 0u; split < SK; ++split) sum += partials[split * 512u + idx]" in split
 split_src = re.findall(r"\bsrc = ([^;]+);", split)[0]
 split_start = re.findall(r"\bstart = ([^;]+);", split)[0]
 rotate = body("muse_qmm_in")
-assert "shape.z == 1u && shape.x % 256u == 0u" in rotate
-assert "if (shape.x % 256u == 0u)" in body("muse_qmm_split8") or "if (shape.x % 256u == 0u)" in src
-assert "count.to_u32(), plan.product.to_u32(), 0u32" in Path("engine/src/models/muse/muse_qmm.blood").read_text()
+assert "(shape.z == 1u || shape.z == 9u) && shape.x % 256u == 0u" in rotate
+for kernel in ("muse_qmm_split8", "muse_qmm_split8_m8"):
+    assert "if (shape.x % 256u == 0u)" in body(kernel)
+qmm = Path("engine/src/models/muse/muse_qmm.blood").read_text()
+assert "count.to_u32(), plan.product.to_u32(), 0u32" in qmm
+assert "padded: 8u64, bm: 8u64" in qmm
+assert "product: if split { 9u64 } else { 8u64 }" in qmm
+assert "Vec.with_capacity<metal.Pipeline>(10u64)" in qmm
+assert '("muse_qmm_small8", 32u64), ("muse_qmm_split8_m8", 256u64)' in qmm
 assert "uint at = start + 32u * i;" in rotate
 assert "xhat[at] = v[i]" in rotate and "xhat + start" in split
 rotate_expr = rotate.split("at = (at",1)[1].split(";",1)[0]
@@ -77,6 +88,8 @@ assert "windows[c] = muse_window(lane, c, rate)" in small
 assert "for (uint tile = sg; tile < K / 16u; tile += SK)" in small
 assert "partials[sg * BM * BN + r * BN + c] = acc[j]" in small
 assert "for (uint split = 0u; split < SK; ++split) sum += partials[split * BM * BN + idx]" in small
+assert "dextents<int, 2>{16, int(BM)}" in small
+assert "matmul2d_descriptor(BM, 32, 16, false, false, false," in small
 assert "PER_THREAD = 256u / THREADS" in wide
 assert "muse_address(e / BN + 8u, e % BN, rate)" in wide
 assert "half2 values = muse_mul1_pair(uint(pair >> a.z), rate)" in wide
@@ -191,6 +204,20 @@ int main(void) {{
     assert(fa.x==fofs+(fa.y-fofs+packed_words-1u)%packed_words);
     assert(fa.z<=48u && fa.z+rate<=48u);
     assert((((uint)(bits >> fa.z) >> rate) & 65535u) == ((bits >> (fa.z+rate)) & 65535u));
+    // Partials use a fixed 512-float slot per split for both BM=16 and BM=8.
+    assert((sg*512u+idx)/512u==sg && (sg*512u+idx)%512u==idx);
+    uint BM8=8u, r8=nondet_uint(), c8=nondet_uint(), s8=nondet_uint(), idx8=nondet_uint();
+    __CPROVER_assume(r8<BM8 && c8<32u && s8<8u && idx8<BM8*32u);
+    uint p8=sg*512u+r8*32u+c8;
+    assert(p8/512u==sg && p8%512u<BM8*32u && p8%512u==r8*32u+c8 && p8<4096u);
+    assert(s8*512u+idx8<4096u && (s8*512u+idx8)/512u==s8);
+    assert(s8*512u+idx8 < 8u*512u && idx8/32u<8u && idx8%32u<32u);
+    uint BMv=nondet_uint();
+    __CPROVER_assume(BMv==8u || BMv==16u);
+    uint ridx=sg*32u+lane;
+    assert(ridx<BMv*32u && ridx/32u<BMv && ridx%32u==lane);
+    if (BMv==8u) assert(ridx+256u>=BMv*32u);
+    if (BMv==16u) assert(ridx+256u<BMv*32u && ridx+512u>=BMv*32u);
     uint GROUP=nondet_uint(), j=nondet_uint();
     __CPROVER_assume(GROUP==1u || GROUP==2u || GROUP==4u || GROUP==8u);
     __CPROVER_assume(sg<GROUP && j<256u/(32u*GROUP));
@@ -233,6 +260,8 @@ int main(void) {{
     __CPROVER_cover(GROUP==1u && STEPS==2u && dst+e+256u==1024u*STEPS-1u);
     __CPROVER_cover(GROUP==2u && BM==32u && STEPS==4u && dst+e+256u==1024u*STEPS-1u);
     __CPROVER_cover(e+256u==511u && GROUP==1u && j==7u);
+    __CPROVER_cover(p8==3839u && sg==7u && r8==7u && c8==31u);
+    __CPROVER_cover(s8==7u && idx8==255u);
 #endif
 }}
 """

@@ -5,26 +5,30 @@ test "Muse QMM: TensorOps plans cover every row and preserve all eight shape gat
         (6656u64, 4096u64), (6656u64, 256u64), (4096u64, 6656u64), (6656u64, 19968u64),
         (19968u64, 6656u64), (6656u64, 202112u64), (6656u64, 1024u64), (33280u64, 6656u64),
     ]
+    let widths: [u64; 10] = [16, 16, 32, 32, 32, 32, 64, 64, 8, 8]
+    let groups: [u64; 10] = [1, 8, 1, 2, 4, 8, 2, 4, 1, 8]
     for (rows, cols) in shapes {
         let m = exl3.Matrix.new(rows, cols, 6u64, .Mul1)?
         assert muse_qmm_split_shape(m)
         assert muse_qmm_padded_rows(m, 0) == 0 && muse_qmm_padded_rows(m, 257) == 0
         for n in 1u64..257u64 {
             let p = muse_qmm_plan(m, n, true)
-            let bm: u64 = if n <= 16 { 16 } else if n >= 128 && n % 64 == 0 && cols < 65536 { 64 } else { 32 }
+            let bm: u64 = if n <= 8 { 8 } else if n <= 16 { 16 } else if n >= 128 && n % 64 == 0 && cols < 65536 { 64 } else { 32 }
             assert p.bm == bm && p.padded >= n && p.padded - n < bm
             assert p.padded % bm == 0 && p.padded == muse_qmm_padded_rows(m, n)
-            assert p.product < 8u64
+            assert p.product < 10u64
+            assert widths[p.product] == p.bm && groups[p.product] == p.groups
             let blocks = p.padded / p.bm
-            if n <= 16 {
-                assert p.product == 1 && p.groups == 8
+            if n <= 8 {
+                assert p.product == 9 && p.groups == 8 && p.padded == 8
                 let ordered = muse_qmm_plan(m, n, false)
-                assert ordered.product == 0 && ordered.groups == 1 && ordered.padded == 16
+                assert ordered.product == 8 && ordered.groups == 1 && ordered.padded == 8 && ordered.bm == 8
+            } else if n <= 16 {
+                assert p.product == 1 && p.groups == 8 && p.padded == 16
+                let ordered = muse_qmm_plan(m, n, false)
+                assert ordered.product == 0 && ordered.groups == 1 && ordered.padded == 16 && ordered.bm == 16
             } else {
                 assert p.groups >= blocks && p.groups <= 8 && p.groups / 2 < blocks
-                let widths: [u64; 8] = [16, 16, 32, 32, 32, 32, 64, 64]
-                let groups: [u64; 8] = [1, 8, 1, 2, 4, 8, 2, 4]
-                assert widths[p.product] == p.bm && groups[p.product] == p.groups
             }
         }
     }
@@ -43,7 +47,8 @@ test "Muse QMM: all rates, padded head and draft scratch, one-byte truncations a
     for rate in [2u64, 3u64, 4u64, 5u64, 6u64, 7u64, 8u64, 10u64, 12u64] {
         for (k, n) in [(33280u64, 6656u64), (6656u64, 202112u64)] {
             let m = exl3.Matrix.new(k, n, rate, .Mul1)?
-            for (count, padded) in [(1u64, 16u64), (16u64, 16u64), (17u64, 32u64), (63u64, 64u64), (256u64, 256u64)] {
+            for (count, padded) in [(1u64, 8u64), (8u64, 8u64), (9u64, 16u64), (16u64, 16u64),
+                (17u64, 32u64), (63u64, 64u64), (256u64, 256u64)] {
                 let sizes: [u64; 7] = [k * n * rate / 16, k * 2, n * 2, count * k * 4, count * n * 4, padded * k * 2, padded * n * 2]
                 assert muse_qmm_fits(m, count, sizes)
                 for i in 0u64..7u64 {
@@ -166,9 +171,10 @@ priv fn mq_oracle_dispatch(k: exl3.Kernels, refs: Vec<metal.Pipeline>, enc: meta
     enc.dispatch((count * (m.cols / 128) + 3) / 4, 1, 1, 128, 1, 1)?
 }
 
-priv fn mq_check_half(buf: metal.Buffer, mut expected: Vec<u16>, reference: bool, label: str)
+priv fn mq_check_half(buf: metal.Buffer, mut expected: Vec<u16>, reference: bool, valid: u64, label: str)
     needs { metal.MetalSys } fails { metal.Error } {
     let size = expected.len()
+    assert valid <= size
     let found = Vec.filled<u16>(size + 128u64, 0u16)
     let slice = found.slice_mut(0, found.len())
     buf.read_u16(0, mut slice)?
@@ -178,8 +184,12 @@ priv fn mq_check_half(buf: metal.Buffer, mut expected: Vec<u16>, reference: bool
         } else if reference {
             assert (found[i] & 0x7c00u16) != 0x7c00u16
             expected[i] = found[i]
-        } else if found[i] != expected[i] {
-            fail metal.Error { message: "Muse QMM $label [$i]: expected ${expected[i]}, found ${found[i]}" }
+        } else if i < valid {
+            if found[i] != expected[i] {
+                fail metal.Error { message: "Muse QMM $label [$i]: expected ${expected[i]}, found ${found[i]}" }
+            }
+        } else {
+            assert found[i] == 0x7e35u16
         }
     }
 }
@@ -189,8 +199,14 @@ priv fn mq_case(dev: metal.Device, queue: metal.Queue, q: MuseQmm, k: exl3.Kerne
     needs { metal.MetalSys } fails { metal.Error } {
     let m = exl3.Matrix.new(rows, cols, rate, .Mul1)?
     let padded = muse_qmm_padded_rows(m, count)
-    let na = rows * padded
-    let nb = cols * padded
+    // The independent reference always uses BM=16 for count<=16 and the
+    // same 16-row workspace size as before the M=8 plan.
+    let ref_pad = if count <= 16u64 { 16u64 } else { padded }
+    assert count <= 16u64 || ref_pad == padded
+    let na = rows * ref_pad
+    let nb = cols * ref_pad
+    let va = rows * padded
+    let vb = cols * padded
     let ny = cols * count
     let w = dev.new_buffer(m.packed_bytes())?; defer w.close()
     let su = dev.new_buffer(rows * 2)?; defer su.close()
@@ -247,7 +263,7 @@ priv fn mq_case(dev: metal.Device, queue: metal.Queue, q: MuseQmm, k: exl3.Kerne
                 q.project_batch_ordered(enc, m, w, su, sv, x, y, a, b, count, true)?
             }
             enc.end()?; cb.commit()?; cb.wait()?
-            if !shared { mq_check_half(a, mut expected_a, reference, "input $label")? }
+            if !shared { mq_check_half(a, mut expected_a, reference, va, "input $label")? }
             if reference && split && rows % 256 == 0 {
                 // In each 256-value block the two halves contribute
                 // alternating sets of 16 lanes to the packed input.
@@ -262,7 +278,7 @@ priv fn mq_case(dev: metal.Device, queue: metal.Queue, q: MuseQmm, k: exl3.Kerne
                     }
                 }
             }
-            mq_check_half(b, mut expected_b, reference, "product $label")?
+            mq_check_half(b, mut expected_b, reference, vb, "product $label")?
             let result = Vec.filled<f32>(ny + 128u64, 0.0f32)
             let dst = result.slice_mut(0, result.len())
             y.read_f32(0, mut dst)?
@@ -386,5 +402,167 @@ test "Muse QMM: both packed lanes match all 65536 scalar Mul1 states at every ra
             assert (data[at] & 0x7c00u16) != 0x7c00u16
             assert data[at] == data[at + 1] && data[at] == data[at + 2]
         }
+    }
+}
+
+// The old BM=16 plan for count<=16, kept explicitly as the bitwise oracle.
+priv fn mq_project_old16(q: MuseQmm, enc: metal.Encoder, m: exl3.Matrix,
+    packed: metal.Buffer, suh: metal.Buffer, svh: metal.Buffer, x: metal.Buffer, y: metal.Buffer,
+    tmp_in: metal.Buffer, tmp_out: metal.Buffer, count: u64, split: bool)
+    needs { metal.MetalSys } fails { metal.Error } {
+    let product: u64 = if split { 1u64 } else { 0u64 }
+    let groups: u64 = if split { 8u64 } else { 1u64 }
+    enc.set_pipeline(q.input)?
+    enc.set_buffer(0, x, 0)?; enc.set_buffer(1, suh, 0)?; enc.set_buffer(2, tmp_in, 0)?
+    enc.set_u32s(3, [m.rows.to_u32(), count.to_u32(), product.to_u32(), 0u32])?
+    enc.dispatch(m.rows / 128u64, 16u64, 1, 32, 1, 1)?
+    enc.memory_barrier(.Buffers)?
+    enc.set_pipeline(q.products[product])?
+    enc.set_buffer(0, tmp_in, 0)?; enc.set_buffer(1, packed, 0)?; enc.set_buffer(2, tmp_out, 0)?
+    enc.set_u32s(3, [m.rows.to_u32(), m.cols.to_u32(), m.rate2.to_u32(), 16u32])?
+    enc.dispatch(m.cols / 32u64, 1, 1, groups * 32u64, 1, 1)?
+    enc.memory_barrier(.Buffers)?
+    enc.set_pipeline(q.output)?
+    enc.set_buffer(0, tmp_out, 0)?; enc.set_buffer(1, svh, 0)?; enc.set_buffer(2, y, 0)?
+    let down = q.draft && m.rows == 19968u64 && m.cols == 6656u64
+    enc.set_u32s(3, [m.cols.to_u32(), if down { 1u32 } else { 0u32 }])?
+    enc.dispatch(m.cols / 128u64, count, 1, 32, 1, 1)?
+}
+
+// Compare the forced BM=16 plan and the new M=8 plan on rows 0..count-1.
+// Rows 8..15 of the 16-row scratch buffers hold a NaN poison sentinel in the
+// M8 run; the M8 input and product dispatches must leave them untouched.
+priv fn mq_m8_case(dev: metal.Device, queue: metal.Queue, q: MuseQmm, m: exl3.Matrix,
+    w: metal.Buffer, su: metal.Buffer, sv: metal.Buffer, count: u64, split: bool, mut seed: u32)
+    needs { metal.MetalSys } fails { metal.Error } {
+    let rows = m.rows
+    let cols = m.cols
+    assert count >= 1u64 && count <= 8u64 && muse_qmm_padded_rows(m, count) == 8u64
+    let na = rows * 16u64
+    let nb = cols * 16u64
+    let ny = cols * count
+    let x = dev.new_buffer(rows * count * 4u64)?; defer x.close()
+    let old_a = dev.new_buffer((na + 128u64) * 2u64)?; defer old_a.close()
+    let old_b = dev.new_buffer((nb + 128u64) * 2u64)?; defer old_b.close()
+    let new_a = dev.new_buffer((na + 128u64) * 2u64)?; defer new_a.close()
+    let new_b = dev.new_buffer((nb + 128u64) * 2u64)?; defer new_b.close()
+    let old_y = dev.new_buffer((ny + 128u64) * 4u64)?; defer old_y.close()
+    let new_y = dev.new_buffer((ny + 128u64) * 4u64)?; defer new_y.close()
+    let input = Vec.with_capacity<f32>(rows * count)
+    for _ in 0u64..rows * count { input.push(mq_rand(mut seed).to_f32() / 131072.0f32 - 0.25f32) }
+    x.write_f32(0, input.view_of())?
+    let poison_a = Vec.filled<u16>(na + 128u64, 0x7e35u16)
+    let poison_b = Vec.filled<u16>(nb + 128u64, 0x7e35u16)
+    old_a.write_u16(0, poison_a.view_of())?
+    new_a.write_u16(0, poison_a.view_of())?
+    old_b.write_u16(0, poison_b.view_of())?
+    new_b.write_u16(0, poison_b.view_of())?
+    let init_y = Vec.filled<f32>(ny + 128u64, -99999.0f32)
+    old_y.write_f32(0, init_y.view_of())?
+    new_y.write_f32(0, init_y.view_of())?
+
+    let cb_old = queue.new_command_buffer()?; defer cb_old.close()
+    let enc_old = cb_old.compute_encoder()?; defer enc_old.close()
+    mq_project_old16(q, enc_old, m, w, su, sv, x, old_y, old_a, old_b, count, split)?
+    enc_old.end()?; cb_old.commit()?; cb_old.wait()?
+
+    let cb_new = queue.new_command_buffer()?; defer cb_new.close()
+    let enc_new = cb_new.compute_encoder()?; defer enc_new.close()
+    if split && muse_qmm_split_shape(m) {
+        q.project_batch(enc_new, m, w, su, sv, x, new_y, new_a, new_b, count)?
+    } else if split {
+        q.project_impl(enc_new, m, w, su, sv, x, new_y, new_a, new_b, count, true)?
+    } else {
+        q.project_batch_ordered(enc_new, m, w, su, sv, x, new_y, new_a, new_b, count, true)?
+    }
+    enc_new.end()?; cb_new.commit()?; cb_new.wait()?
+
+    let old_a_data = Vec.filled<u16>(na + 128u64, 0u16)
+    let new_a_data = Vec.filled<u16>(na + 128u64, 0u16)
+    let old_b_data = Vec.filled<u16>(nb + 128u64, 0u16)
+    let new_b_data = Vec.filled<u16>(nb + 128u64, 0u16)
+    let old_y_data = Vec.filled<f32>(ny + 128u64, 0.0f32)
+    let new_y_data = Vec.filled<f32>(ny + 128u64, 0.0f32)
+    let oa = old_a_data.slice_mut(0, old_a_data.len()); old_a.read_u16(0, mut oa)?
+    let na_s = new_a_data.slice_mut(0, new_a_data.len()); new_a.read_u16(0, mut na_s)?
+    let ob = old_b_data.slice_mut(0, old_b_data.len()); old_b.read_u16(0, mut ob)?
+    let nb_s = new_b_data.slice_mut(0, new_b_data.len()); new_b.read_u16(0, mut nb_s)?
+    let oy = old_y_data.slice_mut(0, old_y_data.len()); old_y.read_f32(0, mut oy)?
+    let ny_s = new_y_data.slice_mut(0, new_y_data.len()); new_y.read_f32(0, mut ny_s)?
+
+    let label = "M=$count K=$rows N=$cols rate=${m.rate2} split=$split"
+    for i in 0u64..rows * 8u64 {
+        if new_a_data[i] != old_a_data[i] {
+            fail metal.Error { message: "Muse QMM M8 input $label [$i]: old ${old_a_data[i]}, new ${new_a_data[i]}" }
+        }
+    }
+    for i in rows * 8u64..na {
+        assert new_a_data[i] == 0x7e35u16 && old_a_data[i] == 0u16
+    }
+    for i in na..na + 128u64 { assert new_a_data[i] == 0x7e35u16 && old_a_data[i] == 0x7e35u16 }
+    for i in 0u64..ny {
+        if new_b_data[i] != old_b_data[i] {
+            fail metal.Error { message: "Muse QMM M8 product $label [$i]: old ${old_b_data[i]}, new ${new_b_data[i]}" }
+        }
+        assert (new_b_data[i] & 0x7c00u16) != 0x7c00u16
+    }
+    for i in cols * 8u64..nb { assert new_b_data[i] == 0x7e35u16 }
+    for i in nb..nb + 128u64 {
+        assert new_b_data[i] == 0x7e35u16 && old_b_data[i] == 0x7e35u16
+    }
+    for i in 0u64..ny {
+        if new_y_data[i].to_bits() != old_y_data[i].to_bits() {
+            fail metal.Error { message: "Muse QMM M8 output $label [$i]: old ${old_y_data[i]}, new ${new_y_data[i]}" }
+        }
+        assert old_y_data[i].is_finite() && old_y_data[i] != -99999.0f32
+        assert new_y_data[i].is_finite() && new_y_data[i] != -99999.0f32
+    }
+    for i in ny..ny + 128u64 {
+        assert old_y_data[i] == -99999.0f32 && new_y_data[i] == -99999.0f32
+    }
+}
+
+priv fn mq_m8_shape(dev: metal.Device, queue: metal.Queue, q: MuseQmm,
+    rows: u64, cols: u64, rate: u64, counts: [u64], mut seed: u32)
+    needs { metal.MetalSys } fails { metal.Error } {
+    let m = exl3.Matrix.new(rows, cols, rate, .Mul1)?
+    let w = dev.new_buffer(m.packed_bytes())?; defer w.close()
+    let su = dev.new_buffer(rows * 2u64)?; defer su.close()
+    let sv = dev.new_buffer(cols * 2u64)?; defer sv.close()
+    let packed = Vec.with_capacity<u16>(m.packed_bytes() / 2u64)
+    for _ in 0u64..m.packed_bytes() / 2u64 { packed.push(mq_rand(mut seed)) }
+    w.write_u16(0, packed.view_of())?
+    let left = Vec.with_capacity<u16>(rows)
+    let right = Vec.with_capacity<u16>(cols)
+    for _ in 0u64..rows { left.push((mq_rand(mut seed) & 0x83ffu16) | 0x3800u16) }
+    for _ in 0u64..cols { right.push((mq_rand(mut seed) & 0x83ffu16) | 0x3000u16) }
+    su.write_u16(0, left.view_of())?
+    sv.write_u16(0, right.view_of())?
+    for count in counts {
+        for split in [false, true] {
+            mq_m8_case(dev, queue, q, m, w, su, sv, count, split, mut seed)?
+        }
+    }
+}
+
+test "Muse QMM: M8 plan matches forced BM16 bitwise with poisoned rows 8..15" {
+    provide { std.sys.Host, metal.MetalSys } {
+        if std.sys.Env.var("TB_MUSE_QMM_METAL") != .Some("1") { return }
+        let dev = metal.Device.system_default()?; defer dev.close()
+        let queue = dev.new_queue()?; defer queue.close()
+        let q = MuseQmm.compile(dev)?; defer q.close()
+        let seed = 0x6d386d38u32
+        for rate in [2u64, 3u64, 4u64, 5u64, 6u64, 7u64, 8u64, 10u64, 12u64] {
+            mq_m8_shape(dev, queue, q, 128, 128, rate,
+                [1u64, 2u64, 3u64, 4u64, 5u64, 6u64, 7u64, 8u64], mut seed)?
+            mq_m8_shape(dev, queue, q, 256, 384, rate,
+                [1u64, 2u64, 3u64, 4u64, 5u64, 6u64, 7u64, 8u64], mut seed)?
+            mq_m8_shape(dev, queue, q, 6656, 256, rate,
+                [1u64, 2u64, 3u64, 4u64, 5u64, 6u64, 7u64, 8u64], mut seed)?
+        }
+        mq_m8_shape(dev, queue, q, 6656, 1024, 5,
+            [1u64, 2u64, 3u64, 4u64, 5u64, 6u64, 7u64, 8u64], mut seed)?
+        mq_m8_shape(dev, queue, q, 6656, 4096, 6, [1u64, 7u64, 8u64], mut seed)?
+        mq_m8_shape(dev, queue, q, 4096, 6656, 6, [1u64, 7u64, 8u64], mut seed)?
     }
 }

@@ -46,6 +46,12 @@ assert 'md_alloc(dev, mut w, "rope", MUSE_BATCH * 32 * 16)' in draft
 assert 'e.set_buffer(7, d.w.get("rope")?, 0)?' in draft
 assert 'd.rope_table(enc, start, count)?' in draft
 assert 'd.rope_table(e, start, MD_BLOCK)?' in draft
+# md_attention groups four query heads per shared KV head. Each head keeps
+# the original online update and final F32-to-F16 rounding.
+assert 'e.dispatch(8, MD_BLOCK, 1, 256, 1, 1)?' in draft
+assert 'e.dispatch(32, MD_BLOCK, 1, 256, 1, 1)?' not in draft
+assert 'threadgroup float4 partial[4*256];' in s
+assert 'y[row+(h0+sg)*32u+lane]=float4(half4(result/sum));' in s
 assert 'float2 ang=float(base+row)*precise::pow(float2(500000.f),-float2(lane,lane+32u)/64.f);' in s
 assert 'float2 cs=precise::cos(ang),sn=precise::sin(ang);' in s
 assert 'float4 cs=rope[row*32u+lane];' in s

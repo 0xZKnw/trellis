@@ -184,7 +184,7 @@ test "Muse DFlash2 Metal window retains the whole noncausal block after wrap" {
             e.set_buffer(1, kv, 0)?
             e.set_buffer(2, out, 0)?
             e.set_u32s(3, [start.to_u32()])?
-            e.dispatch(32, 16, 1, 256, 1, 1)?
+            e.dispatch(8, 16, 1, 256, 1, 1)?
             e.end()?
             cb.commit()?
             cb.wait()?
@@ -195,6 +195,96 @@ test "Muse DFlash2 Metal window retains the whole noncausal block after wrap" {
                 let prefix = if start + row >= 2048 { 2047 - row } else { start }
                 let expected = (16.0f32 / (prefix + 16).to_f32()).to_f16().to_f32()
                 for j in 0..4096u64 { assert result[row * 4096 + j] == expected }
+            }
+        }
+    }
+}
+
+test "Muse DFlash2 Metal grouped draft attention matches per-head kernel bitwise" {
+    provide { std.sys.Host, metal.MetalSys } {
+        if std.sys.Env.var("TB_METAL_RECOVERY") != .Some("1") &&
+            std.sys.Env.var("TB_MUSE_DRAFT_METAL") != .Some("1") { return }
+        let dev = metal.Device.system_default()?
+        defer dev.close()
+        let queue = dev.new_queue()?
+        defer queue.close()
+        let opts = metal.CompileOptions.new()
+        defer opts.close()
+        opts.set_fast_math(false)
+        let lib = dev.new_library_with_options(std.text.concat(MD_MSL, MD_SELECTOR_MSL), opts)?
+        defer lib.close()
+        let attn = q4_ops_pipeline(dev, lib, "md_attention", 256)?
+        defer attn.close()
+        let ref_opts = metal.CompileOptions.new()
+        defer ref_opts.close()
+        ref_opts.set_fast_math(false)
+        let ref_lib = dev.new_library_with_options(MD_ATTENTION_INLINE_MSL, ref_opts)?
+        defer ref_lib.close()
+        let attn_old = q4_ops_pipeline(dev, ref_lib, "md_attention_old", 256)?
+        defer attn_old.close()
+        let rows = MD_BLOCK
+        let q = dev.new_buffer(rows * 4096 * 4)?
+        defer q.close()
+        let kv_len = (MD_WINDOW + MD_BLOCK) * 2 * MD_KV_DIM * 2
+        let kv = dev.new_buffer(kv_len)?
+        defer kv.close()
+        let out_new = dev.new_buffer(rows * 4096 * 4)?
+        defer out_new.close()
+        let out_old = dev.new_buffer(rows * 4096 * 4)?
+        defer out_old.close()
+        let q_src = Vec.filled<f32>(rows * 4096, 0.0f32)
+        for i in 0u64..rows * 4096 {
+            q_src[i] = ((i * 37 + 11) % 199).to_f32() / 64.0f32 - 1.5f32
+        }
+        q.write_f32(0, q_src.view_of())?
+        let kv_src = Vec.filled<u16>((MD_WINDOW + MD_BLOCK) * 2 * MD_KV_DIM, 0u16)
+        for i in 0u64..kv_src.len() {
+            let value = ((i * 29 + 5) % 157).to_f32() / 64.0f32 - 1.25f32
+            kv_src[i] = value.to_f16().to_bits()
+        }
+        kv.write_u16(0, kv_src.view_of())?
+        for start in [0u64, 1u64, 2047u64, 2048u64, 4095u64, MD_POSITIONS - MD_BLOCK] {
+            let cb = queue.new_command_buffer()?
+            defer cb.close()
+            let blit = cb.blit_encoder()?
+            defer blit.close()
+            blit.fill_buffer(out_new, 0, out_new.length(), 0xffu8)?
+            blit.fill_buffer(out_old, 0, out_old.length(), 0xffu8)?
+            blit.end()?
+            let e = cb.compute_encoder()?
+            defer e.close()
+            e.set_pipeline(attn)?
+            e.set_buffer(0, q, 0)?
+            e.set_buffer(1, kv, 0)?
+            e.set_buffer(2, out_new, 0)?
+            e.set_u32s(3, [start.to_u32()])?
+            e.dispatch(8, rows, 1, 256, 1, 1)?
+            e.memory_barrier(.Buffers)?
+            e.set_pipeline(attn_old)?
+            e.set_buffer(0, q, 0)?
+            e.set_buffer(1, kv, 0)?
+            e.set_buffer(2, out_old, 0)?
+            e.set_u32s(3, [start.to_u32()])?
+            e.dispatch(32, rows, 1, 256, 1, 1)?
+            e.end()?
+            cb.commit()?
+            cb.wait()?
+            let actual = Vec.filled<f32>(rows * 4096, 0.0f32)
+            let expected = Vec.filled<f32>(rows * 4096, 0.0f32)
+            {
+                let dst = actual.slice_mut(0, rows * 4096)
+                out_new.read_f32(0, mut dst)?
+            }
+            {
+                let dst = expected.slice_mut(0, rows * 4096)
+                out_old.read_f32(0, mut dst)?
+            }
+            for i in 0u64..rows * 4096 {
+                if !actual[i].is_finite() || actual[i].to_bits() != expected[i].to_bits() {
+                    fail metal.Error {
+                        message: "Muse draft attention oracle start=$start at $i: new=${actual[i].to_bits()} old=${expected[i].to_bits()}"
+                    }
+                }
             }
         }
     }
@@ -304,6 +394,55 @@ kernel void md_qk_inline(device float *q [[buffer(0)]], device const float *k [[
             kv[slot*2048u+at]=half(z[j]);
             kv[slot*2048u+1024u+at]=half(v[at]);
         }
+    }
+}
+"""
+
+priv const MD_ATTENTION_INLINE_MSL: str = """
+#include <metal_stdlib>
+using namespace metal;
+inline uint md_context(uint start,uint row) {
+    return start<2047u-row ? start : 2047u-row;
+}
+inline uint md_visible_slot(uint start,uint context,uint t) {
+    return t<context ? (start-context+t)%2048u : 2048u+(t-context);
+}
+kernel void md_attention_old(device const float4 *q [[buffer(0)]], device const half4 *kv [[buffer(1)]],
+                         device float4 *y [[buffer(2)]], constant uint &start [[buffer(3)]],
+                         uint2 g [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                         uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float maxima[8],sums[8];
+    threadgroup float4 partial[256];
+    uint context=md_context(start,g.y);
+    uint ix=g.y*1024u+g.x*32u+lane;
+    float4 query=q[ix];
+    uint head=(g.x/4u)*32u+lane;
+    float peak=-INFINITY,total=0.f;
+    float4 acc=0.f;
+    for(uint t=sg;t<context+16u;t+=8u) {
+        uint slot=md_visible_slot(start,context,t);
+        uint at=slot*512u+head;
+        float score=simd_sum(dot(query,float4(kv[at])))*(0.08838834764831845f*1.4426950408889634f);
+        float next=max(peak,score);
+        float old=exp2(peak-next), p=exp2(score-next);
+        acc=acc*old+float4(kv[at+256u])*p;
+        total=total*old+p;
+        peak=next;
+    }
+    if(!lane) { maxima[sg]=peak; sums[sg]=total; }
+    partial[tid]=acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if(!sg) {
+        float global_peak=maxima[0];
+        for(uint i=1;i<8;i++) global_peak=max(global_peak,maxima[i]);
+        float sum=0.f;
+        float4 result=0.f;
+        for(uint i=0;i<8;i++) {
+            float rebase=exp2(maxima[i]-global_peak);
+            sum+=sums[i]*rebase;
+            result+=partial[i*32u+lane]*rebase;
+        }
+        y[ix]=float4(half4(result/sum));
     }
 }
 """

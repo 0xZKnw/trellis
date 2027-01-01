@@ -89,60 +89,112 @@ kernel void muse_qk(device float *q [[buffer(0)]], device const float *k [[buffe
     }
 }
 
-// Causal GQA, 16 queries per KV head. FP16 KV with FP32 online softmax over
-// arbitrary prefix lengths (2048-token sliding window, full global capacity).
+// Causal GQA, 16 queries per KV head. A threadgroup handles four query heads
+// of one KV head and row, sharing each K/V load while keeping per-head online
+// softmax and the eight-way reduction order unchanged. FP16 KV with FP32
+// online softmax over arbitrary prefix lengths (2048-token sliding window,
+// full global capacity).
 kernel void muse_attention(device const float4 *q [[buffer(0)]], device const half4 *kv [[buffer(1)]],
                            device const float4 *gate [[buffer(2)]], device float4 *y [[buffer(3)]],
                            constant uint2 &p [[buffer(4)]], uint2 group [[threadgroup_position_in_grid]],
                            uint i [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
                            uint sg [[simdgroup_index_in_threadgroup]]) {
-    threadgroup float part_m[8], part_l[8];
-    threadgroup float4 partial[256];
-    uint h=group.x, row=group.y, pos=p.x+row;
+    threadgroup float part_m[4*8], part_l[4*8];
+    threadgroup float4 partial[4*256];
+    uint h0=group.x*4u, row=group.y, pos=p.x+row;
     q+=row*1024; gate+=row*1024; y+=row*1024;
     uint n=p.y?min(pos+1,2048u):(pos+1), start=pos+1-n;
-    uint head=h/16u*32u;
-    float4 query=q[h*32+lane];
-    float mx=-INFINITY;
-    float sum=0.f;
-    float4 acc=0.f;
+    uint head=(h0/16u)*32u;
+    float4 query0=q[h0*32+lane];
+    float4 query1=q[(h0+1u)*32+lane];
+    float4 query2=q[(h0+2u)*32+lane];
+    float4 query3=q[(h0+3u)*32+lane];
+    float mx0=-INFINITY, mx1=-INFINITY, mx2=-INFINITY, mx3=-INFINITY;
+    float sum0=0.f, sum1=0.f, sum2=0.f, sum3=0.f;
+    float4 acc0=0.f, acc1=0.f, acc2=0.f, acc3=0.f;
     const float inv_sqrt_d_log2 = 0.08838834764831845f * 1.4426950408889634f;
     for(uint t=sg;t<n;t+=8) {
         uint abs_t=start+t;
         uint slot=p.y?(abs_t%MUSE_RING_ROWS):abs_t;
         uint koff=slot*128u+head+lane;
         float4 kk=float4(kv[koff]);
-        float s=simd_sum(dot(query,kk))*inv_sqrt_d_log2;
-        if(s>mx) {
-            float corr=(mx==-INFINITY)?0.f:exp2(mx-s);
-            acc*=corr;
-            sum=sum*corr+1.f;
-            mx=s;
-            acc+=float4(kv[koff+64u]);
+        float4 vv=float4(kv[koff+64u]);
+        float s0=simd_sum(dot(query0,kk))*inv_sqrt_d_log2;
+        if(s0>mx0) {
+            float corr=(mx0==-INFINITY)?0.f:exp2(mx0-s0);
+            acc0*=corr;
+            sum0=sum0*corr+1.f;
+            mx0=s0;
+            acc0+=vv;
         } else {
-            float u=exp2(s-mx);
-            sum+=u;
-            acc+=u*float4(kv[koff+64u]);
+            float u=exp2(s0-mx0);
+            sum0+=u;
+            acc0+=u*vv;
+        }
+        float s1=simd_sum(dot(query1,kk))*inv_sqrt_d_log2;
+        if(s1>mx1) {
+            float corr=(mx1==-INFINITY)?0.f:exp2(mx1-s1);
+            acc1*=corr;
+            sum1=sum1*corr+1.f;
+            mx1=s1;
+            acc1+=vv;
+        } else {
+            float u=exp2(s1-mx1);
+            sum1+=u;
+            acc1+=u*vv;
+        }
+        float s2=simd_sum(dot(query2,kk))*inv_sqrt_d_log2;
+        if(s2>mx2) {
+            float corr=(mx2==-INFINITY)?0.f:exp2(mx2-s2);
+            acc2*=corr;
+            sum2=sum2*corr+1.f;
+            mx2=s2;
+            acc2+=vv;
+        } else {
+            float u=exp2(s2-mx2);
+            sum2+=u;
+            acc2+=u*vv;
+        }
+        float s3=simd_sum(dot(query3,kk))*inv_sqrt_d_log2;
+        if(s3>mx3) {
+            float corr=(mx3==-INFINITY)?0.f:exp2(mx3-s3);
+            acc3*=corr;
+            sum3=sum3*corr+1.f;
+            mx3=s3;
+            acc3+=vv;
+        } else {
+            float u=exp2(s3-mx3);
+            sum3+=u;
+            acc3+=u*vv;
         }
     }
-    if(!lane) { part_m[sg]=mx; part_l[sg]=sum; }
-    partial[i]=acc;
+    if(!lane) {
+        part_m[sg]=mx0; part_l[sg]=sum0;
+        part_m[8u+sg]=mx1; part_l[8u+sg]=sum1;
+        part_m[16u+sg]=mx2; part_l[16u+sg]=sum2;
+        part_m[24u+sg]=mx3; part_l[24u+sg]=sum3;
+    }
+    partial[i]=acc0;
+    partial[256u+i]=acc1;
+    partial[512u+i]=acc2;
+    partial[768u+i]=acc3;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if(sg==0) {
+    if(sg<4u) {
+        uint base=sg*8u, pbase=sg*256u;
         float gm=-INFINITY;
         for(uint j=0;j<8;j++) {
-            if(part_l[j]>0.f) gm=max(gm,part_m[j]);
+            if(part_l[base+j]>0.f) gm=max(gm,part_m[base+j]);
         }
         float gl=0.f;
         float4 gacc=0.f;
         for(uint j=0;j<8;j++) {
-            if(part_l[j]>0.f) {
-                float w=exp2(part_m[j]-gm);
-                gl+=part_l[j]*w;
-                gacc+=partial[j*32+lane]*w;
+            if(part_l[base+j]>0.f) {
+                float w=exp2(part_m[base+j]-gm);
+                gl+=part_l[base+j]*w;
+                gacc+=partial[pbase+j*32+lane]*w;
             }
         }
-        uint o=h*32+lane;
+        uint o=(h0+sg)*32u+lane;
         y[o]=gacc/gl/(1.f+exp(-gate[o]));
     }
 }
@@ -165,6 +217,7 @@ struct MuseModel {
     assist: Option<MuseAssist> = .None,
     active_width: u64 = 0,
     exact_verify: bool = false,
+    pending_append: Option<metal.CommandBuffer> = .None,
     blocks: u64 = 0,
     proposed: u64 = 0,
     accepted: u64 = 0,
@@ -275,6 +328,14 @@ fn MuseModel.load(dev: metal.Device, dir: str, limit: u64) -> MuseModel needs { 
 }
 
 fn MuseModel.close(move m: MuseModel) needs { std.sys.Fs, metal.MetalSys } {
+    // Drain the last deferred draft append before releasing its targets.
+    match move m.pending_append {
+        .Some(cb) => {
+            let _ = try { cb.wait()?; true } catch { metal.Error { .. } => false }
+            cb.close()
+        }
+        .None => {}
+    }
     if move m.assist is .Some(a) { a.close() }
     m.norm.close()
     m.qk.close()
@@ -290,7 +351,8 @@ fn MuseModel.close(move m: MuseModel) needs { std.sys.Fs, metal.MetalSys } {
     m.bank.close()
 }
 
-fn MuseModel.reset(mut m: MuseModel) fails { metal.Error } {
+fn MuseModel.reset(mut m: MuseModel) needs { metal.MetalSys } fails { metal.Error } {
+    m.settle_pending_append()?
     m.pos = 0
     m.history.clear()
     m.owner = ""
@@ -411,7 +473,7 @@ fn MuseModel.block(m: MuseModel, e: metal.Encoder, i: u64, count: u64) needs { m
     e.set_buffer(2, m.bank.get(MUSE_ATTN_GATE)?, 0)?
     e.set_buffer(3, m.bank.get(MUSE_ATTN_ROWS)?, 0)?
     e.set_u32s(4, [m.pos.to_u32(), sliding])?
-    e.dispatch(32, count, 1, 256, 1, 1)?
+    e.dispatch(8, count, 1, 256, 1, 1)?
     e.memory_barrier(.Buffers)?
     m.linear(e, "$p.self_attn.o_proj", MUSE_ATTN_ROWS, MUSE_PROJECTED, count)?
     m.normalize(e, "$p.post_attention_layernorm.weight", 2, count)?
@@ -487,6 +549,8 @@ fn MuseModel.chunk(mut m: MuseModel, ids: [u32], want: bool) -> Vec<f32> needs {
     e.end()?
     cb.commit()?
     cb.wait()?
+    // The chunk's wait also joined any deferred append queued ahead of it.
+    m.settle_pending_append()?
     m.pos += count
     for id in ids { m.history.push(id) }
     if !want || m.output != .Logits { return [] }
@@ -602,6 +666,7 @@ fn MuseModel.prefill_vision(
         cb.wait()?
         cb.close()
         match move inj_tmp { .Some((a, b)) => { a.close(); b.close() }, .None => {} }
+        m.settle_pending_append()?
         m.pos += count
         for id in chunk_ids { m.history.push(id) }
         at += count

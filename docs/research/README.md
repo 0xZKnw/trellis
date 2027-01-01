@@ -7,6 +7,7 @@ mensuels donnent accès aux fiches par jour et par sujet.
 
 | Mois | Quelques sujets |
 | --- | --- |
+| [Janvier 2027](2027-01.md) | Muse DFlash2 round 3 (Metal/EXL3 lossless) |
 | [Décembre](2026-12.md) | Blood sur M5, Muse Glimmer, Mistral 5 Nano, cache FP8, MTP, Qwen4, Mia, Rune |
 | [Novembre](2026-11.md) | Inkling 2 Mini, Agent, Image21, Qwen, Flash, LFM3 |
 | [Octobre](2026-10.md) | Flash SSD, DFlash2, mémoire, quantification, Desktop |

@@ -78,7 +78,7 @@ test "Muse sliding attention reads no future rows when a chunk wraps" {
                 e.set_buffer(2, gate, 0)?
                 e.set_buffer(3, out, 0)?
                 e.set_u32s(4, args)?
-                e.dispatch(32, size, 1, 256, 1, 1)?
+                e.dispatch(8, size, 1, 256, 1, 1)?
                 e.end()?
                 cb.commit()?
                 cb.wait()?
@@ -303,6 +303,192 @@ test "Muse precomputed RoPE table matches inline qk bitwise" {
                     assert kv_o[i] == kv_r[i]
                 }
             }
+        }
+    }
+}
+
+// Former per-head kernel, kept inline as the bitwise oracle for the shared-KV
+// GQA layout. Every query head runs its own reduction in the original order.
+priv const MUSE_ATTN_OLD_MSL: str = """
+#include <metal_stdlib>
+using namespace metal;
+kernel void muse_attention_old(device const float4 *q [[buffer(0)]], device const half4 *kv [[buffer(1)]],
+                           device const float4 *gate [[buffer(2)]], device float4 *y [[buffer(3)]],
+                           constant uint2 &p [[buffer(4)]], uint2 group [[threadgroup_position_in_grid]],
+                           uint i [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                           uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float part_m[8], part_l[8];
+    threadgroup float4 partial[256];
+    uint h=group.x, row=group.y, pos=p.x+row;
+    q+=row*1024; gate+=row*1024; y+=row*1024;
+    uint n=p.y?min(pos+1,2048u):(pos+1), start=pos+1-n;
+    uint head=h/16u*32u;
+    float4 query=q[h*32+lane];
+    float mx=-INFINITY;
+    float sum=0.f;
+    float4 acc=0.f;
+    const float inv_sqrt_d_log2 = 0.08838834764831845f * 1.4426950408889634f;
+    for(uint t=sg;t<n;t+=8) {
+        uint abs_t=start+t;
+        uint slot=p.y?(abs_t%MUSE_RING_ROWS):abs_t;
+        uint koff=slot*128u+head+lane;
+        float4 kk=float4(kv[koff]);
+        float s=simd_sum(dot(query,kk))*inv_sqrt_d_log2;
+        if(s>mx) {
+            float corr=(mx==-INFINITY)?0.f:exp2(mx-s);
+            acc*=corr;
+            sum=sum*corr+1.f;
+            mx=s;
+            acc+=float4(kv[koff+64u]);
+        } else {
+            float u=exp2(s-mx);
+            sum+=u;
+            acc+=u*float4(kv[koff+64u]);
+        }
+    }
+    if(!lane) { part_m[sg]=mx; part_l[sg]=sum; }
+    partial[i]=acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if(sg==0) {
+        float gm=-INFINITY;
+        for(uint j=0;j<8;j++) {
+            if(part_l[j]>0.f) gm=max(gm,part_m[j]);
+        }
+        float gl=0.f;
+        float4 gacc=0.f;
+        for(uint j=0;j<8;j++) {
+            if(part_l[j]>0.f) {
+                float w=exp2(part_m[j]-gm);
+                gl+=part_l[j]*w;
+                gacc+=partial[j*32+lane]*w;
+            }
+        }
+        uint o=h*32+lane;
+        y[o]=gacc/gl/(1.f+exp(-gate[o]));
+    }
+}
+"""
+
+priv fn muse_attn_oracle_check(
+    queue: metal.Queue,
+    attn: metal.Pipeline,
+    attn_old: metal.Pipeline,
+    q: metal.Buffer,
+    kv: metal.Buffer,
+    gate: metal.Buffer,
+    out_new: metal.Buffer,
+    out_old: metal.Buffer,
+    base: u64,
+    size: u64,
+    sliding: u32,
+) needs { metal.MetalSys } fails { metal.Error } {
+    let bytes = size * 4096u64 * 4u64
+    let cb = queue.new_command_buffer()?
+    defer cb.close()
+    let blit = cb.blit_encoder()?
+    defer blit.close()
+    blit.fill_buffer(out_new, 0, bytes, 0xffu8)?
+    blit.fill_buffer(out_old, 0, bytes, 0xffu8)?
+    blit.end()?
+    let e = cb.compute_encoder()?
+    defer e.close()
+    e.set_pipeline(attn)?
+    e.set_buffer(0, q, 0)?
+    e.set_buffer(1, kv, 0)?
+    e.set_buffer(2, gate, 0)?
+    e.set_buffer(3, out_new, 0)?
+    e.set_u32s(4, [base.to_u32(), sliding])?
+    e.dispatch(8, size, 1, 256, 1, 1)?
+    e.memory_barrier(.Buffers)?
+    e.set_pipeline(attn_old)?
+    e.set_buffer(0, q, 0)?
+    e.set_buffer(1, kv, 0)?
+    e.set_buffer(2, gate, 0)?
+    e.set_buffer(3, out_old, 0)?
+    e.set_u32s(4, [base.to_u32(), sliding])?
+    e.dispatch(32, size, 1, 256, 1, 1)?
+    e.end()?
+    cb.commit()?
+    cb.wait()?
+    let actual = Vec.filled<f32>(size * 4096u64, 0.0f32)
+    let expected = Vec.filled<f32>(size * 4096u64, 0.0f32)
+    {
+        let dst = actual.slice_mut(0, actual.len())
+        out_new.read_f32(0, mut dst)?
+    }
+    {
+        let dst = expected.slice_mut(0, expected.len())
+        out_old.read_f32(0, mut dst)?
+    }
+    for i in 0u64..actual.len() {
+        if !actual[i].is_finite() || !expected[i].is_finite() ||
+            actual[i].to_bits() != expected[i].to_bits() {
+            fail metal.Error {
+                message: "Muse attention oracle base=$base size=$size sliding=$sliding at $i: new=${actual[i].to_bits()} old=${expected[i].to_bits()}"
+            }
+        }
+    }
+}
+
+test "Muse GQA attention shared KV matches per-head oracle bitwise" {
+    provide { std.sys.Host, metal.MetalSys } {
+        if std.sys.Env.var("TB_METAL_RECOVERY") != .Some("1") { return }
+        assert MUSE_RING_ROWS == 2175u64
+        let dev = metal.Device.system_default()?
+        defer dev.close()
+        let queue = dev.new_queue()?
+        defer queue.close()
+        let lib = muse_library(dev)?
+        defer lib.close()
+        let old_opts = metal.CompileOptions.new()
+        defer old_opts.close()
+        old_opts.set_fast_math(false)
+        let old_src = std.text.concat("#define MUSE_RING_ROWS ${MUSE_RING_ROWS}u\n", MUSE_ATTN_OLD_MSL)
+        let old_lib = dev.new_library_with_options(old_src, old_opts)?
+        defer old_lib.close()
+        let attn = q4_ops_pipeline(dev, lib, "muse_attention", 256)?
+        defer attn.close()
+        let attn_old = q4_ops_pipeline(dev, old_lib, "muse_attention_old", 256)?
+        defer attn_old.close()
+        let kv_rows = MUSE_RING_ROWS + MUSE_BATCH
+        let q = dev.new_buffer(MUSE_BATCH * 4096u64 * 4u64)?
+        defer q.close()
+        let gate = dev.new_buffer(MUSE_BATCH * 4096u64 * 4u64)?
+        defer gate.close()
+        let out_new = dev.new_buffer(MUSE_BATCH * 4096u64 * 4u64)?
+        defer out_new.close()
+        let out_old = dev.new_buffer(MUSE_BATCH * 4096u64 * 4u64)?
+        defer out_old.close()
+        let kv = dev.new_buffer(kv_rows * 512u64 * 2u64)?
+        defer kv.close()
+        let q_src = Vec.filled<f32>(MUSE_BATCH * 4096u64, 0.0f32)
+        let gate_src = Vec.filled<f32>(MUSE_BATCH * 4096u64, 0.0f32)
+        for i in 0u64..q_src.len() {
+            q_src[i] = ((i * 37u64 + 11u64) % 199u64).to_f32() / 32.0f32 - 3.0f32
+            gate_src[i] = ((i * 53u64 + 7u64) % 257u64).to_f32() / 32.0f32 - 4.0f32
+        }
+        let kv_src = Vec.filled<u16>(kv_rows * 512u64, 0u16)
+        for i in 0u64..kv_src.len() {
+            let mant = ((i * 37u64 + 11u64) & 1023u64).to_u16()
+            let sign = if ((i * 53u64 + 5u64) & 1u64) != 0u64 { 0x8000u16 } else { 0u16 }
+            let expo = if ((i * 29u64 + 7u64) & 7u64) == 0u64 { 0x3800u16 } else { 0x3400u16 }
+            kv_src[i] = sign | expo | mant
+        }
+        q.write_f32(0, q_src.view_of())?
+        gate.write_f32(0, gate_src.view_of())?
+        kv.write_u16(0, kv_src.view_of())?
+        for (base, size) in [
+            (0u64, 1u64), (1u64, 2u64), (7u64, 7u64), (2047u64, 31u64),
+            (2048u64, 31u64), (2174u64, 31u64), (4095u64, 31u64),
+            (MUSE_LIMIT - 31u64, 31u64), (2174u64, 128u64),
+        ] {
+            muse_attn_oracle_check(queue, attn, attn_old, q, kv, gate, out_new, out_old, base, size, 1u32)?
+        }
+        for (base, size) in [
+            (0u64, 1u64), (1u64, 2u64), (17u64, 7u64), (1023u64, 31u64),
+            (2047u64, 31u64), (2174u64, 31u64), (0u64, 128u64), (2174u64, 128u64),
+        ] {
+            muse_attn_oracle_check(queue, attn, attn_old, q, kv, gate, out_new, out_old, base, size, 0u32)?
         }
     }
 }

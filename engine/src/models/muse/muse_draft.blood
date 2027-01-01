@@ -9,6 +9,7 @@ struct MdPipes {
     conv: metal.Pipeline,
     swiglu: metal.Pipeline,
     qk: metal.Pipeline,
+    rope: metal.Pipeline,
     attention: metal.Pipeline,
     top: metal.Pipeline,
     edges: metal.Pipeline,
@@ -33,6 +34,8 @@ fn MdPipes.new(dev: metal.Device) -> MdPipes needs { metal.MetalSys } fails { me
     errdefer swiglu.close()
     let qk = q4_ops_pipeline(dev, lib, "md_qk", 32)?
     errdefer qk.close()
+    let rope = q4_ops_pipeline(dev, lib, "md_rope", 32)?
+    errdefer rope.close()
     let attention = q4_ops_pipeline(dev, lib, "md_attention", 256)?
     errdefer attention.close()
     let top = q4_ops_pipeline(dev, lib, "md_top", 256)?
@@ -40,7 +43,7 @@ fn MdPipes.new(dev: metal.Device) -> MdPipes needs { metal.MetalSys } fails { me
     let edges = q4_ops_pipeline(dev, lib, "md_edges", 256)?
     errdefer edges.close()
     let pick = q4_ops_pipeline(dev, lib, "md_pick", 1)?
-    MdPipes { embed, norm, dense, conv, swiglu, qk, attention, top, edges, pick }
+    MdPipes { embed, norm, dense, conv, swiglu, qk, rope, attention, top, edges, pick }
 }
 
 fn MdPipes.close(move p: MdPipes) needs { metal.MetalSys } {
@@ -50,6 +53,7 @@ fn MdPipes.close(move p: MdPipes) needs { metal.MetalSys } {
     p.conv.close()
     p.swiglu.close()
     p.qk.close()
+    p.rope.close()
     p.attention.close()
     p.top.close()
     p.edges.close()
@@ -61,6 +65,10 @@ struct MuseDraft {
     qmm: MuseQmm,
     pipe: MdPipes,
     mask: u32,
+    mask_shard: u64,
+    mask_off: u64,
+    mask_len: u64,
+    mask_ready: bool,
 }
 
 priv fn md_scratch(dev: metal.Device, mut w: Weights) needs { metal.MetalSys } fails { metal.Error } {
@@ -70,7 +78,7 @@ priv fn md_scratch(dev: metal.Device, mut w: Weights) needs { metal.MetalSys } f
     md_alloc(dev, mut w, "embedding", 2 * MD_HIDDEN * 2)?
     md_alloc(dev, mut w, "residual", MD_BLOCK * MD_HIDDEN * 4)?
     md_alloc(dev, mut w, "norm", MUSE_BATCH * MD_HIDDEN * 4)?
-    md_alloc(dev, mut w, "out", MUSE_BATCH * MD_HIDDEN * 4)?
+    md_alloc(dev, mut w, "rope", MUSE_BATCH * 32 * 16)?
     md_alloc(dev, mut w, "x", MD_BLOCK * MD_HIDDEN * 4)?
     md_alloc(dev, mut w, "coef", MD_BLOCK * 1664 * 4)?
     md_alloc(dev, mut w, "q", MD_BLOCK * 4096 * 4)?
@@ -102,7 +110,7 @@ fn MuseDraft.load(dev: metal.Device, dir: str) -> MuseDraft needs { std.sys.Fs, 
     let pipe = MdPipes.new(dev)?
     errdefer pipe.close()
     md_scratch(dev, mut w)?
-    MuseDraft { w, qmm, pipe, mask }
+    MuseDraft { w, qmm, pipe, mask, mask_shard: 0, mask_off: 0, mask_len: 0, mask_ready: false }
 }
 
 fn MuseDraft.close(move d: MuseDraft) needs { metal.MetalSys } {
@@ -160,12 +168,23 @@ fn MuseDraft.conv(d: MuseDraft, e: metal.Encoder, key: str, post: bool)
     needs { metal.MetalSys } fails { metal.Error } {
     if !post { d.dense(e, "$key.kernel_projection.weight", "coef", 1664)? }
     e.set_pipeline(d.pipe.conv)?
-    e.set_buffer(0, d.w.get(if post { "out" } else { "norm" })?, 0)?
+    // Both sides read norm: projections write their output after the input
+    // transform barrier, and the pre-convolution output lives in x.
+    e.set_buffer(0, d.w.get("norm")?, 0)?
     e.set_buffer(1, d.w.get("coef")?, 0)?
     e.set_buffer(2, d.w.get("$key.base_kernel")?, 0)?
     e.set_buffer(3, d.w.get(if post { "residual" } else { "x" })?, 0)?
     e.set_u32s(4, [if post { 1u32 } else { 0u32 }])?
     e.dispatch(MD_BLOCK * MD_HIDDEN / 256, 1, 1, 256, 1, 1)?
+    e.memory_barrier(.Buffers)?
+}
+
+fn MuseDraft.rope_table(d: MuseDraft, e: metal.Encoder, base: u64, count: u64)
+    needs { metal.MetalSys } fails { metal.Error } {
+    e.set_pipeline(d.pipe.rope)?
+    e.set_buffer(0, d.w.get("rope")?, 0)?
+    e.set_u32s(1, [base.to_u32()])?
+    e.dispatch(count, 1, 1, 32, 1, 1)?
     e.memory_barrier(.Buffers)?
 }
 
@@ -183,6 +202,7 @@ priv fn MuseDraft.kv(d: MuseDraft, e: metal.Encoder, p: str, start: u64, count: 
     e.set_buffer(4, d.w.get("$p.self_attn.q_norm.weight")?, 0)?
     e.set_buffer(5, d.w.get("$p.self_attn.k_norm.weight")?, 0)?
     e.set_u32s(6, cfg)?
+    e.set_buffer(7, d.w.get("rope")?, 0)?
     e.dispatch(if block { 40u64 } else { 8u64 }, count, 1, 32, 1, 1)?
     e.memory_barrier(.Buffers)?
 }
@@ -194,8 +214,11 @@ priv fn MuseDraft.kv(d: MuseDraft, e: metal.Encoder, p: str, start: u64, count: 
 fn MuseDraft.append(d: MuseDraft, enc: metal.Encoder, taps: metal.Buffer, start: u64, count: u64)
     needs { metal.MetalSys } fails { metal.Error } {
     md_check_append(start, count, taps.length())?
-    d.project(enc, d.w, "fc", taps, "out", count)?
-    d.norm(enc, "hidden_norm.weight", "out", 0, count)?
+    // fc writes norm and the in-place norm reads every input element before
+    // writing the same index; each row is owned by one threadgroup.
+    d.project(enc, d.w, "fc", taps, "norm", count)?
+    d.norm(enc, "hidden_norm.weight", "norm", 0, count)?
+    d.rope_table(enc, start, count)?
     for i in 0..MD_LAYERS { d.kv(enc, "layers.$i", start, count, false)? }
 }
 
@@ -205,6 +228,7 @@ priv fn MuseDraft.block(d: MuseDraft, e: metal.Encoder, start: u64) needs { meta
     e.set_buffer(1, d.w.get("residual")?, 0)?
     e.dispatch(MD_BLOCK * MD_HIDDEN / 256, 1, 1, 256, 1, 1)?
     e.memory_barrier(.Buffers)?
+    d.rope_table(e, start, MD_BLOCK)?
     for i in 0..MD_LAYERS {
         let p = "layers.$i"
         d.norm(e, "$p.input_layernorm.weight", "residual", 0, MD_BLOCK)?
@@ -216,9 +240,9 @@ priv fn MuseDraft.block(d: MuseDraft, e: metal.Encoder, start: u64) needs { meta
         e.set_buffer(1, d.w.get("$p.kv")?, 0)?
         e.set_buffer(2, d.w.get("attended")?, 0)?
         e.set_u32s(3, [start.to_u32()])?
-        e.dispatch(32, MD_BLOCK, 1, 256, 1, 1)?
+        e.dispatch(8, MD_BLOCK, 1, 256, 1, 1)?
         e.memory_barrier(.Buffers)?
-        d.project(e, d.w, "$p.self_attn.o_proj", d.w.get("attended")?, "out", MD_BLOCK)?
+        d.project(e, d.w, "$p.self_attn.o_proj", d.w.get("attended")?, "norm", MD_BLOCK)?
         d.conv(e, "$p.attention_conv", true)?
         d.norm(e, "$p.post_attention_layernorm.weight", "residual", 0, MD_BLOCK)?
         d.conv(e, "$p.mlp_conv", false)?
@@ -229,7 +253,7 @@ priv fn MuseDraft.block(d: MuseDraft, e: metal.Encoder, start: u64) needs { meta
         e.set_buffer(1, d.w.get("up")?, 0)?
         e.dispatch(MD_FFN * MD_BLOCK / 256, 1, 1, 256, 1, 1)?
         e.memory_barrier(.Buffers)?
-        d.project(e, d.w, "$p.mlp.down_proj", d.w.get("gate")?, "out", MD_BLOCK)?
+        d.project(e, d.w, "$p.mlp.down_proj", d.w.get("gate")?, "norm", MD_BLOCK)?
         d.conv(e, "$p.mlp_conv", true)?
     }
 }
@@ -265,7 +289,7 @@ fn MuseDraft.select_tokens(d: MuseDraft, e: metal.Encoder, anchor: u32, width: u
 
 /// Proposal uses the target's raw embedding rows and LM head. The normalized
 /// start state and scaled, softcapped target distribution stay target-only.
-fn MuseDraft.propose(d: MuseDraft, mut bank: MoeBank, embed: NanoTensorLoc, anchor: u32, start: u64, width: u64)
+fn MuseDraft.propose(mut d: MuseDraft, mut bank: MoeBank, embed: NanoTensorLoc, anchor: u32, start: u64, width: u64)
     -> Vec<u32> needs { std.sys.Fs, std.os.Libc, metal.MetalSys } fails { metal.Error } {
     md_check_proposal(anchor, start, width, embed)?
     let head = bank.weights.matrix("lm_head")?
@@ -274,11 +298,21 @@ fn MuseDraft.propose(d: MuseDraft, mut bank: MoeBank, embed: NanoTensorLoc, anch
     }
     let bytes = std.bytes.Bytes.new()
     let table = d.w.get("embedding")?
-    for i in 0..2u64 {
-        let token = if i == 0 { anchor } else { d.mask }
-        let offset = embed.file_off + token.to_u64() * MD_HIDDEN * 2
-        let _ = bank.shards.read_span_into(embed.shard, offset, MD_HIDDEN * 2, mut bytes)?
-        table.write(i * MD_HIDDEN * 2, bytes.view_of())?
+    let row_bytes = MD_HIDDEN * 2
+    {
+        let offset = embed.file_off + anchor.to_u64() * row_bytes
+        let _ = bank.shards.read_span_into(embed.shard, offset, row_bytes, mut bytes)?
+        table.write(0, bytes.view_of())?
+    }
+    // The mask row is constant for a fixed target embedding tensor.
+    if !(d.mask_ready && d.mask_shard == embed.shard && d.mask_off == embed.file_off && d.mask_len == embed.byte_len) {
+        let offset = embed.file_off + d.mask.to_u64() * row_bytes
+        let _ = bank.shards.read_span_into(embed.shard, offset, row_bytes, mut bytes)?
+        table.write(row_bytes, bytes.view_of())?
+        d.mask_ready = true
+        d.mask_shard = embed.shard
+        d.mask_off = embed.file_off
+        d.mask_len = embed.byte_len
     }
     let cb = bank.queue.new_command_buffer()?
     defer cb.close()

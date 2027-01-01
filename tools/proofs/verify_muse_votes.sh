@@ -12,8 +12,9 @@ import sys
 
 root = Path("engine/src/models/muse")
 src = (root / "muse_verify.blood").read_text()
+model = (root / "muse_model.blood").read_text()
 assert "const MD_BLOCK: u64 = 16\n" in (root / "muse_draft_weights.blood").read_text()
-assert "const MUSE_LIMIT: u64 = 1_048_576\n" in (root / "muse_model.blood").read_text()
+assert "const MUSE_LIMIT: u64 = 1_048_576\n" in model
 
 def body(name):
     start = "fn " + name + "("
@@ -56,18 +57,49 @@ for step in (
     "let n = muse_proposal_count(m.active_width, remaining, m.limit - m.pos)",
     "if n == 0 || !m.tensor",
     "m.reserve(m.pos + n + 1)?",
+    "let proposals = a.draft.propose(mut m.bank, m.embed, anchor, m.pos, n)?",
+    "m.settle_pending_append()?",
+    "let ids = Vec.with_capacity<u32>(n+1)",
     "ids.push(anchor) for id in proposals { ids.push(id) }",
     "let target = muse_verify_rows(m, a, ids.view_of())?",
     "let accepted = if draw is .Some(seed)",
     "let matched = muse_sample_rows(m, a, ids.view_of(), remaining, mut rng, mut target)?",
     "draw = .Some(rng) matched } else { muse_finish_votes(proposals.view_of(), mut target, remaining)? }",
     "let retained = target.len()",
-    "a.draft.append(e, a.taps, m.pos, retained)?",
+    "m.defer_append(a, retained)?",
     "for i in 0u64..retained { m.history.push(ids[i]) } m.pos += retained",
 ):
     if cycle.count(step) != 1:
         raise ValueError(f"review use of {step}")
     cycle = cycle.split(step)[1]
+
+# The draft append is committed on the same queue and joined by the next
+# proposal or prefill wait instead of blocking at the end of every block.
+defer = body("MuseModel.defer_append")
+for step in (
+    "m.settle_pending_append()?",
+    "let start = m.pos",
+    "a.draft.append(e, a.taps, start, count)?",
+    "cb.commit()?",
+    "m.pending_append = .Some(cb)",
+):
+    if defer.count(step) != 1:
+        raise ValueError(f"review deferred append use of {step}")
+assert "cb.wait()" not in defer
+assert defer.index("a.draft.append(") < defer.index("e.end()?") < defer.index("cb.commit()?")
+assert defer.index("cb.commit()?") < defer.index("m.pending_append = .Some(cb)")
+settle = body("MuseModel.settle_pending_append")
+assert settle.count("cb.wait()?") == 1 and settle.count("cb.close()") == 1
+assert settle.count("m.pending_append = .None") == 2
+assert "pending_append: Option<metal.CommandBuffer> = .None" in model
+close = model.split("fn MuseModel.close(", 1)[1].split("\n}", 1)[0]
+assert close.index("match move m.pending_append") < close.index("cb.wait()?") < close.index("cb.close()")
+chunk = model.split("fn MuseModel.chunk(", 1)[1].split("\n}", 1)[0]
+assert chunk.count("m.settle_pending_append()?") == 1
+assert chunk.index("cb.wait()?") < chunk.index("m.settle_pending_append()?") < chunk.index("m.pos += count")
+vision = model.split("fn MuseModel.prefill_vision(", 1)[1].split("\n}", 1)[0]
+assert vision.count("m.settle_pending_append()?") == 1
+assert vision.index("cb.wait()?") < vision.index("m.settle_pending_append()?") < vision.index("m.pos += count")
 
 sample = body("muse_sample_rows")
 limit = re.search(

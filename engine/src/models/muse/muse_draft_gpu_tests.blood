@@ -17,7 +17,7 @@ priv fn md_test_draft(dev: metal.Device, selector: bool) -> MuseDraft needs { me
     let qmm = MuseQmm.compile(dev)?
     errdefer qmm.close()
     let pipe = MdPipes.new(dev)?
-    MuseDraft { w, qmm, pipe, mask: 201818u32 }
+    MuseDraft { w, qmm, pipe, mask: 201818u32, mask_shard: 0, mask_off: 0, mask_len: 0, mask_ready: false }
 }
 
 test "Muse DFlash2 Metal selector uses F32, ignores padding and takes full predecessor edges" {
@@ -89,7 +89,6 @@ test "Muse DFlash2 Metal F16 coefficient projection and two sided grouped convol
         defer queue.close()
         d.w.get("scale")?.write_u16(0, Vec.filled<u16>(6656, 0x3f80u16).view_of())?
         d.w.get("residual")?.write_f32(0, Vec.filled<f32>(16 * 6656, 1.0f32).view_of())?
-        d.w.get("out")?.write_f32(0, Vec.filled<f32>(16 * 6656, 0.25f32).view_of())?
         let proj = Vec.filled<u16>(1664 * 6656, 0u16)
         for t in 0..4u64 { proj[t * 416 * 6656 + 17] = (2.0f32 + t.to_f32()).to_f16().to_bits() }
         d.w.get("c.kernel_projection.weight")?.write_u16(0, proj.view_of())?
@@ -102,10 +101,19 @@ test "Muse DFlash2 Metal F16 coefficient projection and two sided grouped convol
         defer e.close()
         d.norm(e, "scale", "residual", 0, 16)?
         d.conv(e, "c", false)?
-        d.conv(e, "c", true)?
         e.end()?
         cb.commit()?
         cb.wait()?
+        // The post-convolution reads norm, the projection output buffer.
+        d.w.get("norm")?.write_f32(0, Vec.filled<f32>(16 * 6656, 0.25f32).view_of())?
+        let cb2 = queue.new_command_buffer()?
+        defer cb2.close()
+        let e2 = cb2.compute_encoder()?
+        defer e2.close()
+        d.conv(e2, "c", true)?
+        e2.end()?
+        cb2.commit()?
+        cb2.wait()?
         for row in 0..16u64 {
             let a: [f32; 17] = [0.0f32; 17]
             let b: [f32; 17] = [0.0f32; 17]
@@ -140,6 +148,8 @@ test "Muse DFlash2 Metal window retains the whole noncausal block after wrap" {
         defer kv.close()
         let out = dev.new_buffer(16 * 4096 * 4)?
         defer out.close()
+        let rope = dev.new_buffer(16 * 32 * 16)?
+        defer rope.close()
         norm.write_u16(0, Vec.filled<u16>(128, 0x3f80u16).view_of())?
         k.write_f32(0, Vec.filled<f32>(16 * 1024, 0.0f32).view_of())?
         v.write_f32(0, Vec.filled<f32>(16 * 1024, 1.0f32).view_of())?
@@ -153,6 +163,11 @@ test "Muse DFlash2 Metal window retains the whole noncausal block after wrap" {
             blit.end()?
             let e = cb.compute_encoder()?
             defer e.close()
+            e.set_pipeline(p.rope)?
+            e.set_buffer(0, rope, 0)?
+            e.set_u32s(1, [start.to_u32()])?
+            e.dispatch(16, 1, 1, 32, 1, 1)?
+            e.memory_barrier(.Buffers)?
             e.set_pipeline(p.qk)?
             e.set_buffer(0, q, 0)?
             e.set_buffer(1, k, 0)?
@@ -161,6 +176,7 @@ test "Muse DFlash2 Metal window retains the whole noncausal block after wrap" {
             e.set_buffer(4, norm, 0)?
             e.set_buffer(5, norm, 0)?
             e.set_u32s(6, [start.to_u32(), 1u32])?
+            e.set_buffer(7, rope, 0)?
             e.dispatch(40, 16, 1, 32, 1, 1)?
             e.memory_barrier(.Buffers)?
             e.set_pipeline(p.attention)?
@@ -168,7 +184,7 @@ test "Muse DFlash2 Metal window retains the whole noncausal block after wrap" {
             e.set_buffer(1, kv, 0)?
             e.set_buffer(2, out, 0)?
             e.set_u32s(3, [start.to_u32()])?
-            e.dispatch(32, 16, 1, 256, 1, 1)?
+            e.dispatch(8, 16, 1, 256, 1, 1)?
             e.end()?
             cb.commit()?
             cb.wait()?
@@ -179,6 +195,96 @@ test "Muse DFlash2 Metal window retains the whole noncausal block after wrap" {
                 let prefix = if start + row >= 2048 { 2047 - row } else { start }
                 let expected = (16.0f32 / (prefix + 16).to_f32()).to_f16().to_f32()
                 for j in 0..4096u64 { assert result[row * 4096 + j] == expected }
+            }
+        }
+    }
+}
+
+test "Muse DFlash2 Metal grouped draft attention matches per-head kernel bitwise" {
+    provide { std.sys.Host, metal.MetalSys } {
+        if std.sys.Env.var("TB_METAL_RECOVERY") != .Some("1") &&
+            std.sys.Env.var("TB_MUSE_DRAFT_METAL") != .Some("1") { return }
+        let dev = metal.Device.system_default()?
+        defer dev.close()
+        let queue = dev.new_queue()?
+        defer queue.close()
+        let opts = metal.CompileOptions.new()
+        defer opts.close()
+        opts.set_fast_math(false)
+        let lib = dev.new_library_with_options(std.text.concat(MD_MSL, MD_SELECTOR_MSL), opts)?
+        defer lib.close()
+        let attn = q4_ops_pipeline(dev, lib, "md_attention", 256)?
+        defer attn.close()
+        let ref_opts = metal.CompileOptions.new()
+        defer ref_opts.close()
+        ref_opts.set_fast_math(false)
+        let ref_lib = dev.new_library_with_options(MD_ATTENTION_INLINE_MSL, ref_opts)?
+        defer ref_lib.close()
+        let attn_old = q4_ops_pipeline(dev, ref_lib, "md_attention_old", 256)?
+        defer attn_old.close()
+        let rows = MD_BLOCK
+        let q = dev.new_buffer(rows * 4096 * 4)?
+        defer q.close()
+        let kv_len = (MD_WINDOW + MD_BLOCK) * 2 * MD_KV_DIM * 2
+        let kv = dev.new_buffer(kv_len)?
+        defer kv.close()
+        let out_new = dev.new_buffer(rows * 4096 * 4)?
+        defer out_new.close()
+        let out_old = dev.new_buffer(rows * 4096 * 4)?
+        defer out_old.close()
+        let q_src = Vec.filled<f32>(rows * 4096, 0.0f32)
+        for i in 0u64..rows * 4096 {
+            q_src[i] = ((i * 37 + 11) % 199).to_f32() / 64.0f32 - 1.5f32
+        }
+        q.write_f32(0, q_src.view_of())?
+        let kv_src = Vec.filled<u16>((MD_WINDOW + MD_BLOCK) * 2 * MD_KV_DIM, 0u16)
+        for i in 0u64..kv_src.len() {
+            let value = ((i * 29 + 5) % 157).to_f32() / 64.0f32 - 1.25f32
+            kv_src[i] = value.to_f16().to_bits()
+        }
+        kv.write_u16(0, kv_src.view_of())?
+        for start in [0u64, 1u64, 2047u64, 2048u64, 4095u64, MD_POSITIONS - MD_BLOCK] {
+            let cb = queue.new_command_buffer()?
+            defer cb.close()
+            let blit = cb.blit_encoder()?
+            defer blit.close()
+            blit.fill_buffer(out_new, 0, out_new.length(), 0xffu8)?
+            blit.fill_buffer(out_old, 0, out_old.length(), 0xffu8)?
+            blit.end()?
+            let e = cb.compute_encoder()?
+            defer e.close()
+            e.set_pipeline(attn)?
+            e.set_buffer(0, q, 0)?
+            e.set_buffer(1, kv, 0)?
+            e.set_buffer(2, out_new, 0)?
+            e.set_u32s(3, [start.to_u32()])?
+            e.dispatch(8, rows, 1, 256, 1, 1)?
+            e.memory_barrier(.Buffers)?
+            e.set_pipeline(attn_old)?
+            e.set_buffer(0, q, 0)?
+            e.set_buffer(1, kv, 0)?
+            e.set_buffer(2, out_old, 0)?
+            e.set_u32s(3, [start.to_u32()])?
+            e.dispatch(32, rows, 1, 256, 1, 1)?
+            e.end()?
+            cb.commit()?
+            cb.wait()?
+            let actual = Vec.filled<f32>(rows * 4096, 0.0f32)
+            let expected = Vec.filled<f32>(rows * 4096, 0.0f32)
+            {
+                let dst = actual.slice_mut(0, rows * 4096)
+                out_new.read_f32(0, mut dst)?
+            }
+            {
+                let dst = expected.slice_mut(0, rows * 4096)
+                out_old.read_f32(0, mut dst)?
+            }
+            for i in 0u64..rows * 4096 {
+                if !actual[i].is_finite() || actual[i].to_bits() != expected[i].to_bits() {
+                    fail metal.Error {
+                        message: "Muse draft attention oracle start=$start at $i: new=${actual[i].to_bits()} old=${expected[i].to_bits()}"
+                    }
+                }
             }
         }
     }
@@ -248,6 +354,568 @@ test "Muse DFlash2 Metal down recovers FWHT and scale overflow with exact half p
                 assert result[1] == 185344.0f32
                 assert result[MD_HIDDEN] == 0.08837890625f32
             }
+        }
+    }
+}
+
+priv const MD_QK_INLINE_MSL: str = """
+#include <metal_stdlib>
+using namespace metal;
+inline float md_bf(ushort p) { return as_type<float>(uint(p)<<16); }
+inline float md_half(float a) { return float(half(a)); }
+inline uint md_test_slot(uint start,uint row,uint proposal) {
+    return proposal ? 2048u+row : (start+row)%2048u;
+}
+kernel void md_qk_inline(device float *q [[buffer(0)]], device const float *k [[buffer(1)]],
+                  device const float *v [[buffer(2)]], device half *kv [[buffer(3)]],
+                  device const ushort *qn [[buffer(4)]], device const ushort *kn [[buffer(5)]],
+                  constant uint2 &cfg [[buffer(6)]], uint2 g [[threadgroup_position_in_grid]],
+                  uint lane [[thread_index_in_simdgroup]]) {
+    uint row=g.y, pos=cfg.x+row;
+    bool query=g.x>=8u;
+    uint h=query?g.x-8u:g.x;
+    uint a=h*128u+lane;
+    if(query) q+=row*4096u;
+    k+=row*1024u; v+=row*1024u;
+    device const float *x=query?q:k;
+    device const ushort *w=query?qn:kn;
+    float4 z=float4(x[a],x[a+32],x[a+64],x[a+96]);
+    float inv=precise::rsqrt(simd_sum(dot(z,z))/128.f+1e-5f);
+    float4 scale=float4(md_bf(w[lane]),md_bf(w[lane+32]),md_bf(w[lane+64]),md_bf(w[lane+96]));
+    z=float4(half4(z*inv*scale));
+    float2 ang=float(pos)*precise::pow(float2(500000.f),-float2(lane,lane+32u)/64.f);
+    float2 cs=precise::cos(ang),sn=precise::sin(ang);
+    z=float4(z.xy*cs-z.zw*sn,z.zw*cs+z.xy*sn);
+    uint slot=md_test_slot(cfg.x,row,cfg.y);
+    for(uint j=0;j<4u;j++) {
+        uint at=a+j*32u;
+        if(query) q[at]=md_half(z[j]);
+        else {
+            kv[slot*2048u+at]=half(z[j]);
+            kv[slot*2048u+1024u+at]=half(v[at]);
+        }
+    }
+}
+"""
+
+priv const MD_ATTENTION_INLINE_MSL: str = """
+#include <metal_stdlib>
+using namespace metal;
+inline uint md_context(uint start,uint row) {
+    return start<2047u-row ? start : 2047u-row;
+}
+inline uint md_visible_slot(uint start,uint context,uint t) {
+    return t<context ? (start-context+t)%2048u : 2048u+(t-context);
+}
+kernel void md_attention_old(device const float4 *q [[buffer(0)]], device const half4 *kv [[buffer(1)]],
+                         device float4 *y [[buffer(2)]], constant uint &start [[buffer(3)]],
+                         uint2 g [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                         uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float maxima[8],sums[8];
+    threadgroup float4 partial[256];
+    uint context=md_context(start,g.y);
+    uint ix=g.y*1024u+g.x*32u+lane;
+    float4 query=q[ix];
+    uint head=(g.x/4u)*32u+lane;
+    float peak=-INFINITY,total=0.f;
+    float4 acc=0.f;
+    for(uint t=sg;t<context+16u;t+=8u) {
+        uint slot=md_visible_slot(start,context,t);
+        uint at=slot*512u+head;
+        float score=simd_sum(dot(query,float4(kv[at])))*(0.08838834764831845f*1.4426950408889634f);
+        float next=max(peak,score);
+        float old=exp2(peak-next), p=exp2(score-next);
+        acc=acc*old+float4(kv[at+256u])*p;
+        total=total*old+p;
+        peak=next;
+    }
+    if(!lane) { maxima[sg]=peak; sums[sg]=total; }
+    partial[tid]=acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if(!sg) {
+        float global_peak=maxima[0];
+        for(uint i=1;i<8;i++) global_peak=max(global_peak,maxima[i]);
+        float sum=0.f;
+        float4 result=0.f;
+        for(uint i=0;i<8;i++) {
+            float rebase=exp2(maxima[i]-global_peak);
+            sum+=sums[i]*rebase;
+            result+=partial[i*32u+lane]*rebase;
+        }
+        y[ix]=float4(half4(result/sum));
+    }
+}
+"""
+
+priv const MD_EDGES_INLINE_MSL: str = """
+#include <metal_stdlib>
+using namespace metal;
+inline float md_bf(ushort p) { return as_type<float>(uint(p)<<16); }
+inline bool md_beats(float a,uint ai,float b,uint bi) {
+    return a>b || (a==b && ai<bi);
+}
+inline void md_insert(thread float *scores, thread uint *ids, float value, uint id) {
+    if(!md_beats(value,id,scores[15],ids[15])) return;
+#pragma unroll
+    for(uint i=15;i>0;i--) {
+        bool better=md_beats(value,id,scores[i-1],ids[i-1]);
+        if(md_beats(value,id,scores[i],ids[i])) {
+            scores[i]=better?scores[i-1]:value;
+            ids[i]=better?ids[i-1]:id;
+        }
+    }
+    if(md_beats(value,id,scores[0],ids[0])) { scores[0]=value; ids[0]=id; }
+}
+template<uint N> inline void md_pop(thread float *scores,thread uint *ids) {
+#pragma unroll
+    for(uint i=0;i<N-1u;i++) { scores[i]=scores[i+1]; ids[i]=ids[i+1]; }
+    scores[N-1u]=-INFINITY;
+    ids[N-1u]=0xffffffffu;
+}
+inline uint md_merge(device const float *scores,device const uint *ids,uint row,uint lane,thread float &value) {
+    float v[4]; uint t[4];
+    uint first=row*128u+lane*4u;
+    for(uint i=0;i<4;i++) { v[i]=scores[first+i]; t[i]=ids[first+i]; }
+    uint token=0xffffffffu;
+    for(uint r=0;r<16u;r++) {
+        float best=simd_max(v[0]);
+        uint id=simd_min(v[0]==best?t[0]:0xffffffffu);
+        if(lane==r) { value=best; token=id; }
+        if(t[0]==id) md_pop<4>(v,t);
+    }
+    return token;
+}
+kernel void md_edges_inline(device const float *scores [[buffer(0)]], device const uint *ids [[buffer(1)]],
+                     device const float *selector [[buffer(2)]], device const ushort *pre [[buffer(3)]],
+                     device const ushort *post [[buffer(4)]], device uint *candidates [[buffer(5)]],
+                     device float *unary [[buffer(6)]], device float *edges [[buffer(7)]],
+                     constant uint &anchor [[buffer(8)]], uint pos [[threadgroup_position_in_grid]],
+                     uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup uint prev[16],next[16];
+    if(sg==0u) {
+        float v=0.f;
+        uint token=md_merge(scores,ids,pos,lane,v);
+        if(lane<16u) {
+            candidates[pos*16u+lane]=token;
+            unary[pos*16u+lane]=v;
+            next[lane]=min(token,202047u);
+        }
+    } else if(sg==1u) {
+        float v=0.f;
+        uint token=pos?md_merge(scores,ids,pos-1u,lane,v):anchor;
+        if(lane<16u) prev[lane]=min(token,202047u);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for(uint task=sg;task<(pos?32u:2u);task+=8u) {
+        uint p=task/2u, c0=(task%2u)*8u;
+        float context[8];
+        for(uint j=0;j<8u;j++) {
+            uint dim=j*32u+lane;
+            context[j]=md_bf(pre[prev[p]*256u+dim])*selector[pos*256u+dim];
+        }
+        for(uint c=c0;c<c0+8u;c++) {
+            float dotp=0.f;
+            for(uint j=0;j<8u;j++) dotp+=context[j]*md_bf(post[next[c]*256u+j*32u+lane]);
+            dotp=simd_sum(dotp);
+            if(!lane) edges[(pos*16u+p)*16u+c]=dotp;
+        }
+    }
+}
+"""
+
+test "Muse DFlash2 Metal precomputed RoPE matches inline qk bitwise" {
+    provide { std.sys.Host, metal.MetalSys } {
+        if std.sys.Env.var("TB_METAL_RECOVERY") != .Some("1") &&
+            std.sys.Env.var("TB_MUSE_DRAFT_METAL") != .Some("1") { return }
+        let dev = metal.Device.system_default()?
+        defer dev.close()
+        let queue = dev.new_queue()?
+        defer queue.close()
+        let opts = metal.CompileOptions.new()
+        defer opts.close()
+        opts.set_fast_math(false)
+        let lib = dev.new_library_with_options(std.text.concat(MD_MSL, MD_SELECTOR_MSL), opts)?
+        defer lib.close()
+        let qk = q4_ops_pipeline(dev, lib, "md_qk", 32)?
+        defer qk.close()
+        let rope_pipe = q4_ops_pipeline(dev, lib, "md_rope", 32)?
+        defer rope_pipe.close()
+        let ref_opts = metal.CompileOptions.new()
+        defer ref_opts.close()
+        ref_opts.set_fast_math(false)
+        let ref_lib = dev.new_library_with_options(MD_QK_INLINE_MSL, ref_opts)?
+        defer ref_lib.close()
+        let qk_ref = q4_ops_pipeline(dev, ref_lib, "md_qk_inline", 32)?
+        defer qk_ref.close()
+        let rows = MD_BLOCK
+        let q = dev.new_buffer(rows * 4096 * 4)?
+        defer q.close()
+        let k = dev.new_buffer(rows * 1024 * 4)?
+        defer k.close()
+        let v = dev.new_buffer(rows * 1024 * 4)?
+        defer v.close()
+        let kv_len = (MD_WINDOW + MD_BLOCK) * 2 * MD_KV_DIM * 2
+        let kv = dev.new_buffer(kv_len)?
+        defer kv.close()
+        let kv_ref = dev.new_buffer(kv_len)?
+        defer kv_ref.close()
+        let rope = dev.new_buffer(rows * 32 * 16)?
+        defer rope.close()
+        let norm = dev.new_buffer(128 * 2)?
+        defer norm.close()
+        let weights = Vec.filled<u16>(128, 0u16)
+        for i in 0u64..128 {
+            weights[i] = (0x3f00u64 + (i * 7) % 129).to_u16()
+        }
+        norm.write_u16(0, weights.view_of())?
+        let q_src = Vec.filled<f32>(rows * 4096, 0.0f32)
+        for i in 0u64..rows * 4096 {
+            q_src[i] = ((i * 37 + 11) % 199).to_f32() / 32.0f32 - 3.0f32
+        }
+        let k_src = Vec.filled<f32>(rows * 1024, 0.0f32)
+        let v_src = Vec.filled<f32>(rows * 1024, 0.0f32)
+        for i in 0u64..rows * 1024 {
+            k_src[i] = ((i * 53 + 7) % 173).to_f32() / 32.0f32 - 2.5f32
+            v_src[i] = ((i * 29 + 5) % 157).to_f32() / 32.0f32 - 2.25f32
+        }
+        k.write_f32(0, k_src.view_of())?
+        v.write_f32(0, v_src.view_of())?
+        let q_new = Vec.filled<f32>(rows * 4096, 0.0f32)
+        let q_ref_out = Vec.filled<f32>(rows * 4096, 0.0f32)
+        let kv_new_row = Vec.filled<u16>(2048, 0u16)
+        let kv_ref_row = Vec.filled<u16>(2048, 0u16)
+        for base in [0u64, 2047u64, MD_POSITIONS - MD_BLOCK] {
+            let args: [u32; 2] = [base.to_u32(), 1u32]
+            q.write_f32(0, q_src.view_of())?
+            let cb = queue.new_command_buffer()?
+            defer cb.close()
+            let e = cb.compute_encoder()?
+            defer e.close()
+            e.set_pipeline(rope_pipe)?
+            e.set_buffer(0, rope, 0)?
+            e.set_u32s(1, [base.to_u32()])?
+            e.dispatch(rows, 1, 1, 32, 1, 1)?
+            e.memory_barrier(.Buffers)?
+            e.set_pipeline(qk)?
+            e.set_buffer(0, q, 0)?
+            e.set_buffer(1, k, 0)?
+            e.set_buffer(2, v, 0)?
+            e.set_buffer(3, kv, 0)?
+            e.set_buffer(4, norm, 0)?
+            e.set_buffer(5, norm, 0)?
+            e.set_u32s(6, args)?
+            e.set_buffer(7, rope, 0)?
+            e.dispatch(40, rows, 1, 32, 1, 1)?
+            e.end()?
+            cb.commit()?
+            cb.wait()?
+            {
+                let dst = q_new.slice_mut(0, rows * 4096)
+                q.read_f32(0, mut dst)?
+            }
+            q.write_f32(0, q_src.view_of())?
+            let cb2 = queue.new_command_buffer()?
+            defer cb2.close()
+            let e2 = cb2.compute_encoder()?
+            defer e2.close()
+            e2.set_pipeline(qk_ref)?
+            e2.set_buffer(0, q, 0)?
+            e2.set_buffer(1, k, 0)?
+            e2.set_buffer(2, v, 0)?
+            e2.set_buffer(3, kv_ref, 0)?
+            e2.set_buffer(4, norm, 0)?
+            e2.set_buffer(5, norm, 0)?
+            e2.set_u32s(6, args)?
+            e2.dispatch(40, rows, 1, 32, 1, 1)?
+            e2.end()?
+            cb2.commit()?
+            cb2.wait()?
+            {
+                let dst = q_ref_out.slice_mut(0, rows * 4096)
+                q.read_f32(0, mut dst)?
+            }
+            for i in 0u64..rows * 4096 {
+                assert q_new[i].to_bits() == q_ref_out[i].to_bits()
+            }
+            for row in 0u64..rows {
+                let slot = MD_WINDOW + row
+                {
+                    let dst = kv_new_row.slice_mut(0, 2048)
+                    kv.read_u16(slot * 2048, mut dst)?
+                }
+                {
+                    let dst = kv_ref_row.slice_mut(0, 2048)
+                    kv_ref.read_u16(slot * 2048, mut dst)?
+                }
+                for j in 0u64..2048 {
+                    assert kv_new_row[j] == kv_ref_row[j]
+                }
+            }
+        }
+        let append_rows = 4u64
+        for base in [0u64, 1u64, 2032u64, 2047u64, 2048u64, 4095u64, MD_POSITIONS - append_rows] {
+            let args: [u32; 2] = [base.to_u32(), 0u32]
+            let cb = queue.new_command_buffer()?
+            defer cb.close()
+            let e = cb.compute_encoder()?
+            defer e.close()
+            e.set_pipeline(rope_pipe)?
+            e.set_buffer(0, rope, 0)?
+            e.set_u32s(1, [base.to_u32()])?
+            e.dispatch(append_rows, 1, 1, 32, 1, 1)?
+            e.memory_barrier(.Buffers)?
+            e.set_pipeline(qk)?
+            e.set_buffer(0, q, 0)?
+            e.set_buffer(1, k, 0)?
+            e.set_buffer(2, v, 0)?
+            e.set_buffer(3, kv, 0)?
+            e.set_buffer(4, norm, 0)?
+            e.set_buffer(5, norm, 0)?
+            e.set_u32s(6, args)?
+            e.set_buffer(7, rope, 0)?
+            e.dispatch(8, append_rows, 1, 32, 1, 1)?
+            e.end()?
+            cb.commit()?
+            cb.wait()?
+            let cb2 = queue.new_command_buffer()?
+            defer cb2.close()
+            let e2 = cb2.compute_encoder()?
+            defer e2.close()
+            e2.set_pipeline(qk_ref)?
+            e2.set_buffer(0, q, 0)?
+            e2.set_buffer(1, k, 0)?
+            e2.set_buffer(2, v, 0)?
+            e2.set_buffer(3, kv_ref, 0)?
+            e2.set_buffer(4, norm, 0)?
+            e2.set_buffer(5, norm, 0)?
+            e2.set_u32s(6, args)?
+            e2.dispatch(8, append_rows, 1, 32, 1, 1)?
+            e2.end()?
+            cb2.commit()?
+            cb2.wait()?
+            for row in 0u64..append_rows {
+                let slot = (base + row) % MD_WINDOW
+                {
+                    let dst = kv_new_row.slice_mut(0, 2048)
+                    kv.read_u16(slot * 2048, mut dst)?
+                }
+                {
+                    let dst = kv_ref_row.slice_mut(0, 2048)
+                    kv_ref.read_u16(slot * 2048, mut dst)?
+                }
+                for j in 0u64..2048 {
+                    assert kv_new_row[j] == kv_ref_row[j]
+                }
+            }
+        }
+    }
+}
+
+test "Muse DFlash2 Metal deduplicated edges match inline selector kernel bitwise" {
+    provide { std.sys.Host, metal.MetalSys } {
+        if std.sys.Env.var("TB_METAL_RECOVERY") != .Some("1") &&
+            std.sys.Env.var("TB_MUSE_DRAFT_METAL") != .Some("1") { return }
+        let dev = metal.Device.system_default()?
+        defer dev.close()
+        let queue = dev.new_queue()?
+        defer queue.close()
+        let opts = metal.CompileOptions.new()
+        defer opts.close()
+        opts.set_fast_math(false)
+        let lib = dev.new_library_with_options(std.text.concat(MD_MSL, MD_SELECTOR_MSL), opts)?
+        defer lib.close()
+        let edges = q4_ops_pipeline(dev, lib, "md_edges", 256)?
+        defer edges.close()
+        let ref_opts = metal.CompileOptions.new()
+        defer ref_opts.close()
+        ref_opts.set_fast_math(false)
+        let ref_lib = dev.new_library_with_options(MD_EDGES_INLINE_MSL, ref_opts)?
+        defer ref_lib.close()
+        let edges_ref = q4_ops_pipeline(dev, ref_lib, "md_edges_inline", 256)?
+        defer edges_ref.close()
+        let scores = dev.new_buffer(MD_BLOCK * 128 * 4)?
+        defer scores.close()
+        let ids = dev.new_buffer(MD_BLOCK * 128 * 4)?
+        defer ids.close()
+        let selector = dev.new_buffer(MD_BLOCK * 256 * 4)?
+        defer selector.close()
+        let pred = dev.new_buffer(128 * 256 * 2)?
+        defer pred.close()
+        let succ = dev.new_buffer(128 * 256 * 2)?
+        defer succ.close()
+        let cand_a = dev.new_buffer(MD_BLOCK * 16 * 4)?
+        defer cand_a.close()
+        let cand_b = dev.new_buffer(MD_BLOCK * 16 * 4)?
+        defer cand_b.close()
+        let unary_a = dev.new_buffer(MD_BLOCK * 16 * 4)?
+        defer unary_a.close()
+        let unary_b = dev.new_buffer(MD_BLOCK * 16 * 4)?
+        defer unary_b.close()
+        let edges_a = dev.new_buffer(MD_BLOCK * 16 * 16 * 4)?
+        defer edges_a.close()
+        let edges_b = dev.new_buffer(MD_BLOCK * 16 * 16 * 4)?
+        defer edges_b.close()
+        let score_src = Vec.filled<f32>(MD_BLOCK * 128, 0.0f32)
+        let id_bytes = std.bytes.Bytes.with_capacity(MD_BLOCK * 128 * 4)
+        for i in 0u64..MD_BLOCK * 128 {
+            score_src[i] = ((i * 37 + 11) % 199).to_f32() / 32.0f32 - 3.0f32
+            id_bytes.push_u32_le(((i * 53 + 7) % 120).to_u32())
+        }
+        let selector_src = Vec.filled<f32>(MD_BLOCK * 256, 0.0f32)
+        for i in 0u64..MD_BLOCK * 256 {
+            selector_src[i] = ((i * 29 + 5) % 157).to_f32() / 32.0f32 - 2.25f32
+        }
+        let pred_src = Vec.filled<u16>(128 * 256, 0u16)
+        let succ_src = Vec.filled<u16>(128 * 256, 0u16)
+        for i in 0u64..128 * 256 {
+            pred_src[i] = (0x3e00u64 + (i * 17) % 512).to_u16()
+            succ_src[i] = (0xbe00u64 + (i * 29) % 512).to_u16()
+        }
+        scores.write_f32(0, score_src.view_of())?
+        ids.write(0, id_bytes.view_of())?
+        selector.write_f32(0, selector_src.view_of())?
+        pred.write_u16(0, pred_src.view_of())?
+        succ.write_u16(0, succ_src.view_of())?
+        for width in [1u64, 2u64, 7u64, MD_BLOCK - 1] {
+            let cb = queue.new_command_buffer()?
+            defer cb.close()
+            let e = cb.compute_encoder()?
+            defer e.close()
+            e.set_pipeline(edges)?
+            e.set_buffer(0, scores, 0)?
+            e.set_buffer(1, ids, 0)?
+            e.set_buffer(2, selector, 0)?
+            e.set_buffer(3, pred, 0)?
+            e.set_buffer(4, succ, 0)?
+            e.set_buffer(5, cand_a, 0)?
+            e.set_buffer(6, unary_a, 0)?
+            e.set_buffer(7, edges_a, 0)?
+            e.set_u32s(8, [5u32])?
+            e.dispatch(width, 1, 1, 256, 1, 1)?
+            e.end()?
+            cb.commit()?
+            cb.wait()?
+            let cb2 = queue.new_command_buffer()?
+            defer cb2.close()
+            let e2 = cb2.compute_encoder()?
+            defer e2.close()
+            e2.set_pipeline(edges_ref)?
+            e2.set_buffer(0, scores, 0)?
+            e2.set_buffer(1, ids, 0)?
+            e2.set_buffer(2, selector, 0)?
+            e2.set_buffer(3, pred, 0)?
+            e2.set_buffer(4, succ, 0)?
+            e2.set_buffer(5, cand_b, 0)?
+            e2.set_buffer(6, unary_b, 0)?
+            e2.set_buffer(7, edges_b, 0)?
+            e2.set_u32s(8, [5u32])?
+            e2.dispatch(width, 1, 1, 256, 1, 1)?
+            e2.end()?
+            cb2.commit()?
+            cb2.wait()?
+            let cand_len = width * 16 * 4
+            let ca = Vec.filled<u8>(cand_len, 0u8)
+            let cbv = Vec.filled<u8>(cand_len, 0u8)
+            {
+                let dst = ca.slice_mut(0, cand_len)
+                cand_a.read(0, mut dst)?
+            }
+            {
+                let dst = cbv.slice_mut(0, cand_len)
+                cand_b.read(0, mut dst)?
+            }
+            assert ca.view_of() == cbv.view_of()
+            let unary_len = width * 16 * 4
+            let ua = Vec.filled<u8>(unary_len, 0u8)
+            let ub = Vec.filled<u8>(unary_len, 0u8)
+            {
+                let dst = ua.slice_mut(0, unary_len)
+                unary_a.read(0, mut dst)?
+            }
+            {
+                let dst = ub.slice_mut(0, unary_len)
+                unary_b.read(0, mut dst)?
+            }
+            assert ua.view_of() == ub.view_of()
+            let edge_len = width * 16 * 16 * 4
+            let ea = Vec.filled<u8>(edge_len, 0u8)
+            let eb = Vec.filled<u8>(edge_len, 0u8)
+            {
+                let dst = ea.slice_mut(0, edge_len)
+                edges_a.read(0, mut dst)?
+            }
+            {
+                let dst = eb.slice_mut(0, edge_len)
+                edges_b.read(0, mut dst)?
+            }
+            assert ea.view_of() == eb.view_of()
+        }
+    }
+}
+
+test "Muse DFlash2 Metal in-place norm matches out-of-place bitwise" {
+    provide { std.sys.Host, metal.MetalSys } {
+        if std.sys.Env.var("TB_METAL_RECOVERY") != .Some("1") &&
+            std.sys.Env.var("TB_MUSE_DRAFT_METAL") != .Some("1") { return }
+        let dev = metal.Device.system_default()?
+        defer dev.close()
+        let queue = dev.new_queue()?
+        defer queue.close()
+        let opts = metal.CompileOptions.new()
+        defer opts.close()
+        opts.set_fast_math(false)
+        let lib = dev.new_library_with_options(MD_MSL, opts)?
+        defer lib.close()
+        let norm = q4_ops_pipeline(dev, lib, "md_norm", 256)?
+        defer norm.close()
+        let rows = 2u64
+        let x = dev.new_buffer(rows * MD_HIDDEN * 4)?
+        defer x.close()
+        let w = dev.new_buffer(MD_HIDDEN * 2)?
+        defer w.close()
+        let y = dev.new_buffer(rows * MD_HIDDEN * 4)?
+        defer y.close()
+        let z = dev.new_buffer(rows * MD_HIDDEN * 4)?
+        defer z.close()
+        let x_src = Vec.filled<f32>(rows * MD_HIDDEN, 0.0f32)
+        for i in 0u64..rows * MD_HIDDEN {
+            x_src[i] = ((i * 37 + 11) % 199).to_f32() / 32.0f32 - 3.0f32
+        }
+        let w_src = Vec.filled<u16>(MD_HIDDEN, 0u16)
+        for i in 0u64..MD_HIDDEN {
+            w_src[i] = (0x3f00u64 + (i * 13) % 129).to_u16()
+        }
+        x.write_f32(0, x_src.view_of())?
+        z.write_f32(0, x_src.view_of())?
+        w.write_u16(0, w_src.view_of())?
+        let cb = queue.new_command_buffer()?
+        defer cb.close()
+        let e = cb.compute_encoder()?
+        defer e.close()
+        e.set_pipeline(norm)?
+        e.set_buffer(0, x, 0)?
+        e.set_buffer(1, w, 0)?
+        e.set_buffer(2, y, 0)?
+        e.dispatch(rows, 1, 1, 256, 1, 1)?
+        e.memory_barrier(.Buffers)?
+        e.set_buffer(0, z, 0)?
+        e.set_buffer(2, z, 0)?
+        e.dispatch(rows, 1, 1, 256, 1, 1)?
+        e.end()?
+        cb.commit()?
+        cb.wait()?
+        let y_out = Vec.filled<f32>(rows * MD_HIDDEN, 0.0f32)
+        let z_out = Vec.filled<f32>(rows * MD_HIDDEN, 0.0f32)
+        {
+            let dst = y_out.slice_mut(0, rows * MD_HIDDEN)
+            y.read_f32(0, mut dst)?
+        }
+        {
+            let dst = z_out.slice_mut(0, rows * MD_HIDDEN)
+            z.read_f32(0, mut dst)?
+        }
+        for i in 0u64..rows * MD_HIDDEN {
+            assert y_out[i].to_bits() == z_out[i].to_bits()
         }
     }
 }
